@@ -298,11 +298,11 @@ impl CodegenMap {
         field_hint: Option<&str>,
         kind: Option<ResourceKind>,
     ) -> Option<String> {
-        if let Some(found) = self.match_resource_candidate(raw) {
+        if let Some(found) = self.match_resource_candidate(raw, kind) {
             return Some(found);
         }
         if let Some(hint) = field_hint
-            && let Some(found) = self.match_resource_candidate(hint)
+            && let Some(found) = self.match_resource_candidate(hint, kind)
         {
             return Some(found);
         }
@@ -323,7 +323,11 @@ impl CodegenMap {
         None
     }
 
-    fn match_resource_candidate(&self, candidate: &str) -> Option<String> {
+    fn match_resource_candidate(
+        &self,
+        candidate: &str,
+        kind: Option<ResourceKind>,
+    ) -> Option<String> {
         let trimmed = candidate.trim();
         if trimmed.is_empty() {
             return None;
@@ -332,11 +336,13 @@ impl CodegenMap {
             .strip_prefix("shared.")
             .or_else(|| trimmed.strip_prefix("self."))
             .unwrap_or(trimmed);
+        let kind_ok = |r: &CodegenResource| kind.map_or(true, |rk| resource_kind_matches(rk, &r.kind));
 
         // 1. Exact FQN match.
         if let Some(r) = self
             .resources
             .iter()
+            .filter(|r| kind_ok(r))
             .find(|r| r.fqn == trimmed || r.fqn == stripped)
         {
             return Some(r.fqn.clone());
@@ -345,6 +351,7 @@ impl CodegenMap {
         if let Some(r) = self
             .resources
             .iter()
+            .filter(|r| kind_ok(r))
             .find(|r| !r.field.is_empty() && (r.field == trimmed || r.field == stripped))
         {
             return Some(r.fqn.clone());
@@ -354,6 +361,7 @@ impl CodegenMap {
         if let Some(r) = self
             .resources
             .iter()
+            .filter(|r| kind_ok(r))
             .find(|r| !r.field.is_empty() && contains_ident_token(stripped, &r.field))
         {
             return Some(r.fqn.clone());
@@ -362,7 +370,7 @@ impl CodegenMap {
         let short_matches: Vec<&CodegenResource> = self
             .resources
             .iter()
-            .filter(|r| r.fqn.rsplit("::").next() == Some(stripped))
+            .filter(|r| kind_ok(r) && r.fqn.rsplit("::").next() == Some(stripped))
             .collect();
         if short_matches.len() == 1 {
             return Some(short_matches[0].fqn.clone());
@@ -673,7 +681,9 @@ pub fn collect_place_field_hints(petri: &PetriNet<'_, '_>) -> BTreeMap<usize, St
 
     for site in &petri.plan.sites {
         let place = match site.origin {
-            SiteOrigin::Guard(id) => petri.resources.locks().get(&id.get_alias_id()).copied(),
+            SiteOrigin::Guard(id) if site.kind != SiteKind::Condvar => {
+                petri.resources.locks().get(&id.get_alias_id()).copied()
+            }
             SiteOrigin::Custom { .. } => petri
                 .resources
                 .custom_locks()
@@ -2704,5 +2714,40 @@ mod tests {
         assert_eq!(pvs.len(), 1);
         assert_eq!(pvs[0]["kind"], "unsafe_in_hole");
         assert_eq!(pvs[0]["hole_id"], "fn_main_worker");
+    }
+
+    #[test]
+    fn resolve_resource_ignores_condvar_hint_for_mutex_place() {
+        let cmap = CodegenMap {
+            resources: vec![
+                CodegenResource {
+                    fqn: "main::pool_lock".to_string(),
+                    field: "r_main__pool_lock".to_string(),
+                    kind: "Mutex".to_string(),
+                },
+                CodegenResource {
+                    fqn: "main::pool_cond".to_string(),
+                    field: "r_main__pool_cond".to_string(),
+                    kind: "Condvar".to_string(),
+                },
+            ],
+            ..CodegenMap::default()
+        };
+        assert_eq!(
+            cmap.resolve_resource(
+                "Mutex_0",
+                Some("r_main__pool_cond"),
+                Some(ResourceKind::Mutex)
+            ),
+            Some("main::pool_lock".to_string())
+        );
+        assert_eq!(
+            cmap.resolve_resource(
+                "Condvar:0",
+                Some("r_main__pool_cond"),
+                Some(ResourceKind::Condvar)
+            ),
+            Some("main::pool_cond".to_string())
+        );
     }
 }
