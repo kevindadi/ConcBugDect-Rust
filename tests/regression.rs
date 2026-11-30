@@ -1,0 +1,425 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct BenchResult {
+    bug_count: usize,
+    report_dir: PathBuf,
+}
+
+fn rustc_sysroot_bin() -> PathBuf {
+    let output = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("failed to execute `rustc --print sysroot`");
+    assert!(
+        output.status.success(),
+        "`rustc --print sysroot` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    PathBuf::from(sysroot).join("bin")
+}
+
+fn augmented_path() -> std::ffi::OsString {
+    let bin = rustc_sysroot_bin();
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&existing));
+    std::env::join_paths(paths).expect("failed to join PATH entries")
+}
+
+fn to_forward_slashes(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+fn parse_bug_count(report_txt: &str) -> Option<usize> {
+    for line in report_txt.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Bug count:") {
+            return rest.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn run_bench_case(
+    repo_root: &Path,
+    pn_bin: &Path,
+    shared_target: &Path,
+    out_root: &Path,
+    path_env: &std::ffi::OsStr,
+    rel_dir: &str,
+    pkg_name: &str,
+    label: &str,
+    mode: &str,
+    extra_flags: &str,
+) -> BenchResult {
+    let manifest = repo_root.join(rel_dir).join("Cargo.toml");
+    assert!(
+        manifest.exists(),
+        "benchmark manifest does not exist: {}",
+        manifest.display()
+    );
+
+    let clean_status = Command::new("cargo")
+        .args(["clean", "-p", pkg_name, "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", shared_target)
+        .env("PATH", path_env)
+        .output()
+        .expect("failed to run `cargo clean`");
+    if !clean_status.status.success() {
+        eprintln!(
+            "note: cargo clean -p {} exited with {}: {}",
+            pkg_name,
+            clean_status.status,
+            String::from_utf8_lossy(&clean_status.stderr)
+        );
+    }
+
+    let case_out_base = out_root.join(label);
+    std::fs::create_dir_all(&case_out_base).expect("failed to create case analysis directory");
+
+    let mut flags = format!(
+        "-p {} -m {} --pn-analysis-dir {}",
+        pkg_name,
+        mode,
+        to_forward_slashes(&case_out_base)
+    );
+    if !extra_flags.is_empty() {
+        flags.push(' ');
+        flags.push_str(extra_flags);
+    }
+
+    let build_out = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", shared_target)
+        .env("RUSTC_WRAPPER", pn_bin)
+        .env("PN_FLAGS", &flags)
+        .env("PATH", path_env)
+        .output()
+        .expect("failed to spawn `cargo build` under pn wrapper");
+
+    assert!(
+        build_out.status.success(),
+        "cargo build failed for `{}` (flags: `{}`):\nstdout:\n{}\nstderr:\n{}",
+        label,
+        flags,
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let report_dir = case_out_base.join(pkg_name);
+    let report_path = report_dir.join("report.txt");
+    let report_txt = std::fs::read_to_string(&report_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read `{}` for `{}`: {}\nstderr:\n{}",
+            report_path.display(),
+            label,
+            e,
+            String::from_utf8_lossy(&build_out.stderr)
+        )
+    });
+
+    let bug_count = parse_bug_count(&report_txt).unwrap_or_else(|| {
+        panic!(
+            "could not find `Bug count:` in `{}`:\n{}",
+            report_path.display(),
+            report_txt
+        )
+    });
+
+    eprintln!(
+        "[regression] {:<38} mode={:<8} -> Bug count: {}",
+        label, mode, bug_count
+    );
+
+    BenchResult {
+        bug_count,
+        report_dir,
+    }
+}
+
+#[test]
+fn end_to_end_regression_suite() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
+    let path_env = augmented_path();
+
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_regression_target");
+    let out_root = std::env::temp_dir().join("conc_bug_dect_regression_out");
+    let _ = std::fs::remove_dir_all(&out_root);
+    std::fs::create_dir_all(&shared_target).expect("failed to create shared target dir");
+    std::fs::create_dir_all(&out_root).expect("failed to create output root dir");
+
+    // 1. Sync deadlocks (-m deadlock, expect bugs > 0)
+    for pkg in [
+        "intra",
+        "inter",
+        "conflict-inter",
+        "lock-closure",
+        "async-deadlock",
+    ] {
+        let res = run_bench_case(
+            &repo_root,
+            &pn_bin,
+            &shared_target,
+            &out_root,
+            &path_env,
+            &format!("bench/deadlock/{pkg}"),
+            pkg,
+            pkg,
+            "deadlock",
+            "",
+        );
+        assert!(
+            res.bug_count > 0,
+            "expected deadlock bugs > 0 for `{pkg}`, got 0"
+        );
+    }
+
+    // 2. Sync non-deadlocks (-m deadlock, expect bugs == 0)
+    for pkg in [
+        "call-no-deadlock",
+        "wait-lock-no-deadlock",
+        "async-no-deadlock",
+    ] {
+        let res = run_bench_case(
+            &repo_root,
+            &pn_bin,
+            &shared_target,
+            &out_root,
+            &path_env,
+            &format!("bench/deadlock/{pkg}"),
+            pkg,
+            pkg,
+            "deadlock",
+            "",
+        );
+        assert_eq!(
+            res.bug_count, 0,
+            "expected 0 deadlock bugs for safe crate `{pkg}`, got {}",
+            res.bug_count
+        );
+    }
+
+    // 3. Data races (-m datarace, expect bugs > 0)
+    for pkg in ["unsafe-write-read", "unsafe-write-write"] {
+        let res = run_bench_case(
+            &repo_root,
+            &pn_bin,
+            &shared_target,
+            &out_root,
+            &path_env,
+            &format!("bench/data-race/{pkg}"),
+            pkg,
+            pkg,
+            "datarace",
+            "",
+        );
+        assert!(
+            res.bug_count > 0,
+            "expected data-race bugs > 0 for `{pkg}`, got 0"
+        );
+    }
+
+    // 4. Atomicity violations (-m atomic, expect bugs > 0)
+    for pkg in [
+        "av1-load-store-store",
+        "av2-store-store-load",
+        "av3-load-store-load",
+    ] {
+        let res = run_bench_case(
+            &repo_root,
+            &pn_bin,
+            &shared_target,
+            &out_root,
+            &path_env,
+            &format!("bench/atomic-violation/{pkg}"),
+            pkg,
+            pkg,
+            "atomic",
+            "",
+        );
+        assert!(
+            res.bug_count > 0,
+            "expected atomicity violation bugs > 0 for `{pkg}`, got 0"
+        );
+    }
+
+    // 5. Tokio async ecosystem suite
+    let res = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-mutex-deadlock",
+        "tokio-mutex-deadlock",
+        "tokio-mutex-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res.bug_count > 0,
+        "expected bugs > 0 for `tokio-mutex-deadlock`, got 0"
+    );
+
+    let res = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-mutex-ok",
+        "tokio-mutex-ok",
+        "tokio-mutex-ok",
+        "all",
+        "",
+    );
+    assert_eq!(
+        res.bug_count, 0,
+        "expected 0 bugs under `-m all` for `tokio-mutex-ok`, got {}",
+        res.bug_count
+    );
+
+    let res = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-notify-lost-wakeup",
+        "tokio-notify-lost-wakeup",
+        "tokio-notify-lost-wakeup",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res.bug_count > 0,
+        "expected bugs > 0 for `tokio-notify-lost-wakeup`, got 0"
+    );
+
+    let res = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-mpsc-bounded-deadlock",
+        "tokio-mpsc-bounded-deadlock",
+        "tokio-mpsc-bounded-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res.bug_count > 0,
+        "expected bugs > 0 for `tokio-mpsc-bounded-deadlock`, got 0"
+    );
+
+    let res_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-sync-lock-across-await",
+        "tokio-sync-lock-across-await",
+        "tokio-sync-lock-across-await-dl",
+        "deadlock",
+        "",
+    );
+    assert_eq!(
+        res_dl.bug_count, 0,
+        "expected 0 deadlock bugs for `tokio-sync-lock-across-await` under `-m deadlock`, got {}",
+        res_dl.bug_count
+    );
+
+    let res_async = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-sync-lock-across-await",
+        "tokio-sync-lock-across-await",
+        "tokio-sync-lock-across-await-async",
+        "async",
+        "",
+    );
+    assert!(
+        res_async.bug_count > 0,
+        "expected async hazard bug > 0 for `tokio-sync-lock-across-await` under `-m async`, got 0"
+    );
+
+    // 6. Custom temporal formula DSL & rich output artifact verification
+    let spec_intra = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/intra",
+        "intra",
+        "intra-spec",
+        "check",
+        "--spec 'INV: !deadlocked'",
+    );
+    assert!(
+        spec_intra.bug_count > 0,
+        "expected spec violation on `intra` for `INV: !deadlocked`, got 0"
+    );
+
+    let html_path = spec_intra.report_dir.join("report.html");
+    let html = std::fs::read_to_string(&html_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {}", html_path.display(), e));
+    assert!(!html.is_empty(), "report.html should not be empty");
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "report.html must be strictly offline self-contained without http(s) URLs"
+    );
+
+    let sarif_path = spec_intra.report_dir.join("report.sarif");
+    let sarif_raw = std::fs::read_to_string(&sarif_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {}", sarif_path.display(), e));
+    let sarif_json: serde_json::Value = serde_json::from_str(&sarif_raw)
+        .unwrap_or_else(|e| panic!("report.sarif is not valid JSON: {e}"));
+    assert_eq!(sarif_json["version"], "2.1.0");
+
+    let summary_path = spec_intra.report_dir.join("summary.json");
+    let summary_raw = std::fs::read_to_string(&summary_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {}", summary_path.display(), e));
+    assert!(
+        summary_raw.contains("\"p_invariants\""),
+        "summary.json should include `p_invariants`"
+    );
+
+    let slice_path = spec_intra.report_dir.join("incident_1_slice.dot");
+    let slice_raw = std::fs::read_to_string(&slice_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {}", slice_path.display(), e));
+    assert!(
+        slice_raw.contains("digraph"),
+        "incident_1_slice.dot should be a DOT digraph"
+    );
+
+    let spec_ok = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/call-no-deadlock",
+        "call-no-deadlock",
+        "call-no-deadlock-spec",
+        "check",
+        "--spec 'INV: !deadlocked'",
+    );
+    assert_eq!(
+        spec_ok.bug_count, 0,
+        "expected 0 spec violations for `call-no-deadlock`, got {}",
+        spec_ok.bug_count
+    );
+
+    let _ = std::fs::remove_dir_all(&out_root);
+}
