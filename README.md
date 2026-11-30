@@ -1,232 +1,167 @@
 # ConcBugDect-Rust
 
-ConcBugDect-Rust is a Petri-net-based static analyzer for Rust concurrency bugs. It runs as a Rust compiler driver, collects MIR-level information during compilation, translates the analyzed program into a Petri net, builds a state graph, and reports potential concurrency problems. The old version repository is located at https://github.com/kevindadi/RustPTA.
+ConcBugDect-Rust is a Petri-net-based static concurrency bug detector and temporal model checker for Rust. It runs as a `rustc_private` compiler driver, extracts a Concurrency Intermediate Representation (`MirCir`) from MIR, compiles concurrency primitives (sync locks, atomics, channels, condvars, tasks, and first-class **Tokio async** primitives) into an optimized Petri net, explores the reachable state graph, verifies structural invariants and temporal logic formulas, and produces rich multi-format diagnostics.
 
-The crate name is `conc_bug_detector`. The installed binaries remain `pn` and `cargo-pn` (`cargo pn`).
+The root crate name is `conc_bug_detector`, exposing the `pn` driver binary and `cargo-pn` subcommand wrapper (`cargo pn`).
 
-A static English lesson for the Petri net, the three bug patterns, and the pipeline lives in [`web/`](web/README.md). GitHub Pages uses branch `main` and folder `/web`.
+## Workspace & `src/` Architecture
 
-## Features
+ConcBugDect-Rust combines a modular 5-crate analysis backend under `crates/` with a lean `rustc_private` MIR frontend under `src/`:
 
-- Deadlock detection (`--mode deadlock`, the default).
-- Data-race detection (`--mode datarace`).
-- Atomicity-violation detection (`--mode atomic`).
-- Standalone points-to reporting (`--mode pointsto`) and optional points-to export (`--viz-pointsto`).
-- DOT visualization for call graphs, MIR, Petri nets, Petri-net reduction stages, and state graphs.
-- Optional Petri-net reduction before state-space construction.
-- Optional partial-order reduction for state-space exploration.
+### Workspace Crates (`crates/`)
 
-## How the analysis works
+| Crate | Role |
+| ----- | ---- |
+| [`crates/pn-ir`](crates/pn-ir/src/lib.rs) | `MirCir` intermediate representation, `AliasKey`, `PointsToIndex`, `DiagnosticDb` source anchors, `CompiledNet`, `NetBuilder`, DOT export |
+| [`crates/pn-model`](crates/pn-model/src/lib.rs) | `ena` union-find + `RoaringBitmap` alias unification and extensible primitive modeling plugins (`std::sync`, `parking_lot`, `spin`, `rayon`, `std::sync::atomic`, `tokio::sync` / tasks / timers) |
+| [`crates/pn-engine`](crates/pn-engine/src/lib.rs) | Bit-packed `CompactMarking`, property-preserving net reduction, static Ample/Sleep-set POR (`--por`), CSR reachability graph (`CsrStateGraph`), optional parallel exploration (`--threads <N>`) |
+| [`crates/pn-check`](crates/pn-check/src/lib.rs) | Farkas `i128` P-semiflows, `microlp` state-equation pruning, `INV` / `CTL` / `Fair-CTL` / `State-Event LTL` / `ptLTL` / trace-automata detectors (`PN001`–`PN050`), and `--spec` temporal DSL parser |
+| [`crates/pn-report`](crates/pn-report/src/lib.rs) | Foata minimum-context-switch trace refinement, `ariadne` multi-span terminal/text snippets, Wait-For cycles, 1-hop DOT counterexample slices, offline self-contained `report.html`, and SARIF 2.1.0 (`report.sarif`) |
 
-1. `pn` runs as a rustc driver and receives the same Rust compiler inputs as a normal build.
-2. The compiler callback collects MIR-level function instances after rustc analysis.
-3. The analyzer builds a call graph and identifies configured concurrency APIs.
-4. MIR is translated into a Petri net.
-5. Unless disabled, Petri-net reduction simplifies loops, sequences, and intermediate places.
-6. A state graph is constructed from the final Petri net.
-7. The selected detector runs on the state graph or Petri-net model.
-8. Reports and visualization artifacts are written under the analysis output directory.
+### Driver & MIR Frontend (`src/`)
 
-## Requirements
+| Path | Role |
+| ---- | ---- |
+| [`src/bin/pn.rs`](src/bin/pn.rs) & [`src/bin/cargo-pn.rs`](src/bin/cargo-pn.rs) | `RUSTC_WRAPPER` compiler driver (`pn`) and `cargo pn` CLI subcommand |
+| [`src/frontend/mir_to_cir.rs`](src/frontend/mir_to_cir.rs) | `rustc_private` MIR + pointer-analysis lowering into `MirCir` & `DiagnosticDb` |
+| [`src/frontend/callgraph.rs`](src/frontend/callgraph.rs), [`blocking.rs`](src/frontend/blocking.rs), [`api_regex.rs`](src/frontend/api_regex.rs), [`mir_utils.rs`](src/frontend/mir_utils.rs) | Monomorphized call graph, sync guard/condvar collection, concurrency API matching, MIR helpers |
+| [`src/memory/`](src/memory/mod.rs) | Whole-program field-sensitive k-CFA pointer analysis (`pta/`) and `AliasEngine` |
+| [`src/callback.rs`](src/callback.rs), [`config.rs`](src/config.rs), [`options.rs`](src/options.rs), [`lib.rs`](src/lib.rs) | End-to-end compiler callback pipeline, TOML configuration (`pn.toml`), CLI options |
+| [`src/util/`](src/util/mod.rs) | MIR DOT export (`--viz-mir`), memory watcher, `rustc` formatting helpers |
 
-This project uses `rustc_private`, so it must be built with the nightly toolchain and rustc development components. The repository already includes `rust-toolchain.toml` with the required components:
+## Supported Concurrency Primitives
+
+- **Synchronous locks & barriers**: `std::sync::{Mutex, RwLock, Condvar, Barrier, Once, OnceLock}`, `parking_lot::{Mutex, RwLock}`, `spin::{Mutex, RwLock}`
+- **Tokio async ecosystem**: `tokio::spawn`, `JoinHandle` / `Vec<JoinHandle>`, `tokio::join!`, `tokio::select!`, `tokio::task::yield_now`, `tokio::time::timeout`, `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}`
+- **Data & lock-free concurrency**: `std::thread::{spawn, scope}`, `rayon` parallel scopes, `std::sync::atomic::Atomic*`, raw pointers and `static mut`
+- **Channels**: `std::sync::mpsc::{channel, sync_channel}` and Tokio `mpsc` / `oneshot`
+
+## Detectors, Formula Engine & Bug Classes
+
+Select built-in modes via `-m, --mode`: `deadlock` (default), `datarace`, `atomic`, `async`, `starvation`, `order`, `check`, `all`, or `pointsto`. You can also supply custom temporal specifications via `--spec "<FORMULA>"`.
+
+| Code | Rule / Bug Pattern | Default Mode(s) |
+| ---- | ------------------ | --------------- |
+| `PN001` | `GlobalDeadlock` — no enabled transitions remain | `deadlock`, `all` |
+| `PN002` | `CycleDeadlock` — non-empty wait-for resource cycle | `deadlock`, `all` |
+| `PN003` | `PartialDeadlock` — non-terminating waiting execution units | `deadlock`, `all` |
+| `PN004` | `DoubleLock` — non-reentrant re-acquisition by the same unit | `deadlock`, `all` |
+| `PN005` | `LostWakeup` — wait condition unreachable due to missed notification (`Condvar` / `tokio::sync::Notify`) | `deadlock`, `async`, `all` |
+| `PN006` | `Starvation` — Fair-CTL (`FAIR(scheduled(t)) => AG(...)`) starvation check | `starvation`, `all` |
+| `PN010` | `DataRace` — co-enabled unprotected conflicting memory accesses | `datarace`, `all` |
+| `PN020` | `AtomicityViolation` — parametric `AV1` / `AV2` / `AV3` & async `.await` interruption trace automata | `atomic`, `async`, `all` |
+| `PN030` | `OrderViolation` — past-time LTL (`ptLTL` `Y`/`O`/`H`/`S`) protocol checks | `order`, `all` |
+| `PN040` | `SyncLockAcrossAwait` — synchronous mutex/rwlock guard held across coroutine `.await` suspend | `async`, `all` |
+| `PN041` | `ChannelClosedSendOrDeadlock` — blocked send / channel close liveness | `async`, `all` |
+| `PN050` | `SpecViolation` — custom temporal specification (`--spec`) falsification | `check`, any mode with `--spec` |
+
+### Temporal Specification DSL (`--spec`)
+
+Supported prefixes and operators:
+- State invariants: `--spec "INV: !deadlocked"`, `--spec "INV: holds(U0, R0) -> !holds(U1, R0)"`
+- Branching-time CTL & Fair-CTL: `--spec "CTL: AG(EF(!deadlocked))"`, `--spec "FAIR(scheduled(T0)) => CTL: AG(trying(T0) -> AF(holds(T0, R0)))"`
+- Linear-time LTL & Fairness: `--spec "LTL: G(F(completed))"`
+- Past-time LTL (`ptLTL`): `--spec "INV: past(H(unlocked -> O(locked)))"`
+
+## Requirements & Build
+
+This repository uses `rustc_private`, pinned via [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-2026-11-30`, components `rustc-dev`, `rust-src`).
 
 ```bash
-rustup component add rust-src rustc-dev llvm-tools-preview
-```
-
-## Install
-
-```bash
+cargo build --bin pn --bin cargo-pn
+# or install both binaries
 cargo install --path .
 ```
 
-This installs:
+> **Platform shared library paths**:
+> - **Linux / macOS**: `export LD_LIBRARY_PATH="$(rustc --print sysroot)/lib:$LD_LIBRARY_PATH"` (or `DYLD_LIBRARY_PATH` on macOS)
+> - **Windows (PowerShell)**:
+>   ```powershell
+>   $sysroot = (rustc --print sysroot).Trim()
+>   $env:PATH = "$sysroot\bin;$env:PATH"
+>   ```
 
-- `pn` — rustc-driver entry point for direct analysis  
-  On Linux/macOS you typically also need:
-  `export LD_LIBRARY_PATH="$(rustc --print sysroot)/lib:$LD_LIBRARY_PATH"`
-- `cargo-pn` — Cargo wrapper used as `cargo pn`
+## Usage Examples
 
-## Quick start
-
-### Analyze a crate through Cargo
-
-Use `cargo pn` when analyzing a normal Cargo package. The `-p/--pn-crate` value is the logical output name used for artifacts.
-
-```bash
-cargo pn -m deadlock -p your_crate --viz-callgraph --viz-petrinet --viz-stategraph
-```
-
-### Run atomicity analysis
-
-All detectors share the same Petri net and state graph; `--mode atomic` runs the
-AV1/AV2/AV3 witness search over that state graph.
+### Analyze a Cargo crate with `cargo pn`
 
 ```bash
-cargo run --bin pn -- \
-  -p your_crate \
-  -m atomic \
-  --viz-petrinet \
-  --viz-stategraph \
-  -- path/to/file.rs
+cargo pn -m all -p my_crate --por --format text,html,sarif
 ```
 
-### Export points-to information
+### Batch-detect crates with `detect.sh` / `detect.ps1`
+
+Linux / macOS / Git-Bash ([`detect.sh`](detect.sh)):
 
 ```bash
-cargo run --bin pn -- \
-  -p your_crate \
-  -m pointsto \
-  --pn-analysis-dir ./tmp \
-  -- path/to/file.rs
+./detect.sh bench/tokio-async -m all --pn-analysis-dir=tmp/tokio
+./detect.sh bench/deadlock/intra -m check --spec 'INV: !deadlocked' --pn-analysis-dir=tmp/spec
 ```
 
-### Run benchmark crates
+Windows PowerShell ([`detect.ps1`](detect.ps1)):
 
-Standalone benchmarks live under [`bench/`](bench/) (from [RustPTA/bench](https://github.com/kevindadi/RustPTA/tree/master/bench)):
+```powershell
+.\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio
+.\detect.ps1 bench\deadlock\intra -m check --spec "INV: !deadlocked" --pn-analysis-dir tmp\spec
+```
 
-- `bench/deadlock/`
-- `bench/data-race/`
-- `bench/atomic-violation/`
-
-For data-race benchmarks, install `pn` and analyze with `RUSTC_WRAPPER=pn` and `PN_FLAGS`:
+### Run directly with `RUSTC_WRAPPER=pn`
 
 ```bash
-cargo install --path . --bin pn --force
-RUSTC_WRAPPER="$(command -v pn)" \
-PN_FLAGS="-m datarace -p unsafe_write_read --pn-analysis-dir=tmp/unsafe_write_read" \
-  cargo build --manifest-path bench/data-race/unsafe-write-read/Cargo.toml
+RUSTC_WRAPPER=target/debug/pn \
+PN_FLAGS="-p tokio-mutex-deadlock -m deadlock --pn-analysis-dir tmp/out" \
+  cargo build --manifest-path bench/tokio-async/tokio-mutex-deadlock/Cargo.toml
 ```
 
-For atomic-violation benchmarks:
+## Key CLI Flags
+
+| Flag | Meaning |
+| ---- | ------- |
+| `-m, --mode <MODE>` | `deadlock`, `datarace`, `atomic`, `async`, `starvation`, `order`, `check`, `all`, `pointsto` (comma-separated allowed) |
+| `--spec <FORMULA>` | Temporal logic formula to verify (repeatable) |
+| `--format <FMT>` | Output formats: `text`, `html`, `sarif`, `json` (default: `text,html,sarif`) |
+| `-p, --pn-crate <NAME>` | Logical target crate / output directory name |
+| `--pn-analysis-dir <PATH>` | Output root directory (avoid `/build/` in path when using Cargo wrapper) |
+| `--por` | Enable static Ample/Sleep-set partial-order reduction |
+| `--threads <N>` | Enable parallel lock-free state exploration across `N` worker threads |
+| `--no-reduce` | Disable property-preserving Petri net reduction |
+| `--no-state-eq-prune` | Disable `microlp` state-equation LP reachability pruning |
+| `--state-limit <N>` | Max reachable states (`0` = unlimited) |
+| `--viz-callgraph` / `--viz-petrinet` / `--viz-stategraph` / `--viz-mir` / `--viz-cir` | Emit intermediate graph/IR artifacts (`callgraph.dot`, `petrinet*.dot`, `stategraph.dot`, `mir/*.dot`, `cir.txt`) |
+| `--stop-after <STAGE>` | Stop early after `mir`, `callgraph`, `pointsto`, `petrinet`, or `stategraph` |
+
+## Output Artifacts
+
+Under `<pn-analysis-dir>/<crate_name>/`:
+
+| File | Description |
+| ---- | ----------- |
+| `report.txt` | Primary diagnostic report with `ariadne` multi-span source snippets, Wait-For graphs, and Foata swimlane traces |
+| `report.html` | Strictly offline self-contained interactive HTML report (inline SVG timeline, counterexample stepper, no external CDN/URLs) |
+| `report.sarif` | SARIF 2.1.0 report with `codeFlows.threadFlows` for IDE and GitHub Code Scanning integration |
+| `incident_<k>_slice.dot` | 1-hop counterexample subnet DOT slice per finding |
+| `summary.json` | Net metrics, state counts, P-invariants count, LP pruning count, timings, and finding summary |
+| `deadlock_report.txt` / `datarace_report.txt` / `atomicity_report.txt` | Legacy-compatible report files (with `.json` summaries) |
+
+## Benchmark Suites & Tests
+
+Standalone benchmark crates live under [`bench/`](bench/):
+- `bench/deadlock/` — synchronous, closure, coroutine `async`, and negative (no-deadlock) benchmarks
+- `bench/data-race/` — unsafe raw-pointer data-race benchmarks
+- `bench/atomic-violation/` — `AV1` / `AV2` / `AV3` atomicity violation benchmarks
+- `bench/tokio-async/` — Tokio mutex AB-BA deadlock, ordered Tokio mutex safe baseline, `Notify` lost wakeup, bounded `mpsc` deadlock, and sync lock held across `.await`
+
+Run workspace unit tests and full end-to-end regression suite ([`tests/regression.rs`](tests/regression.rs)):
 
 ```bash
-RUSTC_WRAPPER="$(command -v pn)" \
-PN_FLAGS="-m atomic -p av1_load_store_store --pn-analysis-dir=tmp/av1" \
-  cargo build --manifest-path bench/atomic-violation/av1-load-store-store/Cargo.toml
+# Workspace libraries (no rustc_private runtime DLL needed)
+cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report
+
+# Root library + end-to-end RUSTC_WRAPPER regression suite (with sysroot lib/bin on PATH)
+cargo test --lib
+cargo test --test regression -- --nocapture
 ```
 
-### Batch-analyze crates under a directory
+## Documentation & License
 
-`./detect.sh` builds `pn` and runs analysis on every crate under a directory. Options after the directory are forwarded to `pn` via `PN_FLAGS` (`-p` is set per crate).
-
-```bash
-./detect.sh bench/deadlock/ -m deadlock --viz-petrinet --pn-analysis-dir=tmp/out
-```
-
-Default flags when none are given:
-
-```text
--m deadlock --pn-analysis-dir=<repo>/tmp
-```
-
-### Run smoke tests
-
-`./scripts/smoke.sh` builds `pn`, analyzes the benchmark crates, and asserts each deadlock report's `Bug count` (and the lock-group count for async cases). It guards the async modeling (`bench/deadlock/async-deadlock` expects 1 bug / 2 lock groups; `bench/deadlock/async-no-deadlock` expects 0 bugs / 1 lock group) and the sync regression baselines. The same script runs in CI (`.github/workflows/smoke.yml`).
-
-```bash
-./scripts/smoke.sh                        # builds pn, runs all cases
-PN_BIN=target/debug/pn ./scripts/smoke.sh  # reuse an existing binary
-```
-
-## Common flags
-
-| Flag                                                        | Meaning                                                                                             |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `-m, --mode <deadlock\|datarace\|atomic\|all\|pointsto>`    | Select the analysis mode. |
-| `-p, --pn-crate <name>`                                     | Set the target crate/output name for Cargo-based analysis.                                          |
-| `--pn-analysis-dir <path>`                                  | Set the output root for analysis artifacts.                                                         |
-| `--config <file>`                                           | Load configuration from a TOML file. Defaults to `pn.toml` when present.                            |
-| `--viz-callgraph`                                           | Emit `callgraph.dot`.                                                                               |
-| `--viz-petrinet`                                            | Emit raw, reduced-stage, and final Petri-net DOT files.                                             |
-| `--viz-stategraph`                                          | Emit `stategraph.dot`.                                                                              |
-| `--viz-pointsto`                                            | Emit `points_to_report.txt`.                                                                        |
-| `--viz-mir`                                                 | Emit MIR DOT files under `mir/`.                                                                    |
-| `--viz-cir`                                                 | Emit `cir.yaml`.                                                                                    |
-| `--stop-after <mir\|callgraph\|pointsto\|petrinet\|stategraph>` | Stop after a pipeline stage for debugging.                                                      |
-| `--state-limit <N>`                                         | Cap state exploration. `0` means unlimited.                                                         |
-| `--full`                                                    | Translate all functions instead of using entry-reachable filtering.                                 |
-| `--crate-whitelist <a,b>`                                   | Analyze only the listed crate names.                                                                |
-| `--crate-blacklist <a,b>`                                   | Exclude the listed crate names.                                                                     |
-| `--no-reduce`                                               | Disable Petri-net reduction.                                                                        |
-| `--por`                                                     | Enable partial-order reduction.                                                                     |
-| `--no-concurrent-roots`                                     | Disable extra translation of functions that use configured concurrency APIs.                        |
-| `--alias-unknown-policy <conservative\|optimistic>`          | Choose how unknown alias results affect Petri-net edges.                                            |
-
-## Output files
-
-Artifacts are written under:
-
-```text
-<pn-analysis-dir>/<crate_or_file_stem>/
-```
-
-Typical files include:
-
-| File                                                 | Description                                                     |
-| ---------------------------------------------------- | --------------------------------------------------------------- |
-| `summary.json`                                       | Run metadata, graph metrics, detector mode, and artifact names. |
-| `callgraph.dot`                                      | Call graph visualization.                                       |
-| `petrinet_raw.dot`                                   | Petri net before reduction.                                     |
-| `petrinet.dot`                                       | Final Petri net used for state exploration.                     |
-| `petrinet_reduce_1_loop.dot`                         | Petri net after loop removal.                                   |
-| `petrinet_reduce_2_sequence.dot`                     | Petri net after sequence merging.                               |
-| `petrinet_reduce_3_intermediate.dot`                 | Petri net after intermediate-place elimination.                 |
-| `stategraph.dot`                                     | State graph built from the final Petri net.                     |
-| `deadlock_report.txt` / `deadlock_report.txt.json`   | Deadlock detector report.                                       |
-| `datarace_report.txt` / `datarace_report.txt.json`   | Data-race detector report.                                      |
-| `atomicity_report.txt` / `atomicity_report.txt.json` | Atomicity detector report.                                      |
-| `points_to_report.txt`                               | Points-to report.                                               |
-| `mir/*.dot`                                          | MIR graph output when `--viz-mir` is enabled.                   |
-| `cir.yaml`                                           | Concurrency IR output when `--viz-cir` is enabled.              |
-
-## Configuration
-
-The analyzer loads `pn.toml` by default when it exists. Use `--config <file>` to select another TOML configuration file.
-
-Supported configuration areas include:
-
-- `state_limit` — maximum number of states to explore, or unlimited through the CLI with `--state-limit 0`;
-- `entry_reachable` — whether to translate only entry-reachable functions;
-- `reduce_net` — whether to reduce the Petri net before state-graph construction;
-- `por_enabled` — whether partial-order reduction is enabled;
-- `translate_concurrent_roots` — whether to include functions using configured concurrency APIs and their callees;
-- concurrency API regex lists for thread spawn/join, scoped spawn/join, condvars, channels, and atomics;
-- `alias_unknown_policy` — `conservative` treats unknown aliases as possible aliases, while `optimistic` treats them as unlikely.
-
-## Project structure
-
-This repository is a single Cargo package (not a workspace).
-
-| Path                  | Responsibility                                                    |
-| --------------------- | ----------------------------------------------------------------- |
-| `src/bin/pn.rs`       | Direct `pn` binary entry point.                                   |
-| `src/bin/cargo-pn.rs` | Cargo subcommand wrapper for `cargo pn`.                          |
-| `src/callback.rs`     | rustc callback pipeline, artifact writing, and detector dispatch. |
-| `src/options.rs`      | CLI parsing and runtime option construction.                      |
-| `src/config.rs`       | TOML configuration model and defaults.                            |
-| `src/translate/`      | Call graph construction and MIR-to-Petri-net translation.         |
-| `src/net/`            | Petri-net data structures, DOT output, incidence logic, and reductions. |
-| `src/analysis/`       | State-space and reachability analysis.                            |
-| `src/detect/`         | Deadlock, data-race, and atomicity detectors.                     |
-| `src/memory/`         | Ownership, unsafe-memory, and points-to analysis support.         |
-| `src/report/`         | Text/JSON report structures.                                      |
-| `src/util/`           | MIR DOT export, memory watcher, and helper utilities.             |
-| `detect.sh`           | Batch helper for analyzing crates under a directory.              |
-| `bench/`              | Deadlock, data-race, and atomicity-violation benchmark crates.    |
-| `docs/`               | Design notes (e.g. CFG→Petri control-flow completeness).          |
-| `web/`                | Static explainer site (GitHub Pages folder `/web`).               |
-
-## Known limitations
-
-- Alias precision can under-approximate resource races in ambiguous cases.
-- Rust/C++11-style memory ordering is modeled heuristically.
-- Recursion, panic/unwind paths, and complex drop ordering are not fully modeled.
-- Deep analysis across FFI boundaries is not supported.
-
-MIR CFG embedding covers the non-cleanup BB happy path only; cleanup/unwind, `TailCall`, etc. are incomplete. Details: [docs/cfg-control-flow-completeness.md](docs/cfg-control-flow-completeness.md). How locks / atomics / condvars / unsafe raw pointers are found and wired: [docs/shared-value-dataflow.md](docs/shared-value-dataflow.md). Bug class → model needs → coverage gaps: [docs/concurrency-bug-coverage.md](docs/concurrency-bug-coverage.md). How detectors read the net / state graph: [docs/detection-algorithms.md](docs/detection-algorithms.md).
-
-## License
-
-See [LICENSE](LICENSE).
+Additional architecture notes live in [`docs/`](docs/). Unresolved future items are tracked in [`todolist.md`](todolist.md). Licensed under MIT — see [LICENSE](LICENSE).
