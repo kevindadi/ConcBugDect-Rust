@@ -1,20 +1,17 @@
 //! The general rustc plugin framework.
 //! Inspired by <https://github.com/facebookexperimental/MIRAI/blob/9cf3067309d591894e2d0cd9b1ee6e18d0fdd26c/checker/src/main.rs>
 #![feature(rustc_private)]
-#![feature(box_patterns)]
 
 pub mod callback;
-pub mod concurrency;
 pub mod config;
-pub mod detect;
-pub mod display;
+pub mod frontend;
 pub mod memory;
 pub mod options;
-pub mod report;
-pub mod translate;
 pub mod util;
 
 extern crate rustc_abi;
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
@@ -27,7 +24,7 @@ extern crate rustc_symbol_mangling;
 use callback::PTACallbacks;
 use log::debug;
 use options::Options;
-use rustc_session::{EarlyDiagCtxt, config::ErrorOutputType};
+use rustc_session::{EarlyDiagCtxt, output::ErrorOutputType};
 use std::process::ExitCode;
 
 pub fn run() -> ExitCode {
@@ -99,21 +96,34 @@ pub fn run() -> ExitCode {
 
         let mut callbacks = PTACallbacks::new(options);
         debug!("rustc_command_line_arguments {rustc_command_line_arguments:?}");
-        rustc_driver::run_compiler(&rustc_command_line_arguments, &mut callbacks);
+        rustc_driver::compiler_entrypoint(&rustc_command_line_arguments, &mut callbacks);
     })
 }
 
 fn find_sysroot() -> String {
+    if let Ok(sysroot) = std::env::var("RUST_SYSROOT") {
+        return sysroot;
+    }
+    if let (Ok(home), Ok(toolchain)) = (std::env::var("RUSTUP_HOME"), std::env::var("RUSTUP_TOOLCHAIN")) {
+        return format!("{home}/toolchains/{toolchain}");
+    }
     let home = option_env!("RUSTUP_HOME");
     let toolchain = option_env!("RUSTUP_TOOLCHAIN");
-    #[allow(clippy::option_env_unwrap)]
-    match (home, toolchain) {
-        (Some(home), Some(toolchain)) => format!("{}/toolchains/{}", home, toolchain),
-        _ => option_env!("RUST_SYSROOT")
-            .expect(
-                "Could not find sysroot. Specify the RUST_SYSROOT environment variable, \
-                 or use rustup to set the compiler to use for LOCKBUD",
-            )
-            .to_owned(),
+    if let (Some(home), Some(toolchain)) = (home, toolchain) {
+        return format!("{home}/toolchains/{toolchain}");
     }
+    if let Some(sysroot) = option_env!("RUST_SYSROOT") {
+        return sysroot.to_owned();
+    }
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("Could not find sysroot; set RUST_SYSROOT or ensure rustc is on PATH");
+    if output.status.success() {
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    panic!("Could not find sysroot. Specify RUST_SYSROOT or ensure rustc is available.")
 }

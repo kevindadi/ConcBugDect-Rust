@@ -1,0 +1,2187 @@
+extern crate rustc_abi;
+extern crate rustc_data_structures;
+extern crate rustc_hir;
+extern crate rustc_middle;
+extern crate rustc_span;
+
+use std::sync::Arc;
+
+use pn_ir::{
+    AliasKey, ApproximationWarning, AtomicOpKind, AtomicOrd, ChannelEndpoint, ChannelKind,
+    CirBlock, CirFunc, CirLocal, CirProgram, CirStmtOp, CirTerminator, DiagnosticDb, FileId,
+    FutureAcquireKind, LockKind, PrimitiveLocalTag, SourceAnchor, SourceAnchorId, SpawnKind, Spur,
+};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def_id::DefId;
+use rustc_middle::mir::{
+    AggregateKind, BasicBlock, Body, Const, Local, Operand, Place, ProjectionElem, RETURN_PLACE,
+    Rvalue, StatementKind, TerminatorKind, VarDebugInfoContents,
+};
+use rustc_middle::ty::{self, EarlyBinder, Instance, TyCtxt, TyKind, TypingEnv};
+use rustc_span::{BytePos, Span};
+
+use crate::frontend::api_regex::KeyApiRegex;
+use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
+use crate::frontend::callgraph::{
+    CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
+    classify_thread_control,
+};
+use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, rvalue_read_places};
+use crate::memory::alias_engine::AliasEngine;
+use crate::memory::pointsto::AliasId;
+use crate::options::{CrateNameList, Options};
+use crate::util::{format_name, has_pn_attribute};
+
+/// Extract compiler-independent `CirProgram` + `DiagnosticDb` from the monomorphized CallGraph.
+pub fn extract_mir_cir<'analysis, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    alias_engine: &mut AliasEngine<'analysis, 'tcx>,
+    options: &Options,
+    key_api_regex: &KeyApiRegex,
+) -> (CirProgram, DiagnosticDb) {
+    let mut db = DiagnosticDb::new();
+
+    // Build lookup maps between InstanceId/DefId and numeric func_id (`InstanceId::index() as u32`).
+    let mut inst_by_func_id: FxHashMap<u32, Instance<'tcx>> = FxHashMap::default();
+    let mut func_id_by_def: FxHashMap<DefId, u32> = FxHashMap::default();
+    for (idx, node) in callgraph.node_references_manual() {
+        let inst = *node.instance();
+        inst_by_func_id.insert(idx.index() as u32, inst);
+        func_id_by_def.entry(inst.def_id()).or_insert(idx.index() as u32);
+    }
+
+    let reachable = compute_reachable_instances(tcx, callgraph, options);
+    let detected_mpsc_bound = detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), options);
+    let entry_def_id = tcx.entry_fn(()).map(|(id, _)| id);
+    let entry_func = entry_def_id.and_then(|d| func_id_by_def.get(&d).copied());
+
+    let mut funcs = Vec::new();
+    let mut all_alias_keys: Vec<AliasKey> = Vec::new();
+    let mut seen_defs: FxHashSet<DefId> = FxHashSet::default();
+    let mut embedded_specs: Vec<(Spur, String, SourceAnchorId)> = Vec::new();
+
+    for (node_idx, node) in callgraph.node_references_manual() {
+        if let Some(ref set) = reachable {
+            if !set.contains(&node_idx) {
+                continue;
+            }
+        }
+        let instance = *node.instance();
+        let def_id = instance.def_id();
+        if !tcx.is_mir_available(def_id) {
+            continue;
+        }
+        let fn_name_fmt = format_name(def_id);
+        if !crate_filter_match(options, &fn_name_fmt) || should_ignore_function(&fn_name_fmt) {
+            continue;
+        }
+        if !seen_defs.insert(def_id) {
+            continue;
+        }
+        let body = tcx.instance_mir(instance.def);
+        if body.source.promoted.is_some() {
+            continue;
+        }
+
+        // Extract optional #[pn::spec("...")] attributes on this function.
+        for val in crate::util::extract_pn_attr_str(tcx, def_id, "pn_spec") {
+            let sym = db.intern(&tcx.def_path_str(def_id));
+            let anchor = intern_span(tcx, &mut db, def_id, body.span, None);
+            embedded_specs.push((sym, val, anchor));
+        }
+
+        let func_id = node_idx.index() as u32;
+        let cir_func = extract_single_func(
+            tcx,
+            callgraph,
+            &func_id_by_def,
+            node_idx,
+            func_id,
+            instance,
+            body,
+            entry_def_id == Some(def_id),
+            detected_mpsc_bound,
+            key_api_regex,
+            &mut db,
+            &mut all_alias_keys,
+        );
+        funcs.push(cir_func);
+    }
+
+    let pts = alias_engine.export_points_to_index(&all_alias_keys, &inst_by_func_id);
+
+    let prog = CirProgram {
+        crate_name: options.crate_name.clone(),
+        entry_func,
+        funcs,
+        pts,
+        embedded_specs,
+    };
+    (prog, db)
+}
+
+trait CallGraphExt<'tcx> {
+    fn node_references_manual(&self) -> Vec<(InstanceId, &CallGraphNode<'tcx>)>;
+}
+
+impl<'tcx> CallGraphExt<'tcx> for CallGraph<'tcx> {
+    fn node_references_manual(&self) -> Vec<(InstanceId, &CallGraphNode<'tcx>)> {
+        self.graph
+            .node_indices()
+            .filter_map(|idx| self.graph.node_weight(idx).map(|w| (idx, w)))
+            .collect()
+    }
+}
+
+fn compute_reachable_instances<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    options: &Options,
+) -> Option<FxHashSet<InstanceId>> {
+    if !options.config.entry_reachable {
+        return None;
+    }
+    let (main_func, _) = tcx.entry_fn(())?;
+    let mut reachable = callgraph.reachable_from_entry(tcx, main_func);
+
+    if options.config.translate_concurrent_roots {
+        let mut roots = FxHashSet::default();
+        for (inst_id, node) in callgraph.node_references_manual() {
+            let CallGraphNode::WithBody(instance) = node else {
+                continue;
+            };
+            if !instance.def_id().is_local() {
+                continue;
+            }
+            let body = tcx.instance_mir(instance.def);
+            let mut blocking = BlockingCollector::new(inst_id, instance, body, tcx);
+            blocking.analyze();
+            if !blocking.lockguards.is_empty() || !blocking.condvars.is_empty() {
+                roots.insert(inst_id);
+                continue;
+            }
+            if body_uses_concurrency_apis(tcx, body) {
+                roots.insert(inst_id);
+            }
+        }
+        let from_roots = callgraph.reachable_from_roots(roots.into_iter());
+        reachable.extend(from_roots);
+    }
+    Some(reachable)
+}
+
+fn body_uses_concurrency_apis<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+    for decl in &body.local_decls {
+        let ty_str = format!("{:?}", decl.ty);
+        if ty_str.contains("::sync::atomic::")
+            || ty_str.contains("mpsc::")
+            || ty_str.contains("oneshot::")
+            || ty_str.contains("tokio::sync::")
+            || ty_str.contains("Barrier")
+            || ty_str.contains("Once")
+            || ty_str.contains("MutexGuard")
+            || ty_str.contains("RwLock")
+        {
+            return true;
+        }
+    }
+    for bb in body.basic_blocks.iter() {
+        let term = &bb.terminator;
+        if let TerminatorKind::Call { func, .. } = &term.kind {
+            if let Some((def_id, _)) = func.const_fn_def() {
+                let path = tcx.def_path_str(def_id);
+                if path.contains("tokio::")
+                    || path.contains("std::thread")
+                    || path.contains("sync::")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_mpsc_bound<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    reachable: Option<&FxHashSet<InstanceId>>,
+    options: &Options,
+) -> Option<u16> {
+    for (node_idx, node) in callgraph.node_references_manual() {
+        if let Some(set) = reachable
+            && !set.contains(&node_idx)
+        {
+            continue;
+        }
+        let inst = *node.instance();
+        let def_id = inst.def_id();
+        if !tcx.is_mir_available(def_id) || !crate_filter_match(options, &format_name(def_id)) {
+            continue;
+        }
+        let body = tcx.instance_mir(inst.def);
+        for bb in body.basic_blocks.iter() {
+            if let TerminatorKind::Call { func, args, .. } = &bb.terminator.kind
+                && let Some((cdef, _)) = func.const_fn_def()
+            {
+                let p = tcx.def_path_str(cdef);
+                if (p.contains("tokio::sync::mpsc") && p.ends_with("::channel"))
+                    || p.starts_with("std::sync::mpsc::sync_channel")
+                {
+                    if let Some(arg) = args.first()
+                        && let Operand::Constant(c) = &arg.node
+                        && let Some(s) = c.const_.try_to_scalar_int()
+                    {
+                        let val = (s.to_bits(s.size()) as u16).max(1);
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn crate_filter_match(options: &Options, func_name: &str) -> bool {
+    let norm_fn = func_name.replace('-', "_");
+    let norm_crate = options.crate_name.replace('-', "_");
+    let include = match &options.crate_filter {
+        CrateNameList::White(list) if !list.is_empty() => list
+            .iter()
+            .any(|c| norm_fn.starts_with(&c.replace('-', "_"))),
+        _ => norm_fn.starts_with(&norm_crate),
+    };
+    let exclude = match &options.crate_filter {
+        CrateNameList::Black(list) if !list.is_empty() => list
+            .iter()
+            .any(|c| norm_fn.starts_with(&c.replace('-', "_"))),
+        _ => false,
+    };
+    include && !exclude
+}
+
+fn should_ignore_function(func_name: &str) -> bool {
+    const IGNORED: &[&str] = &[
+        "::serialize",
+        "::serialize_",
+        "::deserialize",
+        "::deserialize_",
+        "::serde",
+        "::serde_json",
+        "::serde_yaml",
+        "::serde_with",
+        "::__serde",
+        "::__private",
+        "::Serializer::",
+        "::Deserializer::",
+        "::Serialize::",
+        "::Deserialize::",
+        "::visit_",
+        "::Visitor::visit",
+        "::fmt::",
+        "::Debug::fmt",
+        "::core::fmt",
+        "::alloc::fmt",
+        "::tests::",
+        "::test::",
+        "::bench",
+    ];
+    IGNORED.iter().any(|pat| func_name.contains(pat))
+}
+
+fn intern_span<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    db: &mut DiagnosticDb,
+    enclosing_def: DefId,
+    span: Span,
+    var_name: Option<Spur>,
+) -> SourceAnchorId {
+    let sm = tcx.sess.source_map();
+    let callsite_span = span.source_callsite();
+    let macro_callsite = if callsite_span != span {
+        Some(intern_span(tcx, db, enclosing_def, callsite_span, None))
+    } else {
+        None
+    };
+
+    let lo = sm.lookup_char_pos(span.lo());
+    let hi = sm.lookup_char_pos(span.hi());
+    let sf = &lo.file;
+    let file_name = sf.name.prefer_remapped_unconditionally().to_string();
+    let src_opt = sf.src.as_ref().map(|s| Arc::from(s.as_str()));
+    let file_id: FileId = db.register_file(&file_name, src_opt);
+    let rel_lo = span.lo().0.saturating_sub(sf.start_pos.0);
+    let rel_hi = span.hi().0.saturating_sub(sf.start_pos.0);
+    let enclosing_fn = db.intern(&tcx.def_path_str(enclosing_def));
+    let _ = BytePos(0);
+
+    db.add_anchor(SourceAnchor {
+        file: file_id,
+        byte_start: rel_lo,
+        byte_end: rel_hi,
+        start_line: lo.line as u32,
+        start_col: (lo.col.0 + 1) as u32,
+        end_line: hi.line as u32,
+        end_col: (hi.col.0 + 1) as u32,
+        enclosing_fn,
+        var_name,
+        macro_callsite,
+        macro_name: None,
+    })
+}
+
+type PlaceSlot = (Local, Option<u32>, Option<u32>);
+
+fn place_slot<'tcx>(place: &Place<'tcx>) -> PlaceSlot {
+    let mut downcast = None;
+    let mut field = None;
+    for elem in place.projection.iter() {
+        match elem {
+            ProjectionElem::Downcast(_, v) => downcast = Some(v.as_u32()),
+            ProjectionElem::Field(f, _) => {
+                field = Some(f.as_u32());
+            }
+            _ => {}
+        }
+    }
+    (place.local, downcast, field)
+}
+
+#[derive(Clone, Debug)]
+struct FutureState {
+    kind: FutureAcquireKind,
+    receiver: AliasKey,
+    pair_key: Option<Spur>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_single_func<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    func_id_by_def: &FxHashMap<DefId, u32>,
+    instance_id: InstanceId,
+    func_id: u32,
+    instance: Instance<'tcx>,
+    body: &'tcx Body<'tcx>,
+    is_entry: bool,
+    detected_mpsc_bound: Option<u16>,
+    key_api_regex: &KeyApiRegex,
+    db: &mut DiagnosticDb,
+    all_alias_keys: &mut Vec<AliasKey>,
+) -> CirFunc {
+    let def_id = instance.def_id();
+    let def_path = db.intern(&tcx.def_path_str(def_id));
+    let is_coroutine = tcx.is_coroutine(def_id);
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+
+    // Map local -> source variable name from MIR debug info.
+    let mut local_var_names: FxHashMap<Local, Spur> = FxHashMap::default();
+    for vdi in &body.var_debug_info {
+        if let VarDebugInfoContents::Place(place) = vdi.value {
+            if place.projection.is_empty() {
+                let sym = db.intern(vdi.name.as_str());
+                local_var_names.entry(place.local).or_insert(sym);
+            }
+        }
+    }
+
+    // Collect sync blocking primitives via existing proven BlockingCollector.
+    let mut blocking = BlockingCollector::new(instance_id, &instance, body, tcx);
+    blocking.analyze();
+
+    // Track local copies/refs for JoinHandle Vecs and receiver/future/guard forwarding.
+    let mut local_ref_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut local_copy_source: FxHashMap<Local, (Local, Option<u32>)> = FxHashMap::default();
+    let mut future_origins: FxHashMap<PlaceSlot, FutureState> = FxHashMap::default();
+    let mut joinhandle_vec_locals: FxHashSet<Local> = FxHashSet::default();
+    let mut vec_alias_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut iter_vec_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut option_vec_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut handle_vec_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut pushed_handle_to_vec: FxHashMap<Local, u32> = FxHashMap::default();
+    // Map poll destination local -> canonical guard/permit slot + all alias slots along move/copy chain.
+    let mut poll_dest_to_guards: FxHashMap<Local, Vec<(Local, Option<u32>)>> = FxHashMap::default();
+    let mut guard_canonical_slot: FxHashMap<(Local, Option<u32>), (Local, Option<u32>)> =
+        FxHashMap::default();
+    let mut known_tokio_guard_slots: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
+    let mut known_sem_permit_slots: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
+    let mut dropped_guard_slots: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
+
+    // Detect JoinHandle Vecs and primitive types on local_decls.
+    let mut cir_locals: Vec<CirLocal> = Vec::with_capacity(body.local_decls.len());
+    let mut raw_ptr_locals: FxHashSet<Local> = FxHashSet::default();
+    let mut channel_pair_by_local: FxHashMap<Local, Spur> = FxHashMap::default();
+    let mut tokio_guards: FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)> =
+        FxHashMap::default();
+    let mut sem_permits: FxHashMap<(Local, Option<u32>), (u16, AliasKey)> = FxHashMap::default();
+
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            typing_env,
+            EarlyBinder::bind(tcx, decl.ty),
+        );
+        let ty_debug = format!("{ty:?}");
+        let ty_str = db.intern(&ty_debug);
+        let var_name = local_var_names.get(&local).copied();
+        let anchor = intern_span(tcx, db, def_id, decl.source_info.span, var_name);
+
+        if ty_debug.contains("Vec") && ty_debug.contains("JoinHandle") {
+            joinhandle_vec_locals.insert(local);
+        }
+
+        let mut tag = None;
+        let guard_id = LockGuardId::new(instance_id, local);
+        if let Some(info) = blocking.lockguards.get(&guard_id) {
+            let kind = map_sync_lock_kind(&info.lockguard_ty);
+            let receiver = blocking.lock_objects.get(&guard_id).map(|a| to_alias_key(*a));
+            if let Some(rk) = receiver {
+                all_alias_keys.push(rk);
+            }
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::LockGuard {
+                kind,
+                receiver,
+                field: None,
+            });
+        } else if blocking
+            .condvars
+            .contains_key(&CondVarId::new(instance_id, local))
+        {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::Condvar);
+        } else if let Some(ch_tag) = classify_channel_local(tcx, db, ty, detected_mpsc_bound) {
+            if let PrimitiveLocalTag::ChannelEndpoint { pair_key, .. } = &ch_tag {
+                channel_pair_by_local.insert(local, *pair_key);
+            }
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(ch_tag);
+        } else if is_tokio_notify_ty(tcx, peel_refs(ty)) {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::TokioNotify);
+        } else if is_barrier_ty(tcx, ty) {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::Barrier { parties: None });
+        } else if is_once_ty(tcx, ty) {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::OnceCell);
+        } else if is_atomic_ty(tcx, peel_refs(ty)) && !ty_debug.contains("Ordering") {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::Atomic);
+        } else if matches!(ty.kind(), TyKind::RawPtr(..)) {
+            raw_ptr_locals.insert(local);
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::RawPtrOrShared {
+                is_static_mut: false,
+            });
+        } else if joinhandle_vec_locals.contains(&local) {
+            tag = Some(PrimitiveLocalTag::JoinHandleVec);
+        }
+
+        cir_locals.push(CirLocal {
+            idx: local.as_u32(),
+            field: None,
+            var_name,
+            ty_str,
+            tag,
+            anchor,
+        });
+    }
+
+    // Collect coroutine projected sync guards from BlockingCollector.
+    let mut projected_guards: Vec<CirLocal> = Vec::new();
+    for (gid, info) in &blocking.lockguards {
+        if gid.field.is_some() {
+            let kind = map_sync_lock_kind(&info.lockguard_ty);
+            let receiver = blocking.lock_objects.get(gid).map(|a| to_alias_key(*a));
+            if let Some(rk) = receiver {
+                all_alias_keys.push(rk);
+            }
+            all_alias_keys.push(AliasKey::with_field(
+                func_id,
+                gid.local.as_u32(),
+                gid.field,
+            ));
+            let anchor = intern_span(tcx, db, def_id, info.span, None);
+            projected_guards.push(CirLocal {
+                idx: gid.local.as_u32(),
+                field: gid.field,
+                var_name: local_var_names.get(&gid.local).copied(),
+                ty_str: db.intern("ProjectedLockGuard"),
+                tag: Some(PrimitiveLocalTag::LockGuard {
+                    kind,
+                    receiver,
+                    field: gid.field,
+                }),
+                anchor,
+            });
+        }
+    }
+
+    // Pre-scan local_decls and coroutine/statement places for Tokio guards & semaphore permits.
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            typing_env,
+            EarlyBinder::bind(tcx, decl.ty),
+        );
+        if is_tokio_guard_ty(tcx, ty) {
+            known_tokio_guard_slots.insert((local, None));
+        } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+            known_sem_permit_slots.insert((local, None));
+        }
+    }
+    for bb in body.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, _) = &**assign;
+                let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                    EarlyBinder::bind(tcx, dest.ty(body, tcx).ty),
+                );
+                let f = place_field(&dest);
+                if is_tokio_guard_ty(tcx, ty) {
+                    known_tokio_guard_slots.insert((dest.local, f));
+                } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                    known_sem_permit_slots.insert((dest.local, f));
+                }
+            }
+        }
+        let term = &bb.terminator;
+        match &term.kind {
+            TerminatorKind::Drop { place, .. } => {
+                let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                    EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
+                );
+                let f = place_field(&place);
+                if is_tokio_guard_ty(tcx, ty) {
+                    known_tokio_guard_slots.insert((place.local, f));
+                    dropped_guard_slots.insert((place.local, f));
+                } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                    known_sem_permit_slots.insert((place.local, f));
+                    dropped_guard_slots.insert((place.local, f));
+                }
+            }
+            TerminatorKind::Call { func, args, .. } => {
+                if let Some((callee_def, _)) = func.const_fn_def()
+                    && tcx.def_path_str(callee_def).contains("::drop")
+                    && let Some(p) = args.first().and_then(|a| a.node.place())
+                {
+                    let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                        EarlyBinder::bind(tcx, p.ty(body, tcx).ty),
+                    );
+                    let f = place_field(&p);
+                    if is_tokio_guard_ty(tcx, ty) {
+                        known_tokio_guard_slots.insert((p.local, f));
+                        dropped_guard_slots.insert((p.local, f));
+                    } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                        known_sem_permit_slots.insert((p.local, f));
+                        dropped_guard_slots.insert((p.local, f));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Two-pass pre-pass for copy/ref chains, 2-hop coroutine Future origins, poll->guard extraction, and Vec<JoinHandle>.
+    let mut assign_forward_from_local: FxHashMap<Local, Vec<(Local, Option<u32>)>> =
+        FxHashMap::default();
+    for _pass in 0..2 {
+        for bb in body.basic_blocks.iter() {
+            for stmt in &bb.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (dest, rvalue) = &**assign;
+                    let dest_slot = place_slot(&dest);
+                    let dest_field = place_field(&dest);
+                    match rvalue {
+                        Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) => {
+                            local_ref_source.insert(dest.local, p.local);
+                            let field = place_field(&p);
+                            local_copy_source.insert(dest.local, (p.local, field));
+                            if let Some(fo) = future_origins.get(&place_slot(&p)).cloned() {
+                                future_origins.insert(dest_slot, fo);
+                            }
+                            assign_forward_from_local
+                                .entry(p.local)
+                                .or_default()
+                                .push((dest.local, dest_field));
+                        }
+                        Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) => {
+                            let field = place_field(&p);
+                            local_copy_source.insert(dest.local, (p.local, field));
+                            if let Some(fo) = future_origins.get(&place_slot(&p)).cloned() {
+                                future_origins.insert(dest_slot, fo);
+                            } else if let Some(fo) =
+                                future_origins.get(&(p.local, None, None)).cloned()
+                            {
+                                future_origins.insert(dest_slot, fo);
+                            }
+                            assign_forward_from_local
+                                .entry(p.local)
+                                .or_default()
+                                .push((dest.local, dest_field));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let term = &bb.terminator;
+            if let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &term.kind
+            {
+                if let Some((callee_def, _)) = func.const_fn_def() {
+                    let callee_path = tcx.def_path_str(callee_def);
+                    if callee_path.contains("::push") {
+                        if let (Some(vec_ref), Some(handle_arg)) = (
+                            args.first().and_then(|a| a.node.place()).map(|p| p.local),
+                            args.get(1).and_then(|a| a.node.place()).map(|p| p.local),
+                        ) {
+                            let vec_local =
+                                local_ref_source.get(&vec_ref).copied().unwrap_or(vec_ref);
+                            let root = vec_alias_source
+                                .get(&vec_local)
+                                .copied()
+                                .unwrap_or(vec_local);
+                            if joinhandle_vec_locals.contains(&root) {
+                                vec_alias_source.insert(vec_local, root);
+                                pushed_handle_to_vec.insert(handle_arg, root.as_u32());
+                            }
+                        }
+                    } else if let Some((kind, recv_arg_idx)) =
+                        classify_tokio_future_create(&callee_path)
+                    {
+                        if let Some(recv_p) = args.get(recv_arg_idx).and_then(|a| a.node.place()) {
+                            let recv_key =
+                                resolve_receiver_key(func_id, recv_p, &local_copy_source);
+                            all_alias_keys.push(recv_key);
+                            let mut pair_key = channel_pair_by_local.get(&recv_p.local).copied();
+                            if pair_key.is_none() {
+                                let recv_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                                    tcx,
+                                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                                    EarlyBinder::bind(tcx, recv_p.ty(body, tcx).ty),
+                                );
+                                let peeled = peel_refs(recv_ty);
+                                if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                                    pair_key: pk,
+                                    ..
+                                }) = classify_channel_local(tcx, db, peeled, detected_mpsc_bound)
+                                {
+                                    pair_key = Some(pk);
+                                }
+                            }
+                            future_origins.insert(
+                                place_slot(&destination),
+                                FutureState {
+                                    kind,
+                                    receiver: recv_key,
+                                    pair_key,
+                                },
+                            );
+                        }
+                    } else if let Some(fo) =
+                        extract_into_future_forward(&callee_path, &args, &future_origins)
+                    {
+                        future_origins.insert(place_slot(&destination), fo);
+                    }
+                }
+            }
+        }
+    }
+
+    // BFS from every poll call destination local along `assign_forward_from_local`
+    // to locate ALL downstream Tokio lock guard or semaphore permit slots (both temp locals and coroutine fields).
+    for bb in body.basic_blocks.iter() {
+        if let TerminatorKind::Call {
+            func, destination, ..
+        } = &bb.terminator.kind
+        {
+            if let Some((callee_def, _)) = func.const_fn_def() {
+                let path = tcx.def_path_str(callee_def);
+                if path.contains("::poll") {
+                    let mut queue = std::collections::VecDeque::from([destination.local]);
+                    let mut visited = FxHashSet::default();
+                    visited.insert(destination.local);
+                    let mut found: Vec<(Local, Option<u32>)> = Vec::new();
+                    while let Some(cur) = queue.pop_front() {
+                        if let Some(nexts) = assign_forward_from_local.get(&cur) {
+                            for &(nl, nf) in nexts {
+                                if known_tokio_guard_slots.contains(&(nl, nf))
+                                    || known_sem_permit_slots.contains(&(nl, nf))
+                                {
+                                    if !found.contains(&(nl, nf)) {
+                                        found.push((nl, nf));
+                                    }
+                                }
+                                if visited.insert(nl) {
+                                    queue.push_back(nl);
+                                }
+                            }
+                        }
+                    }
+                    if !found.is_empty() {
+                        let canon = found
+                            .iter()
+                            .copied()
+                            .rfind(|slot| dropped_guard_slots.contains(slot))
+                            .or_else(|| found.iter().copied().rfind(|&(_, f)| f.is_some()))
+                            .unwrap_or_else(|| *found.last().unwrap());
+                        for &slot in &found {
+                            guard_canonical_slot.insert(slot, canon);
+                        }
+                        poll_dest_to_guards.insert(destination.local, found);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-populate `tokio_guards` & `sem_permits` for every Future::poll call so that
+    // Drop/LockRelease blocks occurring in any basic-block index order emit LockRelease / SemaphoreRelease.
+    for bb in body.basic_blocks.iter() {
+        if let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &bb.terminator.kind
+            && let Some((callee_def, _)) = func.const_fn_def()
+        {
+            let path = tcx.def_path_str(callee_def);
+            if path.contains("::poll")
+                && let Some(fut_place) = args.first().and_then(|a| a.node.place())
+            {
+                let slot = place_slot(&fut_place);
+                if let Some(fo) = future_origins
+                    .get(&slot)
+                    .or_else(|| future_origins.get(&(fut_place.local, None, None)))
+                {
+                    let slots = poll_dest_to_guards
+                        .get(&destination.local)
+                        .cloned()
+                        .unwrap_or_else(|| vec![(destination.local, place_field(&destination))]);
+                    let canon = slots
+                        .first()
+                        .and_then(|s| guard_canonical_slot.get(s).copied())
+                        .unwrap_or_else(|| *slots.last().unwrap());
+                    guard_canonical_slot.entry(canon).or_insert(canon);
+                    match fo.kind {
+                        FutureAcquireKind::TokioMutexLock => {
+                            tokio_guards.insert(canon, (LockKind::TokioMutex, fo.receiver));
+                        }
+                        FutureAcquireKind::TokioRwLockRead => {
+                            tokio_guards.insert(canon, (LockKind::TokioRwLockRead, fo.receiver));
+                        }
+                        FutureAcquireKind::TokioRwLockWrite => {
+                            tokio_guards.insert(canon, (LockKind::TokioRwLockWrite, fo.receiver));
+                        }
+                        FutureAcquireKind::TokioSemaphoreAcquire { permits } => {
+                            sem_permits.insert(canon, (permits, fo.receiver));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Main pass over basic blocks -> CirBlock
+    let mut blocks = Vec::with_capacity(body.basic_blocks.len());
+    let mut any_concurrent = !blocking.lockguards.is_empty() || !blocking.condvars.is_empty();
+
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        let bb_id = bb_idx.index() as u32;
+        let bb_span = bb.terminator.source_info.span;
+        let bb_anchor = intern_span(tcx, db, def_id, bb_span, None);
+
+        let mut ops = Vec::new();
+        let skip_stmts = matches!(bb.terminator.kind, TerminatorKind::Assert { .. });
+        if !bb.is_cleanup && !skip_stmts {
+            for stmt in &bb.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (dest, rvalue) = &**assign;
+                    if let Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) = rvalue {
+                        if let Some(&vroot) = option_vec_source.get(&p.local) {
+                            handle_vec_source.insert(dest.local, vroot);
+                        }
+                    }
+                    let stmt_anchor =
+                        intern_span(tcx, db, def_id, stmt.source_info.span, local_var_names.get(&dest.local).copied());
+                    for read_p in rvalue_read_places(rvalue) {
+                        if raw_ptr_locals.contains(&read_p.local)
+                            && read_p
+                                .projection
+                                .iter()
+                                .any(|e| matches!(e, ProjectionElem::Deref))
+                        {
+                            let ty_name =
+                                db.intern(&format!("{:?}", read_p.ty(body, tcx).ty));
+                            let ak = AliasKey::new(func_id, read_p.local.as_u32());
+                            all_alias_keys.push(ak);
+                            ops.push(CirStmtOp::SharedMemAccess {
+                                alias: ak,
+                                is_write: false,
+                                ty_name,
+                                bb: bb_id,
+                                anchor: stmt_anchor,
+                            });
+                        }
+                    }
+                    if raw_ptr_locals.contains(&dest.local) {
+                        let ty_name = db.intern(&format!("{:?}", dest.ty(body, tcx).ty));
+                        let ak = AliasKey::new(func_id, dest.local.as_u32());
+                        all_alias_keys.push(ak);
+                        ops.push(CirStmtOp::SharedMemAccess {
+                            alias: ak,
+                            is_write: true,
+                            ty_name,
+                            bb: bb_id,
+                            anchor: stmt_anchor,
+                        });
+                    }
+                }
+            }
+        }
+
+        let term = if bb.is_empty_unreachable() {
+            CirTerminator::Terminal {
+                label: "unreachable".into(),
+                anchor: bb_anchor,
+            }
+        } else {
+            lower_mir_terminator(
+                tcx,
+                callgraph,
+                func_id_by_def,
+                instance_id,
+                func_id,
+                &instance,
+                body,
+                bb_idx,
+                &bb.terminator,
+                is_coroutine,
+                key_api_regex,
+                &blocking,
+                &local_ref_source,
+                &local_copy_source,
+                &future_origins,
+                &joinhandle_vec_locals,
+                &mut vec_alias_source,
+                &mut iter_vec_source,
+                &mut option_vec_source,
+                &mut handle_vec_source,
+                &pushed_handle_to_vec,
+                &poll_dest_to_guards,
+                &guard_canonical_slot,
+                &channel_pair_by_local,
+                &mut tokio_guards,
+                &mut sem_permits,
+                &local_var_names,
+                db,
+                all_alias_keys,
+                &mut any_concurrent,
+            )
+        };
+
+        blocks.push(CirBlock {
+            id: bb_id,
+            is_cleanup: bb.is_cleanup,
+            ops,
+            term,
+            anchor: bb_anchor,
+        });
+    }
+
+    // Register discovered Tokio 2-hop guards and semaphore permits in `cir_locals` / `projected_guards`.
+    for ((local, field), (kind, recv_key)) in tokio_guards {
+        let ty_str = db.intern("TokioLockGuard");
+        let var_name = local_var_names.get(&local).copied();
+        let entry = CirLocal {
+            idx: local.as_u32(),
+            field,
+            var_name,
+            ty_str,
+            tag: Some(PrimitiveLocalTag::LockGuard {
+                kind,
+                receiver: Some(recv_key),
+                field,
+            }),
+            anchor: SourceAnchorId::NONE,
+        };
+        if field.is_some() {
+            projected_guards.push(entry);
+        } else if let Some(existing) = cir_locals.get_mut(local.as_usize()) {
+            existing.tag = entry.tag;
+        }
+    }
+    for ((local, field), (permits, recv_key)) in sem_permits {
+        let ty_str = db.intern("TokioSemaphorePermit");
+        let var_name = local_var_names.get(&local).copied();
+        let entry = CirLocal {
+            idx: local.as_u32(),
+            field,
+            var_name,
+            ty_str,
+            tag: Some(PrimitiveLocalTag::SemaphorePermit {
+                permits,
+                receiver: Some(recv_key),
+                field,
+            }),
+            anchor: SourceAnchorId::NONE,
+        };
+        if field.is_some() {
+            projected_guards.push(entry);
+        } else if let Some(existing) = cir_locals.get_mut(local.as_usize()) {
+            existing.tag = entry.tag;
+        }
+    }
+
+    CirFunc {
+        id: func_id,
+        def_path,
+        is_coroutine,
+        is_entry,
+        is_concurrent_root: any_concurrent,
+        locals: cir_locals,
+        projected_guards,
+        blocks,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_mir_terminator<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    func_id_by_def: &FxHashMap<DefId, u32>,
+    instance_id: InstanceId,
+    func_id: u32,
+    instance: &Instance<'tcx>,
+    body: &'tcx Body<'tcx>,
+    bb_idx: BasicBlock,
+    term: &rustc_middle::mir::Terminator<'tcx>,
+    is_coroutine: bool,
+    key_api_regex: &KeyApiRegex,
+    blocking: &BlockingCollector<'_, '_, 'tcx>,
+    local_ref_source: &FxHashMap<Local, Local>,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+    future_origins: &FxHashMap<PlaceSlot, FutureState>,
+    joinhandle_vec_locals: &FxHashSet<Local>,
+    vec_alias_source: &mut FxHashMap<Local, Local>,
+    iter_vec_source: &mut FxHashMap<Local, Local>,
+    option_vec_source: &mut FxHashMap<Local, Local>,
+    handle_vec_source: &mut FxHashMap<Local, Local>,
+    pushed_handle_to_vec: &FxHashMap<Local, u32>,
+    poll_dest_to_guards: &FxHashMap<Local, Vec<(Local, Option<u32>)>>,
+    guard_canonical_slot: &FxHashMap<(Local, Option<u32>), (Local, Option<u32>)>,
+    channel_pair_by_local: &FxHashMap<Local, Spur>,
+    tokio_guards: &mut FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)>,
+    sem_permits: &mut FxHashMap<(Local, Option<u32>), (u16, AliasKey)>,
+    local_var_names: &FxHashMap<Local, Spur>,
+    db: &mut DiagnosticDb,
+    all_alias_keys: &mut Vec<AliasKey>,
+    any_concurrent: &mut bool,
+) -> CirTerminator {
+    let def_id = instance.def_id();
+    let anchor = intern_span(tcx, db, def_id, term.source_info.span, None);
+    match &term.kind {
+        TerminatorKind::Goto { target, .. } => CirTerminator::Goto {
+            target: target.as_u32(),
+        },
+        TerminatorKind::SwitchInt { targets, .. } => {
+            let valid_targets: Vec<u32> = targets
+                .all_targets()
+                .iter()
+                .copied()
+                .filter(|&b| !matches!(body.basic_blocks[b].terminator.kind, TerminatorKind::Unreachable))
+                .map(|b| b.as_u32())
+                .collect();
+            let final_targets = if valid_targets.is_empty() {
+                targets.all_targets().iter().map(|b| b.as_u32()).collect()
+            } else {
+                valid_targets
+            };
+            CirTerminator::Switch {
+                targets: final_targets,
+                is_coroutine_entry_dispatch: bb_idx.index() == 0 && is_coroutine,
+            }
+        }
+        TerminatorKind::Return => {
+            if is_coroutine && block_sets_poll_pending(tcx, body, bb_idx) {
+                let cont = find_suspend_continuation(body, bb_idx).map(|b| b.as_u32());
+                CirTerminator::Return {
+                    is_poll_pending: true,
+                    suspend_resume_bb: cont,
+                    anchor,
+                }
+            } else {
+                CirTerminator::Return {
+                    is_poll_pending: false,
+                    suspend_resume_bb: None,
+                    anchor,
+                }
+            }
+        }
+        TerminatorKind::Assert { target, unwind, .. } => CirTerminator::Fallthrough {
+            target: Some(target.as_u32()),
+            label: match unwind {
+                rustc_middle::mir::UnwindAction::Cleanup(_) => "assert_unwind".to_string(),
+                _ => "assert".to_string(),
+            },
+        },
+        TerminatorKind::FalseEdge { real_target, .. } => CirTerminator::Fallthrough {
+            target: Some(real_target.as_u32()),
+            label: "false_edge".to_string(),
+        },
+        TerminatorKind::FalseUnwind { real_target, .. } => CirTerminator::Fallthrough {
+            target: Some(real_target.as_u32()),
+            label: "false_unwind".to_string(),
+        },
+        TerminatorKind::Yield { resume, .. } => CirTerminator::Fallthrough {
+            target: Some(resume.as_u32()),
+            label: "yield".to_string(),
+        },
+        TerminatorKind::InlineAsm { targets, .. } => {
+            if let Some(t) = targets.first() {
+                CirTerminator::Fallthrough {
+                    target: Some(t.as_u32()),
+                    label: "inline_asm".to_string(),
+                }
+            } else {
+                CirTerminator::Terminal {
+                    label: "inline_asm_noreturn".into(),
+                    anchor,
+                }
+            }
+        }
+        TerminatorKind::Unreachable => CirTerminator::Terminal {
+            label: "unreachable".into(),
+            anchor,
+        },
+        TerminatorKind::UnwindResume => CirTerminator::Unwind {
+            cleanup_target: None,
+            anchor,
+        },
+        TerminatorKind::UnwindTerminate(_) => CirTerminator::Panic { anchor },
+        TerminatorKind::CoroutineDrop => CirTerminator::Terminal {
+            label: "coroutine_drop".into(),
+            anchor,
+        },
+        TerminatorKind::TailCall { .. } => CirTerminator::Terminal {
+            label: "tail_call".into(),
+            anchor,
+        },
+        TerminatorKind::Drop { place, target, .. } => {
+            let field = place_field(place);
+            let drop_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
+            );
+            let gid = LockGuardId::with_field(instance_id, place.local, field);
+            if (field.is_none() || LockGuardTy::from_local_ty(drop_ty, tcx).is_some())
+                && let Some(info) = blocking.lockguards.get(&gid)
+            {
+                *any_concurrent = true;
+                return CirTerminator::LockRelease {
+                    guard_key: AliasKey::with_field(func_id, place.local.as_u32(), field),
+                    kind: map_sync_lock_kind(&info.lockguard_ty),
+                    target: Some(target.as_u32()),
+                    is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                    anchor,
+                };
+            }
+            if is_tokio_guard_ty(tcx, drop_ty)
+                && let Some((kind, _)) = tokio_guards.get(&(place.local, field)).copied()
+            {
+                let (cl, cf) = guard_canonical_slot
+                    .get(&(place.local, field))
+                    .copied()
+                    .unwrap_or((place.local, field));
+                *any_concurrent = true;
+                return CirTerminator::LockRelease {
+                    guard_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
+                    kind,
+                    target: Some(target.as_u32()),
+                    is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                    anchor,
+                };
+            }
+            if is_tokio_semaphore_permit_ty(tcx, drop_ty)
+                && let Some((permits, _)) = sem_permits.get(&(place.local, field)).copied()
+            {
+                let (cl, cf) = guard_canonical_slot
+                    .get(&(place.local, field))
+                    .copied()
+                    .unwrap_or((place.local, field));
+                *any_concurrent = true;
+                return CirTerminator::SemaphoreRelease {
+                    permit_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
+                    permits,
+                    target: Some(target.as_u32()),
+                    is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                    anchor,
+                };
+            }
+            if let Some(&pair_key) = channel_pair_by_local.get(&place.local) {
+                let ty_s = format!("{:?}", place.ty(body, tcx).ty);
+                if ty_s.contains("Sender") {
+                    return CirTerminator::ChannelClose {
+                        chan_key: AliasKey::new(func_id, place.local.as_u32()),
+                        pair_key: Some(pair_key),
+                        target: Some(target.as_u32()),
+                        anchor,
+                    };
+                }
+            }
+            CirTerminator::Drop {
+                local: place.local.as_u32(),
+                target: Some(target.as_u32()),
+                anchor,
+            }
+        }
+        TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            target,
+            unwind,
+            ..
+        } => {
+            let target_bb = target.map(|b| b.as_u32());
+            let unwind_bb = match unwind {
+                rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
+                _ => None,
+            };
+            let callee_ty = func.ty(body, tcx);
+            let callee_def_id = match callee_ty.kind() {
+                TyKind::FnPtr(..) => {
+                    return CirTerminator::Call {
+                        callee_funcs: Vec::new(),
+                        callee_name: db.intern("<fn_ptr>"),
+                        target: target_bb,
+                        unwind: unwind_bb,
+                        anchor,
+                    };
+                }
+                TyKind::FnDef(id, _) | TyKind::Closure(id, _) => *id,
+                _ => {
+                    return CirTerminator::Call {
+                        callee_funcs: Vec::new(),
+                        callee_name: db.intern("<unknown_call>"),
+                        target: target_bb,
+                        unwind: unwind_bb,
+                        anchor,
+                    };
+                }
+            };
+
+            let callee_fmt = format_name(callee_def_id);
+            let callee_def_path = tcx.def_path_str(callee_def_id);
+            let callee_sym = db.intern(&callee_def_path);
+
+            // Track JoinHandle Vec container flows.
+            track_vec_joinhandles(
+                &callee_fmt,
+                args,
+                destination.local,
+                local_ref_source,
+                joinhandle_vec_locals,
+                vec_alias_source,
+                iter_vec_source,
+                option_vec_source,
+                handle_vec_source,
+            );
+
+            if callee_fmt.contains("core::panic") {
+                return CirTerminator::Panic { anchor };
+            }
+
+            // 1. Sync lock acquisition (including unwrap forwarding).
+            let dest_field = place_field(destination);
+            let dest_gid = LockGuardId::with_field(instance_id, destination.local, dest_field);
+            let arg_is_guard = args.iter().any(|a| {
+                a.node
+                    .place()
+                    .map(|p| {
+                        blocking
+                            .lockguards
+                            .contains_key(&LockGuardId::new(instance_id, p.local))
+                    })
+                    .unwrap_or(false)
+            });
+            if !arg_is_guard {
+                if let Some(info) = blocking.lockguards.get(&dest_gid) {
+                    *any_concurrent = true;
+                    let guard_key =
+                        AliasKey::with_field(func_id, destination.local.as_u32(), dest_field);
+                    let recv_key = blocking
+                        .lock_objects
+                        .get(&dest_gid)
+                        .map(|a| to_alias_key(*a))
+                        .unwrap_or(guard_key);
+                    all_alias_keys.push(recv_key);
+                    return CirTerminator::LockAcquire {
+                        kind: map_sync_lock_kind(&info.lockguard_ty),
+                        guard_key,
+                        receiver_key: recv_key,
+                        target: target_bb,
+                        unwind: unwind_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 2. Explicit std::mem::drop(guard)
+            if callee_fmt.contains("::drop") {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let f = place_field(&arg0);
+                    let arg_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                        EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
+                    );
+                    let gid = LockGuardId::with_field(instance_id, arg0.local, f);
+                    if (f.is_none() || LockGuardTy::from_local_ty(arg_ty, tcx).is_some())
+                        && let Some(info) = blocking.lockguards.get(&gid)
+                    {
+                        return CirTerminator::LockRelease {
+                            guard_key: AliasKey::with_field(func_id, arg0.local.as_u32(), f),
+                            kind: map_sync_lock_kind(&info.lockguard_ty),
+                            target: target_bb,
+                            is_cleanup: false,
+                            anchor,
+                        };
+                    }
+                    if is_tokio_guard_ty(tcx, arg_ty)
+                        && let Some((kind, _)) = tokio_guards.get(&(arg0.local, f)).copied()
+                    {
+                        let (cl, cf) = guard_canonical_slot
+                            .get(&(arg0.local, f))
+                            .copied()
+                            .unwrap_or((arg0.local, f));
+                        return CirTerminator::LockRelease {
+                            guard_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
+                            kind,
+                            target: target_bb,
+                            is_cleanup: false,
+                            anchor,
+                        };
+                    }
+                    if is_tokio_semaphore_permit_ty(tcx, arg_ty)
+                        && let Some((permits, _)) = sem_permits.get(&(arg0.local, f)).copied()
+                    {
+                        let (cl, cf) = guard_canonical_slot
+                            .get(&(arg0.local, f))
+                            .copied()
+                            .unwrap_or((arg0.local, f));
+                        return CirTerminator::SemaphoreRelease {
+                            permit_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
+                            permits,
+                            target: target_bb,
+                            is_cleanup: false,
+                            anchor,
+                        };
+                    }
+                }
+            }
+
+            // 3. Tokio 2-hop Future::poll completion!
+            if callee_def_path.contains("::poll") || callee_fmt.contains("::poll") {
+                if let Some(fut_place) = args.first().and_then(|a| a.node.place()) {
+                    let slot = place_slot(&fut_place);
+                    let fo_opt = future_origins
+                        .get(&slot)
+                        .or_else(|| future_origins.get(&(fut_place.local, None, None)))
+                        .cloned();
+                    if let Some(fo) = fo_opt {
+                        *any_concurrent = true;
+                        match fo.kind {
+                            FutureAcquireKind::TokioMutexLock
+                            | FutureAcquireKind::TokioRwLockRead
+                            | FutureAcquireKind::TokioRwLockWrite => {
+                                let lk = match fo.kind {
+                                    FutureAcquireKind::TokioMutexLock => LockKind::TokioMutex,
+                                    FutureAcquireKind::TokioRwLockRead => LockKind::TokioRwLockRead,
+                                    _ => LockKind::TokioRwLockWrite,
+                                };
+                                let raw_slot = poll_dest_to_guards
+                                    .get(&destination.local)
+                                    .and_then(|v| v.first().copied())
+                                    .unwrap_or((destination.local, dest_field));
+                                let (g_local, g_field) = guard_canonical_slot
+                                    .get(&raw_slot)
+                                    .copied()
+                                    .unwrap_or(raw_slot);
+                                let gk = AliasKey::with_field(func_id, g_local.as_u32(), g_field);
+                                all_alias_keys.push(gk);
+                                all_alias_keys.push(fo.receiver);
+                                tokio_guards.insert((g_local, g_field), (lk, fo.receiver));
+                                return CirTerminator::LockAcquire {
+                                    kind: lk,
+                                    guard_key: gk,
+                                    receiver_key: fo.receiver,
+                                    target: target_bb,
+                                    unwind: unwind_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::TokioSemaphoreAcquire { permits } => {
+                                let raw_slot = poll_dest_to_guards
+                                    .get(&destination.local)
+                                    .and_then(|v| v.first().copied())
+                                    .unwrap_or((destination.local, dest_field));
+                                let (p_local, p_field) = guard_canonical_slot
+                                    .get(&raw_slot)
+                                    .copied()
+                                    .unwrap_or(raw_slot);
+                                let pk = AliasKey::with_field(func_id, p_local.as_u32(), p_field);
+                                all_alias_keys.push(pk);
+                                all_alias_keys.push(fo.receiver);
+                                sem_permits.insert((p_local, p_field), (permits, fo.receiver));
+                                return CirTerminator::SemaphoreAcquire {
+                                    sem_key: fo.receiver,
+                                    permit_key: pk,
+                                    permits,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::TokioNotified => {
+                                return CirTerminator::TokioNotifyWait {
+                                    notify_key: fo.receiver,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::TokioMpscSend => {
+                                return CirTerminator::ChannelSend {
+                                    chan_key: fo.receiver,
+                                    pair_key: fo.pair_key,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::TokioMpscRecv
+                            | FutureAcquireKind::TokioOneshotRecv => {
+                                return CirTerminator::ChannelRecv {
+                                    chan_key: fo.receiver,
+                                    pair_key: fo.pair_key,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::JoinHandleAwait
+                            | FutureAcquireKind::JoinSetJoinNext => {
+                                return CirTerminator::Join {
+                                    kind: SpawnKind::TokioTask,
+                                    handle_key: Some(fo.receiver),
+                                    matching_callees: Vec::new(),
+                                    ordered_fallback: true,
+                                    vec_root_local: None,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::Timeout => {
+                                return CirTerminator::AsyncTimeout {
+                                    inner_func: None,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Tokio Notify direct signal calls
+            if callee_def_path.contains("tokio::sync::Notify") {
+                if callee_def_path.ends_with("::notify_one") {
+                    if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                        let nk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        all_alias_keys.push(nk);
+                        *any_concurrent = true;
+                        return CirTerminator::TokioNotifySignal {
+                            notify_key: nk,
+                            notify_all: false,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                } else if callee_def_path.ends_with("::notify_waiters") {
+                    if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                        let nk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        all_alias_keys.push(nk);
+                        *any_concurrent = true;
+                        return CirTerminator::TokioNotifySignal {
+                            notify_key: nk,
+                            notify_all: true,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                }
+            }
+
+            // 5. Condvar notify / wait
+            if has_pn_attribute(tcx, callee_def_id, "pn_condvar_notify")
+                || key_api_regex.condvar_notify.is_match(&callee_fmt)
+            {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    all_alias_keys.push(ck);
+                    *any_concurrent = true;
+                    return CirTerminator::CondvarNotify {
+                        condvar_key: ck,
+                        notify_all: callee_fmt.contains("notify_all"),
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            } else if has_pn_attribute(tcx, callee_def_id, "pn_condvar_wait")
+                || key_api_regex.condvar_wait.is_match(&callee_fmt)
+            {
+                if let (Some(cv), Some(gd)) = (
+                    args.first().and_then(|a| a.node.place()),
+                    args.get(1).and_then(|a| a.node.place()),
+                ) {
+                    let ck = AliasKey::new(func_id, cv.local.as_u32());
+                    let gk = AliasKey::new(func_id, gd.local.as_u32());
+                    all_alias_keys.push(ck);
+                    all_alias_keys.push(gk);
+                    *any_concurrent = true;
+                    return CirTerminator::CondvarWait {
+                        condvar_key: ck,
+                        guard_key: gk,
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 6. Barrier / Once
+            if callee_def_path.contains("Barrier") && callee_def_path.ends_with("::wait") {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let bk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                    all_alias_keys.push(bk);
+                    *any_concurrent = true;
+                    return CirTerminator::BarrierWait {
+                        barrier_key: bk,
+                        parties: 2,
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+            if callee_def_path.contains("Once::call_once")
+                || callee_def_path.contains("OnceLock::get_or_init")
+            {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let ok = resolve_receiver_key(func_id, arg0, local_copy_source);
+                    all_alias_keys.push(ok);
+                    *any_concurrent = true;
+                    return CirTerminator::OnceCall {
+                        once_key: ok,
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 7. Channels (sync send/recv + tokio oneshot::Sender::send)
+            if has_pn_attribute(tcx, callee_def_id, "pn_channel_send")
+                || key_api_regex.channel_send.is_match(&callee_fmt)
+                || (callee_def_path.contains("oneshot::Sender") && callee_def_path.ends_with("::send"))
+            {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    all_alias_keys.push(ck);
+                    *any_concurrent = true;
+                    return CirTerminator::ChannelSend {
+                        chan_key: ck,
+                        pair_key: channel_pair_by_local.get(&arg0.local).copied(),
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+            if has_pn_attribute(tcx, callee_def_id, "pn_channel_recv")
+                || key_api_regex.channel_recv.is_match(&callee_fmt)
+            {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    all_alias_keys.push(ck);
+                    *any_concurrent = true;
+                    return CirTerminator::ChannelRecv {
+                        chan_key: ck,
+                        pair_key: channel_pair_by_local.get(&arg0.local).copied(),
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 8. Tokio select! / join! combinators (Tier 2 with circuit-breaker)
+            if callee_def_path.contains("futures_util::future::join::join")
+                || callee_def_path.contains("tokio::macros::support::poll_fn")
+            {
+                let is_select = format!("{:?}", term.source_info.span).contains("select");
+                let branch_funcs: Vec<u32> = args
+                    .iter()
+                    .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                    .collect();
+                let degraded = branch_funcs.is_empty();
+                if degraded {
+                    db.push_warning(ApproximationWarning::DegradedSelectMacro {
+                        func_name: tcx.def_path_str(def_id),
+                        reason: "complex combinator closure layout; conservatively approximated".into(),
+                    });
+                }
+                return CirTerminator::AsyncCombinator {
+                    is_select,
+                    branch_funcs,
+                    degraded,
+                    target: target_bb,
+                    anchor,
+                };
+            }
+
+            // 9. Thread / Async spawn & join
+            let awaited_ty = args
+                .first()
+                .and_then(|a| a.node.place())
+                .map(|p| format!("{:?}", p.ty(body, tcx).ty))
+                .unwrap_or_default();
+            if let Some(tc_kind) =
+                classify_thread_control(tcx, callee_def_id, &callee_fmt, key_api_regex)
+                    .or_else(|| classify_async_join_by_ty(&callee_fmt, &awaited_ty))
+            {
+                *any_concurrent = true;
+                match tc_kind {
+                    ThreadControlKind::Spawn
+                    | ThreadControlKind::ScopeSpawn
+                    | ThreadControlKind::AsyncSpawn => {
+                        let arg_idx = if tc_kind == ThreadControlKind::ScopeSpawn { 1 } else { 0 };
+                        let callee_func = args
+                            .get(arg_idx)
+                            .and_then(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def));
+                        let handle_key = AliasKey::new(func_id, destination.local.as_u32());
+                        all_alias_keys.push(handle_key);
+                        let spawn_kind = match tc_kind {
+                            ThreadControlKind::ScopeSpawn => SpawnKind::ScopedThread,
+                            ThreadControlKind::AsyncSpawn => SpawnKind::TokioTask,
+                            _ => SpawnKind::OsThread,
+                        };
+                        let vec_root_local = pushed_handle_to_vec.get(&destination.local).copied();
+                        return CirTerminator::Spawn {
+                            kind: spawn_kind,
+                            callee_func,
+                            handle_local: Some(handle_key),
+                            vec_root_local,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                    ThreadControlKind::Join
+                    | ThreadControlKind::ScopeJoin
+                    | ThreadControlKind::AsyncJoin => {
+                        let join_arg_local = args.first().and_then(|a| a.node.place()).map(|p| p.local);
+                        let vec_root = join_arg_local
+                            .and_then(|l| {
+                                handle_vec_source
+                                    .get(&l)
+                                    .or_else(|| option_vec_source.get(&l))
+                                    .copied()
+                            })
+                            .map(|l| l.as_u32());
+                        let handle_key = join_arg_local.map(|l| AliasKey::new(func_id, l.as_u32()));
+                        let matching_callees = if let Some(hk) = handle_key {
+                            all_alias_keys.push(hk);
+                            let mut out = Vec::new();
+                            if let Some(spawns) = callgraph.get_spawn_calls(def_id) {
+                                for (_, callees) in spawns {
+                                    for c_def in callees {
+                                        if let Some(&fid) = func_id_by_def.get(c_def) {
+                                            out.push(fid);
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        } else {
+                            Vec::new()
+                        };
+                        return CirTerminator::Join {
+                            kind: if tc_kind == ThreadControlKind::AsyncJoin {
+                                SpawnKind::TokioTask
+                            } else {
+                                SpawnKind::OsThread
+                            },
+                            handle_key,
+                            matching_callees,
+                            ordered_fallback: true,
+                            vec_root_local: vec_root,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                    ThreadControlKind::RayonJoin => {
+                        let callees = args
+                            .iter()
+                            .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .collect();
+                        return CirTerminator::RayonJoin {
+                            callees,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                }
+            }
+
+            // 10. Atomics
+            if let Some(api) = atomic_api_from_name(&callee_fmt) {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let ak = AliasKey::new(func_id, arg0.local.as_u32());
+                    all_alias_keys.push(ak);
+                    *any_concurrent = true;
+                    let ord_idx = match api {
+                        AtomicApi::Read => 1,
+                        AtomicApi::Write => 2,
+                        AtomicApi::ReadWrite => args.len().saturating_sub(1),
+                    };
+                    let ord = extract_atomic_ordering(body, args.get(ord_idx));
+                    let op = match api {
+                        AtomicApi::Read => AtomicOpKind::Load,
+                        AtomicApi::Write => AtomicOpKind::Store,
+                        AtomicApi::ReadWrite => {
+                            if callee_fmt.contains("compare_exchange") {
+                                AtomicOpKind::CmpXchg
+                            } else {
+                                AtomicOpKind::Rmw
+                            }
+                        }
+                    };
+                    return CirTerminator::AtomicAccess {
+                        atomic_key: ak,
+                        op,
+                        ord,
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 11. Runtime::block_on(future) -> execute the entry async coroutine directly
+            if callee_def_path.contains("Runtime::block_on") || callee_def_path.ends_with("::block_on") {
+                let mut callee_funcs = Vec::new();
+                for a in args {
+                    if let Some(fid) = resolve_operand_func_id(tcx, body, &a.node, func_id_by_def) {
+                        callee_funcs.push(fid);
+                        *any_concurrent = true;
+                        break;
+                    }
+                }
+                if !callee_funcs.is_empty() {
+                    return CirTerminator::Call {
+                        callee_funcs,
+                        callee_name: callee_sym,
+                        target: target_bb,
+                        unwind: unwind_bb,
+                        anchor,
+                    };
+                }
+            }
+
+            // 11. Normal call (or closure-taking helper call)
+            let mut callee_funcs = Vec::new();
+            if let Some(&fid) = func_id_by_def.get(&callee_def_id) {
+                callee_funcs.push(fid);
+            } else {
+                for a in args.iter() {
+                    if let Some(fid) = resolve_operand_func_id(tcx, body, &a.node, func_id_by_def) {
+                        callee_funcs.push(fid);
+                        break;
+                    }
+                }
+            }
+            let _ = local_var_names;
+            CirTerminator::Call {
+                callee_funcs,
+                callee_name: callee_sym,
+                target: target_bb,
+                unwind: unwind_bb,
+                anchor,
+            }
+        }
+    }
+}
+
+fn to_alias_key(a: AliasId) -> AliasKey {
+    AliasKey {
+        func_id: a.instance_id.index() as u32,
+        local: a.local.as_u32(),
+        field: a.field,
+        array_idx: a.array_index,
+    }
+}
+
+fn place_field<'tcx>(place: &Place<'tcx>) -> Option<u32> {
+    place.projection.iter().rev().find_map(|e| match e {
+        ProjectionElem::Field(f, _) => Some(f.as_u32()),
+        _ => None,
+    })
+}
+
+fn map_sync_lock_kind(ty: &LockGuardTy<'_>) -> LockKind {
+    match ty {
+        LockGuardTy::StdMutex(_) => LockKind::StdMutex,
+        LockGuardTy::ParkingLotMutex(_) => LockKind::ParkingLotMutex,
+        LockGuardTy::SpinMutex(_) => LockKind::SpinMutex,
+        LockGuardTy::StdRwLockRead(_) => LockKind::StdRwLockRead,
+        LockGuardTy::StdRwLockWrite(_) => LockKind::StdRwLockWrite,
+        LockGuardTy::ParkingLotRead(_) => LockKind::ParkingLotRwLockRead,
+        LockGuardTy::ParkingLotWrite(_) => LockKind::ParkingLotRwLockWrite,
+        LockGuardTy::SpinRead(_) => LockKind::SpinRwLockRead,
+        LockGuardTy::SpinWrite(_) => LockKind::SpinRwLockWrite,
+    }
+}
+
+fn resolve_receiver_key<'tcx>(
+    func_id: u32,
+    place: Place<'tcx>,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+) -> AliasKey {
+    let mut cur = place.local;
+    let mut field = place_field(&place);
+    for _ in 0..8 {
+        if let Some(&(src, f)) = local_copy_source.get(&cur) {
+            field = field.or(f);
+            cur = src;
+        } else {
+            break;
+        }
+    }
+    AliasKey::with_field(func_id, cur.as_u32(), field)
+}
+
+fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind, usize)> {
+    if (callee_path.contains("tokio::sync::Mutex")
+        || callee_path.contains("tokio::sync::mutex::Mutex"))
+        && (callee_path.ends_with("::lock") || callee_path.ends_with("::lock_owned"))
+    {
+        return Some((FutureAcquireKind::TokioMutexLock, 0));
+    }
+    if callee_path.contains("tokio::sync::RwLock")
+        || callee_path.contains("tokio::sync::rwlock::RwLock")
+    {
+        if callee_path.ends_with("::read") || callee_path.ends_with("::read_owned") {
+            return Some((FutureAcquireKind::TokioRwLockRead, 0));
+        }
+        if callee_path.ends_with("::write") || callee_path.ends_with("::write_owned") {
+            return Some((FutureAcquireKind::TokioRwLockWrite, 0));
+        }
+    }
+    if (callee_path.contains("tokio::sync::Semaphore")
+        || callee_path.contains("tokio::sync::semaphore::Semaphore"))
+        && (callee_path.ends_with("::acquire")
+            || callee_path.ends_with("::acquire_owned")
+            || callee_path.ends_with("::acquire_many"))
+    {
+        return Some((FutureAcquireKind::TokioSemaphoreAcquire { permits: 1 }, 0));
+    }
+    if (callee_path.contains("tokio::sync::Notify")
+        || callee_path.contains("tokio::sync::notify::Notify"))
+        && callee_path.ends_with("::notified")
+    {
+        return Some((FutureAcquireKind::TokioNotified, 0));
+    }
+    if callee_path.contains("tokio::sync::mpsc") && callee_path.ends_with("::send") {
+        return Some((FutureAcquireKind::TokioMpscSend, 0));
+    }
+    if callee_path.contains("tokio::sync::mpsc") && callee_path.ends_with("::recv") {
+        return Some((FutureAcquireKind::TokioMpscRecv, 0));
+    }
+    if callee_path.contains("tokio::time::timeout") {
+        return Some((FutureAcquireKind::Timeout, 1));
+    }
+    None
+}
+
+fn extract_into_future_forward<'tcx>(
+    callee_path: &str,
+    args: &[rustc_span::Spanned<Operand<'tcx>>],
+    origins: &FxHashMap<PlaceSlot, FutureState>,
+) -> Option<FutureState> {
+    if callee_path.contains("IntoFuture::into_future")
+        || callee_path.contains("Pin")
+            && (callee_path.ends_with("::new_unchecked") || callee_path.ends_with("::as_mut"))
+        || callee_path.contains("DerefMut::deref_mut")
+    {
+        if let Some(p) = args.first().and_then(|a| a.node.place()) {
+            return origins
+                .get(&place_slot(&p))
+                .or_else(|| origins.get(&(p.local, None, None)))
+                .cloned();
+        }
+    }
+    None
+}
+
+fn is_tokio_guard_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p.contains("tokio::sync")
+            && (p.contains("MutexGuard")
+                || p.contains("RwLockReadGuard")
+                || p.contains("RwLockWriteGuard"));
+    }
+    false
+}
+
+fn is_tokio_semaphore_permit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p.contains("tokio::sync") && p.contains("SemaphorePermit");
+    }
+    false
+}
+
+fn peel_refs<'tcx>(mut ty: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
+    while let TyKind::Ref(_, inner, _) = ty.kind() {
+        ty = *inner;
+    }
+    ty
+}
+
+fn classify_channel_local<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    db: &mut DiagnosticDb,
+    ty: ty::Ty<'tcx>,
+    detected_bound: Option<u16>,
+) -> Option<PrimitiveLocalTag> {
+    let TyKind::Adt(adt, substs) = ty.kind() else {
+        return None;
+    };
+    let path = tcx.def_path_str(adt.did());
+    let elem_ty = substs
+        .types()
+        .next()
+        .map(|t| format!("{t:?}"))
+        .unwrap_or_default();
+
+    if path.starts_with("std::sync::mpsc::Sender") {
+        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::StdMpsc,
+            endpoint: ChannelEndpoint::Sender,
+            pair_key,
+        })
+    } else if path.starts_with("std::sync::mpsc::SyncSender") {
+        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::StdSyncChannel {
+                bound: detected_bound.unwrap_or(1),
+            },
+            endpoint: ChannelEndpoint::Sender,
+            pair_key,
+        })
+    } else if path.starts_with("std::sync::mpsc::Receiver") {
+        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
+        let channel_kind = match detected_bound {
+            Some(b) => ChannelKind::StdSyncChannel { bound: b },
+            None => ChannelKind::StdMpsc,
+        };
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind,
+            endpoint: ChannelEndpoint::Receiver,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::mpsc") && path.ends_with("UnboundedSender") {
+        let pair_key = db.intern(&format!("tokio_mpsc_unbounded:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioMpsc { bound: None },
+            endpoint: ChannelEndpoint::Sender,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::mpsc") && path.ends_with("UnboundedReceiver") {
+        let pair_key = db.intern(&format!("tokio_mpsc_unbounded:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioMpsc { bound: None },
+            endpoint: ChannelEndpoint::Receiver,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::mpsc") && path.ends_with("Sender") {
+        let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioMpsc {
+                bound: Some(detected_bound.unwrap_or(4)),
+            },
+            endpoint: ChannelEndpoint::Sender,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::mpsc") && path.ends_with("Receiver") {
+        let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioMpsc {
+                bound: Some(detected_bound.unwrap_or(4)),
+            },
+            endpoint: ChannelEndpoint::Receiver,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::oneshot::Sender") {
+        let pair_key = db.intern(&format!("tokio_oneshot:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioOneshot,
+            endpoint: ChannelEndpoint::Sender,
+            pair_key,
+        })
+    } else if path.contains("tokio::sync::oneshot::Receiver") {
+        let pair_key = db.intern(&format!("tokio_oneshot:{elem_ty}"));
+        Some(PrimitiveLocalTag::ChannelEndpoint {
+            channel_kind: ChannelKind::TokioOneshot,
+            endpoint: ChannelEndpoint::Receiver,
+            pair_key,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_tokio_notify_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = peel_refs(ty).kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p.contains("tokio::sync::Notify") || p.contains("tokio::sync::notify::Notify");
+    }
+    false
+}
+
+fn is_barrier_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p == "std::sync::Barrier" || p.contains("tokio::sync::barrier::Barrier");
+    }
+    false
+}
+
+fn is_once_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p.contains("std::sync::Once") || p.contains("std::sync::OnceLock");
+    }
+    false
+}
+
+fn is_atomic_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        return tcx.def_path_str(adt.did()).contains("::sync::atomic::");
+    }
+    false
+}
+
+fn resolve_operand_func_id<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    op: &Operand<'tcx>,
+    func_id_by_def: &FxHashMap<DefId, u32>,
+) -> Option<u32> {
+    let def_id = match op {
+        Operand::Move(place) | Operand::Copy(place) => {
+            let ty = place.ty(body, tcx).ty;
+            match ty.kind() {
+                TyKind::Closure(d, _) | TyKind::FnDef(d, _) | TyKind::Coroutine(d, _) => Some(*d),
+                TyKind::CoroutineClosure(d, _) => Some(tcx.coroutine_for_closure(*d)),
+                _ => None,
+            }
+        }
+        Operand::Constant(c) => match c.const_ {
+            Const::Unevaluated(u, _) => Some(u.def),
+            _ => match c.ty().kind() {
+                TyKind::Closure(d, _) | TyKind::FnDef(d, _) | TyKind::Coroutine(d, _) => Some(*d),
+                _ => None,
+            },
+        },
+        _ => None,
+    }?;
+    func_id_by_def.get(&def_id).copied()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_vec_joinhandles<'tcx>(
+    callee_name: &str,
+    args: &[rustc_span::Spanned<Operand<'tcx>>],
+    dest: Local,
+    local_ref_source: &FxHashMap<Local, Local>,
+    joinhandle_vec_locals: &FxHashSet<Local>,
+    vec_alias_source: &mut FxHashMap<Local, Local>,
+    iter_vec_source: &mut FxHashMap<Local, Local>,
+    option_vec_source: &mut FxHashMap<Local, Local>,
+    handle_vec_source: &mut FxHashMap<Local, Local>,
+) {
+    if callee_name.contains("::push") {
+        if let Some(vec_ref) = args.first().and_then(|a| a.node.place()).map(|p| p.local) {
+            let vec_local = local_ref_source.get(&vec_ref).copied().unwrap_or(vec_ref);
+            let root = vec_alias_source.get(&vec_local).copied().unwrap_or(vec_local);
+            if joinhandle_vec_locals.contains(&root) {
+                vec_alias_source.insert(vec_local, root);
+            }
+        }
+    } else if callee_name.contains("into_iter") {
+        if let Some(src) = args.first().and_then(|a| a.node.place()).map(|p| p.local) {
+            let root = vec_alias_source.get(&src).copied().unwrap_or(src);
+            if joinhandle_vec_locals.contains(&root) {
+                iter_vec_source.insert(dest, root);
+            }
+        }
+    } else if callee_name.contains("::next") {
+        if let Some(iref) = args.first().and_then(|a| a.node.place()).map(|p| p.local) {
+            let ilocal = local_ref_source.get(&iref).copied().unwrap_or(iref);
+            if let Some(&vroot) = iter_vec_source.get(&ilocal) {
+                option_vec_source.insert(dest, vroot);
+            }
+        }
+    } else if callee_name.contains("::unwrap") {
+        if let Some(opt_l) = args.first().and_then(|a| a.node.place()).map(|p| p.local) {
+            if let Some(&vroot) = option_vec_source.get(&opt_l) {
+                handle_vec_source.insert(dest, vroot);
+            }
+        }
+    }
+}
+
+fn extract_atomic_ordering<'tcx>(
+    body: &Body<'tcx>,
+    arg: Option<&rustc_span::Spanned<Operand<'tcx>>>,
+) -> AtomicOrd {
+    let Some(arg) = arg else {
+        return AtomicOrd::SeqCst;
+    };
+    match &arg.node {
+        Operand::Constant(c) => {
+            if let Some(val) = c.const_.try_to_scalar() {
+                if let Some(v) = val.to_u32().discard_err() {
+                    return match v {
+                        0 => AtomicOrd::Relaxed,
+                        1 => AtomicOrd::Release,
+                        2 => AtomicOrd::Acquire,
+                        3 => AtomicOrd::AcqRel,
+                        _ => AtomicOrd::SeqCst,
+                    };
+                }
+            }
+            AtomicOrd::SeqCst
+        }
+        Operand::Move(p) | Operand::Copy(p) => {
+            for bb in body.basic_blocks.iter() {
+                for stmt in &bb.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        let (lhs, rhs) = &**assign;
+                        if lhs.local == p.local {
+                            let s = format!("{rhs:?}");
+                            if s.ends_with("Relaxed") {
+                                return AtomicOrd::Relaxed;
+                            } else if s.ends_with("Release") {
+                                return AtomicOrd::Release;
+                            } else if s.ends_with("Acquire") {
+                                return AtomicOrd::Acquire;
+                            } else if s.ends_with("AcqRel") {
+                                return AtomicOrd::AcqRel;
+                            }
+                        }
+                    }
+                }
+            }
+            AtomicOrd::SeqCst
+        }
+        _ => AtomicOrd::SeqCst,
+    }
+}
+
+fn block_sets_poll_pending<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, bb_idx: BasicBlock) -> bool {
+    let Some(adt_def) = body.return_ty().ty_adt_def() else {
+        return false;
+    };
+    if !adt_def.is_enum() {
+        return false;
+    }
+    let mut pending = None;
+    let mut has_ready = false;
+    for (idx, variant) in adt_def.variants().iter_enumerated() {
+        match variant.name.as_str() {
+            "Pending" => pending = Some(idx),
+            "Ready" => has_ready = true,
+            _ => {}
+        }
+    }
+    let Some(pending_idx) = has_ready.then_some(pending).flatten() else {
+        return false;
+    };
+
+    let mut sets_pending = false;
+    for stmt in &body.basic_blocks[bb_idx].statements {
+        match &stmt.kind {
+            StatementKind::SetDiscriminant {
+                place,
+                variant_index,
+            } if place.local == RETURN_PLACE && place.projection.is_empty() => {
+                sets_pending = *variant_index == pending_idx;
+            }
+            StatementKind::Assign(assign)
+                if assign.0.local == RETURN_PLACE && assign.0.projection.is_empty() =>
+            {
+                let rvalue = &assign.1;
+                let v = match rvalue {
+                    Rvalue::Use(Operand::Constant(c), _) => match c.const_ {
+                        Const::Unevaluated(u, _) => adt_def
+                            .variants()
+                            .iter_enumerated()
+                            .find(|(_, var)| var.def_id == u.def)
+                            .map(|(i, _)| i),
+                        eval => eval.try_to_scalar_int().and_then(|s| {
+                            let bits = s.to_bits(s.size());
+                            adt_def
+                                .discriminants(tcx)
+                                .find_map(|(i, d)| (d.val == bits).then_some(i))
+                        }),
+                    },
+                    Rvalue::Aggregate(kind, _) => match &**kind {
+                        AggregateKind::Adt(_, idx, _, _, _) => Some(*idx),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(variant) = v {
+                    sets_pending = variant == pending_idx;
+                }
+            }
+            _ => {}
+        }
+    }
+    sets_pending
+}
+
+fn find_suspend_continuation(body: &Body<'_>, suspend_bb: BasicBlock) -> Option<BasicBlock> {
+    for bb in body.basic_blocks.iter() {
+        if let TerminatorKind::SwitchInt { targets, .. } = &bb.terminator.kind {
+            if targets.all_targets().contains(&suspend_bb) {
+                for &t in targets.all_targets() {
+                    if t != suspend_bb && !body.basic_blocks[t].is_cleanup {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    None
+}

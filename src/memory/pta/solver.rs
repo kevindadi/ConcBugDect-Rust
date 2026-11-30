@@ -13,8 +13,8 @@ pub struct PointsTo {
 
 impl PointsTo {
     pub fn points_to(&self, n: LocId) -> &FxHashSet<LocId> {
-        static EMPTY: once_cell::sync::Lazy<FxHashSet<LocId>> =
-            once_cell::sync::Lazy::new(FxHashSet::default);
+        static EMPTY: std::sync::LazyLock<FxHashSet<LocId>> =
+            std::sync::LazyLock::new(FxHashSet::default);
         self.map.get(&n).unwrap_or(&EMPTY)
     }
 

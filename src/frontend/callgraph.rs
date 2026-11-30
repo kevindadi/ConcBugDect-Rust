@@ -10,14 +10,14 @@ use std::fs;
 use std::path::Path;
 
 use crate::memory::pointsto::AliasId;
-use crate::translate::structure::KeyApiRegex;
+use crate::frontend::api_regex::KeyApiRegex;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{
     Body, Local, LocalDecl, LocalKind, Location, Operand, Place, Terminator, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgsRef, Instance, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Spanned;
 
 pub type InstanceId = NodeIndex;
@@ -297,7 +297,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         key_api_regex: &'a KeyApiRegex,
     ) -> Self {
-        let typing_env = TypingEnv::post_analysis(tcx, caller.def_id());
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
         Self {
             caller,
             caller_idx,
@@ -313,11 +313,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         self.callsites.into_iter()
     }
 
-    fn resolve_instance(
-        &self,
-        def_id: DefId,
-        substs: GenericArgsRef<'tcx>,
-    ) -> Option<Instance<'tcx>> {
+    fn resolve_instance(&self, def_id: DefId, substs: GenericArgs<'tcx>) -> Option<Instance<'tcx>> {
         Instance::try_resolve(self.tcx, self.typing_env, def_id, substs)
             .ok()
             .flatten()
@@ -326,7 +322,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     fn operand_closure_instance(
         &self,
         operand: &Operand<'tcx>,
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
         let closure_ty = match operand {
             Operand::Move(place) | Operand::Copy(place) => place.ty(self.body, self.tcx).ty,
@@ -337,8 +333,17 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         };
 
         match *closure_ty.kind() {
-            ty::Closure(def_id, _) | ty::FnDef(def_id, _) => self.resolve_instance(def_id, substs),
-            _ => None,
+            ty::Closure(def_id, c_substs) => self.resolve_instance(def_id, c_substs),
+            ty::Coroutine(def_id, c_substs) => self.resolve_instance(def_id, c_substs),
+            ty::CoroutineClosure(def_id, cc_substs) => {
+                let coro_def = self.tcx.coroutine_for_closure(def_id);
+                self.resolve_instance(coro_def, cc_substs)
+            }
+            ty::FnDef(def_id, fn_substs) => self.resolve_instance(def_id, fn_substs.skip_binder()),
+            _ => {
+                let _ = substs;
+                None
+            }
         }
     }
 
@@ -347,7 +352,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         args: &[Spanned<Operand<'tcx>>],
         destination: Place<'tcx>,
         location: Location,
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
         kind: ThreadControlKind,
     ) -> bool {
         let alias_id = AliasId::from_place(self.caller_idx, destination.as_ref());
@@ -370,7 +375,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     fn handle_rayon_join(
         &mut self,
         args: &[Spanned<Operand<'tcx>>],
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
         location: Location,
     ) -> bool {
         let mut recorded = false;
@@ -403,10 +408,11 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
             let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 self.typing_env,
-                ty::EarlyBinder::bind(func.ty(self.body, self.tcx)),
+                ty::EarlyBinder::bind(self.tcx, func.ty(self.body, self.tcx)),
             );
 
             if let ty::FnDef(def_id, substs) = *func_ty.kind() {
+                let substs = substs.skip_binder();
                 let fn_path = self.tcx.def_path_str(def_id);
                 let awaited_ty = args
                     .first()
@@ -473,18 +479,33 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
         let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             self.typing_env,
-            ty::EarlyBinder::bind(local_decl.ty),
+            ty::EarlyBinder::bind(self.tcx, local_decl.ty),
         );
-        if let TyKind::Closure(def_id, substs) = *func_ty.kind() {
-            match self.body.local_kind(local) {
-                LocalKind::Arg | LocalKind::ReturnPointer => {}
-                _ => {
-                    if let Some(callee_instance) = self.resolve_instance(def_id, substs) {
-                        self.callsites
-                            .push((callee_instance, CallSiteLocation::ClosureDef(local)));
+        match *func_ty.kind() {
+            TyKind::Closure(def_id, substs) | TyKind::Coroutine(def_id, substs) => {
+                match self.body.local_kind(local) {
+                    LocalKind::Arg | LocalKind::ReturnPointer => {}
+                    _ => {
+                        if let Some(callee_instance) = self.resolve_instance(def_id, substs) {
+                            self.callsites
+                                .push((callee_instance, CallSiteLocation::ClosureDef(local)));
+                        }
                     }
                 }
             }
+            TyKind::CoroutineClosure(def_id, substs) => {
+                match self.body.local_kind(local) {
+                    LocalKind::Arg | LocalKind::ReturnPointer => {}
+                    _ => {
+                        let coro_def = self.tcx.coroutine_for_closure(def_id);
+                        if let Some(callee_instance) = self.resolve_instance(coro_def, substs) {
+                            self.callsites
+                                .push((callee_instance, CallSiteLocation::ClosureDef(local)));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         self.super_local_decl(local, local_decl);
     }
@@ -522,7 +543,7 @@ pub fn classify_thread_control(
         return Some(ThreadControlKind::RayonJoin);
     }
 
-    if key_api_regex.scope_spwan.is_match(fn_path) {
+    if key_api_regex.scope_spawn.is_match(fn_path) {
         return Some(ThreadControlKind::ScopeSpawn);
     }
 

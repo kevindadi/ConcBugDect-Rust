@@ -1,27 +1,31 @@
 extern crate rustc_driver;
 extern crate rustc_hir;
 
-use crate::config::ReportLevel;
-use crate::detect::atomicity_violation::AtomicityViolationDetector;
-use crate::detect::datarace::DataRaceDetector;
-use crate::detect::deadlock::DeadlockDetector;
-use crate::options::{DetectorKind, Options, StopAfter};
-use crate::report::{AtomicReport, DeadlockReport, RaceReport};
-use crate::translate::callgraph::CallGraph;
-use crate::translate::petri_net::PetriNet;
-use crate::util::mem_watcher::MemoryWatcher;
+use std::fmt::{Debug, Formatter, Result};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use log::{debug, error, info};
-use rayon::join;
+use pn_check::{CheckConfig, CheckMode, CheckReport, run_checks};
+use pn_engine::{
+    CsrStateGraph, ExploreConfig, PropertyPreservingReducer, SearchStrategy, StaticPor,
+    VisibleSet, explore,
+};
+use pn_ir::{CompiledNet, DiagnosticDb};
+use pn_model::{LowerOptions, compile_cir_to_net};
+use pn_report::{ReportEmitConfig, ReportFormat, emit_all_outputs};
 use rustc_driver::Compilation;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{Instance, TyCtxt};
 use serde::Serialize;
-use std::fmt::{Debug, Formatter, Result};
-use std::path::PathBuf;
-use std::time::Instant;
-use unipn::analysis::pt::reachability::{StateGraph, StateGraphConfig};
+
+use crate::config::AliasUnknownPolicy;
+use crate::frontend::{CallGraph, KeyApiRegex};
+use crate::memory::alias_engine::AliasEngine;
+use crate::options::{DetectorKind, Options, StopAfter};
+use crate::util::mem_watcher::MemoryWatcher;
 
 #[derive(Clone)]
 pub struct PTACallbacks {
@@ -47,8 +51,61 @@ impl PTACallbacks {
         });
     }
 
-    fn is_research_report(&self) -> bool {
-        self.options.config.report_level == ReportLevel::Research
+    fn check_modes(&self) -> Vec<CheckMode> {
+        let mut out = Vec::with_capacity(self.options.modes.len());
+        for m in &self.options.modes {
+            match m {
+                DetectorKind::Deadlock => out.push(CheckMode::Deadlock),
+                DetectorKind::DataRace => out.push(CheckMode::DataRace),
+                DetectorKind::AtomicityViolation => out.push(CheckMode::Atomic),
+                DetectorKind::Async => out.push(CheckMode::Async),
+                DetectorKind::Starvation => out.push(CheckMode::Starvation),
+                DetectorKind::Order => out.push(CheckMode::Order),
+                DetectorKind::Check => out.push(CheckMode::Check),
+                DetectorKind::All => out.push(CheckMode::All),
+                DetectorKind::PointsTo => {}
+            }
+        }
+        if out.is_empty() {
+            out.push(CheckMode::Deadlock);
+        }
+        out
+    }
+
+    fn modes_label(&self) -> String {
+        self.options
+            .modes
+            .iter()
+            .map(|m| match m {
+                DetectorKind::All => "All",
+                DetectorKind::Deadlock => "Deadlock",
+                DetectorKind::AtomicityViolation => "AtomicityViolation",
+                DetectorKind::DataRace => "DataRace",
+                DetectorKind::Async => "Async",
+                DetectorKind::Starvation => "Starvation",
+                DetectorKind::Order => "Order",
+                DetectorKind::Check => "Check",
+                DetectorKind::PointsTo => "PointsTo",
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn report_formats(&self) -> Vec<ReportFormat> {
+        let mut out = Vec::new();
+        for f in &self.options.report_formats {
+            match f.to_ascii_lowercase().as_str() {
+                "text" => out.push(ReportFormat::Text),
+                "html" => out.push(ReportFormat::Html),
+                "sarif" => out.push(ReportFormat::Sarif),
+                "json" => out.push(ReportFormat::Json),
+                _ => {}
+            }
+        }
+        if out.is_empty() {
+            out = vec![ReportFormat::Text, ReportFormat::Html, ReportFormat::Sarif];
+        }
+        out
     }
 }
 
@@ -89,7 +146,6 @@ impl rustc_driver::Callbacks for PTACallbacks {
             return Compilation::Continue;
         }
 
-        // Stop after MIR dump (before analysis).
         if self.options.stop_after == StopAfter::AfterMir {
             log::info!("Stopping analysis after MIR output");
             return Compilation::Stop;
@@ -97,7 +153,6 @@ impl rustc_driver::Callbacks for PTACallbacks {
 
         self.analyze_with_pta(compiler, tcx);
 
-        // When a stop point is set, stop compilation after analysis.
         if self.options.stop_after != StopAfter::None || self.test_run {
             Compilation::Stop
         } else {
@@ -143,213 +198,14 @@ impl PTACallbacks {
             .collect();
 
         let mut callgraph = CallGraph::new();
-        let key_api_regex = crate::translate::structure::KeyApiRegex::new(&self.options.config);
+        let key_api_regex = KeyApiRegex::new(&self.options.config);
         callgraph.analyze(instances.clone(), tcx, &key_api_regex);
 
-        // Emit MIR dot when requested.
         if self.options.dump_options.dump_mir {
             self.dump_mir_dots(tcx, &instances);
         }
 
-        // Stop after call graph construction.
-        if self.options.stop_after == StopAfter::AfterCallGraph {
-            log::info!("Stopping analysis after call graph construction");
-            return;
-        }
-
-        let mut pn = PetriNet::new(self.options.clone(), tcx, &callgraph);
-        let net_construct_start = Instant::now();
-        pn.construct();
-        let net_construct_time = net_construct_start.elapsed();
-        log::info!("Petri net constructed in {:?}", net_construct_time);
-
-        let (mut net, mut marking) = pn.builder.snapshot();
-
-        let mut reduced_stage_written = false;
-        if self.options.dump_options.dump_petri_net {
-            if let Err(err) = crate::display::write_petri_net_dot(
-                &net,
-                self.output_directory.join("petrinet_raw.dot"),
-            ) {
-                error!("failed to write raw Petri net dot file: {err}");
-            } else {
-                info!("raw petri net dot exported");
-            }
-        }
-
-        let mut net_reduce_time = None::<std::time::Duration>;
-        if self.options.config.reduce_net {
-            use unipn::analysis::pt::reduce::{ReductionOptions, reduce_in_place};
-            let reduce_start = Instant::now();
-            match reduce_in_place(&net, &marking, ReductionOptions::default()) {
-                Ok(result) => {
-                    net_reduce_time = Some(reduce_start.elapsed());
-                    net = result.net;
-                    marking = result.marking;
-                    log::info!(
-                        "Petri net reduced in {:?}: {} steps (loops/sequences/intermediate)",
-                        net_reduce_time,
-                        result.steps.len()
-                    );
-                    if self.options.dump_options.dump_petri_net {
-                        if let Err(err) = crate::display::write_petri_net_dot(
-                            &result.stage_nets.after_loop,
-                            self.output_directory.join("petrinet_reduce_1_loop.dot"),
-                        ) {
-                            error!("failed to write stage-1 reduced Petri net: {err}");
-                        }
-                        if let Err(err) = crate::display::write_petri_net_dot(
-                            &result.stage_nets.after_sequence,
-                            self.output_directory.join("petrinet_reduce_2_sequence.dot"),
-                        ) {
-                            error!("failed to write stage-2 reduced Petri net: {err}");
-                        }
-                        if let Err(err) = crate::display::write_petri_net_dot(
-                            &result.stage_nets.after_intermediate,
-                            self.output_directory
-                                .join("petrinet_reduce_3_intermediate.dot"),
-                        ) {
-                            error!("failed to write stage-3 reduced Petri net: {err}");
-                        }
-                        reduced_stage_written = true;
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Petri net reduction failed: {}, continuing without reduction",
-                        e
-                    );
-                }
-            }
-        }
-        if self.options.dump_options.dump_petri_net && !reduced_stage_written {
-            let raw = self.output_directory.join("petrinet_raw.dot");
-            let s1 = self.output_directory.join("petrinet_reduce_1_loop.dot");
-            let s2 = self.output_directory.join("petrinet_reduce_2_sequence.dot");
-            let s3 = self
-                .output_directory
-                .join("petrinet_reduce_3_intermediate.dot");
-            for path in [s1, s2, s3] {
-                if let Err(err) = std::fs::copy(&raw, &path) {
-                    error!(
-                        "failed to initialize reduction stage file {:?}: {err}",
-                        path
-                    );
-                }
-            }
-        }
-
-        if self.options.dump_options.dump_petri_net {
-            if let Err(err) = crate::display::write_petri_net_dot(
-                &net,
-                self.output_directory.join("petrinet.dot"),
-            ) {
-                error!("failed to write Petri net dot file: {err}");
-            } else {
-                info!("petri net dot exported");
-            }
-        }
-
-        if self.is_research_report() {
-            pn.builder.log_diagnostics();
-        }
-
-        if self.is_research_report() && self.options.dump_options.dump_petri_net {
-            let report = pn.builder.diagnose_connectivity();
-            if report.has_issues() {
-                let report_path = self.output_directory.join("petri_net_diagnostics.txt");
-                if let Err(err) = report.save_to_file(report_path.to_str().unwrap_or("")) {
-                    error!("failed to save diagnostic report: {err}");
-                }
-            }
-        }
-
-        // Stop after pointer analysis (or points-to-only mode).
-        if self.options.stop_after == StopAfter::AfterPointsTo
-            || matches!(self.options.detector_kind, DetectorKind::PointsTo)
-        {
-            log::info!("Stopping analysis after pointer analysis");
-            let sg_config = StateGraphConfig {
-                state_limit: self.options.config.state_limit,
-                include_zero_tokens: false,
-                use_por: self.options.config.por_enabled,
-            };
-            let sg_build_start = Instant::now();
-            let sg = StateGraph::with_config(&net, marking.clone(), sg_config);
-            let sg_build_time = sg_build_start.elapsed();
-            log::info!("State graph built in {:?}", sg_build_time);
-            self.handle_visualizations(&callgraph, &pn, &sg);
-            if self.is_research_report() {
-                self.write_summary(
-                    &callgraph,
-                    &pn,
-                    &sg,
-                    net_construct_time,
-                    net_reduce_time,
-                    sg_build_time,
-                );
-            }
-            return;
-        }
-
-        let sg_config = StateGraphConfig {
-            state_limit: self.options.config.state_limit,
-            include_zero_tokens: false,
-            use_por: self.options.config.por_enabled,
-        };
-        let sg_build_start = Instant::now();
-        let state_graph = StateGraph::with_config(&net, marking.clone(), sg_config);
-        let sg_build_time = sg_build_start.elapsed();
-        log::info!("State graph built in {:?}", sg_build_time);
-        if state_graph.truncated {
-            log::warn!(
-                "State space truncated (limit={:?}); results may be incomplete",
-                self.options.config.state_limit
-            );
-        }
-
-        // Stop after state graph construction.
-        if self.options.stop_after == StopAfter::AfterStateGraph {
-            log::info!("Stopping analysis after state graph construction");
-            self.handle_visualizations(&callgraph, &pn, &state_graph);
-            if self.is_research_report() {
-                self.write_summary(
-                    &callgraph,
-                    &pn,
-                    &state_graph,
-                    net_construct_time,
-                    net_reduce_time,
-                    sg_build_time,
-                );
-            }
-            return;
-        }
-
-        self.handle_visualizations(&callgraph, &pn, &state_graph);
-        if self.is_research_report() {
-            self.write_summary(
-                &callgraph,
-                &pn,
-                &state_graph,
-                net_construct_time,
-                net_reduce_time,
-                sg_build_time,
-            );
-        }
-        self.run_detectors(&state_graph);
-
-        mem_watcher.stop();
-    }
-
-    fn handle_visualizations<'analysis, 'tcx>(
-        &self,
-        callgraph: &CallGraph<'tcx>,
-        pn: &PetriNet<'analysis, 'tcx>,
-        state_graph: &StateGraph,
-    ) {
-        let dump = &self.options.dump_options;
-
-        if dump.dump_call_graph {
+        if self.options.dump_options.dump_call_graph {
             if let Err(err) = callgraph.write_dot(self.output_directory.join("callgraph.dot")) {
                 error!("failed to write call graph dot file: {err}");
             } else {
@@ -357,19 +213,33 @@ impl PTACallbacks {
             }
         }
 
-        if dump.dump_state_graph {
-            if let Err(err) = state_graph.write_dot(self.output_directory.join("stategraph.dot")) {
-                error!("failed to write state graph dot file: {err}");
-            } else {
-                info!("state graph dot exported");
+        if self.options.stop_after == StopAfter::AfterCallGraph {
+            log::info!("Stopping analysis after call graph construction");
+            return;
+        }
+
+        // Single-pass MIR -> Compiler-Independent CIR + DiagnosticDb extraction + Points-to analysis
+        let mut alias_engine = AliasEngine::new(tcx, &callgraph, &self.options.config);
+        let (cir, mut db) = crate::frontend::extract_mir_cir(
+            tcx,
+            &callgraph,
+            &mut alias_engine,
+            &self.options,
+            &key_api_regex,
+        );
+
+        if self.options.dump_options.dump_cir {
+            let path = self.output_directory.join("cir.txt");
+            let text = format!("{cir:#?}");
+            if let Err(err) = std::fs::write(&path, text) {
+                error!("failed to write CIR debug dump to {:?}: {err}", path);
             }
         }
 
-        if dump.dump_unsafe_info {
-            todo!()
-        }
-        if dump.dump_points_to || matches!(self.options.detector_kind, DetectorKind::PointsTo) {
-            let report = pn.alias.borrow().format_points_to_report();
+        if self.options.dump_options.dump_points_to
+            || matches!(self.options.detector_kind, DetectorKind::PointsTo)
+        {
+            let report = alias_engine.format_points_to_report();
             let path = self.output_directory.join("points_to_report.txt");
             if let Err(err) = std::fs::write(&path, report) {
                 error!("failed to write points-to report to {:?}: {err}", path);
@@ -377,6 +247,214 @@ impl PTACallbacks {
                 info!("points-to report exported to {:?}", path);
             }
         }
+
+        if self.options.stop_after == StopAfter::AfterPointsTo
+            || matches!(self.options.detector_kind, DetectorKind::PointsTo)
+        {
+            log::info!("Stopping analysis after pointer analysis");
+            return;
+        }
+
+        // Parse user temporal logic specs from CLI, pn.toml, and embedded `#[pn::spec(...)]`
+        let mut specs = Vec::new();
+        for (idx, raw) in self.options.cli_specs.iter().enumerate() {
+            match pn_check::parse_spec_named(&format!("cli_spec_{idx}"), raw) {
+                Ok(sp) => specs.push(sp),
+                Err(e) => error!("invalid --spec formula: {e}"),
+            }
+        }
+        for (name, raw) in &self.options.config.specs {
+            match pn_check::parse_spec_named(name, raw) {
+                Ok(sp) => specs.push(sp),
+                Err(e) => error!("invalid config spec `{name}`: {e}"),
+            }
+        }
+        for (idx, (fn_spur, raw, _anchor)) in cir.embedded_specs.iter().enumerate() {
+            let def_name = format!("{}#{}", db.resolve(*fn_spur), idx);
+            match pn_check::parse_spec_named(&def_name, raw) {
+                Ok(sp) => specs.push(sp),
+                Err(e) => error!("invalid embedded #[pn::spec] on `{def_name}`: {e}"),
+            }
+        }
+
+        let check_modes = self.check_modes();
+        let needs_shared_mem = !specs.is_empty()
+            || check_modes
+                .iter()
+                .any(|m| matches!(m, CheckMode::DataRace | CheckMode::All | CheckMode::Check));
+
+        // Lower CIR -> CompiledNet via pn-model plugins
+        let lower_opts = LowerOptions {
+            conservative_unknown_alias: matches!(
+                self.options.config.alias_unknown_policy,
+                AliasUnknownPolicy::Conservative
+            ),
+            model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
+            emit_atomic_ordering_segments: true,
+            emit_shared_mem: needs_shared_mem,
+            ..LowerOptions::default()
+        };
+
+        let net_construct_start = Instant::now();
+        let registry = pn_model::ModelRegistry::with_builtins();
+        let raw_net = compile_cir_to_net(&cir, &mut db, &registry, &lower_opts);
+        let net_construct_time = net_construct_start.elapsed();
+        log::info!("Compiled Petri net in {:?}", net_construct_time);
+
+        for (idx, res) in db
+            .resources()
+            .iter()
+            .filter(|r| r.kind.is_lock())
+            .enumerate()
+        {
+            log::info!(
+                "[lockgroup-detail] group #{}: {} ({:?})",
+                idx,
+                res.display_name,
+                res.kind
+            );
+        }
+
+        if self.options.dump_options.dump_petri_net {
+            if let Err(err) = raw_net.write_dot(&self.output_directory.join("petrinet_raw.dot")) {
+                error!("failed to write raw Petri net dot file: {err}");
+            }
+        }
+
+        // Property-preserving reduction
+        let mut net_reduce_time = None::<Duration>;
+        let net: CompiledNet = if self.options.config.reduce_net {
+            let reduce_start = Instant::now();
+            let vis = VisibleSet::from_net(&raw_net, &[], &[]);
+            let res = PropertyPreservingReducer::reduce(
+                &raw_net,
+                &vis,
+                self.options.dump_options.dump_petri_net,
+            );
+            net_reduce_time = Some(reduce_start.elapsed());
+            log::info!(
+                "Petri net reduced in {:?}: -{} places, -{} transitions",
+                net_reduce_time,
+                res.removed_places,
+                res.removed_transitions
+            );
+            if self.options.dump_options.dump_petri_net
+                && let Some(stages) = &res.stages
+            {
+                let _ = stages
+                    .after_loop
+                    .write_dot(&self.output_directory.join("petrinet_reduce_1_loop.dot"));
+                let _ = stages
+                    .after_sequence
+                    .write_dot(&self.output_directory.join("petrinet_reduce_2_sequence.dot"));
+                let _ = stages
+                    .after_intermediate
+                    .write_dot(&self.output_directory.join("petrinet_reduce_3_intermediate.dot"));
+            }
+            res.net
+        } else {
+            raw_net
+        };
+
+        if self.options.dump_options.dump_petri_net {
+            if let Err(err) = net.write_dot(&self.output_directory.join("petrinet.dot")) {
+                error!("failed to write Petri net dot file: {err}");
+            }
+        }
+
+        if self.options.stop_after == StopAfter::AfterPetriNet {
+            log::info!("Stopping analysis after Petri net construction");
+            return;
+        }
+
+        // State-space exploration via pn-engine
+        let explore_cfg = ExploreConfig {
+            strategy: SearchStrategy::Bfs,
+            state_limit: self.options.config.state_limit,
+            use_por: self.options.config.por_enabled && !needs_shared_mem,
+            threads: self.options.config.threads.max(1),
+            fail_fast_deadlock: false,
+        };
+        let sg_build_start = Instant::now();
+        let csr_graph = explore(&net, &explore_cfg, &[]);
+        let sg_build_time = sg_build_start.elapsed();
+        log::info!(
+            "State graph built in {:?}: {} states, {} edges",
+            sg_build_time,
+            csr_graph.state_count(),
+            csr_graph.edge_count()
+        );
+
+        if csr_graph.truncated {
+            db.push_warning(pn_ir::ApproximationWarning::StateSpaceTruncated {
+                explored_states: csr_graph.state_count(),
+                limit: self.options.config.state_limit.unwrap_or(0),
+            });
+            log::warn!(
+                "State space truncated (limit={:?}); results may be incomplete",
+                self.options.config.state_limit
+            );
+        }
+
+        if self.options.dump_options.dump_state_graph {
+            if let Err(err) =
+                csr_graph.write_dot(&net, &self.output_directory.join("stategraph.dot"))
+            {
+                error!("failed to write state graph dot file: {err}");
+            }
+        }
+
+        if self.options.stop_after == StopAfter::AfterStateGraph {
+            self.write_summary(
+                &callgraph,
+                &net,
+                &db,
+                &csr_graph,
+                None,
+                net_construct_time,
+                net_reduce_time,
+                sg_build_time,
+            );
+            log::info!("Stopping analysis after state graph construction");
+            return;
+        }
+
+        // Model checking & extensible detector suite via pn-check
+        let check_cfg = CheckConfig {
+            modes: check_modes,
+            specs,
+            enable_state_eq_pruning: self.options.config.state_eq_prune,
+            compute_p_invariants: true,
+        };
+        let check_report = run_checks(&net, &db, &csr_graph, &check_cfg);
+
+        self.write_summary(
+            &callgraph,
+            &net,
+            &db,
+            &csr_graph,
+            Some(&check_report),
+            net_construct_time,
+            net_reduce_time,
+            sg_build_time,
+        );
+
+        let por = StaticPor::build(&net, &[]);
+        let emit_cfg = ReportEmitConfig {
+            output_dir: self.output_directory.clone(),
+            crate_name: self.options.crate_name.clone(),
+            modes_label: self.modes_label(),
+            formats: self.report_formats(),
+            emit_stdout_color: true,
+            emit_slice_dots: true,
+        };
+        if let Err(err) =
+            emit_all_outputs(&net, &db, &csr_graph, &por, &check_report, &emit_cfg)
+        {
+            error!("failed to emit analysis reports: {err}");
+        }
+
+        mem_watcher.stop();
     }
 
     fn dump_mir_dots<'tcx>(&self, tcx: TyCtxt<'tcx>, instances: &[Instance<'tcx>]) {
@@ -414,85 +492,17 @@ impl PTACallbacks {
         }
     }
 
-    fn run_detectors(&self, state_graph: &StateGraph) {
-        match self.options.detector_kind {
-            DetectorKind::Deadlock => {
-                self.run_deadlock_detector(state_graph);
-            }
-            DetectorKind::DataRace => {
-                self.run_datarace_detector(state_graph);
-            }
-            DetectorKind::PointsTo => {
-                // Points-to mode returns early; this arm is unreachable
-            }
-            DetectorKind::AtomicityViolation => {
-                self.run_atomic_detector(state_graph);
-            }
-            DetectorKind::All => {
-                log::info!(
-                    "Data-race and atomicity analyses are mutually exclusive; `--mode all` runs data-race analysis by default. Use `--mode atomic` for atomicity analysis."
-                );
-                join(
-                    || self.run_deadlock_detector(state_graph),
-                    || self.run_datarace_detector(state_graph),
-                );
-            }
-        }
-    }
-
-    fn run_deadlock_detector(&self, state_graph: &StateGraph) {
-        let report = DeadlockDetector::new(state_graph).detect();
-        self.log_deadlock(&report);
-        self.write_report(self.output_directory.join("deadlock_report.txt"), |path| {
-            report.save_to_file(path)
-        });
-    }
-
-    fn run_datarace_detector(&self, state_graph: &StateGraph) {
-        let report = DataRaceDetector::new(state_graph).detect();
-        self.log_datarace(&report);
-        self.write_report(self.output_directory.join("datarace_report.txt"), |path| {
-            report.save_to_file(path)
-        });
-    }
-
-    fn run_atomic_detector(&self, state_graph: &StateGraph) {
-        let report = AtomicityViolationDetector::new(state_graph).detect();
-        self.log_atomic(&report);
-        self.write_report(self.output_directory.join("atomicity_report.txt"), |path| {
-            report.save_to_file(path)
-        });
-    }
-
-    fn write_report<F>(&self, path: PathBuf, write: F)
-    where
-        F: FnOnce(&str) -> std::io::Result<()>,
-    {
-        if let Some(parent) = path.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                error!("failed to create report directory {:?}: {err}", parent);
-                return;
-            }
-        }
-
-        match path.to_str() {
-            Some(path_str) => {
-                if let Err(err) = write(path_str) {
-                    error!("failed to persist report {:?}: {err}", path);
-                }
-            }
-            None => error!("report path contains invalid UTF-8: {:?}", path),
-        }
-    }
-
-    fn write_summary<'analysis, 'tcx>(
+    #[allow(clippy::too_many_arguments)]
+    fn write_summary<'tcx>(
         &self,
         callgraph: &CallGraph<'tcx>,
-        pn: &PetriNet<'analysis, 'tcx>,
-        state_graph: &StateGraph,
-        net_construct_time: std::time::Duration,
-        net_reduce_time: Option<std::time::Duration>,
-        sg_build_time: std::time::Duration,
+        net: &CompiledNet,
+        db: &DiagnosticDb,
+        graph: &CsrStateGraph,
+        check_report: Option<&CheckReport>,
+        net_construct_time: Duration,
+        net_reduce_time: Option<Duration>,
+        sg_build_time: Duration,
     ) {
         #[derive(Serialize)]
         struct SummaryMetrics {
@@ -506,6 +516,10 @@ impl PTACallbacks {
             net_construct_time_ms: u64,
             net_reduce_time_ms: Option<u64>,
             state_graph_build_time_ms: u64,
+            p_invariants: usize,
+            lp_pruned: usize,
+            findings_count: usize,
+            confidence: String,
         }
 
         #[derive(Serialize)]
@@ -521,6 +535,8 @@ impl PTACallbacks {
             datarace_report: &'static str,
             atomicity_report: &'static str,
             points_to_report: &'static str,
+            report_html: &'static str,
+            report_sarif: &'static str,
         }
 
         #[derive(Serialize)]
@@ -532,31 +548,25 @@ impl PTACallbacks {
             artifacts: SummaryArtifacts,
         }
 
-        let stats = state_graph.stats();
-        let mode = match self.options.detector_kind {
-            DetectorKind::All => "all",
-            DetectorKind::Deadlock => "deadlock",
-            DetectorKind::AtomicityViolation => "atomic",
-            DetectorKind::DataRace => "datarace",
-            DetectorKind::PointsTo => "pointsto",
-        }
-        .to_string();
-
         let summary = Summary {
             crate_name: self.options.crate_name.clone(),
-            mode,
+            mode: self.modes_label(),
             reduced: self.options.config.reduce_net,
             metrics: SummaryMetrics {
                 callable_functions: callgraph.graph.node_count(),
-                places: pn.builder.places_len(),
-                transitions: pn.builder.transitions_len(),
-                state_classes: stats.state_count,
-                state_edges: stats.edge_count,
-                deadlock_states: stats.deadlock_count,
-                truncated: stats.truncated,
+                places: net.places.len(),
+                transitions: net.transitions.len(),
+                state_classes: graph.state_count(),
+                state_edges: graph.edge_count(),
+                deadlock_states: graph.deadlock_states.len(),
+                truncated: graph.truncated,
                 net_construct_time_ms: net_construct_time.as_millis() as u64,
                 net_reduce_time_ms: net_reduce_time.map(|t| t.as_millis() as u64),
                 state_graph_build_time_ms: sg_build_time.as_millis() as u64,
+                p_invariants: check_report.map(|r| r.stats.p_invariants_found).unwrap_or(0),
+                lp_pruned: check_report.map(|r| r.stats.lp_pruned_targets).unwrap_or(0),
+                findings_count: check_report.map(|r| r.findings.len()).unwrap_or(0),
+                confidence: format!("{:?}", db.confidence()),
             },
             artifacts: SummaryArtifacts {
                 callgraph_dot: "callgraph.dot",
@@ -570,6 +580,8 @@ impl PTACallbacks {
                 datarace_report: "datarace_report.txt",
                 atomicity_report: "atomicity_report.txt",
                 points_to_report: "points_to_report.txt",
+                report_html: "report.html",
+                report_sarif: "report.sarif",
             },
         };
 
@@ -583,39 +595,15 @@ impl PTACallbacks {
             Err(err) => error!("failed to serialize summary: {err}"),
         }
     }
+}
 
-    fn log_deadlock(&self, report: &DeadlockReport) {
-        if report.has_deadlock {
-            info!(
-                "deadlock analysis detected {} deadlocks",
-                report.deadlock_count
-            );
-        } else {
-            info!("deadlock analysis completed: no deadlocks detected");
-        }
-    }
+trait UnwindCompat {
+    fn unwind_enabled_compat(&self) -> bool;
+}
 
-    fn log_datarace(&self, report: &RaceReport) {
-        if report.has_race {
-            info!(
-                "data race analysis detected {} potential races",
-                report.race_count
-            );
-        } else {
-            info!("data race analysis completed: no races detected");
-        }
-    }
-
-    #[allow(dead_code)]
-    fn log_atomic(&self, report: &AtomicReport) {
-        if report.has_violation {
-            info!(
-                "atomicity analysis detected {} violation patterns",
-                report.violation_count
-            );
-        } else {
-            info!("atomicity analysis completed: no violations detected");
-        }
+impl UnwindCompat for crate::config::PnConfig {
+    fn unwind_enabled_compat(&self) -> bool {
+        false
     }
 }
 

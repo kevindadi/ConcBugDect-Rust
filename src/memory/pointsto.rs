@@ -5,9 +5,8 @@ use std::cmp::{Ordering, PartialOrd};
 
 use rustc_middle::mir::{Local, PlaceRef, ProjectionElem};
 
-use crate::concurrency::blocking::{CondVarId, LockGuardId};
-use crate::concurrency::channel::ChannelId;
-use crate::translate::callgraph::InstanceId;
+use crate::frontend::blocking::{CondVarId, LockGuardId};
+use crate::frontend::callgraph::InstanceId;
 
 /// Approximate likelihood that two locations alias. The Petri-net translation
 /// maps these to arc additions via [`ApproximateAliasKind::may_alias`] under the
@@ -122,17 +121,6 @@ impl std::convert::From<CondVarId> for AliasId {
         Self {
             instance_id: condvar_id.instance_id,
             local: condvar_id.local,
-            array_index: None,
-            field: None,
-        }
-    }
-}
-
-impl std::convert::From<ChannelId> for AliasId {
-    fn from(channel_id: ChannelId) -> Self {
-        Self {
-            instance_id: channel_id.instance_id,
-            local: channel_id.local,
             array_index: None,
             field: None,
         }

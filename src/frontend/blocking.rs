@@ -10,7 +10,7 @@ use rustc_span::Span;
 
 use crate::memory::ownership;
 use crate::memory::pointsto::AliasId;
-use crate::translate::callgraph::InstanceId;
+use crate::frontend::callgraph::InstanceId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LockGuardId {
@@ -180,16 +180,16 @@ pub type LockGuardMap<'tcx> = FxHashMap<LockGuardId, LockGuardInfo<'tcx>>;
 /// receiver of its acquiring `lock()/read()/write()` call.
 #[derive(Clone, Debug)]
 enum DefSource<'tcx> {
-    /// `dest = lock(receiver, ..)` — records the receiver place (local + optional field).
+    /// `dest = lock(receiver, ..)` 鈥?records the receiver place (local + optional field).
     LockAcquire { local: Local, field: Option<u32> },
-    /// `dest = move/copy src` — stores the full source place (local + projection).
+    /// `dest = move/copy src` 鈥?stores the full source place (local + projection).
     Forward {
         local: Local,
         projection: Vec<
             rustc_middle::mir::ProjectionElem<rustc_middle::mir::Local, rustc_middle::ty::Ty<'tcx>>,
         >,
     },
-    /// `dest = &borrow(place)` — records the base local and field of the borrowed place.
+    /// `dest = &borrow(place)` 鈥?records the base local and field of the borrowed place.
     /// Used to recover field info from expressions like `_4 = &((*_1).0: Mutex<bool>)`.
     Borrow { base: Local, field: Option<u32> },
 }
@@ -281,11 +281,12 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
 
     pub fn analyze(&mut self) {
         for (local, local_decl) in self.body.local_decls.iter_enumerated() {
-            let typing_env = TypingEnv::post_analysis(self.tcx, self.instance.def_id());
+            let typing_env =
+                TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id());
             let local_ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 typing_env,
-                EarlyBinder::bind(local_decl.ty),
+                EarlyBinder::bind(self.tcx, local_decl.ty),
             );
             if let Some(lockguard_ty) = LockGuardTy::from_local_ty(local_ty, self.tcx) {
                 let lockguard_id = LockGuardId::new(self.instance_id, local);
@@ -334,7 +335,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
     /// For every collected guard, walk backward through moves, smart-pointer
     /// derefs, and `Result`/`Option` extractors to the acquiring `lock()` call
     /// and record the receiver (the lock object). Guards whose receiver cannot be
-    /// determined are simply left out — the consumer falls back to guard
+    /// determined are simply left out 鈥?the consumer falls back to guard
     /// aliasing for those, preserving the previous (sound) behavior.
     fn resolve_lock_objects(&mut self) {
         // A guard local can be defined in several places: a loop-carried guard
@@ -380,111 +381,108 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 }
             }
 
-            if let Some(term) = &bb.terminator {
-                if let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    ..
-                } = &term.kind
-                {
-                    let Some((def_id, substs)) = func.const_fn_def() else {
-                        continue;
-                    };
-                    let arg0_place = args.first().and_then(|a| {
-                        // Try to get the place with projection from node
-                        match &a.node {
+            let term = &bb.terminator;
+            if let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &term.kind
+            {
+                let Some((def_id, substs)) = func.const_fn_def() else {
+                    continue;
+                };
+                let arg0_place = args.first().and_then(|a| {
+                    // Try to get the place with projection from node
+                    match &a.node {
+                        rustc_middle::mir::Operand::Move(p)
+                        | rustc_middle::mir::Operand::Copy(p) => {
+                            Some((p.local, p.projection.to_vec()))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((local, projection)) = arg0_place {
+                    // Check if this is a lock acquire call
+                    if ownership::is_lock_acquire(def_id, self.tcx) {
+                        // For field accesses like `self.mu.lock()`, the call argument is
+                        // often a borrow temporary (`_4`) whose defining `Rvalue::Ref`
+                        // carries the actual base local/field. Normalize through that
+                        // local first, then fall back to the call-operand projection.
+                        let mut receiver_local = local;
+                        let mut receiver_field = projection.iter().find_map(|elem| {
+                            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
+                                Some(f.as_u32())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((r_local, r_field)) =
+                            Self::trace_to_receiver(&def_source, receiver_local)
+                        {
+                            receiver_local = r_local;
+                            receiver_field = receiver_field.or(r_field);
+                        }
+                        if destination.projection.is_empty() {
+                            def_source.entry(destination.local).or_default().push(
+                                DefSource::LockAcquire {
+                                    local: receiver_local,
+                                    field: receiver_field,
+                                },
+                            );
+                        } else {
+                            // Guards held across a suspend point are stored in a
+                            // coroutine state field (e.g. `(*_state as variant#N).k`),
+                            // so the lock destination is a projection, not a plain
+                            // local. Register the guard directly with its field index
+                            // and receiver.
+                            self.register_projected_guard(
+                                &destination,
+                                receiver_local,
+                                receiver_field,
+                                term.source_info.span,
+                            );
+                        }
+                    } else if destination.projection.is_empty()
+                        && (ownership::is_wrapper_extract(def_id, self.tcx)
+                            || ownership::is_arc_rc_deref(def_id, substs, self.tcx)
+                            || self.lockguards.contains_key(&LockGuardId::new(
+                                self.instance_id,
+                                destination.local,
+                            )))
+                    {
+                        // `Result::unwrap()`, `Arc/Rc::deref()`, and any other
+                        // guard-producing call (e.g. custom `HandyRwLock::rl/wl`
+                        // wrappers) do not change which lock object a guard
+                        // protects; they only re-express the receiver through a
+                        // temporary local, so forward arg0.
+                        def_source.entry(destination.local).or_default().push(
+                            DefSource::Forward {
+                                local,
+                                projection: projection.to_vec(),
+                            },
+                        );
+                    } else if destination.projection.is_empty()
+                        && ownership::is_condvar_wait(def_id, self.tcx)
+                    {
+                        // `Condvar::wait(&self, guard)` releases the lock on
+                        // entry and re-acquires it on return, so the returned
+                        // guard protects the *same* mutex as the passed-in
+                        // guard. Forward the guard argument (arg1); arg0 is
+                        // the condvar itself.
+                        if let Some((g_local, g_proj)) = args.get(1).and_then(|a| match &a.node {
                             rustc_middle::mir::Operand::Move(p)
                             | rustc_middle::mir::Operand::Copy(p) => {
                                 Some((p.local, p.projection.to_vec()))
                             }
                             _ => None,
-                        }
-                    });
-                    if let Some((local, projection)) = arg0_place {
-                        // Check if this is a lock acquire call
-                        if ownership::is_lock_acquire(def_id, self.tcx) {
-                            // For field accesses like `self.mu.lock()`, the call argument is
-                            // often a borrow temporary (`_4`) whose defining `Rvalue::Ref`
-                            // carries the actual base local/field. Normalize through that
-                            // local first, then fall back to the call-operand projection.
-                            let mut receiver_local = local;
-                            let mut receiver_field = projection.iter().find_map(|elem| {
-                                if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                                    Some(f.as_u32())
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some((r_local, r_field)) =
-                                Self::trace_to_receiver(&def_source, receiver_local)
-                            {
-                                receiver_local = r_local;
-                                receiver_field = receiver_field.or(r_field);
-                            }
-                            if destination.projection.is_empty() {
-                                def_source.entry(destination.local).or_default().push(
-                                    DefSource::LockAcquire {
-                                        local: receiver_local,
-                                        field: receiver_field,
-                                    },
-                                );
-                            } else {
-                                // Guards held across a suspend point are stored in a
-                                // coroutine state field (e.g. `(*_state as variant#N).k`),
-                                // so the lock destination is a projection, not a plain
-                                // local. Register the guard directly with its field index
-                                // and receiver.
-                                self.register_projected_guard(
-                                    destination,
-                                    receiver_local,
-                                    receiver_field,
-                                    term.source_info.span,
-                                );
-                            }
-                        } else if destination.projection.is_empty()
-                            && (ownership::is_wrapper_extract(def_id, self.tcx)
-                                || ownership::is_arc_rc_deref(def_id, substs, self.tcx)
-                                || self.lockguards.contains_key(&LockGuardId::new(
-                                    self.instance_id,
-                                    destination.local,
-                                )))
-                        {
-                            // `Result::unwrap()`, `Arc/Rc::deref()`, and any other
-                            // guard-producing call (e.g. custom `HandyRwLock::rl/wl`
-                            // wrappers) do not change which lock object a guard
-                            // protects; they only re-express the receiver through a
-                            // temporary local, so forward arg0.
+                        }) {
                             def_source.entry(destination.local).or_default().push(
                                 DefSource::Forward {
-                                    local,
-                                    projection: projection.to_vec(),
+                                    local: g_local,
+                                    projection: g_proj,
                                 },
                             );
-                        } else if destination.projection.is_empty()
-                            && ownership::is_condvar_wait(def_id, self.tcx)
-                        {
-                            // `Condvar::wait(&self, guard)` releases the lock on
-                            // entry and re-acquires it on return, so the returned
-                            // guard protects the *same* mutex as the passed-in
-                            // guard. Forward the guard argument (arg1); arg0 is
-                            // the condvar itself.
-                            if let Some((g_local, g_proj)) =
-                                args.get(1).and_then(|a| match &a.node {
-                                    rustc_middle::mir::Operand::Move(p)
-                                    | rustc_middle::mir::Operand::Copy(p) => {
-                                        Some((p.local, p.projection.to_vec()))
-                                    }
-                                    _ => None,
-                                })
-                            {
-                                def_source.entry(destination.local).or_default().push(
-                                    DefSource::Forward {
-                                        local: g_local,
-                                        projection: g_proj,
-                                    },
-                                );
-                            }
                         }
                     }
                 }
@@ -519,7 +517,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
     /// Register a lock guard whose destination is a projection (a field of a
     /// coroutine/struct state such as `(*_state as variant#N).k`). The receiver
     /// (the lock object) has already been resolved by the caller, so record the
-    /// guard → receiver mapping directly.
+    /// guard 鈫?receiver mapping directly.
     fn register_projected_guard(
         &mut self,
         destination: &rustc_middle::mir::Place<'tcx>,
@@ -593,9 +591,9 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             match def {
                 DefSource::LockAcquire { local, field } => return Some((*local, *field)),
                 DefSource::Borrow { base, field } => {
-                    // `&((*obj).field)` → the lock object is `obj.field`.
+                    // `&((*obj).field)` 鈫?the lock object is `obj.field`.
                     // `&guard` (a borrow of a guard itself, e.g. the arg of a
-                    // re-locking wrapper) → the guard's own receiver.
+                    // re-locking wrapper) 鈫?the guard's own receiver.
                     if lockguards.contains_key(&LockGuardId::new(instance_id, *base)) {
                         if visiting.insert(*base) {
                             if let Some(r) = Self::resolve_guard_receiver(

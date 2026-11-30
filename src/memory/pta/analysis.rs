@@ -214,7 +214,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // Use the caller's typing environment to resolve the callee instance.
             // For closures, substs contains captured upvars from the caller's scope,
             // so we resolve them in the caller's environment.
-            let typing_env = TypingEnv::post_analysis(self.tcx, caller.def_id());
+            let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
             let resolved = Instance::try_resolve(self.tcx, typing_env, def_id, substs)
                 .ok()
                 .flatten();
@@ -261,7 +261,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
     ) {
         let callee_func = self.funcs.intern(callee);
         let body = self.tcx.instance_mir(callee.def);
-        let typing_env = TypingEnv::post_analysis(self.tcx, callee.def_id());
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, callee.def_id());
         let empty = self.arena.empty_path();
 
         // return: dest ⊇ callee._0
@@ -294,7 +294,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             let param_ty = callee.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 typing_env,
-                rustc_middle::ty::EarlyBinder::bind(param_ty),
+                rustc_middle::ty::EarlyBinder::bind(self.tcx, param_ty),
             );
             let paths = crate::memory::pta::typeutil::leaf_field_paths(
                 self.tcx,

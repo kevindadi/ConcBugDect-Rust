@@ -2,18 +2,18 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{GenericArgs, Ty, TyCtxt, TyKind};
 
 pub fn is_arc_or_rc_clone<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let fn_name = tcx.def_path_str(def_id);
     if fn_name != "std::clone::Clone::clone" {
         return false;
     }
-    if let &[arg] = substs.as_ref() {
+    if let &[arg] = substs.as_slice() {
         let arg_ty_name = format!("{:?}", arg);
         if is_arc(&arg_ty_name) || is_rc(&arg_ty_name) {
             return true;
@@ -105,7 +105,7 @@ pub fn is_deref_method_name(method: &str) -> bool {
 #[inline]
 pub fn is_arc_rc_deref<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let path = tcx.def_path_str(def_id);

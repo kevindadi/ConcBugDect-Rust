@@ -4,7 +4,7 @@ pub mod mir_dot;
 use std::io::Write;
 use std::rc::Rc;
 
-use rustc_hir::attrs::HasAttrs;
+use rustc_attr_ir::HasAttrs;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty;
 use rustc_middle::ty::TyCtxt;
@@ -62,7 +62,33 @@ pub fn def_id_as_qualified_name_str(tcx: TyCtxt<'_>, def_id: DefId) -> Rc<str> {
 
 pub fn has_pn_attribute(tcx: TyCtxt<'_>, def_id: DefId, attr_stem: &str) -> bool {
     let name = rustc_span::symbol::Symbol::intern(attr_stem);
-    def_id.get_attrs(&tcx).iter().any(|attr| attr.has_name(name))
+    def_id.get_attrs(&tcx).iter().any(|attr| match attr {
+        rustc_attr_ir::Attribute::Tool { item, .. }
+        | rustc_attr_ir::Attribute::DeriveHelper(item) => {
+            item.path.segments.last().is_some_and(|s| *s == name)
+        }
+        _ => false,
+    })
+}
+
+pub fn extract_pn_attr_str(tcx: TyCtxt<'_>, def_id: DefId, attr_stem: &str) -> Vec<String> {
+    let name = rustc_span::symbol::Symbol::intern(attr_stem);
+    let mut out = Vec::new();
+    for attr in def_id.get_attrs(&tcx) {
+        let matched = match attr {
+            rustc_attr_ir::Attribute::Tool { item, .. }
+            | rustc_attr_ir::Attribute::DeriveHelper(item) => {
+                item.path.segments.last().is_some_and(|s| *s == name)
+            }
+            _ => false,
+        };
+        if matched && let Some(lit) = attr.value_lit() {
+            if let Some(sym) = lit.kind.str() {
+                out.push(sym.as_str().to_string());
+            }
+        }
+    }
+    out
 }
 
 pub fn pretty_print_mir(tcx: TyCtxt<'_>, def_id: DefId) {

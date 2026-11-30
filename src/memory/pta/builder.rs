@@ -18,10 +18,10 @@ use smallvec::SmallVec;
 
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
-    AggregateKind, Body, Const, ConstOperand, LocalKind, Operand, Place, PlaceElem, ProjectionElem,
-    Rvalue, StatementKind, TerminatorKind,
+    AggregateKind, Body, Const, LocalKind, Operand, Place, PlaceElem, ProjectionElem, Rvalue,
+    StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgsRef, Instance, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypingEnv};
 use rustc_span::Spanned;
 
 use super::constraint::{Constraint, ConstraintSet};
@@ -37,7 +37,7 @@ use crate::memory::ownership;
 pub struct PendingCall<'tcx> {
     /// Monomorphized callee, if the call is a direct `FnDef`; `None` for
     /// indirect calls (fn pointers / dynamic dispatch).
-    pub callee: Option<(DefId, GenericArgsRef<'tcx>)>,
+    pub callee: Option<(DefId, GenericArgs<'tcx>)>,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
@@ -241,7 +241,7 @@ pub fn build_body<'a, 'tcx>(
     closure_envs: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
     closure_env_paths: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
 ) -> Vec<PendingCall<'tcx>> {
-    let typing_env = TypingEnv::post_analysis(tcx, caller.def_id());
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
     let mut builder = ConstraintBuilder {
         tcx,
         body,
@@ -260,20 +260,20 @@ pub fn build_body<'a, 'tcx>(
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         for stmt in &data.statements {
-            if let StatementKind::Assign(box (place, rvalue)) = &stmt.kind {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (place, rvalue) = &**assign;
                 builder.process_assignment(place, rvalue);
             }
         }
-        if let Some(term) = &data.terminator {
-            if let TerminatorKind::Call {
-                func: callee,
-                args,
-                destination,
-                ..
-            } = &term.kind
-            {
-                builder.process_call(bb.as_u32(), callee, args, destination, registry);
-            }
+        let term = &data.terminator;
+        if let TerminatorKind::Call {
+            func: callee,
+            args,
+            destination,
+            ..
+        } = &term.kind
+        {
+            builder.process_call(bb.as_u32(), callee, args, destination, registry);
         }
     }
     // Address-taken seeding disabled until precision is improved: it still
@@ -362,7 +362,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let mut w = self.walk();
                 Some(w.place_value(p.local.as_u32(), &proj))
             }
-            Operand::Constant(box ConstOperand { const_, .. }) => self.static_ref_global(*const_),
+            Operand::Constant(c) => self.static_ref_global(c.const_),
             _ => None,
         }
     }
@@ -450,7 +450,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             self.typing_env,
-            rustc_middle::ty::EarlyBinder::bind(ty),
+            rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
         );
         if !matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(..)) {
             return;
@@ -496,7 +496,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let lhs_proj = Self::proj_kinds(place.projection);
         let lhs_local = place.local.as_u32();
         match rvalue {
-            Rvalue::Aggregate(box kind, fields) => match kind {
+            Rvalue::Aggregate(kind, fields) => match &**kind {
                 AggregateKind::Closure(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> =
                         substs.as_closure().upvar_tys().into_iter().collect();
@@ -515,8 +515,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .collect();
                     self.process_closure_aggregate(lhs_local, *def_id, &upvar_tys, fields);
                 }
-                _ => {
-                    self.assign_aggregate(lhs_local, &lhs_proj, kind, fields);
+                other => {
+                    self.assign_aggregate(lhs_local, &lhs_proj, other, fields);
                 }
             },
             Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) => {
@@ -554,7 +554,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 };
                 self.store_value(&lhs_proj, lhs_local, v);
             }
-            Rvalue::BinaryOp(_, box (l, r)) => {
+            Rvalue::BinaryOp(_, pair) => {
+                let (l, r) = &**pair;
                 for op in [l, r] {
                     if let Some(v) = self.operand_value(op) {
                         self.store_value(&lhs_proj, lhs_local, v);
@@ -631,7 +632,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
                         self.tcx,
                         self.typing_env,
-                        rustc_middle::ty::EarlyBinder::bind(ty),
+                        rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
                     );
                     if matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(..)) {
                         let paths =
@@ -740,7 +741,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             let arg_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 self.typing_env,
-                ty::EarlyBinder::bind(a.node.ty(self.body, self.tcx)),
+                ty::EarlyBinder::bind(self.tcx, a.node.ty(self.body, self.tcx)),
             );
             if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
                 self.call_counter += 1;
@@ -806,10 +807,11 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             self.typing_env,
-            ty::EarlyBinder::bind(callee.ty(self.body, self.tcx)),
+            ty::EarlyBinder::bind(self.tcx, callee.ty(self.body, self.tcx)),
         );
 
         if let ty::FnDef(def_id, substs) = *func_ty.kind() {
+            let substs = substs.skip_binder();
             // Box/Arc/Rc::new: store the boxed aggregate into the fresh heap
             // field-wise, and point `dest` at that heap, so dereferencing any
             // clone reaches the same shared object.
@@ -828,7 +830,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let box_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
                     self.tcx,
                     self.typing_env,
-                    ty::EarlyBinder::bind(box_ty),
+                    ty::EarlyBinder::bind(self.tcx, box_ty),
                 );
                 let box_paths = leaf_field_paths(self.tcx, self.typing_env, box_ty, self.arena);
                 for p in box_paths {
@@ -848,7 +850,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     let boxed_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
                         self.tcx,
                         self.typing_env,
-                        ty::EarlyBinder::bind(args[0].node.ty(self.body, self.tcx)),
+                        ty::EarlyBinder::bind(self.tcx, args[0].node.ty(self.body, self.tcx)),
                     );
                     let paths = leaf_field_paths(self.tcx, self.typing_env, boxed_ty, self.arena);
                     emit_boxed_value(

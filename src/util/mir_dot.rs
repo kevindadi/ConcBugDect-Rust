@@ -52,9 +52,8 @@ fn generate_mir_dot<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -
             }
         }
 
-        if let Some(term) = &bb.terminator {
-            label.push_str(&format!("\\n---\\n{}", format_terminator(term)));
-        }
+        let term = &bb.terminator;
+        label.push_str(&format!("\\n---\\n{}", format_terminator(term)));
 
         let shape = if bb_idx.index() == 0 {
             "ellipse"
@@ -81,48 +80,46 @@ fn generate_mir_dot<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -
 
         let from_id = format!("bb{}", bb_idx.index());
 
-        if let Some(term) = &bb.terminator {
-            match &term.kind {
-                TerminatorKind::Goto { target } => {
+        let term = &bb.terminator;
+        match &term.kind {
+            TerminatorKind::Goto { target, .. } => {
+                let to_id = format!("bb{}", target.index());
+                let _ = writeln!(&mut dot, "    {} -> {};", from_id, to_id);
+            }
+            TerminatorKind::SwitchInt { targets, .. } => {
+                for (value, target) in targets.iter() {
                     let to_id = format!("bb{}", target.index());
-                    let _ = writeln!(&mut dot, "    {} -> {};", from_id, to_id);
-                }
-                TerminatorKind::SwitchInt { targets, .. } => {
-                    for (value, target) in targets.iter() {
-                        let to_id = format!("bb{}", target.index());
-                        let label = format!("{:?}", value);
-                        let _ = writeln!(
-                            &mut dot,
-                            "    {} -> {} [label=\"{}\"];",
-                            from_id,
-                            to_id,
-                            escape_label(&label)
-                        );
-                    }
-                }
-                TerminatorKind::Call { target, .. } => {
-                    if let Some(target_bb) = target {
-                        let to_id = format!("bb{}", target_bb.index());
-                        let _ =
-                            writeln!(&mut dot, "    {} -> {} [label=\"call\"];", from_id, to_id);
-                    }
-                }
-                TerminatorKind::Return => {
-                    let _ = writeln!(&mut dot, "    {} -> return [label=\"return\"];", from_id);
-                }
-                TerminatorKind::Assert { target, .. } => {
-                    let to_id = format!("bb{}", target.index());
-                    let _ = writeln!(&mut dot, "    {} -> {} [label=\"assert\"];", from_id, to_id);
-                }
-                _ => {
+                    let label = format!("{:?}", value);
                     let _ = writeln!(
                         &mut dot,
-                        "    {} -> end_{} [label=\"{:?}\"];",
+                        "    {} -> {} [label=\"{}\"];",
                         from_id,
-                        bb_idx.index(),
-                        term.kind
+                        to_id,
+                        escape_label(&label)
                     );
                 }
+            }
+            TerminatorKind::Call { target, .. } => {
+                if let Some(target_bb) = target {
+                    let to_id = format!("bb{}", target_bb.index());
+                    let _ = writeln!(&mut dot, "    {} -> {} [label=\"call\"];", from_id, to_id);
+                }
+            }
+            TerminatorKind::Return => {
+                let _ = writeln!(&mut dot, "    {} -> return [label=\"return\"];", from_id);
+            }
+            TerminatorKind::Assert { target, .. } => {
+                let to_id = format!("bb{}", target.index());
+                let _ = writeln!(&mut dot, "    {} -> {} [label=\"assert\"];", from_id, to_id);
+            }
+            _ => {
+                let _ = writeln!(
+                    &mut dot,
+                    "    {} -> end_{} [label=\"{:?}\"];",
+                    from_id,
+                    bb_idx.index(),
+                    term.kind
+                );
             }
         }
     }
@@ -133,7 +130,8 @@ fn generate_mir_dot<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -
 
 fn format_statement(stmt: &Statement<'_>) -> String {
     match &stmt.kind {
-        rustc_middle::mir::StatementKind::Assign(box (place, rvalue)) => {
+        rustc_middle::mir::StatementKind::Assign(assign) => {
+            let (place, rvalue) = &**assign;
             format!("{:?} = {:?}", place, rvalue)
         }
         rustc_middle::mir::StatementKind::FakeRead(..) => "FakeRead".to_string(),
@@ -153,7 +151,7 @@ fn format_statement(stmt: &Statement<'_>) -> String {
 
 fn format_terminator(term: &Terminator<'_>) -> String {
     match &term.kind {
-        TerminatorKind::Goto { target } => format!("goto BB{}", target.index()),
+        TerminatorKind::Goto { target, .. } => format!("goto BB{}", target.index()),
         TerminatorKind::SwitchInt { targets, .. } => {
             format!("switch ({} targets)", targets.all_targets().len())
         }

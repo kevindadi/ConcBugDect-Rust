@@ -10,7 +10,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 use smallvec::SmallVec;
 
 use super::constraint::ConstraintSet;
@@ -36,7 +36,7 @@ pub trait CallModel: Send + Sync {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool;
 
@@ -80,7 +80,7 @@ impl ModelRegistry {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         nodes: &CallNodes,
         out: &mut ConstraintSet,
     ) -> bool {

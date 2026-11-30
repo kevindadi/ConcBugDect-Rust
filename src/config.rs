@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -64,6 +65,15 @@ pub struct PnConfig {
     pub pta_k: usize,
     #[serde(default)]
     pub report_level: ReportLevel,
+    /// Number of parallel worker threads for state-space exploration (`1` = sequential).
+    #[serde(default = "default_threads")]
+    pub threads: usize,
+    /// Enable LP state-equation pruning before model checking reachability targets.
+    #[serde(default = "default_true")]
+    pub state_eq_prune: bool,
+    /// Named temporal logic specifications (`INV:` / `CTL:` / `LTL:`) from `pn.toml`.
+    #[serde(default)]
+    pub specs: BTreeMap<String, String>,
 }
 
 /// Policy for pointer-analysis results that are Unknown.
@@ -101,8 +111,15 @@ impl Default for PnConfig {
             alias_unknown_policy: default_alias_unknown_policy(),
             pta_k: default_pta_k(),
             report_level: ReportLevel::Developer,
+            threads: default_threads(),
+            state_eq_prune: true,
+            specs: BTreeMap::new(),
         }
     }
+}
+
+fn default_threads() -> usize {
+    1
 }
 
 fn default_alias_unknown_policy() -> AliasUnknownPolicy {

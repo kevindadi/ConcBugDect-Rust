@@ -1,14 +1,10 @@
-use libc::pid_t;
-use nom::IResult;
-use nom::Parser;
-use nom::bytes::streaming::tag;
-use nom::character::complete::digit1;
-use nom::combinator::map_res;
-use nom::multi::count;
-use nom::sequence::terminated;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+#[cfg(target_os = "linux")]
+use libc::pid_t;
+#[cfg(target_os = "linux")]
 use std::{fs::File, io::Read};
 
 #[derive(Debug, Default, PartialEq, Eq, Hash)]
@@ -48,7 +44,7 @@ impl MemoryWatcher {
                 enabled: true,
             }
         } else {
-            log::warn!("memory watcher disabled: unable to read process memory statistics");
+            log::debug!("memory watcher disabled: unable to read process memory statistics");
             MemoryWatcher::default()
         }
     }
@@ -104,57 +100,66 @@ fn rss_in_gigabytes(rss_pages: usize) -> usize {
     rss_pages * 4 / 1024 / 1024
 }
 
-pub fn map_result<T>(result: IResult<&str, T>) -> Result<T> {
-    match result {
-        IResult::Ok((remaining, val)) => {
-            if remaining.is_empty() {
-                Result::Ok(val)
-            } else {
-                Result::Err(Error::new(
+#[allow(unused)]
+fn parse_statm(input: &str) -> Result<Statm> {
+    let mut nums = input
+        .split_whitespace()
+        .map(|tok| {
+            tok.parse::<usize>().map_err(|err| {
+                Error::new(
                     ErrorKind::InvalidInput,
-                    format!("unable to parse whole input, remaining: {:?}", remaining),
-                ))
-            }
-        }
-        IResult::Err(err) => Result::Err(Error::new(
+                    format!("unable to parse statm field {tok:?}: {err}"),
+                )
+            })
+        });
+
+    let size = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm size"))??;
+    let resident = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm resident"))??;
+    let share = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm share"))??;
+    let text = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm text"))??;
+    let _lib = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm lib"))??;
+    let data = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm data"))??;
+    let _dt = nums
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing statm dt"))??;
+    if nums.next().is_some() {
+        return Err(Error::new(
             ErrorKind::InvalidInput,
-            format!("unable to parse input: {:?}", err),
-        )),
+            "unexpected trailing fields in statm",
+        ));
     }
+
+    Ok(Statm {
+        size,
+        resident,
+        share,
+        text,
+        data,
+    })
 }
 
-#[allow(unused)]
-fn parse_usize(input: &str) -> IResult<&str, usize> {
-    map_res(digit1, |s: &str| s.parse::<usize>()).parse(input)
-}
-
-#[allow(unused)]
-fn parse_statm(input: &str) -> IResult<&str, Statm> {
-    (count(terminated(parse_usize, tag(" ")), 6), parse_usize)
-        .parse(input)
-        .map(|(next_input, res)| {
-            let statm = Statm {
-                size: res.0[0],
-                resident: res.0[1],
-                share: res.0[2],
-                text: res.0[3],
-                data: res.0[5],
-            };
-            (next_input, statm)
-        })
-}
-
-#[allow(unused)]
+#[cfg(target_os = "linux")]
 fn statm_file(file: &mut File) -> Result<Statm> {
     let mut buf = String::new();
-    file.read_to_string(&mut buf)
-        .expect("Unable to read string");
-    map_result(parse_statm(&buf.trim()))
+    file.read_to_string(&mut buf)?;
+    parse_statm(buf.trim())
 }
 
 #[cfg(target_os = "linux")]
 pub fn statm(pid: pid_t) -> Result<Statm> {
-    statm_file(&mut File::open(&format!("/proc/{}/statm", pid))?)
+    statm_file(&mut File::open(format!("/proc/{}/statm", pid))?)
 }
 
 #[cfg(target_os = "linux")]
@@ -164,29 +169,29 @@ pub fn statm_self() -> Result<Statm> {
 
 #[cfg(target_os = "linux")]
 pub fn statm_task(process_id: pid_t, thread_id: pid_t) -> Result<Statm> {
-    statm_file(&mut File::open(&format!(
+    statm_file(&mut File::open(format!(
         "/proc/{}/task/{}/statm",
         process_id, thread_id
     ))?)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn statm(_pid: pid_t) -> Result<Statm> {
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn statm(_pid: libc::pid_t) -> Result<Statm> {
     Err(Error::new(
         ErrorKind::Unsupported,
         "statm(pid) is only available on Linux",
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn statm_task(_process_id: pid_t, _thread_id: pid_t) -> Result<Statm> {
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn statm_task(_process_id: libc::pid_t, _thread_id: libc::pid_t) -> Result<Statm> {
     Err(Error::new(
         ErrorKind::Unsupported,
         "statm_task is only available on Linux",
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn statm_self() -> Result<Statm> {
     use std::mem::MaybeUninit;
 
@@ -220,4 +225,12 @@ pub fn statm_self() -> Result<Statm> {
         text: 0,
         data: 0,
     })
+}
+
+#[cfg(not(unix))]
+pub fn statm_self() -> Result<Statm> {
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "process RSS watcher is unsupported on this platform",
+    ))
 }

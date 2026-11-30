@@ -5,11 +5,17 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 
 use super::{CallModel, CallNodes};
-use crate::concurrency::atomic::is_atomic_ptr_store;
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
+
+fn is_atomic_ptr_store<'tcx>(def_id: DefId, substs: GenericArgs<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
+    let path = tcx.def_path_str_with_args(def_id, substs);
+    (path.starts_with("std::sync::atomic::AtomicPtr::")
+        || path.starts_with("core::sync::atomic::AtomicPtr::"))
+        && path.ends_with("::store")
+}
 
 pub struct AtomicPtrStoreModel;
 
@@ -18,7 +24,7 @@ impl CallModel for AtomicPtrStoreModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 3 && is_atomic_ptr_store(def_id, substs, tcx)

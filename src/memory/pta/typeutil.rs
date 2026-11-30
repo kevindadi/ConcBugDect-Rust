@@ -57,7 +57,7 @@ fn flatten<'tcx>(
         TyKind::Adt(def, args) if def.is_struct() => {
             let variant = def.non_enum_variant();
             for (i, f) in variant.fields.iter().enumerate() {
-                let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, args));
+                let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, *args));
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, fty, p, depth + 1, arena, out);
             }

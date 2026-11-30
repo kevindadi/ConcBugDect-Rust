@@ -26,12 +26,16 @@ pub enum DetectorKind {
     Deadlock,
     AtomicityViolation,
     DataRace,
+    Async,
+    Starvation,
+    Order,
+    Check,
     PointsTo,
 }
 
 fn make_options_parser() -> clap::Command {
     let analysis_help =
-        "Analysis mode: deadlock, datarace, atomic, all, or pointsto (standalone pointer analysis).";
+        "Analysis mode(s): deadlock, datarace, atomic, async, starvation, order, check, all, or pointsto.";
 
     let analysis_arg = Arg::new("analysis_mode")
         .short('m')
@@ -39,7 +43,19 @@ fn make_options_parser() -> clap::Command {
         .help(analysis_help)
         .default_values(&["deadlock"])
         .hide_default_value(true)
-        .value_parser(["deadlock", "datarace", "atomic", "all", "pointsto"]);
+        .value_delimiter(',')
+        .action(clap::ArgAction::Append)
+        .value_parser([
+            "deadlock",
+            "datarace",
+            "atomic",
+            "async",
+            "starvation",
+            "order",
+            "check",
+            "all",
+            "pointsto",
+        ]);
 
     let parser = Command::new("pn")
         .no_binary_name(true)
@@ -198,12 +214,44 @@ fn make_options_parser() -> clap::Command {
                 .value_name("N")
                 .help("Call-site sensitivity depth (k-CFA) for the pointer-analysis engine (default: 1, 0 = context-insensitive)")
                 .value_parser(clap::value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("spec")
+                .long("spec")
+                .value_name("FORMULA")
+                .help("Temporal specification formula (INV:/CTL:/LTL:/FAIR(...) => ...) to verify")
+                .action(clap::ArgAction::Append),
+        )
+        .arg(
+            Arg::new("format")
+                .long("format")
+                .value_name("FMT")
+                .help("Output formats (text, html, sarif, json)")
+                .value_delimiter(',')
+                .action(clap::ArgAction::Append)
+                .value_parser(["text", "html", "sarif", "json"]),
+        )
+        .arg(
+            Arg::new("threads")
+                .long("threads")
+                .value_name("N")
+                .help("Parallel exploration threads (default: 1)")
+                .value_parser(clap::value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("no_state_eq_prune")
+                .long("no-state-eq-prune")
+                .help("Disable LP state-equation reachability pruning")
+                .action(clap::ArgAction::SetTrue),
         );
     parser
 }
 #[derive(Debug, Clone)]
 pub struct Options {
     pub detector_kind: DetectorKind,
+    pub modes: Vec<DetectorKind>,
+    pub cli_specs: Vec<String>,
+    pub report_formats: Vec<String>,
     pub output: Option<PathBuf>,
     pub crate_name: String,
     /// Single-file analysis path (`-f`), used for CIR / filtering when set.
@@ -218,6 +266,9 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             detector_kind: DetectorKind::Deadlock,
+            modes: vec![DetectorKind::Deadlock],
+            cli_specs: Vec::new(),
+            report_formats: vec!["text".to_string(), "html".to_string(), "sarif".to_string()],
             output: Option::default(),
             crate_name: String::new(),
             input_file: None,
@@ -299,14 +350,42 @@ impl Options {
                 }
             });
 
-        self.detector_kind = match matches.get_one::<String>("analysis_mode").unwrap().as_str() {
-            "deadlock" => DetectorKind::Deadlock,
-            "atomic" => DetectorKind::AtomicityViolation,
-            "all" => DetectorKind::All,
-            "datarace" => DetectorKind::DataRace,
-            "pointsto" => DetectorKind::PointsTo,
-            _ => DetectorKind::Deadlock,
+        let parsed_modes: Vec<DetectorKind> = matches
+            .get_many::<String>("analysis_mode")
+            .map(|vals| {
+                vals.map(|v| match v.as_str() {
+                    "deadlock" => DetectorKind::Deadlock,
+                    "atomic" => DetectorKind::AtomicityViolation,
+                    "all" => DetectorKind::All,
+                    "datarace" => DetectorKind::DataRace,
+                    "async" => DetectorKind::Async,
+                    "starvation" => DetectorKind::Starvation,
+                    "order" => DetectorKind::Order,
+                    "check" => DetectorKind::Check,
+                    "pointsto" => DetectorKind::PointsTo,
+                    _ => DetectorKind::Deadlock,
+                })
+                .collect()
+            })
+            .unwrap_or_else(|| vec![DetectorKind::Deadlock]);
+        self.modes = parsed_modes.clone();
+        self.detector_kind = if parsed_modes.len() == 1 {
+            parsed_modes[0].clone()
+        } else if parsed_modes.contains(&DetectorKind::All) {
+            DetectorKind::All
+        } else {
+            parsed_modes
+                .first()
+                .cloned()
+                .unwrap_or(DetectorKind::Deadlock)
         };
+
+        if let Some(specs) = matches.get_many::<String>("spec") {
+            self.cli_specs = specs.cloned().collect();
+        }
+        if let Some(fmts) = matches.get_many::<String>("format") {
+            self.report_formats = fmts.cloned().collect();
+        }
 
         self.input_file = matches.get_one::<String>("input_file").map(PathBuf::from);
         self.crate_name = matches
@@ -395,6 +474,12 @@ impl Options {
         }
         if let Some(&k) = matches.get_one::<usize>("pta_k") {
             self.config.pta_k = k;
+        }
+        if let Some(&t) = matches.get_one::<usize>("threads") {
+            self.config.threads = t.max(1);
+        }
+        if matches.get_flag("no_state_eq_prune") {
+            self.config.state_eq_prune = false;
         }
 
         rustc_args.to_vec()

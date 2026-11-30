@@ -6,7 +6,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 
 use super::{CallModel, CallNodes};
 use crate::memory::ownership;
@@ -19,7 +19,7 @@ impl CallModel for CloneModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 1
@@ -49,7 +49,7 @@ impl CallModel for ArcRcDerefModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 1 && ownership::is_arc_rc_deref(def_id, substs, tcx)

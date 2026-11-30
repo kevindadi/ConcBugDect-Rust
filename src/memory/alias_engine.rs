@@ -14,7 +14,7 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use crate::config::PnConfig;
 use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 use crate::memory::pta::PtaAliasAnalysis;
-use crate::translate::callgraph::CallGraph;
+use crate::frontend::callgraph::CallGraph;
 
 pub struct AliasEngine<'a, 'tcx> {
     /// Whole-program field-sensitive / k-CFA engine (already solved).
@@ -50,5 +50,13 @@ impl<'a, 'tcx> AliasEngine<'a, 'tcx> {
     /// Human-readable points-to dump from the engine.
     pub fn format_points_to_report(&self) -> String {
         self.pta.format_report()
+    }
+
+    pub fn export_points_to_index(
+        &mut self,
+        keys: &[pn_ir::AliasKey],
+        instance_map: &rustc_data_structures::fx::FxHashMap<u32, Instance<'tcx>>,
+    ) -> pn_ir::PointsToIndex {
+        self.pta.export_points_to_index(keys, instance_map)
     }
 }
