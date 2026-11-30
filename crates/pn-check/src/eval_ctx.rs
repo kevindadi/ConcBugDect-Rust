@@ -1,0 +1,625 @@
+use std::collections::VecDeque;
+
+use fixedbitset::FixedBitSet;
+use pn_engine::CsrStateGraph;
+use pn_ir::{
+    CompiledNet, DiagnosticDb, ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
+    SharedAccessEvent, TransId,
+};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::ast::{AtomPred, PlaceRef, ResRef, TransFilter, UnitRef};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeldLockEntry {
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+    pub count: u16,
+    pub is_write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleLockEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoEnabledRaceEvent {
+    pub state: u32,
+    pub trans1: TransId,
+    pub trans2: TransId,
+    pub unit1: ExecUnitId,
+    pub unit2: ExecUnitId,
+    pub ev1: SharedAccessEvent,
+    pub ev2: SharedAccessEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncLockAwaitEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+}
+
+/// Precomputed state & edge lookup tables over `(CompiledNet, DiagnosticDb, CsrStateGraph)`.
+pub struct EvalContext<'a> {
+    pub net: &'a CompiledNet,
+    pub db: &'a DiagnosticDb,
+    pub graph: &'a CsrStateGraph,
+    pub num_states: usize,
+
+    pub deadlocked: FixedBitSet,
+    pub all_finished: FixedBitSet,
+    pub co_enabled_race: FixedBitSet,
+    pub sync_lock_at_await: FixedBitSet,
+    pub double_lock_state: FixedBitSet,
+
+    pub held_locks: Vec<SmallVec<[HeldLockEntry; 4]>>,
+    pub double_lock_events: Vec<DoubleLockEvent>,
+    pub race_events: Vec<CoEnabledRaceEvent>,
+    pub sync_lock_await_events: Vec<SyncLockAwaitEvent>,
+
+    unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
+    unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
+    contend_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>>,
+    park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>>,
+}
+
+impl<'a> EvalContext<'a> {
+    pub fn new(net: &'a CompiledNet, db: &'a DiagnosticDb, graph: &'a CsrStateGraph) -> Self {
+        let num_states = graph.state_count();
+        let mut deadlocked = FixedBitSet::with_capacity(num_states);
+        let mut all_finished = FixedBitSet::with_capacity(num_states);
+        let mut co_enabled_race = FixedBitSet::with_capacity(num_states);
+        let mut sync_lock_at_await = FixedBitSet::with_capacity(num_states);
+        let mut double_lock_state = FixedBitSet::with_capacity(num_states);
+
+        let mut unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+        let mut unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+        let mut contend_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
+            FxHashMap::default();
+        let mut park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
+            FxHashMap::default();
+
+        for p in &net.places {
+            match p.role {
+                PlaceRoleKind::FuncStart(u) | PlaceRoleKind::Control(u) => {
+                    unit_places.entry(u).or_default().push(p.id);
+                }
+                PlaceRoleKind::FuncEnd(u) => {
+                    unit_terminal_places.entry(u).or_default().push(p.id);
+                }
+                PlaceRoleKind::ContendWait { unit, res } => {
+                    unit_places.entry(unit).or_default().push(p.id);
+                    contend_places.entry((unit, res)).or_default().push(p.id);
+                }
+                PlaceRoleKind::ParkWait { unit, res } => {
+                    unit_places.entry(unit).or_default().push(p.id);
+                    park_places.entry((unit, res)).or_default().push(p.id);
+                }
+                _ => {}
+            }
+        }
+
+        // Single pass over states for deadlocked / all_finished / co-enabled SharedMem races.
+        let mut buf = vec![0u16; graph.layout.num_places];
+        let mut race_events = Vec::new();
+        for s in 0..num_states {
+            let su = s as u32;
+            graph.states[s].unpack_into(&graph.layout, &mut buf);
+            if graph.out_degree(su) == 0 {
+                if net.is_deadlock_marking(&buf) {
+                    deadlocked.insert(s);
+                }
+            }
+            if net.all_units_finished(&buf) {
+                all_finished.insert(s);
+            }
+
+            // Collect outgoing SharedMem actions to find co-enabled conflicts.
+            let mut shm_out: SmallVec<[(TransId, ExecUnitId, &[SharedAccessEvent]); 4]> =
+                SmallVec::new();
+            for (_, tid) in graph.out_edges(su) {
+                let tm = &net.transitions[tid.index()];
+                if let SemanticAction::SharedMem(events) = &tm.action
+                    && let Some(unit) = tm.unit
+                    && !events.is_empty()
+                {
+                    shm_out.push((tid, unit, events.as_slice()));
+                }
+            }
+            if shm_out.len() >= 2 {
+                for i in 0..shm_out.len() {
+                    let (t1, u1, evs1) = shm_out[i];
+                    for j in (i + 1)..shm_out.len() {
+                        let (t2, u2, evs2) = shm_out[j];
+                        if u1 == u2 {
+                            continue;
+                        }
+                        for &e1 in evs1 {
+                            for &e2 in evs2 {
+                                if e1.res == e2.res && (e1.is_write || e2.is_write) {
+                                    co_enabled_race.insert(s);
+                                    race_events.push(CoEnabledRaceEvent {
+                                        state: su,
+                                        trans1: t1,
+                                        trans2: t2,
+                                        unit1: u1,
+                                        unit2: u2,
+                                        ev1: e1,
+                                        ev2: e2,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // BFS lock-ownership propagation across CsrStateGraph to track holds/DoubleLock/SyncLockAtAwait.
+        let mut held_locks: Vec<SmallVec<[HeldLockEntry; 4]>> = vec![SmallVec::new(); num_states];
+        let mut visited = FixedBitSet::with_capacity(num_states);
+        let mut queue = VecDeque::new();
+        if num_states > 0 {
+            visited.insert(graph.initial as usize);
+            queue.push_back(graph.initial);
+        }
+
+        let mut double_lock_events = Vec::new();
+        let mut sync_lock_await_events = Vec::new();
+
+        while let Some(s) = queue.pop_front() {
+            let cur_held = held_locks[s as usize].clone();
+            for (d, tid) in graph.out_edges(s) {
+                let action = &net.transitions[tid.index()].action;
+                match action {
+                    SemanticAction::AcquireTry {
+                        unit,
+                        res,
+                        is_write,
+                    }
+                    | SemanticAction::AcquireEnter {
+                        unit,
+                        res,
+                        is_write,
+                    } => {
+                        if let Some(existing) = cur_held
+                            .iter()
+                            .find(|e| e.unit == *unit && e.res == *res && e.count > 0)
+                        {
+                            let is_lock = db
+                                .resource(*res)
+                                .map(|r| r.kind.is_lock())
+                                .unwrap_or(false);
+                            let conflicts = match db.resource(*res).map(|r| r.kind) {
+                                Some(pn_ir::ResourceKind::SyncRwLock { .. })
+                                | Some(pn_ir::ResourceKind::AsyncRwLock { .. }) => {
+                                    *is_write || existing.is_write
+                                }
+                                _ => true,
+                            };
+                            if is_lock && conflicts {
+                                double_lock_state.insert(s as usize);
+                                double_lock_events.push(DoubleLockEvent {
+                                    state: s,
+                                    trans: tid,
+                                    target_state: d,
+                                    unit: *unit,
+                                    res: *res,
+                                });
+                            }
+                        }
+                    }
+                    SemanticAction::SuspendAwait { unit } => {
+                        for entry in &cur_held {
+                            if entry.unit == *unit
+                                && entry.count > 0
+                                && db
+                                    .resource(entry.res)
+                                    .map(|r| r.kind.is_sync_blocking_lock())
+                                    .unwrap_or(false)
+                            {
+                                sync_lock_at_await.insert(s as usize);
+                                sync_lock_await_events.push(SyncLockAwaitEvent {
+                                    state: s,
+                                    trans: tid,
+                                    target_state: d,
+                                    unit: *unit,
+                                    res: entry.res,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                let next_held = apply_lock_action(&cur_held, action);
+                if !visited.contains(d as usize) {
+                    visited.insert(d as usize);
+                    held_locks[d as usize] = next_held;
+                    queue.push_back(d);
+                }
+            }
+        }
+
+        Self {
+            net,
+            db,
+            graph,
+            num_states,
+            deadlocked,
+            all_finished,
+            co_enabled_race,
+            sync_lock_at_await,
+            double_lock_state,
+            held_locks,
+            double_lock_events,
+            race_events,
+            sync_lock_await_events,
+            unit_places,
+            unit_terminal_places,
+            contend_places,
+            park_places,
+        }
+    }
+
+    pub fn resolve_unit(&self, uref: &UnitRef) -> Vec<ExecUnitId> {
+        match uref {
+            UnitRef::Id(id) => {
+                let uid = ExecUnitId(*id);
+                if self.db.exec_unit(uid).is_some() {
+                    vec![uid]
+                } else {
+                    Vec::new()
+                }
+            }
+            UnitRef::Name(pat) => self
+                .db
+                .exec_units()
+                .iter()
+                .filter(|u| u.name == *pat || u.name.contains(pat.as_str()))
+                .map(|u| u.id)
+                .collect(),
+        }
+    }
+
+    pub fn resolve_res(&self, rref: &ResRef) -> Vec<ResourceId> {
+        match rref {
+            ResRef::Id(id) => {
+                let rid = ResourceId(*id);
+                if self.db.resource(rid).is_some() {
+                    vec![rid]
+                } else {
+                    Vec::new()
+                }
+            }
+            ResRef::Name(pat) => self
+                .db
+                .resources()
+                .iter()
+                .filter(|r| r.display_name == *pat || r.display_name.contains(pat.as_str()))
+                .map(|r| r.id)
+                .collect(),
+        }
+    }
+
+    pub fn resolve_places(&self, pref: &PlaceRef) -> Vec<PlaceId> {
+        match pref {
+            PlaceRef::Id(id) => {
+                if (*id as usize) < self.net.places.len() {
+                    vec![PlaceId(*id)]
+                } else {
+                    Vec::new()
+                }
+            }
+            PlaceRef::Name(pat) => self
+                .net
+                .places
+                .iter()
+                .filter(|p| p.name == *pat || p.name.contains(pat.as_str()))
+                .map(|p| p.id)
+                .collect(),
+        }
+    }
+
+    pub fn matches_trans(&self, tid: TransId, filter: &TransFilter) -> bool {
+        let tm = &self.net.transitions[tid.index()];
+        match filter {
+            TransFilter::Any => true,
+            TransFilter::Unit(uref) => {
+                let Some(tu) = tm.unit else {
+                    return false;
+                };
+                self.resolve_unit(uref).contains(&tu)
+            }
+            TransFilter::Resource(rref) => {
+                let candidates = self.resolve_res(rref);
+                if let Some(r) = tm.action.resource() {
+                    candidates.contains(&r)
+                } else if let SemanticAction::SharedMem(evs) = &tm.action {
+                    evs.iter().any(|e| candidates.contains(&e.res))
+                } else {
+                    false
+                }
+            }
+            TransFilter::Verb(v) => tm.action.short_verb() == v || tm.name == *v,
+            TransFilter::TransId(id) => tid.0 == *id,
+            TransFilter::And(a, b) => {
+                self.matches_trans(tid, a) && self.matches_trans(tid, b)
+            }
+            TransFilter::Or(a, b) => {
+                self.matches_trans(tid, a) || self.matches_trans(tid, b)
+            }
+            TransFilter::Not(a) => !self.matches_trans(tid, a),
+        }
+    }
+
+    /// Evaluates a state-only `AtomPred` over all states in the CSR graph into a `FixedBitSet`.
+    /// Edge atoms (`Fired` / `Stepped`) return an empty bitset here; edge-capable checkers
+    /// (`SE-LTL` / `ptLTL`) evaluate them against the step transition.
+    pub fn eval_state_atom(&self, atom: &AtomPred) -> FixedBitSet {
+        let n = self.num_states;
+        let mut bs = FixedBitSet::with_capacity(n);
+        match atom {
+            AtomPred::True => bs.insert_range(..),
+            AtomPred::False => {}
+            AtomPred::Deadlocked => return self.deadlocked.clone(),
+            AtomPred::AllFinished => return self.all_finished.clone(),
+            AtomPred::CoEnabledRace => return self.co_enabled_race.clone(),
+            AtomPred::SyncLockAtAwait => return self.sync_lock_at_await.clone(),
+            AtomPred::DoubleLock => return self.double_lock_state.clone(),
+            AtomPred::Fired(_) | AtomPred::Stepped(_) => {}
+            AtomPred::Enabled(filter) => {
+                let matching: FixedBitSet = {
+                    let mut m = FixedBitSet::with_capacity(self.net.transitions.len());
+                    for t in &self.net.transitions {
+                        if self.matches_trans(t.id, filter) {
+                            m.insert(t.id.index());
+                        }
+                    }
+                    m
+                };
+                for s in 0..n {
+                    for (_, tid) in self.graph.out_edges(s as u32) {
+                        if matching.contains(tid.index()) {
+                            bs.insert(s);
+                            break;
+                        }
+                    }
+                }
+            }
+            AtomPred::PlaceCard { place, op, value } => {
+                let places = self.resolve_places(place);
+                if places.is_empty() {
+                    return bs;
+                }
+                let mut buf = vec![0u16; self.graph.layout.num_places];
+                for s in 0..n {
+                    self.graph.states[s].unpack_into(&self.graph.layout, &mut buf);
+                    if places.iter().any(|&p| op.eval(buf[p.index()], *value)) {
+                        bs.insert(s);
+                    }
+                }
+            }
+            AtomPred::UnitActive(uref) => {
+                let units = self.resolve_unit(uref);
+                let places: Vec<PlaceId> = units
+                    .iter()
+                    .filter_map(|u| self.unit_places.get(u))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let mut buf = vec![0u16; self.graph.layout.num_places];
+                for s in 0..n {
+                    self.graph.states[s].unpack_into(&self.graph.layout, &mut buf);
+                    if places.iter().any(|&p| buf[p.index()] > 0) {
+                        bs.insert(s);
+                    }
+                }
+            }
+            AtomPred::UnitFinished(uref) => {
+                let units = self.resolve_unit(uref);
+                let active: Vec<PlaceId> = units
+                    .iter()
+                    .filter_map(|u| self.unit_places.get(u))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let term: Vec<PlaceId> = units
+                    .iter()
+                    .filter_map(|u| self.unit_terminal_places.get(u))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let mut buf = vec![0u16; self.graph.layout.num_places];
+                for s in 0..n {
+                    self.graph.states[s].unpack_into(&self.graph.layout, &mut buf);
+                    let any_active = active.iter().any(|&p| buf[p.index()] > 0);
+                    let any_term = term.iter().any(|&p| buf[p.index()] > 0);
+                    if !any_active && (any_term || !units.is_empty()) {
+                        bs.insert(s);
+                    }
+                }
+            }
+            AtomPred::Holds { unit, res } => {
+                let units = self.resolve_unit(unit);
+                let ress = self.resolve_res(res);
+                for s in 0..n {
+                    if self.held_locks[s].iter().any(|e| {
+                        e.count > 0 && units.contains(&e.unit) && ress.contains(&e.res)
+                    }) {
+                        bs.insert(s);
+                    }
+                }
+            }
+            AtomPred::Contends { unit, res } => {
+                let places = collect_pair_places(&self.contend_places, &self.resolve_unit(unit), &self.resolve_res(res));
+                mark_any_place_gt0(self.graph, &places, &mut bs);
+            }
+            AtomPred::Waiting { unit, res } => {
+                let places = collect_pair_places(&self.park_places, &self.resolve_unit(unit), &self.resolve_res(res));
+                mark_any_place_gt0(self.graph, &places, &mut bs);
+            }
+        }
+        bs
+    }
+
+    #[inline]
+    pub fn eval_atom_at_step(&self, atom: &AtomPred, state: u32, fired_trans: Option<TransId>) -> bool {
+        match atom {
+            AtomPred::Fired(filter) | AtomPred::Stepped(filter) => {
+                fired_trans.is_some_and(|tid| self.matches_trans(tid, filter))
+            }
+            _ => self.eval_state_atom_single(atom, state),
+        }
+    }
+
+    /// Evaluates a single state `s` without allocating an N-bit vector when checking single steps.
+    pub fn eval_state_atom_single(&self, atom: &AtomPred, s: u32) -> bool {
+        let su = s as usize;
+        match atom {
+            AtomPred::True => true,
+            AtomPred::False => false,
+            AtomPred::Deadlocked => self.deadlocked.contains(su),
+            AtomPred::AllFinished => self.all_finished.contains(su),
+            AtomPred::CoEnabledRace => self.co_enabled_race.contains(su),
+            AtomPred::SyncLockAtAwait => self.sync_lock_at_await.contains(su),
+            AtomPred::DoubleLock => self.double_lock_state.contains(su),
+            AtomPred::Fired(_) | AtomPred::Stepped(_) => false,
+            AtomPred::Enabled(filter) => self
+                .graph
+                .out_edges(s)
+                .any(|(_, tid)| self.matches_trans(tid, filter)),
+            AtomPred::PlaceCard { place, op, value } => {
+                let places = self.resolve_places(place);
+                places.iter().any(|&p| op.eval(self.graph.states[su].tokens(&self.graph.layout, p), *value))
+            }
+            AtomPred::UnitActive(uref) => self.resolve_unit(uref).iter().any(|u| {
+                self.unit_places.get(u).is_some_and(|ps| {
+                    ps.iter()
+                        .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
+                })
+            }),
+            AtomPred::UnitFinished(uref) => {
+                let units = self.resolve_unit(uref);
+                if units.is_empty() {
+                    return false;
+                }
+                let any_active = units.iter().any(|u| {
+                    self.unit_places.get(u).is_some_and(|ps| {
+                        ps.iter()
+                            .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
+                    })
+                });
+                let any_term = units.iter().any(|u| {
+                    self.unit_terminal_places.get(u).is_some_and(|ps| {
+                        ps.iter()
+                            .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
+                    })
+                });
+                !any_active && any_term
+            }
+            AtomPred::Holds { unit, res } => {
+                let units = self.resolve_unit(unit);
+                let ress = self.resolve_res(res);
+                self.held_locks[su]
+                    .iter()
+                    .any(|e| e.count > 0 && units.contains(&e.unit) && ress.contains(&e.res))
+            }
+            AtomPred::Contends { unit, res } => {
+                let places = collect_pair_places(
+                    &self.contend_places,
+                    &self.resolve_unit(unit),
+                    &self.resolve_res(res),
+                );
+                places
+                    .iter()
+                    .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
+            }
+            AtomPred::Waiting { unit, res } => {
+                let places = collect_pair_places(
+                    &self.park_places,
+                    &self.resolve_unit(unit),
+                    &self.resolve_res(res),
+                );
+                places
+                    .iter()
+                    .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
+            }
+        }
+    }
+}
+
+fn collect_pair_places(
+    map: &FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>>,
+    units: &[ExecUnitId],
+    ress: &[ResourceId],
+) -> Vec<PlaceId> {
+    let mut out = Vec::new();
+    for &u in units {
+        for &r in ress {
+            if let Some(ps) = map.get(&(u, r)) {
+                out.extend_from_slice(ps);
+            }
+        }
+    }
+    out
+}
+
+fn mark_any_place_gt0(graph: &CsrStateGraph, places: &[PlaceId], out: &mut FixedBitSet) {
+    if places.is_empty() {
+        return;
+    }
+    let mut buf = vec![0u16; graph.layout.num_places];
+    for s in 0..graph.state_count() {
+        graph.states[s].unpack_into(&graph.layout, &mut buf);
+        if places.iter().any(|&p| buf[p.index()] > 0) {
+            out.insert(s);
+        }
+    }
+}
+
+fn apply_lock_action(
+    cur: &SmallVec<[HeldLockEntry; 4]>,
+    action: &SemanticAction,
+) -> SmallVec<[HeldLockEntry; 4]> {
+    let mut next = cur.clone();
+    match action {
+        SemanticAction::AcquireEnter {
+            unit,
+            res,
+            is_write,
+        } => {
+            if let Some(entry) = next.iter_mut().find(|e| e.unit == *unit && e.res == *res) {
+                entry.count = entry.count.saturating_add(1);
+                entry.is_write |= *is_write;
+            } else {
+                next.push(HeldLockEntry {
+                    unit: *unit,
+                    res: *res,
+                    count: 1,
+                    is_write: *is_write,
+                });
+            }
+        }
+        SemanticAction::Release { unit, res, .. } => {
+            if let Some(pos) = next.iter().position(|e| e.unit == *unit && e.res == *res) {
+                if next[pos].count > 1 {
+                    next[pos].count -= 1;
+                } else {
+                    next.swap_remove(pos);
+                }
+            }
+        }
+        _ => {}
+    }
+    next
+}

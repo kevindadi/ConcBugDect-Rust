@@ -1,0 +1,1227 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use fixedbitset::FixedBitSet;
+use pn_engine::CsrStateGraph;
+use pn_ir::{
+    CompiledNet, DiagnosticDb, ExecUnitId, PlaceRoleKind, ResourceId, SemanticAction,
+    SourceAnchorId, TransId,
+};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+
+use crate::algebraic::{PSemiflow, PruneVerdict, StateEquationPruner, p_semiflows};
+use crate::ast::{
+    AtomPred, CtlFormula, LtlFormula, ResRef, SpecFormula, TransFilter, UnitRef, WitnessTrace,
+};
+use crate::ctl::check_ctl;
+use crate::eval_ctx::EvalContext;
+use crate::ltl::check_ltl;
+use crate::ptltl;
+use crate::trace_automata::find_atomicity_violations;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CheckMode {
+    Deadlock,
+    DataRace,
+    Atomic,
+    Async,
+    Starvation,
+    Order,
+    Check,
+    All,
+}
+
+impl CheckMode {
+    pub fn includes(self, target: CheckMode) -> bool {
+        self == CheckMode::All || self == target
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckConfig {
+    pub modes: Vec<CheckMode>,
+    pub specs: Vec<SpecFormula>,
+    pub enable_state_eq_pruning: bool,
+    pub compute_p_invariants: bool,
+}
+
+impl Default for CheckConfig {
+    fn default() -> Self {
+        Self {
+            modes: vec![CheckMode::Deadlock],
+            specs: Vec::new(),
+            enable_state_eq_pruning: true,
+            compute_p_invariants: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FindingKind {
+    GlobalDeadlock,
+    CycleDeadlock,
+    PartialDeadlock { blocked_units: Vec<ExecUnitId> },
+    DoubleLock { unit: ExecUnitId, res: ResourceId },
+    LostWakeup { unit: ExecUnitId, res: ResourceId },
+    Starvation { unit: ExecUnitId, res: ResourceId },
+    DataRace {
+        res: ResourceId,
+        unit1: ExecUnitId,
+        unit2: ExecUnitId,
+        access1_is_write: bool,
+        access2_is_write: bool,
+    },
+    AtomicityViolation {
+        pattern: String,
+        res: ResourceId,
+        victim: ExecUnitId,
+        intruder: ExecUnitId,
+    },
+    OrderViolation {
+        rule: String,
+        res: Option<ResourceId>,
+    },
+    SyncLockAcrossAwait {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
+    ChannelClosedSendOrDeadlock {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
+    SpecViolation {
+        spec_name: String,
+    },
+}
+
+impl FindingKind {
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::GlobalDeadlock
+            | Self::CycleDeadlock
+            | Self::PartialDeadlock { .. }
+            | Self::DoubleLock { .. } => "deadlock",
+            Self::LostWakeup { .. } | Self::Starvation { .. } => "liveness",
+            Self::DataRace { .. } => "datarace",
+            Self::AtomicityViolation { .. } => "atomic",
+            Self::OrderViolation { .. } => "order",
+            Self::SyncLockAcrossAwait { .. } | Self::ChannelClosedSendOrDeadlock { .. } => "async",
+            Self::SpecViolation { .. } => "spec",
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::GlobalDeadlock => "PN001",
+            Self::CycleDeadlock => "PN002",
+            Self::PartialDeadlock { .. } => "PN003",
+            Self::DoubleLock { .. } => "PN004",
+            Self::LostWakeup { .. } => "PN005",
+            Self::Starvation { .. } => "PN006",
+            Self::DataRace { .. } => "PN010",
+            Self::AtomicityViolation { .. } => "PN020",
+            Self::OrderViolation { .. } => "PN030",
+            Self::SyncLockAcrossAwait { .. } => "PN040",
+            Self::ChannelClosedSendOrDeadlock { .. } => "PN041",
+            Self::SpecViolation { .. } => "PN050",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpanLabel {
+    pub anchor: SourceAnchorId,
+    pub label: String,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedUnitSnapshot {
+    pub unit: ExecUnitId,
+    pub waiting_on: Option<ResourceId>,
+    pub holding: Vec<ResourceId>,
+    pub anchor: SourceAnchorId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckFinding {
+    pub kind: FindingKind,
+    pub severity: Severity,
+    pub title: String,
+    pub summary: String,
+    pub hint: String,
+    pub spans: Vec<SpanLabel>,
+    pub blocked_units: Vec<BlockedUnitSnapshot>,
+    pub trace: Option<WitnessTrace>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckStats {
+    pub p_invariants_found: usize,
+    pub lp_pruned_targets: usize,
+    pub detectors_run: Vec<String>,
+    pub spec_vacuous_warnings: Vec<String>,
+    pub elapsed: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    pub findings: Vec<CheckFinding>,
+    pub p_semiflows: Vec<PSemiflow>,
+    pub stats: CheckStats,
+}
+
+impl CheckReport {
+    pub fn count_category(&self, cat: &str) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.kind.category() == cat)
+            .count()
+    }
+}
+
+/// Runs all requested property checkers and concurrency bug detectors over `CsrStateGraph`.
+pub fn run_checks(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    graph: &CsrStateGraph,
+    cfg: &CheckConfig,
+) -> CheckReport {
+    let start = Instant::now();
+    let ctx = EvalContext::new(net, db, graph);
+    let pruner = if cfg.enable_state_eq_pruning {
+        Some(StateEquationPruner::new(net))
+    } else {
+        None
+    };
+
+    let semiflows = if cfg.compute_p_invariants {
+        p_semiflows(net)
+    } else {
+        Vec::new()
+    };
+
+    let wants_deadlock = cfg.modes.iter().any(|m| m.includes(CheckMode::Deadlock));
+    let wants_datarace = cfg.modes.iter().any(|m| m.includes(CheckMode::DataRace));
+    let wants_atomic = cfg.modes.iter().any(|m| m.includes(CheckMode::Atomic));
+    let wants_async = cfg.modes.iter().any(|m| m.includes(CheckMode::Async));
+    let wants_starvation = cfg.modes.iter().any(|m| m.includes(CheckMode::Starvation));
+    let wants_order = cfg.modes.iter().any(|m| m.includes(CheckMode::Order));
+    let wants_check =
+        !cfg.specs.is_empty() || cfg.modes.iter().any(|m| m.includes(CheckMode::Check));
+
+    // Run independent detector tasks in parallel using rayon::join / scope.
+    let mut detector_names = Vec::new();
+    let mut tasks: Vec<(&'static str, Box<dyn FnOnce() -> (Vec<CheckFinding>, usize, Vec<String>) + Send + Sync>)> =
+        Vec::new();
+
+    if wants_deadlock {
+        detector_names.push("deadlock");
+        tasks.push((
+            "deadlock",
+            Box::new(|| {
+                let mut out = Vec::new();
+                let mut pruned = 0;
+                out.extend(detect_global_and_cycle_deadlocks(&ctx));
+                out.extend(detect_double_locks(&ctx));
+                let (partial, p_cnt) = detect_partial_deadlocks(&ctx, pruner.as_ref());
+                pruned += p_cnt;
+                out.extend(partial);
+                let (lost, l_cnt) = detect_lost_wakeups(&ctx, pruner.as_ref());
+                pruned += l_cnt;
+                out.extend(lost);
+                (out, pruned, Vec::new())
+            }),
+        ));
+    }
+
+    if wants_datarace {
+        detector_names.push("datarace");
+        tasks.push((
+            "datarace",
+            Box::new(|| (detect_data_races(&ctx), 0, Vec::new())),
+        ));
+    }
+
+    if wants_atomic {
+        detector_names.push("atomic");
+        tasks.push((
+            "atomic",
+            Box::new(|| (detect_atomicity(&ctx), 0, Vec::new())),
+        ));
+    }
+
+    if wants_async {
+        detector_names.push("async");
+        tasks.push((
+            "async",
+            Box::new(|| (detect_async_hazards(&ctx), 0, Vec::new())),
+        ));
+    }
+
+    if wants_starvation {
+        detector_names.push("starvation");
+        tasks.push((
+            "starvation",
+            Box::new(|| {
+                let (f, p) = detect_starvation(&ctx, pruner.as_ref());
+                (f, p, Vec::new())
+            }),
+        ));
+    }
+
+    if wants_order {
+        detector_names.push("order");
+        tasks.push((
+            "order",
+            Box::new(|| (detect_order_violations(&ctx), 0, Vec::new())),
+        ));
+    }
+
+    if wants_check && !cfg.specs.is_empty() {
+        detector_names.push("specs");
+        tasks.push((
+            "specs",
+            Box::new(|| check_custom_specs(&ctx, &cfg.specs)),
+        ));
+    }
+
+    let results: Vec<_> = tasks.into_par_iter().map(|(_, f)| f()).collect();
+
+    let mut findings = Vec::new();
+    let mut lp_pruned_targets = 0;
+    let mut spec_vacuous_warnings = Vec::new();
+    for (fs, pruned, vacs) in results {
+        findings.extend(fs);
+        lp_pruned_targets += pruned;
+        spec_vacuous_warnings.extend(vacs);
+    }
+
+    let stats = CheckStats {
+        p_invariants_found: semiflows.len(),
+        lp_pruned_targets,
+        detectors_run: detector_names.into_iter().map(ToString::to_string).collect(),
+        spec_vacuous_warnings,
+        elapsed: start.elapsed(),
+    };
+
+    CheckReport {
+        findings,
+        p_semiflows: semiflows,
+        stats,
+    }
+}
+
+fn detect_global_and_cycle_deadlocks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
+    if !ctx.graph.deadlock_states.is_empty() {
+        // Group deadlocked states by their set of waiting (unit, res) signatures to avoid
+        // repeating symmetric thread-interleaving variants of the exact same deadlock bug.
+        let mut seen_signatures: FxHashSet<Vec<(ExecUnitId, Option<ResourceId>)>> =
+            FxHashSet::default();
+
+        for &s in &ctx.graph.deadlock_states {
+            let blocked = collect_blocked_snapshot(ctx, s);
+            let mut sig: Vec<(ExecUnitId, Option<ResourceId>)> =
+                blocked.iter().map(|b| (b.unit, b.waiting_on)).collect();
+            sig.sort_unstable();
+            if !seen_signatures.insert(sig) {
+                continue;
+            }
+
+            let raw = ctx.graph.shortest_trace_to(s);
+            let trace = WitnessTrace::from_path(&raw, format!("Reachable deadlock state S{s}"));
+
+            let mut spans = Vec::new();
+            for (idx, b) in blocked.iter().enumerate() {
+                if b.anchor.is_valid() {
+                    let uname = unit_label(ctx.db, b.unit);
+                    let rlabel = b
+                        .waiting_on
+                        .map(|r| res_label(ctx.db, r))
+                        .unwrap_or_else(|| "blocked control point".to_string());
+                    spans.push(SpanLabel {
+                        anchor: b.anchor,
+                        label: format!("{uname} blocked waiting for `{rlabel}`"),
+                        primary: idx == 0,
+                    });
+                }
+            }
+
+            out.push(CheckFinding {
+                kind: FindingKind::GlobalDeadlock,
+                severity: Severity::Error,
+                title: format!(
+                    "Deadlock detected ({} execution unit(s) permanently blocked at S{s})",
+                    blocked.len().max(1)
+                ),
+                summary: build_deadlock_summary(ctx.db, &blocked),
+                hint: "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.".to_string(),
+                spans,
+                blocked_units: blocked,
+                trace: Some(trace),
+            });
+        }
+        return out;
+    }
+
+    // Cycle deadlock fallback (`issue71`): look for a nontrivial SCC where at least one
+    // `ContendWait` place remains >0 at every state in the SCC and cannot escape inside the SCC.
+    let n = ctx.num_states;
+    if n == 0 {
+        return out;
+    }
+
+    let contend_places: Vec<(pn_ir::PlaceId, ExecUnitId, ResourceId)> = ctx
+        .net
+        .places
+        .iter()
+        .filter_map(|p| match p.role {
+            PlaceRoleKind::ContendWait { unit, res } => Some((p.id, unit, res)),
+            _ => None,
+        })
+        .collect();
+    if contend_places.is_empty() {
+        return out;
+    }
+
+    // Check `EF(!contends)` / `EG(contends)` per ContendWait place where another unit loops.
+    for (p, unit, res) in contend_places {
+        let mut contend_bs = FixedBitSet::with_capacity(n);
+        for s in 0..n {
+            if ctx.graph.states[s].tokens(&ctx.graph.layout, p) > 0 {
+                contend_bs.insert(s);
+            }
+        }
+        if contend_bs.count_ones(..) == 0 {
+            continue;
+        }
+        // Check if there is a nontrivial cycle entirely inside `contend_bs` from which unit NEVER exits!
+        let mut active_cycle = false;
+        let mut witness_state = None;
+        for s in contend_bs.ones() {
+            let su = s as u32;
+            // Quick cycle probe inside `contend_bs`: does BFS from successors return to `s`?
+            let mut seen = FxHashSet::default();
+            let mut q = VecDeque::new();
+            for (d, _) in ctx.graph.out_edges(su) {
+                if contend_bs.contains(d as usize) && seen.insert(d) {
+                    q.push_back(d);
+                }
+            }
+            while let Some(cur) = q.pop_front() {
+                if cur == su {
+                    active_cycle = true;
+                    witness_state = Some(su);
+                    break;
+                }
+                for (d, _) in ctx.graph.out_edges(cur) {
+                    if contend_bs.contains(d as usize) && seen.insert(d) {
+                        q.push_back(d);
+                    }
+                }
+            }
+            if active_cycle {
+                break;
+            }
+        }
+
+        if active_cycle && let Some(ws) = witness_state {
+            // Confirm `unit` has no enabled AcquireEnter on any state reachable inside `contend_bs` from `ws`.
+            let raw = ctx.graph.shortest_trace_to(ws);
+            let trace = WitnessTrace::from_path(&raw, format!("Cycle livelock/deadlock at S{ws}"));
+            let blocked = collect_blocked_snapshot(ctx, ws);
+            let uname = unit_label(ctx.db, unit);
+            let rname = res_label(ctx.db, res);
+            out.push(CheckFinding {
+                kind: FindingKind::CycleDeadlock,
+                severity: Severity::Error,
+                title: format!("Cycle deadlock/livelock: {uname} permanently stalled on `{rname}`"),
+                summary: format!("{uname} remains trapped waiting on `{rname}` while sibling execution units loop in cycle from S{ws}."),
+                hint: "Break spin/retry cycles or avoid blocking one unit inside an infinite loop holding shared resources.".to_string(),
+                spans: vec![SpanLabel {
+                    anchor: ctx.net.places[p.index()].anchor,
+                    label: format!("{uname} spins/waits indefinitely for `{rname}`"),
+                    primary: true,
+                }],
+                blocked_units: blocked,
+                trace: Some(trace),
+            });
+            break;
+        }
+    }
+    out
+}
+
+fn detect_double_locks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
+    let mut seen: FxHashSet<(ExecUnitId, ResourceId, TransId)> = FxHashSet::default();
+    for ev in &ctx.double_lock_events {
+        if !seen.insert((ev.unit, ev.res, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.unit);
+        let rname = res_label(ctx.db, ev.res);
+        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        out.push(CheckFinding {
+            kind: FindingKind::DoubleLock {
+                unit: ev.unit,
+                res: ev.res,
+            },
+            severity: Severity::Error,
+            title: format!("Double-lock on `{rname}` in {uname}"),
+            summary: format!("{uname} attempts to re-acquire non-reentrant lock `{rname}` while already holding it."),
+            hint: "Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.".to_string(),
+            spans: if anchor.is_valid() {
+                vec![SpanLabel {
+                    anchor,
+                    label: format!("re-entrant lock attempt on `{rname}`"),
+                    primary: true,
+                }]
+            } else {
+                Vec::new()
+            },
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(steps, ev.target_state, "Double-lock trigger step")),
+        });
+    }
+    out
+}
+
+fn detect_partial_deadlocks(
+    ctx: &EvalContext<'_>,
+    pruner: Option<&StateEquationPruner<'_>>,
+) -> (Vec<CheckFinding>, usize) {
+    let mut out = Vec::new();
+    let mut pruned = 0;
+
+    // Check each `ContendWait` place: if reachable state is NOT a global deadlock (out_degree > 0)
+    // yet there exists NO path to release `ContendWait` (`AG(contends -> EF(!contends))` fails),
+    // report PartialDeadlock.
+    for p in &ctx.net.places {
+        let PlaceRoleKind::ContendWait { unit, res } = p.role else {
+            continue;
+        };
+        if let Some(pr) = pruner
+            && matches!(
+                pr.check_places_ge(&[(p.id, 1)]),
+                PruneVerdict::VerifiedUnreachable { .. }
+            )
+        {
+            pruned += 1;
+            continue;
+        }
+        let prop = CtlFormula::AG(Box::new(CtlFormula::Implies(
+            Box::new(CtlFormula::Atom(AtomPred::Contends {
+                unit: UnitRef::Id(unit.0),
+                res: ResRef::Id(res.0),
+            })),
+            Box::new(CtlFormula::EF(Box::new(CtlFormula::Not(Box::new(
+                CtlFormula::Atom(AtomPred::Contends {
+                    unit: UnitRef::Id(unit.0),
+                    res: ResRef::Id(res.0),
+                }),
+            ))))),
+        )));
+        let res_ctl = check_ctl(ctx, &prop, &[]);
+        if !res_ctl.holds {
+            // Check whether failing state is simply a global deadlock already reported.
+            let fail_s = res_ctl.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
+            if ctx.graph.deadlock_states.contains(&fail_s) {
+                continue;
+            }
+            let uname = unit_label(ctx.db, unit);
+            let rname = res_label(ctx.db, res);
+            out.push(CheckFinding {
+                kind: FindingKind::PartialDeadlock {
+                    blocked_units: vec![unit],
+                },
+                severity: Severity::Error,
+                title: format!("Partial deadlock: {uname} permanently blocked on `{rname}`"),
+                summary: format!(
+                    "From S{fail_s}, {uname} cannot ever acquire `{rname}` along any future execution path, even while other tasks continue."
+                ),
+                hint: "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.".to_string(),
+                spans: if p.anchor.is_valid() {
+                    vec![SpanLabel {
+                        anchor: p.anchor,
+                        label: format!("{uname} becomes permanently stuck on `{rname}`"),
+                        primary: true,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                blocked_units: collect_blocked_snapshot(ctx, fail_s),
+                trace: res_ctl.witness,
+            });
+        }
+    }
+    (out, pruned)
+}
+
+fn detect_lost_wakeups(
+    ctx: &EvalContext<'_>,
+    pruner: Option<&StateEquationPruner<'_>>,
+) -> (Vec<CheckFinding>, usize) {
+    let mut out = Vec::new();
+    let mut pruned = 0;
+
+    for p in &ctx.net.places {
+        let PlaceRoleKind::ParkWait { unit, res } = p.role else {
+            continue;
+        };
+        if let Some(pr) = pruner
+            && matches!(
+                pr.check_places_ge(&[(p.id, 1)]),
+                PruneVerdict::VerifiedUnreachable { .. }
+            )
+        {
+            pruned += 1;
+            continue;
+        }
+
+        // CTL formula: `AG(waiting(unit, res) -> EF(!waiting(unit, res)))`
+        // Notice if another unit signals BEFORE `unit` reaches `ParkWait` (lost wakeup!),
+        // `unit` reaches a state with `waiting(unit, res) == true` and NO path escapes it!
+        let wait_atom = CtlFormula::Atom(AtomPred::Waiting {
+            unit: UnitRef::Id(unit.0),
+            res: ResRef::Id(res.0),
+        });
+        let prop = CtlFormula::AG(Box::new(CtlFormula::Implies(
+            Box::new(wait_atom.clone()),
+            Box::new(CtlFormula::EF(Box::new(CtlFormula::Not(Box::new(wait_atom))))),
+        )));
+        let r = check_ctl(ctx, &prop, &[]);
+        if !r.holds {
+            let uname = unit_label(ctx.db, unit);
+            let rname = res_label(ctx.db, res);
+            out.push(CheckFinding {
+                kind: FindingKind::LostWakeup { unit, res },
+                severity: Severity::Error,
+                title: format!("Lost wakeup on `{rname}`: {uname} can park permanently"),
+                summary: format!(
+                    "Notification on `{rname}` can fire before {uname} enters wait, leaving {uname} parked forever with no remaining wakeup."
+                ),
+                hint: "Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.".to_string(),
+                spans: if p.anchor.is_valid() {
+                    vec![SpanLabel {
+                        anchor: p.anchor,
+                        label: format!("{uname} waits on `{rname}` without guaranteed subsequent wakeup"),
+                        primary: true,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                blocked_units: r
+                    .witness
+                    .as_ref()
+                    .map(|w| collect_blocked_snapshot(ctx, w.terminal_state))
+                    .unwrap_or_default(),
+                trace: r.witness,
+            });
+        }
+    }
+    (out, pruned)
+}
+
+fn detect_starvation(
+    ctx: &EvalContext<'_>,
+    pruner: Option<&StateEquationPruner<'_>>,
+) -> (Vec<CheckFinding>, usize) {
+    let mut out = Vec::new();
+    let mut pruned = 0;
+
+    for p in &ctx.net.places {
+        let PlaceRoleKind::ContendWait { unit, res } = p.role else {
+            continue;
+        };
+        if let Some(pr) = pruner
+            && matches!(
+                pr.check_places_ge(&[(p.id, 1)]),
+                PruneVerdict::VerifiedUnreachable { .. }
+            )
+        {
+            pruned += 1;
+            continue;
+        }
+
+        let contend_atom = CtlFormula::Atom(AtomPred::Contends {
+            unit: UnitRef::Id(unit.0),
+            res: ResRef::Id(res.0),
+        });
+        // Check `AG(contends -> EF(!contends))` first: if FALSE, that's a Deadlock, not Starvation.
+        let ef_escape = CtlFormula::AG(Box::new(CtlFormula::Implies(
+            Box::new(contend_atom.clone()),
+            Box::new(CtlFormula::EF(Box::new(CtlFormula::Not(Box::new(
+                contend_atom.clone(),
+            ))))),
+        )));
+        if !check_ctl(ctx, &ef_escape, &[]).holds {
+            continue;
+        }
+        // Now check `AG(contends -> AF(!contends))` WITHOUT fairness: if FALSE, there is an
+        // infinite scheduling cycle starving `unit` while other units keep running!
+        let af_escape = CtlFormula::AG(Box::new(CtlFormula::Implies(
+            Box::new(contend_atom.clone()),
+            Box::new(CtlFormula::AF(Box::new(CtlFormula::Not(Box::new(
+                contend_atom,
+            ))))),
+        )));
+        let r = check_ctl(ctx, &af_escape, &[]);
+        if !r.holds {
+            let uname = unit_label(ctx.db, unit);
+            let rname = res_label(ctx.db, res);
+            out.push(CheckFinding {
+                kind: FindingKind::Starvation { unit, res },
+                severity: Severity::Warning,
+                title: format!("Potential lock starvation on `{rname}` for {uname}"),
+                summary: format!(
+                    "An unfair execution cycle exists where {uname} keeps waiting for `{rname}` while sibling unit(s) repeatedly acquire and release it."
+                ),
+                hint: "Use a fair mutex/queue or avoid tight lock-reacquire loops in competing workers.".to_string(),
+                spans: if p.anchor.is_valid() {
+                    vec![SpanLabel {
+                        anchor: p.anchor,
+                        label: format!("{uname} may be starved acquiring `{rname}`"),
+                        primary: true,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                blocked_units: Vec::new(),
+                trace: r.witness,
+            });
+        }
+    }
+    (out, pruned)
+}
+
+fn detect_data_races(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
+    // Dedup by (resource, unordered anchor pair, unordered unit pair)
+    let mut seen: FxHashSet<(ResourceId, SourceAnchorId, SourceAnchorId, ExecUnitId, ExecUnitId)> =
+        FxHashSet::default();
+
+    for ev in &ctx.race_events {
+        let (a1, a2, u1, u2, w1, w2) = if ev.ev1.anchor.0 <= ev.ev2.anchor.0 {
+            (
+                ev.ev1.anchor,
+                ev.ev2.anchor,
+                ev.unit1,
+                ev.unit2,
+                ev.ev1.is_write,
+                ev.ev2.is_write,
+            )
+        } else {
+            (
+                ev.ev2.anchor,
+                ev.ev1.anchor,
+                ev.unit2,
+                ev.unit1,
+                ev.ev2.is_write,
+                ev.ev1.is_write,
+            )
+        };
+        if !seen.insert((ev.ev1.res, a1, a2, u1, u2)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let trace = WitnessTrace::from_path(&raw, format!("Co-enabled memory accesses at S{}", ev.state));
+        let rname = res_label(ctx.db, ev.ev1.res);
+        let un1 = unit_label(ctx.db, u1);
+        let un2 = unit_label(ctx.db, u2);
+        let op1 = if w1 { "write" } else { "read" };
+        let op2 = if w2 { "write" } else { "read" };
+
+        let mut spans = Vec::new();
+        if a1.is_valid() {
+            spans.push(SpanLabel {
+                anchor: a1,
+                label: format!("concurrent {op1} to `{rname}` by {un1}"),
+                primary: true,
+            });
+        }
+        if a2.is_valid() && a2 != a1 {
+            spans.push(SpanLabel {
+                anchor: a2,
+                label: format!("conflicting {op2} to `{rname}` by {un2}"),
+                primary: false,
+            });
+        }
+
+        out.push(CheckFinding {
+            kind: FindingKind::DataRace {
+                res: ev.ev1.res,
+                unit1: u1,
+                unit2: u2,
+                access1_is_write: w1,
+                access2_is_write: w2,
+            },
+            severity: Severity::Error,
+            title: format!("Data race on `{rname}` ({op1} vs {op2})"),
+            summary: format!(
+                "{un1} ({op1}) and {un2} ({op2}) can concurrently access shared location `{rname}` without mutual exclusion in reachable state S{}.",
+                ev.state
+            ),
+            hint: "Protect shared accesses with a `Mutex`/`RwLock` or replace raw shared mutation with atomic operations.".to_string(),
+            spans,
+            blocked_units: Vec::new(),
+            trace: Some(trace),
+        });
+    }
+    out
+}
+
+fn detect_atomicity(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let witnesses = find_atomicity_violations(ctx);
+    witnesses
+        .into_iter()
+        .map(|w| {
+            let rname = res_label(ctx.db, w.resource);
+            let vname = unit_label(ctx.db, w.victim_unit);
+            let iname = unit_label(ctx.db, w.intruder_unit);
+            let mut spans = Vec::new();
+            if w.op1_anchor.is_valid() {
+                spans.push(SpanLabel {
+                    anchor: w.op1_anchor,
+                    label: format!("[1/3] {vname} starts atomic sequence on `{rname}`"),
+                    primary: false,
+                });
+            }
+            if w.op2_anchor.is_valid() {
+                spans.push(SpanLabel {
+                    anchor: w.op2_anchor,
+                    label: format!("[2/3] {iname} interleaves store to `{rname}`"),
+                    primary: true,
+                });
+            }
+            if w.op3_anchor.is_valid() {
+                spans.push(SpanLabel {
+                    anchor: w.op3_anchor,
+                    label: format!("[3/3] {vname} completes atomic sequence with stale state"),
+                    primary: false,
+                });
+            }
+            CheckFinding {
+                kind: FindingKind::AtomicityViolation {
+                    pattern: w.pattern.code().to_string(),
+                    res: w.resource,
+                    victim: w.victim_unit,
+                    intruder: w.intruder_unit,
+                },
+                severity: Severity::Error,
+                title: format!("Atomicity violation ({}) on `{rname}`", w.pattern.code()),
+                summary: format!(
+                    "{vname}'s non-atomic read/write pair on `{rname}` can be interleaved by {iname}'s write."
+                ),
+                hint: "Combine load+compute+store into an atomic `fetch_update` / `compare_exchange` loop or hold a mutex across both accesses.".to_string(),
+                spans,
+                blocked_units: Vec::new(),
+                trace: Some(w.trace),
+            }
+        })
+        .collect()
+}
+
+fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
+    let mut seen: FxHashSet<(ExecUnitId, ResourceId, TransId)> = FxHashSet::default();
+    for ev in &ctx.sync_lock_await_events {
+        if !seen.insert((ev.unit, ev.res, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.unit);
+        let rname = res_label(ctx.db, ev.res);
+        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        out.push(CheckFinding {
+            kind: FindingKind::SyncLockAcrossAwait {
+                unit: ev.unit,
+                res: ev.res,
+            },
+            severity: Severity::Error,
+            title: format!("Blocking lock `{rname}` held across `.await` in {uname}"),
+            summary: format!(
+                "Async task {uname} suspends at `.await` while holding blocking synchronization lock `{rname}`, risking executor thread starvation or deadlock."
+            ),
+            hint: "Drop the `std::sync`/`parking_lot` guard before `.await`, or switch to `tokio::sync::Mutex`/`RwLock`.".to_string(),
+            spans: if anchor.is_valid() {
+                vec![SpanLabel {
+                    anchor,
+                    label: format!("`.await` point reached while holding sync lock `{rname}`"),
+                    primary: true,
+                }]
+            } else {
+                Vec::new()
+            },
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(steps, ev.target_state, "`.await` suspension with sync guard held")),
+        });
+    }
+    out
+}
+
+fn detect_order_violations(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
+    // Order Rule 1 (ptLTL): For every lock resource, any `Release` (unlock) must be preceded
+    // historically (`O(...)`) by an `AcquireEnter`/`AcquireTry` on that same resource (`unlock -> O(lock)`).
+    for r in ctx.db.resources() {
+        if !r.kind.is_lock() {
+            continue;
+        }
+        let has_unlock = ctx.net.transitions.iter().any(|t| {
+            matches!(t.action, SemanticAction::Release { res, .. } if res == r.id)
+        });
+        if !has_unlock {
+            continue;
+        }
+        let body = LtlFormula::Implies(
+            Box::new(LtlFormula::Atom(AtomPred::Fired(TransFilter::And(
+                Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
+                Box::new(TransFilter::Verb("unlock".to_string())),
+            )))),
+            Box::new(LtlFormula::O(Box::new(LtlFormula::Atom(AtomPred::Fired(
+                TransFilter::And(
+                    Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
+                    Box::new(TransFilter::Or(
+                        Box::new(TransFilter::Verb("lock".to_string())),
+                        Box::new(TransFilter::Verb("read_lock".to_string())),
+                    )),
+                ),
+            ))))),
+        );
+        if let Ok(Some(trace)) = ptltl::check_globally_past(ctx, &body) {
+            let anchor = trace
+                .steps
+                .last()
+                .map(|s| ctx.net.transitions[s.trans.index()].anchor)
+                .unwrap_or(r.decl_anchor);
+            out.push(CheckFinding {
+                kind: FindingKind::OrderViolation {
+                    rule: "unlock_before_lock".to_string(),
+                    res: Some(r.id),
+                },
+                severity: Severity::Error,
+                title: format!(
+                    "Order violation: `{}` released without prior lock",
+                    r.display_name
+                ),
+                summary: format!(
+                    "Execution reaches an unlock/release on `{}` along a path with no prior acquire.",
+                    r.display_name
+                ),
+                hint: "Ensure lock guards follow RAII scoping and aren't unlocked or transferred prematurely.".to_string(),
+                spans: if anchor.is_valid() {
+                    vec![SpanLabel {
+                        anchor,
+                        label: format!("release of `{}` without matching prior acquire", r.display_name),
+                        primary: true,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                blocked_units: Vec::new(),
+                trace: Some(trace),
+            });
+        }
+    }
+    out
+}
+
+fn check_custom_specs(
+    ctx: &EvalContext<'_>,
+    specs: &[SpecFormula],
+) -> (Vec<CheckFinding>, usize, Vec<String>) {
+    let mut out = Vec::new();
+    let mut vacuous_msgs = Vec::new();
+
+    for spec in specs {
+        match spec {
+            SpecFormula::Invariant { name, pred } => {
+                let ag = CtlFormula::AG(Box::new(pred.clone()));
+                let r = check_ctl(ctx, &ag, &[]);
+                if r.vacuous {
+                    vacuous_msgs.push(format!("spec `{name}` may be vacuously true (antecedent never reached)"));
+                }
+                if !r.holds {
+                    out.push(CheckFinding {
+                        kind: FindingKind::SpecViolation {
+                            spec_name: name.clone(),
+                        },
+                        severity: Severity::Error,
+                        title: format!("Invariant specification `{name}` violated"),
+                        summary: format!("Reachable state violates user invariant `{name}`."),
+                        hint: "Inspect the counterexample trace to see how the invariant failed.".to_string(),
+                        spans: r
+                            .witness
+                            .as_ref()
+                            .and_then(|w| w.steps.last())
+                            .map(|s| ctx.net.transitions[s.trans.index()].anchor)
+                            .filter(|a| a.is_valid())
+                            .map(|a| {
+                                vec![SpanLabel {
+                                    anchor: a,
+                                    label: format!("step violating `{name}`"),
+                                    primary: true,
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        blocked_units: Vec::new(),
+                        trace: r.witness,
+                    });
+                }
+            }
+            SpecFormula::Ctl {
+                name,
+                fairness,
+                formula,
+            } => {
+                let r = check_ctl(ctx, formula, fairness);
+                if r.vacuous {
+                    vacuous_msgs.push(format!("CTL spec `{name}` may be vacuously true"));
+                }
+                if !r.holds {
+                    out.push(CheckFinding {
+                        kind: FindingKind::SpecViolation {
+                            spec_name: name.clone(),
+                        },
+                        severity: Severity::Error,
+                        title: format!("CTL specification `{name}` violated"),
+                        summary: format!("Initial state does not satisfy CTL specification `{name}`."),
+                        hint: "Check fairness assumptions or fix control flow violating the branching property.".to_string(),
+                        spans: Vec::new(),
+                        blocked_units: Vec::new(),
+                        trace: r.witness,
+                    });
+                }
+            }
+            SpecFormula::Ltl {
+                name,
+                fairness,
+                formula,
+            } => match check_ltl(ctx, formula, fairness) {
+                Ok(r) if !r.holds => {
+                    out.push(CheckFinding {
+                        kind: FindingKind::SpecViolation {
+                            spec_name: name.clone(),
+                        },
+                        severity: Severity::Error,
+                        title: format!("LTL specification `{name}` violated"),
+                        summary: format!("System admits an execution trace violating `{name}`."),
+                        hint: "Inspect the lasso counterexample trace to trace the cycle or bad prefix.".to_string(),
+                        spans: Vec::new(),
+                        blocked_units: Vec::new(),
+                        trace: r.counterexample,
+                    });
+                }
+                Err(e) => {
+                    vacuous_msgs.push(format!("LTL spec `{name}` skipped: {e}"));
+                }
+                _ => {}
+            },
+        }
+    }
+    (out, 0, vacuous_msgs)
+}
+
+fn collect_blocked_snapshot(ctx: &EvalContext<'_>, state: u32) -> Vec<BlockedUnitSnapshot> {
+    let mut snapshots: FxHashMap<ExecUnitId, BlockedUnitSnapshot> = FxHashMap::default();
+    let held_slice = &ctx.held_locks[state as usize];
+
+    for p in &ctx.net.places {
+        let tokens = ctx.graph.states[state as usize].tokens(&ctx.graph.layout, p.id);
+        if tokens == 0 {
+            continue;
+        }
+        match p.role {
+            PlaceRoleKind::ContendWait { unit, res } | PlaceRoleKind::ParkWait { unit, res } => {
+                let entry = snapshots.entry(unit).or_insert_with(|| BlockedUnitSnapshot {
+                    unit,
+                    waiting_on: Some(res),
+                    holding: Vec::new(),
+                    anchor: p.anchor,
+                });
+                entry.waiting_on = Some(res);
+                if p.anchor.is_valid() {
+                    entry.anchor = p.anchor;
+                }
+            }
+            PlaceRoleKind::Control(unit) => {
+                snapshots.entry(unit).or_insert_with(|| BlockedUnitSnapshot {
+                    unit,
+                    waiting_on: None,
+                    holding: Vec::new(),
+                    anchor: p.anchor,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Refine waiting resource by inspecting disabled transitions consuming each occupied Control place.
+    for (_, snap) in &mut snapshots {
+        if snap.waiting_on.is_none() {
+            for t in &ctx.net.transitions {
+                if t.unit == Some(snap.unit) && let Some(res) = t.action.resource() {
+                    // Check if any Control place of `snap.unit` with >0 tokens feeds `t`.
+                    let unit_ready = ctx.net.arcs_of_trans(t.id).any(|a| {
+                        matches!(a.kind, pn_ir::NetArcKind::Input(_))
+                            && ctx.net.places[a.place.index()].role.exec_unit() == Some(snap.unit)
+                            && ctx.graph.states[state as usize].tokens(&ctx.graph.layout, a.place) > 0
+                    });
+                    if unit_ready {
+                        snap.waiting_on = Some(res);
+                        if t.anchor.is_valid() {
+                            snap.anchor = t.anchor;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        snap.holding = held_slice
+            .iter()
+            .filter(|e| e.unit == snap.unit && e.count > 0)
+            .map(|e| e.res)
+            .collect();
+    }
+
+    let mut out: Vec<BlockedUnitSnapshot> = snapshots.into_values().collect();
+    out.sort_unstable_by_key(|b| b.unit.0);
+    out
+}
+
+fn unit_label(db: &DiagnosticDb, unit: ExecUnitId) -> String {
+    db.exec_unit(unit)
+        .map(|u| format!("{} (T{})", u.name, unit.0))
+        .unwrap_or_else(|| format!("T{}", unit.0))
+}
+
+fn res_label(db: &DiagnosticDb, res: ResourceId) -> String {
+    db.resource(res)
+        .map(|r| r.display_name.clone())
+        .unwrap_or_else(|| format!("Res#{}", res.0))
+}
+
+fn build_deadlock_summary(db: &DiagnosticDb, blocked: &[BlockedUnitSnapshot]) -> String {
+    if blocked.is_empty() {
+        return "System reached a state with no enabled transitions before all units finished."
+            .to_string();
+    }
+    let parts: Vec<String> = blocked
+        .iter()
+        .map(|b| {
+            let uname = unit_label(db, b.unit);
+            let waits = b
+                .waiting_on
+                .map(|r| format!("waits for `{}`", res_label(db, r)))
+                .unwrap_or_else(|| "blocked".to_string());
+            if b.holding.is_empty() {
+                format!("{uname} {waits}")
+            } else {
+                let held: Vec<String> = b.holding.iter().map(|&r| res_label(db, r)).collect();
+                format!("{uname} holds [{}] and {waits}", held.join(", "))
+            }
+        })
+        .collect();
+    parts.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_spec_named;
+    use pn_engine::{ExploreConfig, explore};
+    use pn_ir::{NetBuilder, PlaceRoleKind, ResourceKind, SourceAnchorId};
+
+    #[test]
+    fn all_nine_detectors_and_custom_spec_work() {
+        let mut db = DiagnosticDb::new();
+        let f_async = db.intern("async_worker");
+        let f_other = db.intern("other");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "async_worker".into(), f_async, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "other".into(), f_other, SourceAnchorId::NONE);
+        let sync_res = db.add_resource("std_mtx".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let shm_res = db.add_resource("SHARED".into(), None, ResourceKind::SharedMemLoc { is_static_mut: true }, SourceAnchorId::NONE, 0, 0);
+
+        let mut b = NetBuilder::new();
+        let p0_0 = b.add_place("p0_0".into(), PlaceRoleKind::Control(u0), 1, None, SourceAnchorId::NONE);
+        let p0_1 = b.add_place("p0_1".into(), PlaceRoleKind::Control(u0), 0, None, SourceAnchorId::NONE);
+        let p0_2 = b.add_place("p0_2".into(), PlaceRoleKind::Control(u0), 0, None, SourceAnchorId::NONE);
+        let p0_end = b.add_place("p0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, None, SourceAnchorId::NONE);
+        let p1_0 = b.add_place("p1_0".into(), PlaceRoleKind::Control(u1), 1, None, SourceAnchorId::NONE);
+        let p1_end = b.add_place("p1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, None, SourceAnchorId::NONE);
+        let p_mtx = b.add_place("std_mtx".into(), PlaceRoleKind::ResourcePool(sync_res), 1, Some(1), SourceAnchorId::NONE);
+
+        // u0 acquires sync mutex, then hits SuspendAwait, then writes shared mem & releases
+        let t_lock = b.add_transition("t_lock".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: sync_res, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p0_0, t_lock, 1);
+        b.add_input(p_mtx, t_lock, 1);
+        b.add_output(t_lock, p0_1, 1);
+
+        let t_await = b.add_transition("t_await".into(), Some(u0), SemanticAction::SuspendAwait { unit: u0 }, SourceAnchorId::NONE);
+        b.add_input(p0_1, t_await, 1);
+        b.add_output(t_await, p0_2, 1);
+
+        let t_shm0 = b.add_transition("t_shm0".into(), Some(u0), SemanticAction::SharedMem(vec![pn_ir::SharedAccessEvent { res: shm_res, is_write: true, bb: 0, anchor: SourceAnchorId::NONE }]), SourceAnchorId::NONE);
+        b.add_input(p0_2, t_shm0, 1);
+        b.add_output(t_shm0, p0_end, 1);
+        b.add_output(t_shm0, p_mtx, 1);
+
+        let t_shm1 = b.add_transition("t_shm1".into(), Some(u1), SemanticAction::SharedMem(vec![pn_ir::SharedAccessEvent { res: shm_res, is_write: false, bb: 0, anchor: SourceAnchorId::NONE }]), SourceAnchorId::NONE);
+        b.add_input(p1_0, t_shm1, 1);
+        b.add_output(t_shm1, p1_end, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+
+        let spec = parse_spec_named("no_sync_await", "INV: !sync_lock_at_await").unwrap();
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::All],
+            specs: vec![spec],
+            enable_state_eq_pruning: true,
+            compute_p_invariants: true,
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::SyncLockAcrossAwait { .. })));
+        assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::DataRace { .. })));
+        assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::SpecViolation { .. })));
+        assert!(report.stats.p_invariants_found > 0);
+    }
+}

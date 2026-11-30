@@ -1,0 +1,36 @@
+---
+source: crates/pn-report/tests/snapshots.rs
+expression: doc
+---
+=== ConcBugDetector Report ===
+Crate: ab_ba_demo
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=2, LP-pruned=0, check-time=1.00ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked)
+   ╭─[ src/demo.rs:2:14 ]
+   │
+ 2 │     let m1 = Mutex::new(1);
+   │              ──────┬──────  
+   │                    ╰──────── T0 holds m1#0 here
+ 3 │     let m2 = Mutex::new(2);
+   │              ──────┬──────  
+   │                    ╰──────── T1 holds m2#1 here
+   │ 
+   │ Help: Acquire m1 and m2 in a consistent global order.
+   │ 
+   │ Note: T0 holds m1#0 and waits for m2#1; T1 holds m2#1 and waits for m1#0.
+───╯
+  Wait-For Graph:
+    T0 (main) ──waits(m2#1)──▶ T1 (worker)
+    T1 (worker) ──waits(m1#0)──▶ T0 (main)
+  Execution Timeline (2 steps, 1 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   acquired `m1#0`                | src/demo.rs:2:14
+     2 | T1 (worker)              | ⚡acquired `m2#1`                 | src/demo.rs:3:14
+  ------------------------------------------------------------------------------

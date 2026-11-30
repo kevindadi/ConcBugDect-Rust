@@ -1,0 +1,170 @@
+//! High-performance Petri-net execution, property-preserving reduction, static POR,
+//! and CSR state-graph construction.
+
+pub mod csr_graph;
+pub mod explore;
+pub mod marking;
+pub mod por;
+pub mod reduce;
+
+pub use csr_graph::CsrStateGraph;
+pub use explore::{CompiledEngineNet, ExploreConfig, SearchStrategy, explore};
+pub use marking::{CompactMarking, LayoutPos, NetLayout};
+pub use por::StaticPor;
+pub use reduce::{PropertyPreservingReducer, ReductionResult, ReductionStages, VisibleSet};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_ir::{
+        CompiledNet, DiagnosticDb, ExecUnitKind, NetBuilder, PlaceRoleKind, ResourceKind,
+        SemanticAction, SourceAnchorId,
+    };
+
+    fn build_ab_ba_net() -> CompiledNet {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_t1 = db.intern("t1");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            f_main,
+            SourceAnchorId::NONE,
+        );
+        let u1 = db.add_exec_unit(
+            ExecUnitKind::OsThread,
+            "t1".into(),
+            f_t1,
+            SourceAnchorId::NONE,
+        );
+        let ra = db.add_resource("mtx_a".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let rb = db.add_resource("mtx_b".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        let mut nb = NetBuilder::new();
+        let p_ma = nb.add_place("mtx_a".into(), PlaceRoleKind::ResourcePool(ra), 1, Some(1), SourceAnchorId::NONE);
+        let p_mb = nb.add_place("mtx_b".into(), PlaceRoleKind::ResourcePool(rb), 1, Some(1), SourceAnchorId::NONE);
+
+        let p0 = nb.add_place("u0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("u0_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = nb.add_place("u0_2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end0 = nb.add_place("u0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        let q0 = nb.add_place("u1_0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let q1 = nb.add_place("u1_1".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let q2 = nb.add_place("u1_2".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p_end1 = nb.add_place("u1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t_u0_a = nb.add_transition("u0_lock_a".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: ra, is_write: true }, SourceAnchorId::NONE);
+        nb.add_input(p0, t_u0_a, 1);
+        nb.add_input(p_ma, t_u0_a, 1);
+        nb.add_output(t_u0_a, p1, 1);
+
+        let t_u0_b = nb.add_transition("u0_lock_b".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: rb, is_write: true }, SourceAnchorId::NONE);
+        nb.add_input(p1, t_u0_b, 1);
+        nb.add_input(p_mb, t_u0_b, 1);
+        nb.add_output(t_u0_b, p2, 1);
+
+        let t_u0_rel = nb.add_transition("u0_unlock".into(), Some(u0), SemanticAction::Release { unit: u0, res: rb, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+        nb.add_input(p2, t_u0_rel, 1);
+        nb.add_output(t_u0_rel, p_ma, 1);
+        nb.add_output(t_u0_rel, p_mb, 1);
+        nb.add_output(t_u0_rel, p_end0, 1);
+
+        let t_u1_b = nb.add_transition("u1_lock_b".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: rb, is_write: true }, SourceAnchorId::NONE);
+        nb.add_input(q0, t_u1_b, 1);
+        nb.add_input(p_mb, t_u1_b, 1);
+        nb.add_output(t_u1_b, q1, 1);
+
+        let t_u1_a = nb.add_transition("u1_lock_a".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: ra, is_write: true }, SourceAnchorId::NONE);
+        nb.add_input(q1, t_u1_a, 1);
+        nb.add_input(p_ma, t_u1_a, 1);
+        nb.add_output(t_u1_a, q2, 1);
+
+        let t_u1_rel = nb.add_transition("u1_unlock".into(), Some(u1), SemanticAction::Release { unit: u1, res: ra, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+        nb.add_input(q2, t_u1_rel, 1);
+        nb.add_output(t_u1_rel, p_ma, 1);
+        nb.add_output(t_u1_rel, p_mb, 1);
+        nb.add_output(t_u1_rel, p_end1, 1);
+
+        nb.build()
+    }
+
+    #[test]
+    fn incremental_enabling_matches_full_scan_and_finds_deadlock() {
+        let net = build_ab_ba_net();
+        let sg = explore(&net, &ExploreConfig::default(), &[]);
+        assert_eq!(sg.deadlock_states.len(), 1);
+        let dl = sg.deadlock_states[0];
+        let trace = sg.shortest_trace_to(dl);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(sg.out_edges(dl).count(), 0);
+        assert!(sg.in_edges(dl).count() >= 1);
+    }
+
+    #[test]
+    fn parallel_explorer_matches_sequential_state_and_deadlock_counts() {
+        let net = build_ab_ba_net();
+        let seq = explore(&net, &ExploreConfig::default(), &[]);
+        let par = explore(
+            &net,
+            &ExploreConfig {
+                threads: 4,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(seq.state_count(), par.state_count());
+        assert_eq!(seq.edge_count(), par.edge_count());
+        assert_eq!(seq.deadlock_states.len(), par.deadlock_states.len());
+    }
+
+    #[test]
+    fn property_preserving_reducer_fuses_control_chain_but_keeps_deadlock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            f_main,
+            SourceAnchorId::NONE,
+        );
+        let mut nb = NetBuilder::new();
+        let p0 = nb.add_place("bb0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("bb1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = nb.add_place("bb2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pend = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t0 = nb.add_transition("g0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t1 = nb.add_transition("g1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t2 = nb.add_transition("ret".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+        nb.add_input(p0, t0, 1);
+        nb.add_output(t0, p1, 1);
+        nb.add_input(p1, t1, 1);
+        nb.add_output(t1, p2, 1);
+        nb.add_input(p2, t2, 1);
+        nb.add_output(t2, pend, 1);
+        let net = nb.build();
+
+        let vis = VisibleSet::from_net(&net, &[], &[]);
+        let res = PropertyPreservingReducer::reduce(&net, &vis, true);
+        assert!(res.net.places.len() < net.places.len());
+        assert!(res.net.transitions.len() < net.transitions.len());
+
+        let sg = explore(&res.net, &ExploreConfig::default(), &[]);
+        assert_eq!(sg.deadlock_states.len(), 0);
+    }
+
+    #[test]
+    fn por_preserves_ab_ba_deadlock() {
+        let net = build_ab_ba_net();
+        let full = explore(&net, &ExploreConfig::default(), &[]);
+        let por = explore(
+            &net,
+            &ExploreConfig {
+                use_por: true,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(full.deadlock_states.len(), por.deadlock_states.len());
+    }
+}

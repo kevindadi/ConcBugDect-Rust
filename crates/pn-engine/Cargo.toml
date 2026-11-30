@@ -1,0 +1,24 @@
+[package]
+name = "pn-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pn-ir = { workspace = true }
+serde = { workspace = true }
+smallvec = { workspace = true }
+hashbrown = { workspace = true }
+foldhash = { workspace = true }
+rustc-hash = { workspace = true }
+papaya = { workspace = true }
+crossbeam-deque = { workspace = true }
+fixedbitset = { workspace = true }
+rayon = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "engine_bench"
+harness = false

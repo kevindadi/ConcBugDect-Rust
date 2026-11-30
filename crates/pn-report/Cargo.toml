@@ -1,0 +1,21 @@
+[package]
+name = "pn-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pn-ir = { workspace = true }
+pn-engine = { workspace = true }
+pn-check = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ariadne = { workspace = true }
+owo-colors = { workspace = true }
+anstream = { workspace = true }
+serde-sarif = { workspace = true }
+rustc-hash = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
