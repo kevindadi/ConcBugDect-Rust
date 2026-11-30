@@ -1,0 +1,245 @@
+use pn_ir::{
+    AliasKey, ChannelEndpoint, ChannelKind, CirProgram, CirTerminator, DiagnosticDb, NetArcKind,
+    NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+};
+use rustc_hash::FxHashMap;
+
+use crate::plugin::{ChannelPlaces, LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+
+pub struct ChannelModel;
+
+impl PrimitiveModel for ChannelModel {
+    fn name(&self) -> &'static str {
+        "channels"
+    }
+
+    fn register_resources(
+        &self,
+        prog: &CirProgram,
+        db: &mut DiagnosticDb,
+        net: &mut NetBuilder,
+        res: &mut ResourceTable,
+        opts: &LowerOptions,
+    ) {
+        let mut by_pair: FxHashMap<pn_ir::Spur, Vec<(AliasKey, ChannelKind, ChannelEndpoint, Option<pn_ir::Spur>, pn_ir::SourceAnchorId)>> =
+            FxHashMap::default();
+
+        for func in &prog.funcs {
+            for local in &func.locals {
+                if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                    channel_kind,
+                    endpoint,
+                    pair_key,
+                }) = &local.tag
+                {
+                    by_pair.entry(*pair_key).or_default().push((
+                        AliasKey::new(func.id, local.idx),
+                        *channel_kind,
+                        *endpoint,
+                        local.var_name,
+                        local.anchor,
+                    ));
+                }
+            }
+        }
+
+        for (idx, (pair_key, endpoints)) in by_pair.into_iter().enumerate() {
+            let has_sender = endpoints
+                .iter()
+                .any(|e| e.2 == ChannelEndpoint::Sender);
+            let has_receiver = endpoints
+                .iter()
+                .any(|e| e.2 == ChannelEndpoint::Receiver);
+            if !has_sender && !has_receiver {
+                continue;
+            }
+            let first_kind = endpoints[0].1;
+            let first_sym = endpoints.iter().find_map(|e| e.3);
+            let first_anchor = endpoints[0].4;
+            let (res_kind, bound_opt, cap) = match first_kind {
+                ChannelKind::StdSyncChannel { bound } => {
+                    let cap = bound.max(1);
+                    (ResourceKind::ChannelBounded { cap }, Some(cap), cap)
+                }
+                ChannelKind::TokioMpsc { bound: Some(b) }
+                | ChannelKind::Crossbeam { bound: Some(b) } => {
+                    let cap = b.max(1);
+                    (ResourceKind::ChannelBounded { cap }, Some(cap), cap)
+                }
+                ChannelKind::TokioOneshot => (ResourceKind::Oneshot, Some(1), 1),
+                ChannelKind::StdMpsc
+                | ChannelKind::TokioMpsc { bound: None }
+                | ChannelKind::Crossbeam { bound: None } => (
+                    ResourceKind::ChannelUnbounded,
+                    None,
+                    opts.default_channel_capacity,
+                ),
+            };
+
+            let name = format!("Channel_{idx}");
+            let res_id = db.add_resource(name.clone(), first_sym, res_kind, first_anchor, 0, cap);
+            let items_ready = net.add_place(
+                format!("{name}_items"),
+                PlaceRoleKind::ResourcePool(res_id),
+                0,
+                Some(cap),
+                first_anchor,
+            );
+            let slots_free = bound_opt.map(|b| {
+                net.add_place(
+                    format!("{name}_slots"),
+                    PlaceRoleKind::ChannelSlotsFree(res_id),
+                    b,
+                    Some(b),
+                    first_anchor,
+                )
+            });
+            let closed_flag = net.add_place(
+                format!("{name}_closed"),
+                PlaceRoleKind::ChannelClosed(res_id),
+                0,
+                Some(1),
+                first_anchor,
+            );
+            let places = ChannelPlaces {
+                resource: res_id,
+                items_ready,
+                slots_free,
+                closed_flag,
+            };
+            res.channel_by_pair.insert(pair_key, places.clone());
+            for (ak, _, _, _, _) in endpoints {
+                res.channel_lookup.insert(ak, places.clone(), &prog.pts);
+            }
+        }
+    }
+
+    fn lower_term(
+        &self,
+        ctx: &mut LoweringCtx<'_>,
+        bb: u32,
+        bb_last: PlaceId,
+        term: &CirTerminator,
+    ) -> bool {
+        let fn_name = ctx.func_label().to_string();
+        match term {
+            CirTerminator::ChannelSend {
+                chan_key,
+                pair_key,
+                target,
+                anchor,
+            } => {
+                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                    return false;
+                };
+                if let Some(slots) = ch.slots_free {
+                    let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_send"),
+                        bb_last,
+                        SemanticAction::AcquireTry {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                            is_write: true,
+                        },
+                        SemanticAction::ChannelSend {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                        None,
+                        Some(ch.resource),
+                    );
+                    ctx.net.add_input(slots, enter_t, 1);
+                    ctx.net.add_output(enter_t, ch.items_ready, 1);
+                    ctx.connect_to_target(enter_t, *target);
+                } else {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_send"),
+                        Some(ctx.unit),
+                        SemanticAction::ChannelSend {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    ctx.net.add_output(t, ch.items_ready, 1);
+                    ctx.connect_to_target(t, *target);
+                }
+                true
+            }
+            CirTerminator::ChannelRecv {
+                chan_key,
+                pair_key,
+                target,
+                anchor,
+            } => {
+                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                    return false;
+                };
+                let (_, _, wake_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_recv"),
+                    bb_last,
+                    SemanticAction::WaitPark {
+                        unit: ctx.unit,
+                        res: ch.resource,
+                    },
+                    SemanticAction::ChannelRecv {
+                        unit: ctx.unit,
+                        res: ch.resource,
+                    },
+                    *anchor,
+                    Some(ch.resource),
+                    None,
+                );
+                ctx.net.add_input(ch.items_ready, wake_t, 1);
+                if let Some(slots) = ch.slots_free {
+                    ctx.net.add_output(wake_t, slots, 1);
+                }
+                ctx.connect_to_target(wake_t, *target);
+                true
+            }
+            CirTerminator::ChannelClose {
+                chan_key,
+                pair_key,
+                target,
+                anchor,
+            } => {
+                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                    return false;
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_chan_close"),
+                    Some(ctx.unit),
+                    SemanticAction::ChannelClose {
+                        unit: ctx.unit,
+                        res: ch.resource,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_arc(ch.closed_flag, t, NetArcKind::Output(1));
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn resolve_channel(
+    ctx: &LoweringCtx<'_>,
+    chan_key: &AliasKey,
+    pair_key: Option<pn_ir::Spur>,
+) -> Option<ChannelPlaces> {
+    if let Some(pk) = pair_key {
+        if let Some(ch) = ctx.res.channel_by_pair.get(&pk) {
+            return Some(ch.clone());
+        }
+    }
+    ctx.res
+        .channel_lookup
+        .find_matches(chan_key, &ctx.prog.pts)
+        .into_iter()
+        .next()
+}

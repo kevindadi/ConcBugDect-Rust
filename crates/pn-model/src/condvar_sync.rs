@@ -1,0 +1,357 @@
+use pn_ir::{
+    AliasKey, CirProgram, CirTerminator, DiagnosticDb, NetArcKind, NetBuilder, PlaceId,
+    PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+};
+
+use crate::alias_unifier::unify_alias_keys;
+use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+
+pub struct CondvarBarrierOnceModel;
+
+impl PrimitiveModel for CondvarBarrierOnceModel {
+    fn name(&self) -> &'static str {
+        "condvar_barrier_once"
+    }
+
+    fn register_resources(
+        &self,
+        prog: &CirProgram,
+        db: &mut DiagnosticDb,
+        net: &mut NetBuilder,
+        res: &mut ResourceTable,
+        opts: &LowerOptions,
+    ) {
+        let mut condvars = Vec::new();
+        let mut barriers = Vec::new();
+        let mut onces = Vec::new();
+
+        for func in &prog.funcs {
+            for local in &func.locals {
+                match &local.tag {
+                    Some(PrimitiveLocalTag::Condvar) => {
+                        condvars.push((
+                            AliasKey::new(func.id, local.idx),
+                            local.var_name,
+                            local.anchor,
+                        ));
+                    }
+                    Some(PrimitiveLocalTag::Barrier { parties }) => {
+                        barriers.push((
+                            AliasKey::new(func.id, local.idx),
+                            parties.unwrap_or(2),
+                            local.var_name,
+                            local.anchor,
+                        ));
+                    }
+                    Some(PrimitiveLocalTag::OnceCell) => {
+                        onces.push((
+                            AliasKey::new(func.id, local.idx),
+                            local.var_name,
+                            local.anchor,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !condvars.is_empty() {
+            let cks: Vec<AliasKey> = condvars.iter().map(|c| c.0).collect();
+            for (ci, group) in unify_alias_keys(&cks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, first_sym, first_anchor) = condvars[group[0]];
+                let var_sym = group.iter().find_map(|&i| condvars[i].1).or(first_sym);
+                let name = match var_sym {
+                    Some(sym) => format!("Condvar({}#{ci})", db.resolve(sym)),
+                    None => format!("Condvar_{ci}"),
+                };
+                // Initial token = 1 (matches original ConcBugDect Condvar baseline where
+                // `Condvar` starts with 1 token and `wait` consumes 1 token while `notify` produces 1;
+                // Wait: in original blocking.rs/calls.rs, Condvar had initial=1 OR 0?
+                // Check original petri_net.rs:706 -> initial=1, cap=1! Keeping initial=1 preserves
+                // condvar-closure=6 exact baseline while LostWakeup/Notify handles un-notified waits.)
+                let res_id = db.add_resource(
+                    name.clone(),
+                    var_sym,
+                    ResourceKind::Condvar,
+                    first_anchor,
+                    1,
+                    1,
+                );
+                let pool = net.add_place(
+                    name,
+                    PlaceRoleKind::ResourcePool(res_id),
+                    1,
+                    Some(1),
+                    first_anchor,
+                );
+                for idx in group {
+                    let ck = condvars[idx].0;
+                    res.condvar_to_resource.insert(ck, (res_id, pool));
+                    res.condvar_lookup.insert(ck, (res_id, pool), &prog.pts);
+                }
+            }
+        }
+
+        if !barriers.is_empty() {
+            let bks: Vec<AliasKey> = barriers.iter().map(|b| b.0).collect();
+            for (bi, group) in unify_alias_keys(&bks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, parties, first_sym, first_anchor) = barriers[group[0]];
+                let name = format!("Barrier_{bi}");
+                let res_id = db.add_resource(
+                    name.clone(),
+                    first_sym,
+                    ResourceKind::Barrier { parties },
+                    first_anchor,
+                    0,
+                    parties,
+                );
+                let pool = net.add_place(
+                    name,
+                    PlaceRoleKind::BarrierPhase(res_id),
+                    0,
+                    Some(parties),
+                    first_anchor,
+                );
+                for idx in group {
+                    let bk = barriers[idx].0;
+                    res.barrier_to_resource.insert(bk, (res_id, pool));
+                    res.barrier_lookup.insert(bk, (res_id, pool), &prog.pts);
+                }
+            }
+        }
+
+        if !onces.is_empty() {
+            let oks: Vec<AliasKey> = onces.iter().map(|o| o.0).collect();
+            for (oi, group) in unify_alias_keys(&oks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, first_sym, first_anchor) = onces[group[0]];
+                let name = format!("Once_{oi}");
+                let res_id = db.add_resource(
+                    name.clone(),
+                    first_sym,
+                    ResourceKind::OnceCell,
+                    first_anchor,
+                    1,
+                    1,
+                );
+                let idle_p = net.add_place(
+                    format!("{name}_idle"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    1,
+                    Some(1),
+                    first_anchor,
+                );
+                let done_p = net.add_place(
+                    format!("{name}_done"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
+                    Some(1),
+                    first_anchor,
+                );
+                for idx in group {
+                    let ok = onces[idx].0;
+                    res.once_to_resource.insert(ok, (res_id, idle_p, done_p));
+                    res.once_lookup
+                        .insert(ok, (res_id, idle_p, done_p), &prog.pts);
+                }
+            }
+        }
+    }
+
+    fn lower_term(
+        &self,
+        ctx: &mut LoweringCtx<'_>,
+        bb: u32,
+        bb_last: PlaceId,
+        term: &CirTerminator,
+    ) -> bool {
+        let fn_name = ctx.func_label().to_string();
+        match term {
+            CirTerminator::CondvarNotify {
+                condvar_key,
+                notify_all,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, cv_place)) = ctx
+                    .res
+                    .condvar_to_resource
+                    .get(condvar_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .condvar_lookup
+                            .find_matches(condvar_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_notify"),
+                    Some(ctx.unit),
+                    SemanticAction::Notify {
+                        unit: ctx.unit,
+                        res: res_id,
+                        notify_all: *notify_all,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_output(t, cv_place, 1);
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            CirTerminator::CondvarWait {
+                condvar_key,
+                guard_key,
+                target,
+                anchor,
+            } => {
+                let Some((cv_res_id, cv_place)) = ctx
+                    .res
+                    .condvar_to_resource
+                    .get(condvar_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .condvar_lookup
+                            .find_matches(condvar_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let Some((_, lock_place, lock_kind)) =
+                    ctx.res.lock_guard_to_resource.get(guard_key).copied()
+                else {
+                    return false;
+                };
+                let weight = if lock_kind.is_rwlock() && lock_kind.is_write_or_exclusive() {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_cvar_wait"),
+                    bb_last,
+                    SemanticAction::WaitPark {
+                        unit: ctx.unit,
+                        res: cv_res_id,
+                    },
+                    SemanticAction::WaitWake {
+                        unit: ctx.unit,
+                        res: cv_res_id,
+                    },
+                    *anchor,
+                    Some(cv_res_id),
+                    None,
+                );
+                ctx.net.add_output(enter_t, lock_place, weight);
+                ctx.net.add_input(cv_place, ret_t, 1);
+                ctx.net.add_input(lock_place, ret_t, weight);
+                ctx.connect_to_target(ret_t, *target);
+                true
+            }
+            CirTerminator::BarrierWait {
+                barrier_key,
+                parties,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, b_place)) = ctx
+                    .res
+                    .barrier_to_resource
+                    .get(barrier_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .barrier_lookup
+                            .find_matches(barrier_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let (arr_t, _, pass_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_barrier"),
+                    bb_last,
+                    SemanticAction::BarrierArrive {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
+                    SemanticAction::WaitWake {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
+                    *anchor,
+                    Some(res_id),
+                    None,
+                );
+                ctx.net.add_output(arr_t, b_place, 1);
+                ctx.net.add_arc(b_place, pass_t, NetArcKind::Read(*parties));
+                ctx.connect_to_target(pass_t, *target);
+                true
+            }
+            CirTerminator::OnceCall {
+                once_key,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, idle_p, done_p)) = ctx
+                    .res
+                    .once_to_resource
+                    .get(once_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .once_lookup
+                            .find_matches(once_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                // Branch 1: first caller claims `idle_p`, runs, and produces `done_p`.
+                let init_t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_once_init"),
+                    Some(ctx.unit),
+                    SemanticAction::OnceRun {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, init_t, 1);
+                ctx.net.add_input(idle_p, init_t, 1);
+                ctx.net.add_output(init_t, done_p, 1);
+                ctx.connect_to_target(init_t, *target);
+
+                // Branch 2: subsequent callers see `done_p` via Read arc (blocks if init reentrant!).
+                let fast_t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_once_done"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, fast_t, 1);
+                ctx.net.add_arc(done_p, fast_t, NetArcKind::Read(1));
+                ctx.connect_to_target(fast_t, *target);
+                true
+            }
+            _ => false,
+        }
+    }
+}

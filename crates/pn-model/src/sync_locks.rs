@@ -1,0 +1,255 @@
+use pn_ir::{
+    AliasKey, CirProgram, CirTerminator, DiagnosticDb, LockKind, NetBuilder, PlaceId,
+    PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+};
+use rustc_hash::FxHashMap;
+
+use crate::alias_unifier::unify_alias_keys;
+use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+
+pub struct SyncLockModel;
+
+impl PrimitiveModel for SyncLockModel {
+    fn name(&self) -> &'static str {
+        "sync_locks"
+    }
+
+    fn register_resources(
+        &self,
+        prog: &CirProgram,
+        db: &mut DiagnosticDb,
+        net: &mut NetBuilder,
+        res: &mut ResourceTable,
+        opts: &LowerOptions,
+    ) {
+        let mut guards: Vec<(AliasKey, AliasKey, LockKind, Option<pn_ir::Spur>, pn_ir::SourceAnchorId)> =
+            Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+
+        for func in &prog.funcs {
+            for local in func.locals.iter().chain(func.projected_guards.iter()) {
+                if let Some(PrimitiveLocalTag::LockGuard {
+                    kind,
+                    receiver,
+                    field,
+                }) = &local.tag
+                {
+                    if kind.is_async() {
+                        continue;
+                    }
+                    let guard_key = AliasKey::with_field(func.id, local.idx, *field);
+                    if !seen.insert(guard_key) {
+                        continue;
+                    }
+                    let recv_key = receiver.unwrap_or(guard_key);
+                    guards.push((guard_key, recv_key, *kind, local.var_name, local.anchor));
+                }
+            }
+        }
+
+        if guards.is_empty() {
+            return;
+        }
+
+        let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
+        let groups = unify_alias_keys(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+
+        for (group_idx, group) in groups.into_iter().enumerate() {
+            let (_, first_recv, first_kind, first_sym, first_anchor) = guards[group[0]];
+            let is_rw = first_kind.is_rwlock();
+            let (kind, cap, prefix) = if is_rw {
+                (
+                    ResourceKind::SyncRwLock {
+                        max_readers: opts.rwlock_capacity,
+                    },
+                    opts.rwlock_capacity,
+                    "RwLock",
+                )
+            } else {
+                (ResourceKind::SyncMutex, 1, "Mutex")
+            };
+            let var_sym = group.iter().find_map(|&idx| guards[idx].3).or(first_sym);
+            let display_name = match var_sym {
+                Some(sym) => format!("{}#{}", db.resolve(sym), group_idx),
+                None => format!("{prefix}_{group_idx}"),
+            };
+            let res_id = db.add_resource(
+                display_name.clone(),
+                var_sym,
+                kind,
+                first_anchor,
+                cap,
+                cap,
+            );
+            let pool_place = net.add_place(
+                display_name,
+                PlaceRoleKind::ResourcePool(res_id),
+                cap,
+                Some(cap),
+                first_anchor,
+            );
+            let _ = first_recv;
+            for idx in group {
+                let (gk, rk, gkind, _, _) = guards[idx];
+                res.lock_guard_to_resource
+                    .insert(gk, (res_id, pool_place, gkind));
+                res.lock_receiver_lookup
+                    .insert(rk, (res_id, pool_place, gkind), &prog.pts);
+            }
+        }
+    }
+
+    fn lower_term(
+        &self,
+        ctx: &mut LoweringCtx<'_>,
+        bb: u32,
+        bb_last: PlaceId,
+        term: &CirTerminator,
+    ) -> bool {
+        let fn_name = ctx.func_label().to_string();
+        match term {
+            CirTerminator::LockAcquire {
+                kind,
+                guard_key,
+                receiver_key,
+                target,
+                anchor,
+                ..
+            } if !kind.is_async() => {
+                let Some((res_id, pool_place, resolved_kind)) = ctx
+                    .res
+                    .lock_guard_to_resource
+                    .get(guard_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .lock_receiver_lookup
+                            .find_matches(receiver_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let effective_kind = if resolved_kind.is_rwlock() {
+                    *kind
+                } else {
+                    resolved_kind
+                };
+                let is_write = effective_kind.is_write_or_exclusive();
+                let weight = if effective_kind.is_rwlock() && is_write {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                // Model as two-step ContendWait -> AcquireEnter so starvation/deadlock formulas
+                // can distinguish "contending at lock" from "holding lock".
+                let (try_t, _, enter_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_lock"),
+                    bb_last,
+                    SemanticAction::AcquireTry {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                    },
+                    SemanticAction::AcquireEnter {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                    },
+                    *anchor,
+                    None,
+                    Some(res_id),
+                );
+                let _ = try_t;
+                ctx.net.add_input(pool_place, enter_t, weight);
+                ctx.connect_to_target(enter_t, *target);
+                true
+            }
+            CirTerminator::LockRelease {
+                guard_key,
+                kind,
+                target,
+                is_cleanup,
+                anchor,
+            } if !kind.is_async() => {
+                let Some((res_id, pool_place, resolved_kind)) =
+                    ctx.res.lock_guard_to_resource.get(guard_key).copied()
+                else {
+                    return false;
+                };
+                let effective_kind = if resolved_kind.is_rwlock() {
+                    *kind
+                } else {
+                    resolved_kind
+                };
+                let is_write = effective_kind.is_write_or_exclusive();
+                let weight = if effective_kind.is_rwlock() && is_write {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_unlock"),
+                    Some(ctx.unit),
+                    SemanticAction::Release {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                        is_cleanup: *is_cleanup,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_output(t, pool_place, weight);
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            CirTerminator::Drop {
+                local,
+                target,
+                anchor,
+            } => {
+                // Check if dropped local is a plain sync guard.
+                let gk = AliasKey::new(ctx.func.id, *local);
+                let Some((res_id, pool_place, kind)) =
+                    ctx.res.lock_guard_to_resource.get(&gk).copied()
+                else {
+                    return false;
+                };
+                if kind.is_async() {
+                    return false;
+                }
+                let is_write = kind.is_write_or_exclusive();
+                let weight = if kind.is_rwlock() && is_write {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_drop_unlock"),
+                    Some(ctx.unit),
+                    SemanticAction::Release {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                        is_cleanup: false,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_output(t, pool_place, weight);
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn collect_guard_lookup_map(res: &ResourceTable) -> FxHashMap<AliasKey, PlaceId> {
+    res.lock_guard_to_resource
+        .iter()
+        .map(|(k, (_, p, _))| (*k, *p))
+        .collect()
+}

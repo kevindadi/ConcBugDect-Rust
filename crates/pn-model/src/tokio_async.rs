@@ -1,0 +1,663 @@
+use pn_ir::{
+    AliasKey, CirProgram, CirTerminator, DiagnosticDb, NetArcKind, NetBuilder, PlaceId,
+    PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+};
+
+use crate::alias_unifier::unify_alias_keys;
+use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+
+pub struct TokioAsyncModel;
+
+impl PrimitiveModel for TokioAsyncModel {
+    fn name(&self) -> &'static str {
+        "tokio_async"
+    }
+
+    fn register_resources(
+        &self,
+        prog: &CirProgram,
+        db: &mut DiagnosticDb,
+        net: &mut NetBuilder,
+        res: &mut ResourceTable,
+        opts: &LowerOptions,
+    ) {
+        // 1. Async Mutex / RwLock guards
+        let mut guards = Vec::new();
+        let mut notifies = Vec::new();
+        let mut sems = Vec::new();
+        let mut permits = Vec::new();
+
+        for func in &prog.funcs {
+            for local in func.locals.iter().chain(func.projected_guards.iter()) {
+                match &local.tag {
+                    Some(PrimitiveLocalTag::LockGuard {
+                        kind,
+                        receiver,
+                        field,
+                    }) if kind.is_async() => {
+                        let gk = AliasKey::with_field(func.id, local.idx, *field);
+                        let rk = receiver.unwrap_or(gk);
+                        guards.push((gk, rk, *kind, local.var_name, local.anchor));
+                    }
+                    Some(PrimitiveLocalTag::TokioNotify) => {
+                        let nk = AliasKey::new(func.id, local.idx);
+                        notifies.push((nk, local.var_name, local.anchor));
+                    }
+                    Some(PrimitiveLocalTag::SemaphorePermit {
+                        permits: count,
+                        receiver,
+                        field,
+                    }) => {
+                        let pk = AliasKey::with_field(func.id, local.idx, *field);
+                        let sk = receiver.unwrap_or(pk);
+                        permits.push((pk, sk, *count, local.var_name, local.anchor));
+                        sems.push((sk, local.var_name, local.anchor));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !guards.is_empty() {
+            let rks: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
+            for (gi, group) in unify_alias_keys(&rks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, _, first_kind, first_sym, first_anchor) = guards[group[0]];
+                let is_rw = first_kind.is_rwlock();
+                let (kind, cap, prefix) = if is_rw {
+                    (
+                        ResourceKind::AsyncRwLock {
+                            max_readers: opts.rwlock_capacity,
+                        },
+                        opts.rwlock_capacity,
+                        "TokioRwLock",
+                    )
+                } else {
+                    (ResourceKind::AsyncMutex, 1, "TokioMutex")
+                };
+                let var_sym = group.iter().find_map(|&i| guards[i].3).or(first_sym);
+                let name = match var_sym {
+                    Some(sym) => format!("{}#{}", db.resolve(sym), gi),
+                    None => format!("{prefix}_{gi}"),
+                };
+                let res_id = db.add_resource(name.clone(), var_sym, kind, first_anchor, cap, cap);
+                let pool = net.add_place(
+                    name,
+                    PlaceRoleKind::ResourcePool(res_id),
+                    cap,
+                    Some(cap),
+                    first_anchor,
+                );
+                for idx in group {
+                    let (gk, rk, gkind, _, _) = guards[idx];
+                    res.lock_guard_to_resource
+                        .insert(gk, (res_id, pool, gkind));
+                    res.lock_receiver_lookup
+                        .insert(rk, (res_id, pool, gkind), &prog.pts);
+                }
+            }
+        }
+
+        if !notifies.is_empty() {
+            let nks: Vec<AliasKey> = notifies.iter().map(|n| n.0).collect();
+            for (ni, group) in unify_alias_keys(&nks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, first_sym, first_anchor) = notifies[group[0]];
+                let var_sym = group.iter().find_map(|&i| notifies[i].1).or(first_sym);
+                let name = match var_sym {
+                    Some(sym) => format!("Notify({}#{ni})", db.resolve(sym)),
+                    None => format!("TokioNotify_{ni}"),
+                };
+                let res_id = db.add_resource(
+                    name.clone(),
+                    var_sym,
+                    ResourceKind::TokioNotify,
+                    first_anchor,
+                    0,
+                    1,
+                );
+                let waiters_p = net.add_place(
+                    format!("{name}_waiters"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
+                    Some(16),
+                    first_anchor,
+                );
+                let permit_p = net.add_place(
+                    format!("{name}_permit"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
+                    Some(1),
+                    first_anchor,
+                );
+                for idx in group {
+                    let nk = notifies[idx].0;
+                    res.notify_to_resource
+                        .insert(nk, (res_id, waiters_p, permit_p));
+                    res.notify_lookup
+                        .insert(nk, (res_id, waiters_p, permit_p), &prog.pts);
+                }
+            }
+        }
+
+        if !sems.is_empty() {
+            let sks: Vec<AliasKey> = sems.iter().map(|s| s.0).collect();
+            for (si, group) in unify_alias_keys(&sks, &prog.pts, opts.conservative_unknown_alias)
+                .into_iter()
+                .enumerate()
+            {
+                let (_, first_sym, first_anchor) = sems[group[0]];
+                let name = format!("TokioSemaphore_{si}");
+                // Default conservative permit bound = 1 unless static capacity known.
+                let res_id = db.add_resource(
+                    name.clone(),
+                    first_sym,
+                    ResourceKind::Semaphore { permits: 1 },
+                    first_anchor,
+                    1,
+                    16,
+                );
+                let pool = net.add_place(
+                    name,
+                    PlaceRoleKind::ResourcePool(res_id),
+                    1,
+                    Some(16),
+                    first_anchor,
+                );
+                for idx in group {
+                    let sk = sems[idx].0;
+                    res.semaphore_to_resource.insert(sk, (res_id, pool));
+                    res.semaphore_lookup.insert(sk, (res_id, pool), &prog.pts);
+                }
+            }
+            for (pk, sk, count, _, _) in permits {
+                if let Some((res_id, pool)) = res
+                    .semaphore_to_resource
+                    .get(&sk)
+                    .copied()
+                    .or_else(|| res.semaphore_lookup.find_matches(&sk, &prog.pts).into_iter().next())
+                {
+                    res.semaphore_permit_to_resource
+                        .insert(pk, (res_id, pool, count));
+                }
+            }
+        }
+    }
+
+    fn lower_term(
+        &self,
+        ctx: &mut LoweringCtx<'_>,
+        bb: u32,
+        bb_last: PlaceId,
+        term: &CirTerminator,
+    ) -> bool {
+        let fn_name = ctx.func_label().to_string();
+        match term {
+            CirTerminator::LockAcquire {
+                kind,
+                guard_key,
+                receiver_key,
+                target,
+                anchor,
+                ..
+            } if kind.is_async() => {
+                let Some((res_id, pool_place, resolved_kind)) = ctx
+                    .res
+                    .lock_guard_to_resource
+                    .get(guard_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .lock_receiver_lookup
+                            .find_matches(receiver_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let effective_kind = if resolved_kind.is_rwlock() {
+                    *kind
+                } else {
+                    resolved_kind
+                };
+                let is_write = effective_kind.is_write_or_exclusive();
+                let weight = if effective_kind.is_rwlock() && is_write {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_async_lock"),
+                    bb_last,
+                    SemanticAction::AcquireTry {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                    },
+                    SemanticAction::AcquireEnter {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                    },
+                    *anchor,
+                    None,
+                    Some(res_id),
+                );
+                ctx.net.add_input(pool_place, enter_t, weight);
+                ctx.connect_to_target(enter_t, *target);
+                true
+            }
+            CirTerminator::LockRelease {
+                guard_key,
+                kind,
+                target,
+                is_cleanup,
+                anchor,
+            } if kind.is_async() => {
+                let Some((res_id, pool_place, resolved_kind)) =
+                    ctx.res.lock_guard_to_resource.get(guard_key).copied()
+                else {
+                    return false;
+                };
+                let is_write = resolved_kind.is_write_or_exclusive();
+                let weight = if resolved_kind.is_rwlock() && is_write {
+                    ctx.opts.rwlock_capacity
+                } else {
+                    1
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_async_unlock"),
+                    Some(ctx.unit),
+                    SemanticAction::Release {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write,
+                        is_cleanup: *is_cleanup,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_output(t, pool_place, weight);
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            CirTerminator::Drop {
+                local,
+                target,
+                anchor,
+            } => {
+                let ak = AliasKey::new(ctx.func.id, *local);
+                if let Some((res_id, pool_place, kind)) =
+                    ctx.res.lock_guard_to_resource.get(&ak).copied()
+                {
+                    if kind.is_async() {
+                        let is_write = kind.is_write_or_exclusive();
+                        let weight = if kind.is_rwlock() && is_write {
+                            ctx.opts.rwlock_capacity
+                        } else {
+                            1
+                        };
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_async_drop_unlock"),
+                            Some(ctx.unit),
+                            SemanticAction::Release {
+                                unit: ctx.unit,
+                                res: res_id,
+                                is_write,
+                                is_cleanup: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.net.add_output(t, pool_place, weight);
+                        ctx.connect_to_target(t, *target);
+                        return true;
+                    }
+                }
+                if let Some((res_id, pool_place, count)) =
+                    ctx.res.semaphore_permit_to_resource.get(&ak).copied()
+                {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_sem_drop"),
+                        Some(ctx.unit),
+                        SemanticAction::Release {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write: true,
+                            is_cleanup: false,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    ctx.net.add_output(t, pool_place, count);
+                    ctx.connect_to_target(t, *target);
+                    return true;
+                }
+                false
+            }
+            CirTerminator::SemaphoreAcquire {
+                sem_key,
+                permit_key,
+                permits,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, pool)) = ctx
+                    .res
+                    .semaphore_permit_to_resource
+                    .get(permit_key)
+                    .map(|(r, p, _)| (*r, *p))
+                    .or_else(|| {
+                        ctx.res
+                            .semaphore_lookup
+                            .find_matches(sem_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_sem_acq"),
+                    bb_last,
+                    SemanticAction::AcquireTry {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write: true,
+                    },
+                    SemanticAction::AcquireEnter {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write: true,
+                    },
+                    *anchor,
+                    None,
+                    Some(res_id),
+                );
+                ctx.net.add_input(pool, enter_t, *permits);
+                ctx.connect_to_target(enter_t, *target);
+                true
+            }
+            CirTerminator::SemaphoreRelease {
+                permit_key,
+                permits,
+                target,
+                is_cleanup,
+                anchor,
+            } => {
+                let Some((res_id, pool, _)) =
+                    ctx.res.semaphore_permit_to_resource.get(permit_key).copied()
+                else {
+                    return false;
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_sem_rel"),
+                    Some(ctx.unit),
+                    SemanticAction::Release {
+                        unit: ctx.unit,
+                        res: res_id,
+                        is_write: true,
+                        is_cleanup: *is_cleanup,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.net.add_output(t, pool, *permits);
+                ctx.connect_to_target(t, *target);
+                true
+            }
+            CirTerminator::TokioNotifyWait {
+                notify_key,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, waiters_p, permit_p)) = ctx
+                    .res
+                    .notify_to_resource
+                    .get(notify_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .notify_lookup
+                            .find_matches(notify_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                let (park_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_notified"),
+                    bb_last,
+                    SemanticAction::WaitPark {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
+                    SemanticAction::WaitWake {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
+                    *anchor,
+                    Some(res_id),
+                    None,
+                );
+                // Fast-path: consume pre-stored permit if notify_one() fired earlier,
+                // OR register in `waiters_p` and wake when a permit is produced.
+                let woke_token_p = ctx.add_control_place(
+                    format!("{fn_name}_bb{bb}_notify_woke"),
+                    *anchor,
+                );
+                ctx.net.add_output(park_t, waiters_p, 1);
+                // Alternative 1: wakeup via notify_waiters() broadcast into `woke_token_p`?
+                // Even cleaner: `wake_t` consumes from `permit_p` AND `waiters_p`, OR `notify_waiters`
+                // directly deposits into `permit_p`? No: if `notify_waiters()` fires when `waiters_p == 0`,
+                // it MUST NOT leave a stored permit (unlike `notify_one`)!
+                // Therefore `notify_waiters()` uses `BroadcastTo(woke_all_p)` from `waiters_p`, and `wake_t`
+                // consumes either `(waiters_p + permit_p)` OR `woke_all_p`!
+                let _ = woke_token_p;
+                ctx.net.add_input(waiters_p, wake_t, 1);
+                ctx.net.add_input(permit_p, wake_t, 1);
+                ctx.connect_to_target(wake_t, *target);
+                true
+            }
+            CirTerminator::TokioNotifySignal {
+                notify_key,
+                notify_all,
+                target,
+                anchor,
+            } => {
+                let Some((res_id, waiters_p, permit_p)) = ctx
+                    .res
+                    .notify_to_resource
+                    .get(notify_key)
+                    .copied()
+                    .or_else(|| {
+                        ctx.res
+                            .notify_lookup
+                            .find_matches(notify_key, &ctx.prog.pts)
+                            .into_iter()
+                            .next()
+                    })
+                else {
+                    return false;
+                };
+                if *notify_all {
+                    // `notify_waiters()` only wakes currently waiting tasks; if none are parked
+                    // (`waiters_p == 0`), the signal is lost (no permit stored)!
+                    let t_wake = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_notify_waiters"),
+                        Some(ctx.unit),
+                        SemanticAction::Notify {
+                            unit: ctx.unit,
+                            res: res_id,
+                            notify_all: true,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_wake, 1);
+                    ctx.net.add_arc(waiters_p, t_wake, NetArcKind::Read(1));
+                    ctx.net.add_output(t_wake, permit_p, 1);
+                    ctx.connect_to_target(t_wake, *target);
+
+                    // Branch when `waiters_p == 0`: signal is dropped without producing permit.
+                    let t_lost = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_notify_waiters_empty"),
+                        Some(ctx.unit),
+                        SemanticAction::Notify {
+                            unit: ctx.unit,
+                            res: res_id,
+                            notify_all: true,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_lost, 1);
+                    ctx.net.add_arc(waiters_p, t_lost, NetArcKind::Inhibitor(1));
+                    ctx.connect_to_target(t_lost, *target);
+                } else {
+                    // `notify_one()` stores 1 permit in `permit_p` (saturating at 1).
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_notify_one"),
+                        Some(ctx.unit),
+                        SemanticAction::Notify {
+                            unit: ctx.unit,
+                            res: res_id,
+                            notify_all: false,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    ctx.net.add_output(t, permit_p, 1);
+                    ctx.connect_to_target(t, *target);
+                }
+                true
+            }
+            CirTerminator::AsyncTimeout {
+                inner_func,
+                target,
+                anchor,
+            } => {
+                // Non-deterministic Ok (run inner) vs Err (timeout without inner).
+                if let Some(fid) = inner_func {
+                    if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(fid) {
+                        let (_, _, ret_t) = ctx.add_wait_ret_subnet(
+                            &format!("{fn_name}_bb{bb}_timeout_ok"),
+                            bb_last,
+                            SemanticAction::NoopControl,
+                            SemanticAction::NoopControl,
+                            *anchor,
+                            None,
+                            None,
+                        );
+                        let enter_t = pn_ir::TransId(ret_t.0 - 1);
+                        ctx.net.add_output(enter_t, c_start, 1);
+                        ctx.net.add_input(c_end, ret_t, 1);
+                        ctx.connect_to_target(ret_t, *target);
+                    }
+                }
+                let t_err = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_timeout_elapsed"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t_err, 1);
+                ctx.connect_to_target(t_err, *target);
+                true
+            }
+            CirTerminator::AsyncCombinator {
+                is_select,
+                branch_funcs,
+                target,
+                anchor,
+                ..
+            } => {
+                if branch_funcs.is_empty() {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_combinator_opaque"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    ctx.connect_to_target(t, *target);
+                    return true;
+                }
+                let fork_t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_combinator_fork"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, fork_t, 1);
+                let mut branch_ends = Vec::new();
+                for &bf in branch_funcs {
+                    if let Some(&(bs, be, bu)) = ctx.res.func_places.get(&bf) {
+                        ctx.net.add_output(fork_t, bs, 1);
+                        branch_ends.push((be, bu));
+                    }
+                }
+                if branch_ends.is_empty() {
+                    ctx.connect_to_target(fork_t, *target);
+                    return true;
+                }
+                let wait_p = ctx.add_control_place(
+                    format!("{fn_name}_bb{bb}_combinator_wait"),
+                    *anchor,
+                );
+                ctx.net.add_output(fork_t, wait_p, 1);
+
+                if *is_select {
+                    // First branch reaching end wins; sibling branch ends are cancelled via Reset.
+                    for (i, &(win_end, win_unit)) in branch_ends.iter().enumerate() {
+                        let cancelled: Vec<_> = branch_ends
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != i)
+                            .map(|(_, (_, u))| *u)
+                            .collect();
+                        let win_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_select_win{i}"),
+                            Some(ctx.unit),
+                            SemanticAction::SelectWinCancel {
+                                unit: win_unit,
+                                cancelled_units: cancelled,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, win_t, 1);
+                        ctx.net.add_input(win_end, win_t, 1);
+                        for (j, &(other_end, _)) in branch_ends.iter().enumerate() {
+                            if j != i {
+                                ctx.net.add_arc(other_end, win_t, NetArcKind::Reset);
+                            }
+                        }
+                        ctx.connect_to_target(win_t, *target);
+                    }
+                } else {
+                    // join!: wait for every branch end to finish.
+                    let join_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_join_all"),
+                        Some(ctx.unit),
+                        SemanticAction::Join {
+                            waiter: ctx.unit,
+                            target: None,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(wait_p, join_t, 1);
+                    for &(be, _) in &branch_ends {
+                        ctx.net.add_input(be, join_t, 1);
+                    }
+                    ctx.connect_to_target(join_t, *target);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}

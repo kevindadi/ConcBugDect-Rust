@@ -1,0 +1,143 @@
+use pn_ir::{
+    AliasKey, CirProgram, CirStmtOp, CirTerminator, DiagnosticDb, NetBuilder, PlaceId,
+    PrimitiveLocalTag, ResourceId, ResourceKind, SemanticAction, SharedAccessEvent, SourceAnchorId,
+};
+use rustc_hash::FxHashMap;
+
+use crate::alias_unifier::unify_alias_keys;
+use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+
+pub struct SharedMemModel;
+
+impl PrimitiveModel for SharedMemModel {
+    fn name(&self) -> &'static str {
+        "shared_mem"
+    }
+
+    fn register_resources(
+        &self,
+        prog: &CirProgram,
+        db: &mut DiagnosticDb,
+        _net: &mut NetBuilder,
+        res: &mut ResourceTable,
+        opts: &LowerOptions,
+    ) {
+        if !opts.emit_shared_mem {
+            return;
+        }
+        let mut shared_vars = Vec::new();
+        for func in &prog.funcs {
+            for local in &func.locals {
+                if let Some(PrimitiveLocalTag::RawPtrOrShared { is_static_mut }) = local.tag {
+                    shared_vars.push((
+                        AliasKey::new(func.id, local.idx),
+                        is_static_mut,
+                        local.var_name,
+                        local.anchor,
+                    ));
+                }
+            }
+        }
+        if shared_vars.is_empty() {
+            return;
+        }
+        let aks: Vec<AliasKey> = shared_vars.iter().map(|s| s.0).collect();
+        for (gi, group) in unify_alias_keys(&aks, &prog.pts, opts.conservative_unknown_alias)
+            .into_iter()
+            .enumerate()
+        {
+            let (_, is_static_mut, first_sym, first_anchor) = shared_vars[group[0]];
+            let var_sym = group.iter().find_map(|&i| shared_vars[i].2).or(first_sym);
+            let name = match var_sym {
+                Some(sym) => format!("{}#{gi}", db.resolve(sym)),
+                None => format!("SharedMem_{gi}"),
+            };
+            let res_id = db.add_resource(
+                name,
+                var_sym,
+                ResourceKind::SharedMemLoc { is_static_mut },
+                first_anchor,
+                1,
+                1,
+            );
+            for idx in group {
+                res.shared_mem_lookup
+                    .insert(shared_vars[idx].0, res_id, &prog.pts);
+            }
+        }
+    }
+
+    fn lower_stmt(&self, ctx: &mut LoweringCtx<'_>, _bb: u32, op: &CirStmtOp) -> bool {
+        if !ctx.opts.emit_shared_mem {
+            return false;
+        }
+        let CirStmtOp::SharedMemAccess {
+            alias,
+            is_write,
+            bb,
+            anchor,
+            ..
+        } = op;
+        let matches = ctx
+            .res
+            .shared_mem_lookup
+            .find_matches(alias, &ctx.prog.pts);
+        for res_id in matches {
+            ctx.pending_shared_ops.push(SharedAccessEvent {
+                res: res_id,
+                is_write: *is_write,
+                bb: *bb,
+                anchor: *anchor,
+            });
+        }
+        true
+    }
+
+    fn lower_term(
+        &self,
+        _ctx: &mut LoweringCtx<'_>,
+        _bb: u32,
+        _bb_last: PlaceId,
+        _term: &CirTerminator,
+    ) -> bool {
+        false
+    }
+}
+
+/// Merge all `SharedAccessEvent`s buffered inside `bb` (write beats read per resource)
+/// and insert a single observable `SemanticAction::SharedMem` transition before the terminator.
+pub fn flush_block_shared_ops(
+    ctx: &mut LoweringCtx<'_>,
+    bb: u32,
+    anchor: SourceAnchorId,
+) {
+    if ctx.pending_shared_ops.is_empty() {
+        return;
+    }
+    let mut merged: FxHashMap<ResourceId, SharedAccessEvent> = FxHashMap::default();
+    for ev in ctx.pending_shared_ops.drain(..) {
+        merged
+            .entry(ev.res)
+            .and_modify(|existing| {
+                if ev.is_write && !existing.is_write {
+                    *existing = ev;
+                }
+            })
+            .or_insert(ev);
+    }
+    let mut events: Vec<SharedAccessEvent> = merged.into_values().collect();
+    events.sort_by_key(|e| (e.res.0, e.is_write));
+
+    let fn_name = ctx.func_label().to_string();
+    let t = ctx.net.add_transition(
+        format!("{fn_name}_bb{bb}_shared_mem"),
+        Some(ctx.unit),
+        SemanticAction::SharedMem(events),
+        anchor,
+    );
+    let last_p = ctx.bb_last[&bb];
+    ctx.net.add_input(last_p, t, 1);
+    let next_p = ctx.add_control_place(format!("{fn_name}_bb{bb}_shared_ready"), anchor);
+    ctx.net.add_output(t, next_p, 1);
+    ctx.bb_last.insert(bb, next_p);
+}
