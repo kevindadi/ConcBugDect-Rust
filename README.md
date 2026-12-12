@@ -24,7 +24,7 @@ ConcBugDect-Rust combines a modular 5-crate analysis backend under `crates/` wit
 | ---- | ---- |
 | [`src/bin/pn.rs`](src/bin/pn.rs) & [`src/bin/cargo-pn.rs`](src/bin/cargo-pn.rs) | `RUSTC_WRAPPER` compiler driver (`pn`) and `cargo pn` CLI subcommand |
 | [`src/frontend/mir_to_cir.rs`](src/frontend/mir_to_cir.rs) | `rustc_private` MIR + pointer-analysis lowering into `MirCir` & `DiagnosticDb` |
-| [`src/frontend/callgraph.rs`](src/frontend/callgraph.rs), [`blocking.rs`](src/frontend/blocking.rs), [`api_regex.rs`](src/frontend/api_regex.rs), [`mir_utils.rs`](src/frontend/mir_utils.rs) | Monomorphized call graph, sync guard/condvar collection, concurrency API matching, MIR helpers |
+| [`src/frontend/callgraph.rs`](src/frontend/callgraph.rs), [`coroutine_layout.rs`](src/frontend/coroutine_layout.rs), [`blocking.rs`](src/frontend/blocking.rs), [`api_regex.rs`](src/frontend/api_regex.rs), [`mir_utils.rs`](src/frontend/mir_utils.rs) | Monomorphized call graph, exact `tcx.coroutine_layout` state mapping, sync guard/condvar collection, concurrency API matching, MIR helpers |
 | [`src/memory/`](src/memory/mod.rs) | Whole-program field-sensitive k-CFA pointer analysis (`pta/`) and `AliasEngine` |
 | [`src/callback.rs`](src/callback.rs), [`config.rs`](src/config.rs), [`options.rs`](src/options.rs), [`lib.rs`](src/lib.rs) | End-to-end compiler callback pipeline, TOML configuration (`pn.toml`), CLI options |
 | [`src/util/`](src/util/mod.rs) | MIR DOT export (`--viz-mir`), memory watcher, `rustc` formatting helpers |
@@ -32,8 +32,8 @@ ConcBugDect-Rust combines a modular 5-crate analysis backend under `crates/` wit
 ## Supported Concurrency Primitives
 
 - **Synchronous locks & barriers**: `std::sync::{Mutex, RwLock, Condvar, Barrier, Once, OnceLock}`, `parking_lot::{Mutex, RwLock}`, `spin::{Mutex, RwLock}`
-- **Tokio async ecosystem**: `tokio::spawn`, `JoinHandle` / `Vec<JoinHandle>`, `tokio::join!`, `tokio::select!`, `tokio::task::yield_now`, `tokio::time::timeout`, `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}`
-- **Data & lock-free concurrency**: `std::thread::{spawn, scope}`, `rayon` parallel scopes, `std::sync::atomic::Atomic*`, raw pointers and `static mut`
+- **Tokio async ecosystem**: `tokio::spawn`, `JoinHandle` / `Vec<JoinHandle>`, `tokio::join!`, `tokio::select!` (including mid-suspend branch cancellation and `CoroutineDrop` cleanup), `tokio::task::yield_now`, `tokio::time::{sleep, interval, timeout}` (with opt-in `--timer-order` deadline-epoch ordering), `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}`
+- **Cross-domain & lock-free concurrency**: `std::thread::{spawn, scope}` + `tokio::spawn` shared-lock interaction, `rayon` parallel scopes, `std::sync::atomic::Atomic*`, raw pointers and `static mut`
 - **Channels**: `std::sync::mpsc::{channel, sync_channel}` and Tokio `mpsc` / `oneshot`
 
 ## Detectors, Formula Engine & Bug Classes
@@ -86,7 +86,7 @@ cargo install --path .
 ### Analyze a Cargo crate with `cargo pn`
 
 ```bash
-cargo pn -m all -p my_crate --por --format text,html,sarif
+cargo pn -m all -p my_crate --por --timer-order --format text,html,sarif
 ```
 
 ### Batch-detect crates with `detect.sh` / `detect.ps1`
@@ -123,6 +123,7 @@ PN_FLAGS="-p tokio-mutex-deadlock -m deadlock --pn-analysis-dir tmp/out" \
 | `-p, --pn-crate <NAME>` | Logical target crate / output directory name |
 | `--pn-analysis-dir <PATH>` | Output root directory (avoid `/build/` in path when using Cargo wrapper) |
 | `--por` | Enable static Ample/Sleep-set partial-order reduction |
+| `--timer-order` | Enable explicit timer-epoch deadline ordering for `tokio::time::sleep` and `interval` |
 | `--threads <N>` | Enable parallel lock-free state exploration across `N` worker threads |
 | `--no-reduce` | Disable property-preserving Petri net reduction |
 | `--no-state-eq-prune` | Disable `microlp` state-equation LP reachability pruning |
@@ -149,7 +150,7 @@ Standalone benchmark crates live under [`bench/`](bench/):
 - `bench/deadlock/` — synchronous, closure, coroutine `async`, and negative (no-deadlock) benchmarks
 - `bench/data-race/` — unsafe raw-pointer data-race benchmarks
 - `bench/atomic-violation/` — `AV1` / `AV2` / `AV3` atomicity violation benchmarks
-- `bench/tokio-async/` — Tokio mutex AB-BA deadlock, ordered Tokio mutex safe baseline, `Notify` lost wakeup, bounded `mpsc` deadlock, and sync lock held across `.await`
+- `bench/tokio-async/` — Tokio mutex AB-BA deadlock, ordered Tokio mutex safe baseline, `Notify` lost wakeup, bounded `mpsc` deadlock, sync lock held across `.await`, `tokio::select!` cancellation & branch deadlock, cross-domain `std::thread` + `tokio::spawn` shared locks, and `sleep` / `interval` `--timer-order` benchmarks
 
 Run workspace unit tests and full end-to-end regression suite ([`tests/regression.rs`](tests/regression.rs)):
 
@@ -164,4 +165,4 @@ cargo test --test regression -- --nocapture
 
 ## Documentation & License
 
-Additional architecture notes live in [`docs/`](docs/). Unresolved future items are tracked in [`todolist.md`](todolist.md). Licensed under MIT — see [LICENSE](LICENSE).
+Additional architecture notes live in [`docs/`](docs/). Licensed under MIT — see [LICENSE](LICENSE).
