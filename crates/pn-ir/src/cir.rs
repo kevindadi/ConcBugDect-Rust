@@ -189,6 +189,8 @@ pub enum FutureAcquireKind {
     TokioOneshotRecv,
     JoinHandleAwait,
     JoinSetJoinNext,
+    TokioSleep,
+    TokioIntervalTick,
     Timeout,
 }
 
@@ -406,8 +408,16 @@ pub enum CirTerminator {
         releases: Vec<CirDropRelease>,
         anchor: SourceAnchorId,
     },
+    AsyncTimerWait {
+        duration_ns: Option<u64>,
+        is_periodic: bool,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
     AsyncTimeout {
         inner_func: Option<u32>,
+        #[serde(default)]
+        duration_ns: Option<u64>,
         target: Option<u32>,
         anchor: SourceAnchorId,
     },

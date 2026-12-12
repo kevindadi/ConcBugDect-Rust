@@ -6,7 +6,8 @@ use pn_ir::{
 
 use crate::alias_unifier::unify_alias_keys;
 use crate::plugin::{
-    LowerOptions, LoweringCtx, PendingSelectCancel, PrimitiveModel, ResourceTable,
+    LowerOptions, LoweringCtx, PendingContendYield, PendingSelectCancel, PendingTimerWait,
+    PrimitiveModel, ResourceTable,
 };
 
 pub struct TokioAsyncModel;
@@ -234,7 +235,12 @@ impl PrimitiveModel for TokioAsyncModel {
                 } else {
                     1
                 };
-                let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                let enter_action = SemanticAction::AcquireEnter {
+                    unit: ctx.unit,
+                    res: res_id,
+                    is_write,
+                };
+                let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_async_lock"),
                     bb_last,
                     SemanticAction::AcquireTry {
@@ -242,18 +248,33 @@ impl PrimitiveModel for TokioAsyncModel {
                         res: res_id,
                         is_write,
                     },
-                    SemanticAction::AcquireEnter {
-                        unit: ctx.unit,
-                        res: res_id,
-                        is_write,
-                    },
+                    enter_action.clone(),
                     *anchor,
                     None,
                     Some(res_id),
                 );
                 ctx.net.add_input(pool_place, enter_t, weight);
-                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
-                    ctx.net.add_output(enter_t, hg.place, 1);
+                let held_guard = ctx
+                    .res
+                    .held_guard_places
+                    .get(&(ctx.func.id, *guard_key))
+                    .map(|hg| {
+                        ctx.net.add_output(enter_t, hg.place, 1);
+                        hg.place
+                    });
+                if ctx.opts.timer_ordering {
+                    ctx.pending_contend_yields.push(PendingContendYield {
+                        unit: ctx.unit,
+                        res: res_id,
+                        wait_p,
+                        pool_place,
+                        weight,
+                        enter_action,
+                        held_guard,
+                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                        anchor: *anchor,
+                        label: format!("{fn_name}_bb{bb}_async_lock"),
+                    });
                 }
                 ctx.connect_to_target(enter_t, *target);
                 true
@@ -377,7 +398,12 @@ impl PrimitiveModel for TokioAsyncModel {
                 else {
                     return false;
                 };
-                let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                let enter_action = SemanticAction::AcquireEnter {
+                    unit: ctx.unit,
+                    res: res_id,
+                    is_write: true,
+                };
+                let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_sem_acq"),
                     bb_last,
                     SemanticAction::AcquireTry {
@@ -385,18 +411,33 @@ impl PrimitiveModel for TokioAsyncModel {
                         res: res_id,
                         is_write: true,
                     },
-                    SemanticAction::AcquireEnter {
-                        unit: ctx.unit,
-                        res: res_id,
-                        is_write: true,
-                    },
+                    enter_action.clone(),
                     *anchor,
                     None,
                     Some(res_id),
                 );
                 ctx.net.add_input(pool, enter_t, *permits);
-                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *permit_key)) {
-                    ctx.net.add_output(enter_t, hg.place, 1);
+                let held_guard = ctx
+                    .res
+                    .held_guard_places
+                    .get(&(ctx.func.id, *permit_key))
+                    .map(|hg| {
+                        ctx.net.add_output(enter_t, hg.place, 1);
+                        hg.place
+                    });
+                if ctx.opts.timer_ordering {
+                    ctx.pending_contend_yields.push(PendingContendYield {
+                        unit: ctx.unit,
+                        res: res_id,
+                        wait_p,
+                        pool_place: pool,
+                        weight: *permits,
+                        enter_action,
+                        held_guard,
+                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                        anchor: *anchor,
+                        label: format!("{fn_name}_bb{bb}_sem_acq"),
+                    });
                 }
                 ctx.connect_to_target(enter_t, *target);
                 true
@@ -561,8 +602,55 @@ impl PrimitiveModel for TokioAsyncModel {
                 }
                 true
             }
+            CirTerminator::AsyncTimerWait {
+                duration_ns,
+                is_periodic,
+                target,
+                anchor,
+            } => {
+                let (wait_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_timer"),
+                    bb_last,
+                    SemanticAction::TimerWait {
+                        unit: ctx.unit,
+                        duration_ns: *duration_ns,
+                        is_periodic: *is_periodic,
+                    },
+                    SemanticAction::TimerWake {
+                        unit: ctx.unit,
+                        duration_ns: *duration_ns,
+                        is_periodic: *is_periodic,
+                    },
+                    *anchor,
+                    None,
+                    None,
+                );
+                if ctx.opts.timer_ordering
+                    && let Some(epoch_ns) = *duration_ns
+                    && let Some(site) = ctx.res.timer_site_places.get(&(ctx.unit, bb, None))
+                {
+                    let pre_armed = ctx
+                        .res
+                        .unit_leading_timer
+                        .get(&ctx.unit)
+                        .is_some_and(|&(lbb, _, _)| lbb == bb);
+                    if !pre_armed {
+                        ctx.net.add_output(wait_t, site.place, 1);
+                    }
+                    ctx.pending_timer_waits.push(PendingTimerWait {
+                        unit: ctx.unit,
+                        epoch_ns,
+                        wait_t,
+                        wake_t,
+                        site_place: site.place,
+                    });
+                }
+                ctx.connect_to_target(wake_t, *target);
+                true
+            }
             CirTerminator::AsyncTimeout {
                 inner_func,
+                duration_ns: _,
                 target,
                 anchor,
             } => {
@@ -643,6 +731,12 @@ impl PrimitiveModel for TokioAsyncModel {
                         CirSelectBranch::Coroutine(bf) => {
                             if let Some(&(bs, be, bu)) = ctx.res.func_places.get(bf) {
                                 ctx.net.add_output(fork_t, bs, 1);
+                                if ctx.opts.timer_ordering
+                                    && let Some(&(_, _, lead_place)) =
+                                        ctx.res.unit_leading_timer.get(&bu)
+                                {
+                                    ctx.net.add_output(fork_t, lead_place, 1);
+                                }
                                 branch_wires.push(BranchWire {
                                     end_p: be,
                                     unit: Some(bu),
@@ -651,7 +745,68 @@ impl PrimitiveModel for TokioAsyncModel {
                                 });
                             }
                         }
-                        CirSelectBranch::Timer { .. } | CirSelectBranch::ExternalReady => {
+                        CirSelectBranch::Timer { duration_ns } => {
+                            let ext_start = ctx.add_control_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_start"),
+                                *anchor,
+                            );
+                            let ext_wait = ctx.add_control_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_timer_wait"),
+                                *anchor,
+                            );
+                            let ext_end = ctx.add_control_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_end"),
+                                *anchor,
+                            );
+                            let wait_t = ctx.net.add_transition(
+                                format!("{fn_name}_bb{bb}_branch{bi}_wait"),
+                                Some(ctx.unit),
+                                SemanticAction::TimerWait {
+                                    unit: ctx.unit,
+                                    duration_ns: *duration_ns,
+                                    is_periodic: false,
+                                },
+                                *anchor,
+                            );
+                            let wake_t = ctx.net.add_transition(
+                                format!("{fn_name}_bb{bb}_branch{bi}_wake"),
+                                Some(ctx.unit),
+                                SemanticAction::TimerWake {
+                                    unit: ctx.unit,
+                                    duration_ns: *duration_ns,
+                                    is_periodic: false,
+                                },
+                                *anchor,
+                            );
+                            ctx.net.add_output(fork_t, ext_start, 1);
+                            ctx.net.add_input(ext_start, wait_t, 1);
+                            ctx.net.add_output(wait_t, ext_wait, 1);
+                            ctx.net.add_input(ext_wait, wake_t, 1);
+                            ctx.net.add_output(wake_t, ext_end, 1);
+                            let mut synthetic_places = vec![ext_start, ext_wait, ext_end];
+                            if ctx.opts.timer_ordering
+                                && let Some(epoch_ns) = *duration_ns
+                                && let Some(site) =
+                                    ctx.res.timer_site_places.get(&(ctx.unit, bb, Some(bi)))
+                            {
+                                ctx.net.add_output(fork_t, site.place, 1);
+                                synthetic_places.push(site.place);
+                                ctx.pending_timer_waits.push(PendingTimerWait {
+                                    unit: ctx.unit,
+                                    epoch_ns,
+                                    wait_t,
+                                    wake_t,
+                                    site_place: site.place,
+                                });
+                            }
+                            branch_wires.push(BranchWire {
+                                end_p: ext_end,
+                                unit: None,
+                                func_id: None,
+                                synthetic_places,
+                            });
+                        }
+                        CirSelectBranch::ExternalReady => {
                             let ext_start = ctx.add_control_place(
                                 format!("{fn_name}_bb{bb}_branch{bi}_start"),
                                 *anchor,

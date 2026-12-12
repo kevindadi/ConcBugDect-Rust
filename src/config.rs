@@ -71,6 +71,9 @@ pub struct PnConfig {
     /// Enable LP state-equation pruning before model checking reachability targets.
     #[serde(default = "default_true")]
     pub state_eq_prune: bool,
+    /// Enable explicit timer-epoch deadline ordering for `tokio::time::sleep` / `interval`.
+    #[serde(default)]
+    pub timer_ordering: bool,
     /// Named temporal logic specifications (`INV:` / `CTL:` / `LTL:`) from `pn.toml`.
     #[serde(default)]
     pub specs: BTreeMap<String, String>,
@@ -113,6 +116,7 @@ impl Default for PnConfig {
             report_level: ReportLevel::Developer,
             threads: default_threads(),
             state_eq_prune: true,
+            timer_ordering: false,
             specs: BTreeMap::new(),
         }
     }

@@ -19,6 +19,7 @@ OPTIONS:
     --pn-analysis-dir <PATH>       Directory for Petri net analysis outputs
     --report-level <LEVEL>         Report audience: developer or research [default: developer]
     --por                          Enable static Ample/Sleep-set partial-order reduction
+    --timer-order                  Enable explicit timer-epoch ordering for sleep/interval
     --threads <N>                  Parallel state-space exploration worker threads
     --no-reduce                    Disable property-preserving Petri net reduction
     --no-state-eq-prune            Disable LP state-equation reachability pruning

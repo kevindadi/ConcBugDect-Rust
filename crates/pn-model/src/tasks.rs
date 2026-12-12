@@ -50,6 +50,11 @@ impl PrimitiveModel for TaskControlModel {
                 ctx.net.add_input(bb_last, t, 1);
                 if let Some((c_start, c_end, cu)) = child_places {
                     ctx.net.add_output(t, c_start, 1);
+                    if ctx.opts.timer_ordering
+                        && let Some(&(_, _, lead_place)) = ctx.res.unit_leading_timer.get(&cu)
+                    {
+                        ctx.net.add_output(t, lead_place, 1);
+                    }
                     ctx.ordered_spawn_ends.push_back(c_end);
                     if let Some(hk) = handle_local {
                         ctx.spawn_handle_end.insert(*hk, (c_end, Some(cu)));

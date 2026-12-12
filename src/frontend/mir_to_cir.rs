@@ -14,9 +14,10 @@ use pn_ir::{
 };
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
+use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{
-    AggregateKind, BasicBlock, Body, Const, Local, Operand, Place, ProjectionElem, RETURN_PLACE,
-    Rvalue, StatementKind, TerminatorKind, VarDebugInfoContents,
+    AggregateKind, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, ProjectionElem,
+    RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, VarDebugInfoContents,
 };
 use rustc_middle::ty::{self, EarlyBinder, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{BytePos, Span};
@@ -387,6 +388,8 @@ struct FutureState {
     kind: FutureAcquireKind,
     receiver: AliasKey,
     pair_key: Option<Spur>,
+    duration_ns: Option<u64>,
+    inner_func: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,9 +429,17 @@ fn extract_single_func<'tcx>(
 
     // Track local copies/refs for JoinHandle Vecs and receiver/future/guard forwarding.
     let mut local_ref_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut local_ref_place_slot: FxHashMap<Local, PlaceSlot> = FxHashMap::default();
     let mut local_copy_source: FxHashMap<Local, (Local, Option<u32>)> = FxHashMap::default();
     let mut select_out_discr_locals: FxHashSet<Local> = FxHashSet::default();
     let mut future_origins: FxHashMap<PlaceSlot, FutureState> = FxHashMap::default();
+    let mut local_u64_const: FxHashMap<Local, u64> = FxHashMap::default();
+    let mut local_duration_ns: FxHashMap<Local, u64> = FxHashMap::default();
+    let mut interval_period_ns: FxHashMap<PlaceSlot, u64> = FxHashMap::default();
+    let mut interval_ticks_seen: FxHashMap<PlaceSlot, u32> = FxHashMap::default();
+    let mut interval_tick_site_ord: FxHashMap<(PlaceSlot, BasicBlock), u32> = FxHashMap::default();
+    let mut tuple_branch_durations: FxHashMap<Local, Vec<Option<u64>>> = FxHashMap::default();
+    let mut closure_tuple_upvar: FxHashMap<Local, Local> = FxHashMap::default();
     let mut joinhandle_vec_locals: FxHashSet<Local> = FxHashSet::default();
     let mut vec_alias_source: FxHashMap<Local, Local> = FxHashMap::default();
     let mut iter_vec_source: FxHashMap<Local, Local> = FxHashMap::default();
@@ -668,11 +679,11 @@ fn extract_single_func<'tcx>(
         }
     }
 
-    // Two-pass pre-pass for copy/ref chains, 2-hop coroutine Future origins, poll->guard extraction, and Vec<JoinHandle>.
+    // Three-pass pre-pass for copy/ref chains, 2-hop coroutine Future origins, poll->guard extraction, and Vec<JoinHandle>.
     let mut assign_forward_from_local: FxHashMap<Local, Vec<(Local, Option<u32>)>> =
         FxHashMap::default();
-    for _pass in 0..2 {
-        for bb in body.basic_blocks.iter() {
+    for _pass in 0..3 {
+        for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -680,8 +691,23 @@ fn extract_single_func<'tcx>(
                     let dest_field = canonical_place_field(coro_layout.as_ref(), &dest);
                     match rvalue {
                         Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) => {
+                            let p_slot = canonical_place_slot(coro_layout.as_ref(), &p);
                             local_ref_source.insert(dest.local, p.local);
+                            local_ref_place_slot.insert(dest.local, p_slot);
                             local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            if let Some(&ns) = local_duration_ns.get(&p.local) {
+                                local_duration_ns.insert(dest.local, ns);
+                            }
+                            if let Some(&period) = interval_period_ns
+                                .get(&p_slot)
+                                .or_else(|| interval_period_ns.get(&(p.local, None, None)))
+                            {
+                                interval_period_ns.insert(dest_slot, period);
+                                interval_period_ns.insert((dest.local, None, None), period);
+                            }
+                            if let Some(durs) = tuple_branch_durations.get(&p.local).cloned() {
+                                tuple_branch_durations.insert(dest.local, durs);
+                            }
                             if let Some(fo) = future_origins
                                 .get(&canonical_place_slot(coro_layout.as_ref(), &p))
                                 .cloned()
@@ -699,10 +725,90 @@ fn extract_single_func<'tcx>(
                                 select_out_discr_locals.insert(dest.local);
                             }
                         }
+                        Rvalue::Use(Operand::Constant(c), _) => {
+                            if let Some(v) = extract_u64_from_const(c) {
+                                local_u64_const.insert(dest.local, v);
+                            }
+                            if let Some(ns) = extract_duration_from_const(tcx, typing_env, c) {
+                                local_duration_ns.insert(dest.local, ns);
+                            }
+                        }
+                        Rvalue::Aggregate(kind, fields) => {
+                            match &**kind {
+                                AggregateKind::Adt(adt_did, ..)
+                                    if tcx.def_path_str(*adt_did).ends_with("::Duration")
+                                        && fields.len() >= 2 =>
+                                {
+                                    if let Some(secs) =
+                                        extract_u64_operand(&fields.raw[0], &local_u64_const)
+                                    {
+                                        let nanos =
+                                            extract_u64_operand(&fields.raw[1], &local_u64_const)
+                                                .unwrap_or(0)
+                                                .min(999_999_999);
+                                        local_duration_ns.insert(
+                                            dest.local,
+                                            secs.saturating_mul(1_000_000_000).saturating_add(nanos),
+                                        );
+                                    }
+                                }
+                                AggregateKind::Tuple if !fields.is_empty() => {
+                                    let durs: Vec<Option<u64>> = fields
+                                        .iter()
+                                        .map(|op| {
+                                            op.place().and_then(|p| {
+                                                future_origins
+                                                    .get(&canonical_place_slot(
+                                                        coro_layout.as_ref(),
+                                                        &p,
+                                                    ))
+                                                    .or_else(|| {
+                                                        future_origins.get(&(p.local, None, None))
+                                                    })
+                                                    .and_then(|fo| fo.duration_ns)
+                                            })
+                                        })
+                                        .collect();
+                                    if durs.iter().any(|d| d.is_some()) {
+                                        tuple_branch_durations.insert(dest.local, durs);
+                                    }
+                                }
+                                AggregateKind::Closure(..) => {
+                                    for op in fields {
+                                        if let Some(p) = op.place()
+                                            && tuple_branch_durations.contains_key(&p.local)
+                                        {
+                                            closure_tuple_upvar.insert(dest.local, p.local);
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) => {
                             local_copy_source.insert(dest.local, (p.local, place_field(&p)));
                             if select_out_discr_locals.contains(&p.local) {
                                 select_out_discr_locals.insert(dest.local);
+                            }
+                            if let Some(&v) = local_u64_const.get(&p.local) {
+                                local_u64_const.insert(dest.local, v);
+                            }
+                            if let Some(&ns) = local_duration_ns.get(&p.local) {
+                                local_duration_ns.insert(dest.local, ns);
+                            }
+                            if let Some(&period) = interval_period_ns
+                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
+                                .or_else(|| interval_period_ns.get(&(p.local, None, None)))
+                            {
+                                interval_period_ns.insert(dest_slot, period);
+                                interval_period_ns.insert((dest.local, None, None), period);
+                            }
+                            if let Some(durs) = tuple_branch_durations.get(&p.local).cloned() {
+                                tuple_branch_durations.insert(dest.local, durs);
+                            }
+                            if let Some(&tl) = closure_tuple_upvar.get(&p.local) {
+                                closure_tuple_upvar.insert(dest.local, tl);
                             }
                             if let Some(fo) = future_origins
                                 .get(&canonical_place_slot(coro_layout.as_ref(), &p))
@@ -733,6 +839,34 @@ fn extract_single_func<'tcx>(
             {
                 if let Some((callee_def, _)) = func.const_fn_def() {
                     let callee_path = tcx.def_path_str(callee_def);
+                    if let Some(dur_ns) = extract_duration_call_ns(
+                        &callee_path,
+                        args,
+                        &local_u64_const,
+                        &local_duration_ns,
+                        tcx,
+                        typing_env,
+                    ) {
+                        local_duration_ns.insert(destination.local, dur_ns);
+                    }
+                    if callee_path.contains("tokio::time::")
+                        && (callee_path.ends_with("::interval")
+                            || callee_path.ends_with("::interval_at"))
+                    {
+                        let dur_arg_idx = usize::from(callee_path.ends_with("::interval_at"));
+                        if let Some(period_ns) = args.get(dur_arg_idx).and_then(|a| {
+                            extract_duration_operand(
+                                &a.node,
+                                &local_duration_ns,
+                                tcx,
+                                typing_env,
+                            )
+                        }) {
+                            let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                            interval_period_ns.insert(dest_slot, period_ns);
+                            interval_period_ns.insert((destination.local, None, None), period_ns);
+                        }
+                    }
                     if callee_path.contains("::push") {
                         if let (Some(vec_ref), Some(handle_arg)) = (
                             args.first().and_then(|a| a.node.place()).map(|p| p.local),
@@ -752,37 +886,169 @@ fn extract_single_func<'tcx>(
                     } else if let Some((kind, recv_arg_idx)) =
                         classify_tokio_future_create(&callee_path)
                     {
-                        if let Some(recv_p) = args.get(recv_arg_idx).and_then(|a| a.node.place()) {
-                            let recv_key = resolve_receiver_key(
-                                func_id,
-                                recv_p,
-                                &local_copy_source,
-                            );
-                            all_alias_keys.push(recv_key);
-                            let mut pair_key = channel_pair_by_local.get(&recv_p.local).copied();
-                            if pair_key.is_none() {
-                                let recv_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                                    tcx,
-                                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                                    EarlyBinder::bind(tcx, recv_p.ty(body, tcx).ty),
+                        let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                        match kind {
+                            FutureAcquireKind::TokioSleep => {
+                                let duration_ns = if callee_path.ends_with("::sleep") {
+                                    args.first().and_then(|a| {
+                                        extract_duration_operand(
+                                            &a.node,
+                                            &local_duration_ns,
+                                            tcx,
+                                            typing_env,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                let rk = AliasKey::new(func_id, destination.local.as_u32());
+                                all_alias_keys.push(rk);
+                                future_origins.insert(
+                                    dest_slot,
+                                    FutureState {
+                                        kind,
+                                        receiver: rk,
+                                        pair_key: None,
+                                        duration_ns,
+                                        inner_func: None,
+                                    },
                                 );
-                                let peeled = peel_refs(recv_ty);
-                                if let Some(PrimitiveLocalTag::ChannelEndpoint {
-                                    pair_key: pk,
-                                    ..
-                                }) = classify_channel_local(tcx, db, peeled, detected_mpsc_bound)
+                            }
+                            FutureAcquireKind::TokioIntervalTick => {
+                                let iv_slot = args
+                                    .first()
+                                    .and_then(|a| a.node.place())
+                                    .map(|p| {
+                                        if let Some(&ref_slot) = local_ref_place_slot.get(&p.local) {
+                                            return ref_slot;
+                                        }
+                                        let mut cur = p.local;
+                                        for _ in 0..8 {
+                                            if let Some(&ref_slot) = local_ref_place_slot.get(&cur)
+                                            {
+                                                return ref_slot;
+                                            }
+                                            if let Some(&(c, _)) = local_copy_source.get(&cur) {
+                                                cur = c;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        canonical_place_slot(coro_layout.as_ref(), &p)
+                                    })
+                                    .unwrap_or((destination.local, None, None));
+                                let period_ns = interval_period_ns
+                                    .get(&iv_slot)
+                                    .or_else(|| interval_period_ns.get(&(iv_slot.0, None, None)))
+                                    .copied();
+                                let tick_ord = *interval_tick_site_ord
+                                    .entry((iv_slot, bb_idx))
+                                    .or_insert_with(|| {
+                                        let next =
+                                            interval_ticks_seen.get(&iv_slot).copied().unwrap_or(0);
+                                        interval_ticks_seen.insert(iv_slot, next.saturating_add(1));
+                                        next
+                                    });
+                                let duration_ns = if tick_ord == 0 { Some(0) } else { period_ns };
+                                let rk = AliasKey::new(func_id, destination.local.as_u32());
+                                all_alias_keys.push(rk);
+                                future_origins.insert(
+                                    dest_slot,
+                                    FutureState {
+                                        kind,
+                                        receiver: rk,
+                                        pair_key: None,
+                                        duration_ns,
+                                        inner_func: None,
+                                    },
+                                );
+                            }
+                            FutureAcquireKind::Timeout => {
+                                let duration_ns = args.first().and_then(|a| {
+                                    extract_duration_operand(
+                                        &a.node,
+                                        &local_duration_ns,
+                                        tcx,
+                                        typing_env,
+                                    )
+                                });
+                                let inner_func = args.get(1).and_then(|a| {
+                                    let raw_ty =
+                                        instance.instantiate_mir_and_normalize_erasing_regions(
+                                            tcx,
+                                            typing_env,
+                                            EarlyBinder::bind(tcx, a.node.ty(body, tcx)),
+                                        );
+                                    let inner = unwrap_combinator_future_ty(tcx, raw_ty);
+                                    match *inner.kind() {
+                                        TyKind::Coroutine(cid, _) => {
+                                            func_id_by_def.get(&cid).copied()
+                                        }
+                                        TyKind::CoroutineClosure(cid, _) => func_id_by_def
+                                            .get(&tcx.coroutine_for_closure(cid))
+                                            .copied(),
+                                        _ => None,
+                                    }
+                                });
+                                let rk = AliasKey::new(func_id, destination.local.as_u32());
+                                all_alias_keys.push(rk);
+                                future_origins.insert(
+                                    dest_slot,
+                                    FutureState {
+                                        kind,
+                                        receiver: rk,
+                                        pair_key: None,
+                                        duration_ns,
+                                        inner_func,
+                                    },
+                                );
+                            }
+                            _ => {
+                                if let Some(recv_p) =
+                                    args.get(recv_arg_idx).and_then(|a| a.node.place())
                                 {
-                                    pair_key = Some(pk);
+                                    let recv_key = resolve_receiver_key(
+                                        func_id,
+                                        recv_p,
+                                        &local_copy_source,
+                                    );
+                                    all_alias_keys.push(recv_key);
+                                    let mut pair_key =
+                                        channel_pair_by_local.get(&recv_p.local).copied();
+                                    if pair_key.is_none() {
+                                        let recv_ty =
+                                            instance.instantiate_mir_and_normalize_erasing_regions(
+                                                tcx,
+                                                TypingEnv::post_analysis_no_rigid_aliases(
+                                                    tcx, def_id,
+                                                ),
+                                                EarlyBinder::bind(tcx, recv_p.ty(body, tcx).ty),
+                                            );
+                                        let peeled = peel_refs(recv_ty);
+                                        if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                                            pair_key: pk,
+                                            ..
+                                        }) = classify_channel_local(
+                                            tcx,
+                                            db,
+                                            peeled,
+                                            detected_mpsc_bound,
+                                        ) {
+                                            pair_key = Some(pk);
+                                        }
+                                    }
+                                    future_origins.insert(
+                                        dest_slot,
+                                        FutureState {
+                                            kind,
+                                            receiver: recv_key,
+                                            pair_key,
+                                            duration_ns: None,
+                                            inner_func: None,
+                                        },
+                                    );
                                 }
                             }
-                            future_origins.insert(
-                                canonical_place_slot(coro_layout.as_ref(), &destination),
-                                FutureState {
-                                    kind,
-                                    receiver: recv_key,
-                                    pair_key,
-                                },
-                            );
                         }
                     } else if let Some(fo) = extract_into_future_forward(
                         coro_layout.as_ref(),
@@ -1000,6 +1266,8 @@ fn extract_single_func<'tcx>(
                 &local_copy_source,
                 &select_out_discr_locals,
                 &future_origins,
+                &tuple_branch_durations,
+                &closure_tuple_upvar,
                 &joinhandle_vec_locals,
                 &mut vec_alias_source,
                 &mut iter_vec_source,
@@ -1116,6 +1384,8 @@ fn lower_mir_terminator<'tcx>(
     local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
     select_out_discr_locals: &FxHashSet<Local>,
     future_origins: &FxHashMap<PlaceSlot, FutureState>,
+    tuple_branch_durations: &FxHashMap<Local, Vec<Option<u64>>>,
+    closure_tuple_upvar: &FxHashMap<Local, Local>,
     joinhandle_vec_locals: &FxHashSet<Local>,
     vec_alias_source: &mut FxHashMap<Local, Local>,
     iter_vec_source: &mut FxHashMap<Local, Local>,
@@ -1550,9 +1820,26 @@ fn lower_mir_terminator<'tcx>(
                                     anchor,
                                 };
                             }
+                            FutureAcquireKind::TokioSleep => {
+                                return CirTerminator::AsyncTimerWait {
+                                    duration_ns: fo.duration_ns,
+                                    is_periodic: false,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::TokioIntervalTick => {
+                                return CirTerminator::AsyncTimerWait {
+                                    duration_ns: fo.duration_ns,
+                                    is_periodic: true,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
                             FutureAcquireKind::Timeout => {
                                 return CirTerminator::AsyncTimeout {
-                                    inner_func: None,
+                                    inner_func: fo.inner_func,
+                                    duration_ns: fo.duration_ns,
                                     target: target_bb,
                                     anchor,
                                 };
@@ -1734,6 +2021,12 @@ fn lower_mir_terminator<'tcx>(
                 && (dest_ty_dbg.contains("__tokio_select_util") || span_dbg.contains("select"));
             let extracted = if is_poll_fn {
                 args.first().and_then(|a| {
+                    let branch_durs = a
+                        .node
+                        .place()
+                        .and_then(|p| closure_tuple_upvar.get(&p.local))
+                        .and_then(|tl| tuple_branch_durations.get(tl))
+                        .map(Vec::as_slice);
                     extract_select_branches_from_poll_fn(
                         tcx,
                         instance,
@@ -1741,6 +2034,7 @@ fn lower_mir_terminator<'tcx>(
                         &a.node,
                         func_id_by_def,
                         is_select,
+                        branch_durs,
                     )
                 })
             } else {
@@ -2086,6 +2380,17 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
     }
     if callee_path.contains("tokio::time::timeout") {
         return Some((FutureAcquireKind::Timeout, 1));
+    }
+    if callee_path.contains("tokio::time::")
+        && (callee_path.ends_with("::sleep") || callee_path.ends_with("::sleep_until"))
+    {
+        return Some((FutureAcquireKind::TokioSleep, 0));
+    }
+    if (callee_path.contains("tokio::time::Interval")
+        || callee_path.contains("tokio::time::interval::Interval"))
+        && callee_path.ends_with("::tick")
+    {
+        return Some((FutureAcquireKind::TokioIntervalTick, 0));
     }
     None
 }
@@ -2644,6 +2949,7 @@ fn extract_select_branches_from_poll_fn<'tcx>(
     closure_op: &Operand<'tcx>,
     func_id_by_def: &FxHashMap<DefId, u32>,
     is_select: bool,
+    branch_durs: Option<&[Option<u64>]>,
 ) -> Option<Vec<CirSelectBranch>> {
     let closure_ty = instance.instantiate_mir_and_normalize_erasing_regions(
         tcx,
@@ -2682,7 +2988,7 @@ fn extract_select_branches_from_poll_fn<'tcx>(
     }
     let elems = best_tuple?;
     let mut branches = Vec::with_capacity(elems.len());
-    for elem in elems.iter() {
+    for (idx, elem) in elems.iter().enumerate() {
         let inner = unwrap_combinator_future_ty(tcx, elem);
         match *inner.kind() {
             TyKind::Coroutine(cid, _) => {
@@ -2703,7 +3009,8 @@ fn extract_select_branches_from_poll_fn<'tcx>(
             TyKind::Adt(adt, _)
                 if tcx.def_path_str(adt.did()).contains("tokio::time::sleep::Sleep") =>
             {
-                branches.push(CirSelectBranch::Timer { duration_ns: None });
+                let duration_ns = branch_durs.and_then(|d| d.get(idx).copied().flatten());
+                branches.push(CirSelectBranch::Timer { duration_ns });
             }
             _ => {
                 if is_select {
@@ -2713,4 +3020,105 @@ fn extract_select_branches_from_poll_fn<'tcx>(
         }
     }
     Some(branches)
+}
+
+fn extract_u64_from_const<'tcx>(c: &rustc_middle::mir::ConstOperand<'tcx>) -> Option<u64> {
+    c.const_
+        .try_to_scalar_int()
+        .map(|s| s.to_bits(s.size()) as u64)
+}
+
+fn extract_u64_operand<'tcx>(
+    op: &Operand<'tcx>,
+    local_u64_const: &FxHashMap<Local, u64>,
+) -> Option<u64> {
+    match op {
+        Operand::Constant(c) => extract_u64_from_const(c),
+        Operand::Move(p) | Operand::Copy(p) => local_u64_const.get(&p.local).copied(),
+        _ => None,
+    }
+}
+
+fn extract_duration_from_const<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    c: &rustc_middle::mir::ConstOperand<'tcx>,
+) -> Option<u64> {
+    if !format!("{:?}", c.ty()).contains("Duration") {
+        return None;
+    }
+    let val = match c.const_ {
+        Const::Val(cv, _) => Some(cv),
+        Const::Unevaluated(u, _) => tcx
+            .const_eval_resolve(typing_env, u, rustc_span::DUMMY_SP)
+            .ok(),
+        _ => None,
+    }?;
+    match val {
+        ConstValue::Indirect { alloc_id, offset } => {
+            if let GlobalAlloc::Memory(alloc) = tcx.global_alloc(alloc_id) {
+                let start = offset.bytes_usize();
+                if alloc.inner().size().bytes_usize() >= start + 12 {
+                    let bytes = alloc
+                        .inner()
+                        .inspect_with_uninit_and_ptr_outside_interpreter(start..start + 12);
+                    let secs = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                    let nanos = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as u64;
+                    if nanos < 1_000_000_000 {
+                        return Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_duration_operand<'tcx>(
+    op: &Operand<'tcx>,
+    local_duration_ns: &FxHashMap<Local, u64>,
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+) -> Option<u64> {
+    match op {
+        Operand::Constant(c) => extract_duration_from_const(tcx, typing_env, c),
+        Operand::Move(p) | Operand::Copy(p) => local_duration_ns.get(&p.local).copied(),
+        _ => None,
+    }
+}
+
+fn extract_duration_call_ns<'tcx>(
+    callee_path: &str,
+    args: &[rustc_span::Spanned<Operand<'tcx>>],
+    local_u64_const: &FxHashMap<Local, u64>,
+    local_duration_ns: &FxHashMap<Local, u64>,
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+) -> Option<u64> {
+    let _ = (local_duration_ns, tcx, typing_env);
+    if !(callee_path.contains("time::Duration") || callee_path.contains("time::<impl")) {
+        return None;
+    }
+    let val = args
+        .first()
+        .and_then(|a| extract_u64_operand(&a.node, local_u64_const))?;
+    if callee_path.ends_with("::from_secs") {
+        Some(val.saturating_mul(1_000_000_000))
+    } else if callee_path.ends_with("::from_millis") {
+        Some(val.saturating_mul(1_000_000))
+    } else if callee_path.ends_with("::from_micros") {
+        Some(val.saturating_mul(1_000))
+    } else if callee_path.ends_with("::from_nanos") {
+        Some(val)
+    } else if callee_path.ends_with("::new") {
+        let nanos = args
+            .get(1)
+            .and_then(|a| extract_u64_operand(&a.node, local_u64_const))
+            .unwrap_or(0)
+            .min(999_999_999);
+        Some(val.saturating_mul(1_000_000_000).saturating_add(nanos))
+    } else {
+        None
+    }
 }

@@ -252,6 +252,22 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
         SemanticAction::OnceRun { res, .. } => format!("once init `{}`", res_name(db, *res)),
         SemanticAction::SuspendAwait { .. } => "suspend at `.await`".to_string(),
         SemanticAction::ResumeAwait { .. } => "resume after `.await`".to_string(),
+        SemanticAction::TimerWait {
+            duration_ns,
+            is_periodic,
+            ..
+        } => {
+            let kind = if *is_periodic { "interval tick" } else { "sleep" };
+            format!("wait for {kind} ({})", format_duration_ns(*duration_ns))
+        }
+        SemanticAction::TimerWake {
+            duration_ns,
+            is_periodic,
+            ..
+        } => {
+            let kind = if *is_periodic { "interval tick" } else { "sleep" };
+            format!("wake from {kind} ({})", format_duration_ns(*duration_ns))
+        }
         SemanticAction::SelectWinCancel { .. } => "select! branch won, cancelling siblings".to_string(),
         SemanticAction::AtomicLoad { res, ord, .. } => {
             format!("atomic load `{}` ({ord:?})", res_name(db, *res))
@@ -273,5 +289,23 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
             names.join(", ")
         }
         SemanticAction::UnwindPanic { .. } => "panic unwind".to_string(),
+    }
+}
+
+fn format_duration_ns(duration_ns: Option<u64>) -> String {
+    let Some(ns) = duration_ns else {
+        return "dynamic".to_string();
+    };
+    if ns == 0 {
+        return "0ms".to_string();
+    }
+    if ns % 1_000_000_000 == 0 {
+        format!("{}s", ns / 1_000_000_000)
+    } else if ns % 1_000_000 == 0 {
+        format!("{}ms", ns / 1_000_000)
+    } else if ns % 1_000 == 0 {
+        format!("{}us", ns / 1_000)
+    } else {
+        format!("{ns}ns")
     }
 }

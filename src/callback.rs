@@ -292,6 +292,7 @@ impl PTACallbacks {
             model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
             emit_atomic_ordering_segments: true,
             emit_shared_mem: needs_shared_mem,
+            timer_ordering: self.options.config.timer_ordering,
             ..LowerOptions::default()
         };
 

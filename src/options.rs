@@ -243,6 +243,12 @@ fn make_options_parser() -> clap::Command {
                 .long("no-state-eq-prune")
                 .help("Disable LP state-equation reachability pruning")
                 .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("timer_order")
+                .long("timer-order")
+                .help("Enable explicit timer-epoch deadline ordering for tokio::time::sleep and interval")
+                .action(clap::ArgAction::SetTrue),
         );
     parser
 }
@@ -481,6 +487,9 @@ impl Options {
         if matches.get_flag("no_state_eq_prune") {
             self.config.state_eq_prune = false;
         }
+        if matches.get_flag("timer_order") {
+            self.config.timer_ordering = true;
+        }
 
         rustc_args.to_vec()
     }
@@ -538,6 +547,14 @@ mod tests {
         options.parse_from_args(&["--report-level".to_string(), "research".to_string()]);
 
         assert_eq!(options.config.report_level, ReportLevel::Research);
+    }
+
+    #[test]
+    fn parses_timer_order_flag() {
+        let mut options = Options::default();
+        assert!(!options.config.timer_ordering);
+        options.parse_from_args(&["--timer-order".to_string()]);
+        assert!(options.config.timer_ordering);
     }
 
     #[test]

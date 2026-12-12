@@ -423,6 +423,58 @@ fn end_to_end_regression_suite() {
         res_cross_ok.bug_count
     );
 
+    let res_timer_ok_default = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-timer-order-ok",
+        "tokio-timer-order-ok",
+        "tokio-timer-order-ok-default",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_timer_ok_default.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-timer-order-ok` without --timer-order, got 0"
+    );
+
+    let res_timer_ok_ordered = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-timer-order-ok",
+        "tokio-timer-order-ok",
+        "tokio-timer-order-ok-ordered",
+        "all",
+        "--timer-order",
+    );
+    assert_eq!(
+        res_timer_ok_ordered.bug_count, 0,
+        "expected 0 bugs for `tokio-timer-order-ok` with --timer-order, got {}",
+        res_timer_ok_ordered.bug_count
+    );
+
+    let res_timer_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-timer-order-deadlock",
+        "tokio-timer-order-deadlock",
+        "tokio-timer-order-deadlock",
+        "deadlock",
+        "--timer-order",
+    );
+    assert!(
+        res_timer_dl.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-timer-order-deadlock` with --timer-order, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

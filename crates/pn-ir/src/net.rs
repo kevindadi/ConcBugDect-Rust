@@ -65,6 +65,8 @@ pub enum PlaceRoleKind {
         unit: ExecUnitId,
         res: ResourceId,
     },
+    /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
+    TimerEpoch(ExecUnitId),
     SeqCstGlobal,
 }
 
@@ -79,6 +81,7 @@ impl PlaceRoleKind {
                 | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
                 | Self::ParkedWaiter { .. }
+                | Self::TimerEpoch(_)
                 | Self::SeqCstGlobal
         )
     }
@@ -110,6 +113,7 @@ impl PlaceRoleKind {
             | Self::ParkWait { unit: u, .. }
             | Self::HeldGuard { unit: u, .. }
             | Self::ParkedWaiter { unit: u, .. }
+            | Self::TimerEpoch(u)
             | Self::OrderingSeg { unit: u, .. } => Some(u),
             _ => None,
         }
@@ -154,6 +158,16 @@ pub enum SemanticAction {
     OnceRun { unit: ExecUnitId, res: ResourceId },
     SuspendAwait { unit: ExecUnitId },
     ResumeAwait { unit: ExecUnitId },
+    TimerWait {
+        unit: ExecUnitId,
+        duration_ns: Option<u64>,
+        is_periodic: bool,
+    },
+    TimerWake {
+        unit: ExecUnitId,
+        duration_ns: Option<u64>,
+        is_periodic: bool,
+    },
     SelectWinCancel { unit: ExecUnitId, cancelled_units: Vec<ExecUnitId> },
     AtomicLoad { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicStore { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
@@ -187,6 +201,8 @@ impl SemanticAction {
             | Self::OnceRun { unit, .. }
             | Self::SuspendAwait { unit }
             | Self::ResumeAwait { unit }
+            | Self::TimerWait { unit, .. }
+            | Self::TimerWake { unit, .. }
             | Self::SelectWinCancel { unit, .. }
             | Self::AtomicLoad { unit, .. }
             | Self::AtomicStore { unit, .. }
@@ -237,6 +253,8 @@ impl SemanticAction {
             Self::OnceRun { .. } => "once",
             Self::SuspendAwait { .. } => "await_suspend",
             Self::ResumeAwait { .. } => "await_resume",
+            Self::TimerWait { .. } => "timer_wait",
+            Self::TimerWake { .. } => "timer_wake",
             Self::SelectWinCancel { .. } => "select_cancel",
             Self::AtomicLoad { .. } => "atomic_load",
             Self::AtomicStore { .. } => "atomic_store",

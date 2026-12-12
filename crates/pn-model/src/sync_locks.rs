@@ -5,7 +5,7 @@ use pn_ir::{
 use rustc_hash::FxHashMap;
 
 use crate::alias_unifier::unify_alias_keys;
-use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+use crate::plugin::{LowerOptions, LoweringCtx, PendingContendYield, PrimitiveModel, ResourceTable};
 
 pub struct SyncLockModel;
 
@@ -144,7 +144,12 @@ impl PrimitiveModel for SyncLockModel {
                 };
                 // Model as two-step ContendWait -> AcquireEnter so starvation/deadlock formulas
                 // can distinguish "contending at lock" from "holding lock".
-                let (try_t, _, enter_t) = ctx.add_wait_ret_subnet(
+                let enter_action = SemanticAction::AcquireEnter {
+                    unit: ctx.unit,
+                    res: res_id,
+                    is_write,
+                };
+                let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_lock"),
                     bb_last,
                     SemanticAction::AcquireTry {
@@ -152,19 +157,34 @@ impl PrimitiveModel for SyncLockModel {
                         res: res_id,
                         is_write,
                     },
-                    SemanticAction::AcquireEnter {
-                        unit: ctx.unit,
-                        res: res_id,
-                        is_write,
-                    },
+                    enter_action.clone(),
                     *anchor,
                     None,
                     Some(res_id),
                 );
                 let _ = try_t;
                 ctx.net.add_input(pool_place, enter_t, weight);
-                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
-                    ctx.net.add_output(enter_t, hg.place, 1);
+                let held_guard = ctx
+                    .res
+                    .held_guard_places
+                    .get(&(ctx.func.id, *guard_key))
+                    .map(|hg| {
+                        ctx.net.add_output(enter_t, hg.place, 1);
+                        hg.place
+                    });
+                if ctx.opts.timer_ordering {
+                    ctx.pending_contend_yields.push(PendingContendYield {
+                        unit: ctx.unit,
+                        res: res_id,
+                        wait_p,
+                        pool_place,
+                        weight,
+                        enter_action,
+                        held_guard,
+                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                        anchor: *anchor,
+                        label: format!("{fn_name}_bb{bb}_lock"),
+                    });
                 }
                 ctx.connect_to_target(enter_t, *target);
                 true

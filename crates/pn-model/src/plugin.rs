@@ -21,6 +21,7 @@ pub struct LowerOptions {
     pub conservative_unknown_alias: bool,
     pub emit_atomic_ordering_segments: bool,
     pub emit_shared_mem: bool,
+    pub timer_ordering: bool,
 }
 
 impl Default for LowerOptions {
@@ -32,6 +33,7 @@ impl Default for LowerOptions {
             conservative_unknown_alias: true,
             emit_atomic_ordering_segments: true,
             emit_shared_mem: true,
+            timer_ordering: false,
         }
     }
 }
@@ -78,6 +80,36 @@ pub struct PendingSelectCancel {
     pub label: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct TimerEpochSite {
+    pub unit: ExecUnitId,
+    pub epoch_ns: u64,
+    pub place: PlaceId,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTimerWait {
+    pub unit: ExecUnitId,
+    pub epoch_ns: u64,
+    pub wait_t: TransId,
+    pub wake_t: TransId,
+    pub site_place: PlaceId,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingContendYield {
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+    pub wait_p: PlaceId,
+    pub pool_place: PlaceId,
+    pub weight: u16,
+    pub enter_action: SemanticAction,
+    pub held_guard: Option<PlaceId>,
+    pub target_bb_start: Option<PlaceId>,
+    pub anchor: SourceAnchorId,
+    pub label: String,
+}
+
 #[derive(Default)]
 pub struct ResourceTable {
     pub lock_guard_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, LockKind)>,
@@ -102,6 +134,8 @@ pub struct ResourceTable {
     pub cancellable_funcs: FxHashSet<u32>,
     pub held_guard_places: FxHashMap<(u32, AliasKey), HeldGuardMeta>,
     pub parked_waiter_places: FxHashMap<(u32, u32), ParkedWaiterMeta>,
+    pub timer_site_places: FxHashMap<(ExecUnitId, u32, Option<usize>), TimerEpochSite>,
+    pub unit_leading_timer: FxHashMap<ExecUnitId, (u32, u64, PlaceId)>,
     pub unwind_sink: Option<PlaceId>,
 }
 
@@ -183,6 +217,8 @@ pub struct LoweringCtx<'a> {
     pub pending_shared_ops: Vec<SharedAccessEvent>,
     pub excluded_bbs: FxHashSet<u32>,
     pub pending_select_cancels: &'a mut Vec<PendingSelectCancel>,
+    pub pending_timer_waits: &'a mut Vec<PendingTimerWait>,
+    pub pending_contend_yields: &'a mut Vec<PendingContendYield>,
 }
 
 impl<'a> LoweringCtx<'a> {
@@ -324,7 +360,10 @@ pub fn compile_cir_to_net(
     // 2.5 Build intra-procedural callee map + cancellable select! branch closure and
     // pre-allocate HeldGuard / ParkedWaiter tracker places for deterministic CoroutineDrop cleanup.
     prepare_select_cancellable_resources(prog, &mut net, &mut res, opts);
+    prepare_timer_epoch_places(prog, &mut net, &mut res, opts);
     let mut pending_select_cancels: Vec<PendingSelectCancel> = Vec::new();
+    let mut pending_timer_waits: Vec<PendingTimerWait> = Vec::new();
+    let mut pending_contend_yields: Vec<PendingContendYield> = Vec::new();
 
     // Create global SeqCst synchronization place if atomics exist and ordering segments are enabled.
     let mut shared_seqcst_place = None;
@@ -372,6 +411,8 @@ pub fn compile_cir_to_net(
             pending_shared_ops: Vec::new(),
             excluded_bbs: FxHashSet::default(),
             pending_select_cancels: &mut pending_select_cancels,
+            pending_timer_waits: &mut pending_timer_waits,
+            pending_contend_yields: &mut pending_contend_yields,
         };
 
         if opts.emit_atomic_ordering_segments {
@@ -451,6 +492,16 @@ pub fn compile_cir_to_net(
     // 4. Lower mid-suspend `select!` cancellation chains now that all units and HeldGuard /
     // ParkedWaiter places exist.
     finalize_select_cancellations(&mut net, &res, &pending_select_cancels);
+
+    // 4b. Wire explicit timer-epoch urgency constraints (`--timer-order`) when enabled.
+    finalize_timer_ordering(
+        &mut net,
+        &res,
+        opts,
+        &pending_select_cancels,
+        &pending_timer_waits,
+        &pending_contend_yields,
+    );
 
     net.build()
 }
@@ -861,6 +912,260 @@ fn finalize_select_cancellations(
     }
 }
 
+fn prepare_timer_epoch_places(
+    prog: &CirProgram,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    opts: &LowerOptions,
+) {
+    if !opts.timer_ordering {
+        return;
+    }
+
+    for func in &prog.funcs {
+        let Some(&(_, _, unit)) = res.func_places.get(&func.id) else {
+            continue;
+        };
+        let block_by_id: FxHashMap<u32, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| (b.id, idx))
+            .collect();
+
+        for block in &func.blocks {
+            if block.is_cleanup && !opts.model_unwind_cleanup {
+                continue;
+            }
+            match &block.term {
+                CirTerminator::AsyncTimerWait {
+                    duration_ns: Some(epoch_ns),
+                    anchor,
+                    ..
+                } => {
+                    let place = net.add_place(
+                        format!("timer_u{}_bb{}_{}ns", unit.index(), block.id, epoch_ns),
+                        PlaceRoleKind::TimerEpoch(unit),
+                        0,
+                        Some(1),
+                        *anchor,
+                    );
+                    res.timer_site_places.insert(
+                        (unit, block.id, None),
+                        TimerEpochSite {
+                            unit,
+                            epoch_ns: *epoch_ns,
+                            place,
+                        },
+                    );
+                }
+                CirTerminator::AsyncCombinator {
+                    branches, anchor, ..
+                } => {
+                    for (bi, br) in branches.iter().enumerate() {
+                        if let CirSelectBranch::Timer {
+                            duration_ns: Some(epoch_ns),
+                        } = br
+                        {
+                            let place = net.add_place(
+                                format!(
+                                    "timer_u{}_bb{}_br{}_{}ns",
+                                    unit.index(),
+                                    block.id,
+                                    bi,
+                                    epoch_ns
+                                ),
+                                PlaceRoleKind::TimerEpoch(unit),
+                                0,
+                                Some(1),
+                                *anchor,
+                            );
+                            res.timer_site_places.insert(
+                                (unit, block.id, Some(bi)),
+                                TimerEpochSite {
+                                    unit,
+                                    epoch_ns: *epoch_ns,
+                                    place,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Detect deterministic linear entry timer (`bb0 -> ... -> AsyncTimerWait(Some(d))`)
+        // so `Spawn`/`fork_t` can arm the child's leading timer atomically at creation.
+        if let Some(&start_idx) = block_by_id.get(&0) {
+            let mut cur_idx = Some(start_idx);
+            let mut visited = FxHashSet::default();
+            while let Some(bi) = cur_idx {
+                let b = &func.blocks[bi];
+                if !visited.insert(b.id) {
+                    break;
+                }
+                match &b.term {
+                    CirTerminator::AsyncTimerWait {
+                        duration_ns: Some(epoch_ns),
+                        ..
+                    } => {
+                        if let Some(site) = res.timer_site_places.get(&(unit, b.id, None)) {
+                            res.unit_leading_timer
+                                .insert(unit, (b.id, *epoch_ns, site.place));
+                        }
+                        break;
+                    }
+                    CirTerminator::Goto { target } => {
+                        cur_idx = block_by_id.get(target).copied();
+                    }
+                    CirTerminator::Switch {
+                        targets,
+                        is_coroutine_entry_dispatch: true,
+                    } => {
+                        cur_idx = targets.first().and_then(|t| block_by_id.get(t).copied());
+                    }
+                    CirTerminator::Fallthrough { target: Some(t), .. }
+                    | CirTerminator::Drop {
+                        target: Some(t), ..
+                    } => {
+                        cur_idx = block_by_id.get(t).copied();
+                    }
+                    CirTerminator::Call {
+                        callee_funcs,
+                        target: Some(t),
+                        ..
+                    } if callee_funcs.iter().all(|fid| !res.func_places.contains_key(fid)) => {
+                        cur_idx = block_by_id.get(t).copied();
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+fn finalize_timer_ordering(
+    net: &mut NetBuilder,
+    res: &ResourceTable,
+    opts: &LowerOptions,
+    pending_select_cancels: &[PendingSelectCancel],
+    pending_timer_waits: &[PendingTimerWait],
+    pending_contend_yields: &[PendingContendYield],
+) {
+    if !opts.timer_ordering || res.timer_site_places.is_empty() {
+        return;
+    }
+
+    let mut sites_by_unit: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+    let mut all_sites: Vec<TimerEpochSite> = Vec::with_capacity(res.timer_site_places.len());
+    for site in res.timer_site_places.values() {
+        sites_by_unit
+            .entry(site.unit)
+            .or_default()
+            .push(site.place);
+        all_sites.push(site.clone());
+    }
+    all_sites.sort_unstable_by_key(|s| s.place.0);
+
+    // 1. TimerWait clears other epochs of self unit; TimerWake is inhibited by any strictly
+    // earlier armed epoch of another unit.
+    for ptw in pending_timer_waits {
+        if let Some(unit_sites) = sites_by_unit.get(&ptw.unit) {
+            for &other_p in unit_sites {
+                if other_p != ptw.site_place {
+                    net.add_arc(other_p, ptw.wait_t, NetArcKind::Reset);
+                }
+            }
+        }
+        for site in &all_sites {
+            if site.unit != ptw.unit && site.epoch_ns < ptw.epoch_ns {
+                net.add_arc(site.place, ptw.wake_t, NetArcKind::Inhibitor(1));
+            }
+        }
+    }
+
+    // 2. Urgency-releasing transitions reset all TimerEpoch places owned by that unit.
+    let reset_actions: Vec<(ExecUnitId, TransId)> = net
+        .transitions()
+        .iter()
+        .filter_map(|t| match &t.action {
+            SemanticAction::FuncReturn { unit }
+            | SemanticAction::UnwindPanic { unit }
+            | SemanticAction::WaitPark { unit, .. }
+            | SemanticAction::Join { waiter: unit, .. } => Some((*unit, t.id)),
+            _ => None,
+        })
+        .collect();
+    for (u, tid) in reset_actions {
+        if let Some(unit_sites) = sites_by_unit.get(&u) {
+            for &ep in unit_sites {
+                net.add_arc(ep, tid, NetArcKind::Reset);
+            }
+        }
+    }
+
+    // 3. `select!` winning transitions also reset TimerEpoch places of cancelled branches.
+    for item in pending_select_cancels {
+        let closure_funcs = collect_transitive_callees(&item.cancelled_funcs, &res.func_callees);
+        for &fid in &closure_funcs {
+            if let Some(&(_, _, cu)) = res.func_places.get(&fid)
+                && cu != item.parent_unit
+                && item.win_unit != Some(cu)
+                && let Some(unit_sites) = sites_by_unit.get(&cu)
+            {
+                for &ep in unit_sites {
+                    net.add_arc(ep, item.win_t, NetArcKind::Reset);
+                }
+            }
+        }
+    }
+
+    // 4. Contended lock/semaphore acquisition yields timer urgency when pool < weight.
+    for pcy in pending_contend_yields {
+        let Some(unit_sites) = sites_by_unit.get(&pcy.unit) else {
+            continue;
+        };
+        let parked_p = net.add_place(
+            format!("{}_contend_yield_wait", pcy.label),
+            PlaceRoleKind::ContendWait {
+                unit: pcy.unit,
+                res: pcy.res,
+            },
+            0,
+            Some(1),
+            pcy.anchor,
+        );
+        let yield_t = net.add_transition(
+            format!("{}_contend_yield_t", pcy.label),
+            Some(pcy.unit),
+            SemanticAction::NoopControl,
+            pcy.anchor,
+        );
+        net.add_input(pcy.wait_p, yield_t, 1);
+        net.add_arc(pcy.pool_place, yield_t, NetArcKind::Inhibitor(pcy.weight));
+        for &ep in unit_sites {
+            net.add_arc(ep, yield_t, NetArcKind::Reset);
+        }
+        net.add_output(yield_t, parked_p, 1);
+
+        let enter2_t = net.add_transition(
+            format!("{}_contend_enter2", pcy.label),
+            Some(pcy.unit),
+            pcy.enter_action.clone(),
+            pcy.anchor,
+        );
+        net.add_input(parked_p, enter2_t, 1);
+        net.add_input(pcy.pool_place, enter2_t, pcy.weight);
+        if let Some(hg_p) = pcy.held_guard {
+            net.add_output(enter2_t, hg_p, 1);
+        }
+        if let Some(dst) = pcy.target_bb_start {
+            net.add_output(enter2_t, dst, 1);
+        }
+    }
+}
+
 fn lower_default_terminator(
     ctx: &mut LoweringCtx<'_>,
     bb: u32,
@@ -1063,6 +1368,7 @@ fn lower_default_terminator(
                 | CirTerminator::Join { target, .. }
                 | CirTerminator::RayonJoin { target, .. }
                 | CirTerminator::AsyncCombinator { target, .. }
+                | CirTerminator::AsyncTimerWait { target, .. }
                 | CirTerminator::AsyncTimeout { target, .. } => *target,
                 _ => None,
             };

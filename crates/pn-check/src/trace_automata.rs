@@ -275,7 +275,12 @@ fn run_async_await_av_dfa(
                     }
                 }
                 1 => {
-                    if matches!(action, SemanticAction::SuspendAwait { unit } if *unit == victim) {
+                    if matches!(
+                        action,
+                        SemanticAction::SuspendAwait { unit }
+                            | SemanticAction::TimerWait { unit, .. }
+                            if *unit == victim
+                    ) {
                         next_stage = 2;
                     }
                 }

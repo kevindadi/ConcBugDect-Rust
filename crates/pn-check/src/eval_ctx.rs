@@ -218,7 +218,8 @@ impl<'a> EvalContext<'a> {
                             }
                         }
                     }
-                    SemanticAction::SuspendAwait { unit } => {
+                    SemanticAction::SuspendAwait { unit }
+                    | SemanticAction::TimerWait { unit, .. } => {
                         for entry in &cur_held {
                             if entry.unit == *unit
                                 && entry.count > 0
