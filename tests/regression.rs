@@ -388,6 +388,41 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `tokio-select-branch-deadlock`, got 0"
     );
 
+    let res_cross_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/cross-domain-thread-task-deadlock",
+        "cross-domain-thread-task-deadlock",
+        "cross-domain-thread-task-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_cross_dl.bug_count > 0,
+        "expected deadlock bugs > 0 for `cross-domain-thread-task-deadlock`, got 0"
+    );
+
+    let res_cross_ok = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/cross-domain-thread-task-ok",
+        "cross-domain-thread-task-ok",
+        "cross-domain-thread-task-ok",
+        "all",
+        "",
+    );
+    assert_eq!(
+        res_cross_ok.bug_count, 0,
+        "expected 0 bugs for `cross-domain-thread-task-ok`, got {}",
+        res_cross_ok.bug_count
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

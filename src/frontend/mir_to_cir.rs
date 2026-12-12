@@ -1843,20 +1843,46 @@ fn lower_mir_terminator<'tcx>(
                                     .copied()
                             })
                             .map(|l| l.as_u32());
-                        let handle_key = join_arg_local.map(|l| AliasKey::new(func_id, l.as_u32()));
+                        let resolved_handle_local = join_arg_local.map(|mut cur| {
+                            for _ in 0..8 {
+                                if let Some(&(src, _)) = local_copy_source.get(&cur) {
+                                    cur = src;
+                                } else {
+                                    break;
+                                }
+                            }
+                            cur
+                        });
+                        let handle_key =
+                            resolved_handle_local.map(|l| AliasKey::new(func_id, l.as_u32()));
                         let matching_callees = if let Some(hk) = handle_key {
                             all_alias_keys.push(hk);
-                            let mut out = Vec::new();
+                            let mut domain_matched = Vec::new();
+                            let mut fallback = Vec::new();
                             if let Some(spawns) = callgraph.get_spawn_calls(def_id) {
                                 for (_, callees) in spawns {
                                     for c_def in callees {
                                         if let Some(&fid) = func_id_by_def.get(c_def) {
-                                            out.push(fid);
+                                            fallback.push(fid);
+                                            let is_coro = tcx.is_coroutine(*c_def);
+                                            let matches_domain = match tc_kind {
+                                                ThreadControlKind::AsyncJoin => is_coro,
+                                                ThreadControlKind::Join => !is_coro,
+                                                ThreadControlKind::ScopeJoin => !is_coro,
+                                                _ => true,
+                                            };
+                                            if matches_domain {
+                                                domain_matched.push(fid);
+                                            }
                                         }
                                     }
                                 }
                             }
-                            out
+                            if domain_matched.is_empty() {
+                                fallback
+                            } else {
+                                domain_matched
+                            }
                         } else {
                             Vec::new()
                         };

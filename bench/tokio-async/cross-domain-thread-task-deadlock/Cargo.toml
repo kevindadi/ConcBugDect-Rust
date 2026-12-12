@@ -1,0 +1,9 @@
+[package]
+name = "cross-domain-thread-task-deadlock"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
