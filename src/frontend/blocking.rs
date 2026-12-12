@@ -11,6 +11,7 @@ use rustc_span::Span;
 use crate::memory::ownership;
 use crate::memory::pointsto::AliasId;
 use crate::frontend::callgraph::InstanceId;
+use crate::frontend::coroutine_layout::CoroutineLayoutResolver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LockGuardId {
@@ -253,6 +254,7 @@ pub struct BlockingCollector<'a, 'b, 'tcx> {
     instance: &'a Instance<'tcx>,
     body: &'b Body<'tcx>,
     tcx: TyCtxt<'tcx>,
+    coro_layout: Option<CoroutineLayoutResolver<'tcx>>,
     pub lockguards: LockGuardMap<'tcx>,
     pub condvars: CondvarMap<'tcx>,
     /// Maps each lock guard to the alias id of the lock object it guards (the
@@ -268,11 +270,13 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         body: &'b Body<'tcx>,
         tcx: TyCtxt<'tcx>,
     ) -> Self {
+        let coro_layout = CoroutineLayoutResolver::new(tcx, *instance, body);
         Self {
             instance_id,
             instance,
             body,
             tcx,
+            coro_layout,
             lockguards: Default::default(),
             condvars: Default::default(),
             lock_objects: Default::default(),
@@ -363,10 +367,10 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                                 projection: proj,
                             });
                     } else if let Rvalue::Ref(_, _, borrow) = rvalue {
-                        // Handle `_4 = &((*_1).0: Mutex<bool>)` style borrows.
-                        // Extract base local and field index from the borrowed place.
+                        // Handle `_4 = &((*_1).0: Mutex<bool>)` and coroutine field borrows.
+                        // Keep raw MIR field index here because PTA indexes `LocArena` by raw MIR `Field(f)`.
                         let base = borrow.local;
-                        let field = borrow.projection.iter().find_map(|elem| {
+                        let field = borrow.projection.iter().rev().find_map(|elem| {
                             if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
                                 Some(f.as_u32())
                             } else {
@@ -392,17 +396,10 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 let Some((def_id, substs)) = func.const_fn_def() else {
                     continue;
                 };
-                let arg0_place = args.first().and_then(|a| {
-                    // Try to get the place with projection from node
-                    match &a.node {
-                        rustc_middle::mir::Operand::Move(p)
-                        | rustc_middle::mir::Operand::Copy(p) => {
-                            Some((p.local, p.projection.to_vec()))
-                        }
-                        _ => None,
-                    }
-                });
-                if let Some((local, projection)) = arg0_place {
+                let arg0_place = args.first().and_then(|a| a.node.place());
+                if let Some(arg_place) = arg0_place {
+                    let local = arg_place.local;
+                    let projection = arg_place.projection.to_vec();
                     // Check if this is a lock acquire call
                     if ownership::is_lock_acquire(def_id, self.tcx) {
                         // For field accesses like `self.mu.lock()`, the call argument is
@@ -410,7 +407,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                         // carries the actual base local/field. Normalize through that
                         // local first, then fall back to the call-operand projection.
                         let mut receiver_local = local;
-                        let mut receiver_field = projection.iter().find_map(|elem| {
+                        let mut receiver_field = projection.iter().rev().find_map(|elem| {
                             if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
                                 Some(f.as_u32())
                             } else {
@@ -525,14 +522,31 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         receiver_field: Option<u32>,
         span: Span,
     ) {
-        let field = destination.projection.iter().find_map(|elem| {
-            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                Some(f.as_u32())
-            } else {
-                None
-            }
-        });
-        let dest_ty = destination.ty(self.body, self.tcx).ty;
+        let resolved_slot = self
+            .coro_layout
+            .as_ref()
+            .and_then(|cl| cl.resolve_place(destination));
+        let field = self
+            .coro_layout
+            .as_ref()
+            .and_then(|cl| cl.canonical_field(destination))
+            .or_else(|| {
+                destination.projection.iter().rev().find_map(|elem| {
+                    if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
+                        Some(f.as_u32())
+                    } else {
+                        None
+                    }
+                })
+            });
+        let dest_ty = match &resolved_slot {
+            Some(crate::frontend::coroutine_layout::CoroutinePlaceSlot::SavedLocal { ty, .. }) => *ty,
+            _ => self.instance.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id()),
+                EarlyBinder::bind(self.tcx, destination.ty(self.body, self.tcx).ty),
+            ),
+        };
         let Some(lockguard_ty) = LockGuardTy::from_local_ty(dest_ty, self.tcx) else {
             return;
         };

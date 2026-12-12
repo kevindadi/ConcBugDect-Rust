@@ -3,6 +3,7 @@
 pub mod api_regex;
 pub mod blocking;
 pub mod callgraph;
+pub mod coroutine_layout;
 pub mod mir_to_cir;
 pub mod mir_utils;
 

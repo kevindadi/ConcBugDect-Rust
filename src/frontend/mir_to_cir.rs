@@ -26,6 +26,9 @@ use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
     classify_thread_control,
 };
+use crate::frontend::coroutine_layout::{
+    CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
+};
 use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, rvalue_read_places};
 use crate::memory::alias_engine::AliasEngine;
 use crate::memory::pointsto::AliasId;
@@ -333,6 +336,36 @@ fn intern_span<'tcx>(
 
 type PlaceSlot = (Local, Option<u32>, Option<u32>);
 
+fn canonical_place_field<'tcx>(
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    place: &Place<'tcx>,
+) -> Option<u32> {
+    if let Some(cl) = coro_layout
+        && let Some(field) = cl.canonical_field(place)
+    {
+        return Some(field);
+    }
+    place_field(place)
+}
+
+fn canonical_place_slot<'tcx>(
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    place: &Place<'tcx>,
+) -> PlaceSlot {
+    if let Some(cl) = coro_layout {
+        match cl.resolve_place(place) {
+            Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
+                return (place.local, None, Some(encode_saved_local(saved_local)));
+            }
+            Some(CoroutinePlaceSlot::Upvar { upvar_idx, .. }) => {
+                return (place.local, None, Some(upvar_idx));
+            }
+            None => {}
+        }
+    }
+    place_slot(place)
+}
+
 fn place_slot<'tcx>(place: &Place<'tcx>) -> PlaceSlot {
     let mut downcast = None;
     let mut field = None;
@@ -489,6 +522,24 @@ fn extract_single_func<'tcx>(
         });
     }
 
+    // Resolve exact coroutine state layout (`tcx.coroutine_layout`) when this body is a coroutine.
+    let coro_layout = CoroutineLayoutResolver::new(tcx, instance, body);
+    let mut saved_local_meta: FxHashMap<u32, (Option<Spur>, SourceAnchorId)> = FxHashMap::default();
+    if let Some(ref cl) = coro_layout {
+        let self_local = Local::from_usize(1);
+        for (saved_local, ty, var_sym, span) in cl.iter_saved_locals() {
+            let enc = encode_saved_local(saved_local);
+            let v_spur = var_sym.map(|s| db.intern(s.as_str()));
+            let sl_anchor = intern_span(tcx, db, def_id, span, v_spur);
+            saved_local_meta.insert(enc, (v_spur, sl_anchor));
+            if is_tokio_guard_ty(tcx, ty) {
+                known_tokio_guard_slots.insert((self_local, Some(enc)));
+            } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                known_sem_permit_slots.insert((self_local, Some(enc)));
+            }
+        }
+    }
+
     // Collect coroutine projected sync guards from BlockingCollector.
     let mut projected_guards: Vec<CirLocal> = Vec::new();
     for (gid, info) in &blocking.lockguards {
@@ -503,11 +554,18 @@ fn extract_single_func<'tcx>(
                 gid.local.as_u32(),
                 gid.field,
             ));
-            let anchor = intern_span(tcx, db, def_id, info.span, None);
+            let sl_meta = gid.field.and_then(|f| saved_local_meta.get(&f).copied());
+            let var_name = sl_meta
+                .and_then(|(v, _)| v)
+                .or_else(|| local_var_names.get(&gid.local).copied());
+            let anchor = sl_meta
+                .map(|(_, a)| a)
+                .filter(|a| a.is_valid())
+                .unwrap_or_else(|| intern_span(tcx, db, def_id, info.span, var_name));
             projected_guards.push(CirLocal {
                 idx: gid.local.as_u32(),
                 field: gid.field,
-                var_name: local_var_names.get(&gid.local).copied(),
+                var_name,
                 ty_str: db.intern("ProjectedLockGuard"),
                 tag: Some(PrimitiveLocalTag::LockGuard {
                     kind,
@@ -536,12 +594,18 @@ fn extract_single_func<'tcx>(
         for stmt in &bb.statements {
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (dest, _) = &**assign;
-                let ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                    EarlyBinder::bind(tcx, dest.ty(body, tcx).ty),
-                );
-                let f = place_field(&dest);
+                let ty = match coro_layout
+                    .as_ref()
+                    .and_then(|cl| cl.resolve_place(&dest))
+                {
+                    Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                    _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                        EarlyBinder::bind(tcx, dest.ty(body, tcx).ty),
+                    ),
+                };
+                let f = canonical_place_field(coro_layout.as_ref(), &dest);
                 if is_tokio_guard_ty(tcx, ty) {
                     known_tokio_guard_slots.insert((dest.local, f));
                 } else if is_tokio_semaphore_permit_ty(tcx, ty) {
@@ -552,12 +616,18 @@ fn extract_single_func<'tcx>(
         let term = &bb.terminator;
         match &term.kind {
             TerminatorKind::Drop { place, .. } => {
-                let ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                    EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
-                );
-                let f = place_field(&place);
+                let ty = match coro_layout
+                    .as_ref()
+                    .and_then(|cl| cl.resolve_place(&place))
+                {
+                    Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                    _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                        EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
+                    ),
+                };
+                let f = canonical_place_field(coro_layout.as_ref(), &place);
                 if is_tokio_guard_ty(tcx, ty) {
                     known_tokio_guard_slots.insert((place.local, f));
                     dropped_guard_slots.insert((place.local, f));
@@ -571,12 +641,18 @@ fn extract_single_func<'tcx>(
                     && tcx.def_path_str(callee_def).contains("::drop")
                     && let Some(p) = args.first().and_then(|a| a.node.place())
                 {
-                    let ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx,
-                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                        EarlyBinder::bind(tcx, p.ty(body, tcx).ty),
-                    );
-                    let f = place_field(&p);
+                    let ty = match coro_layout
+                        .as_ref()
+                        .and_then(|cl| cl.resolve_place(&p))
+                    {
+                        Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                            EarlyBinder::bind(tcx, p.ty(body, tcx).ty),
+                        ),
+                    };
+                    let f = canonical_place_field(coro_layout.as_ref(), &p);
                     if is_tokio_guard_ty(tcx, ty) {
                         known_tokio_guard_slots.insert((p.local, f));
                         dropped_guard_slots.insert((p.local, f));
@@ -598,14 +674,16 @@ fn extract_single_func<'tcx>(
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
-                    let dest_slot = place_slot(&dest);
-                    let dest_field = place_field(&dest);
+                    let dest_slot = canonical_place_slot(coro_layout.as_ref(), &dest);
+                    let dest_field = canonical_place_field(coro_layout.as_ref(), &dest);
                     match rvalue {
                         Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) => {
                             local_ref_source.insert(dest.local, p.local);
-                            let field = place_field(&p);
-                            local_copy_source.insert(dest.local, (p.local, field));
-                            if let Some(fo) = future_origins.get(&place_slot(&p)).cloned() {
+                            local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            if let Some(fo) = future_origins
+                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
+                                .cloned()
+                            {
                                 future_origins.insert(dest_slot, fo);
                             }
                             assign_forward_from_local
@@ -614,9 +692,11 @@ fn extract_single_func<'tcx>(
                                 .push((dest.local, dest_field));
                         }
                         Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) => {
-                            let field = place_field(&p);
-                            local_copy_source.insert(dest.local, (p.local, field));
-                            if let Some(fo) = future_origins.get(&place_slot(&p)).cloned() {
+                            local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            if let Some(fo) = future_origins
+                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
+                                .cloned()
+                            {
                                 future_origins.insert(dest_slot, fo);
                             } else if let Some(fo) =
                                 future_origins.get(&(p.local, None, None)).cloned()
@@ -662,8 +742,11 @@ fn extract_single_func<'tcx>(
                         classify_tokio_future_create(&callee_path)
                     {
                         if let Some(recv_p) = args.get(recv_arg_idx).and_then(|a| a.node.place()) {
-                            let recv_key =
-                                resolve_receiver_key(func_id, recv_p, &local_copy_source);
+                            let recv_key = resolve_receiver_key(
+                                func_id,
+                                recv_p,
+                                &local_copy_source,
+                            );
                             all_alias_keys.push(recv_key);
                             let mut pair_key = channel_pair_by_local.get(&recv_p.local).copied();
                             if pair_key.is_none() {
@@ -682,7 +765,7 @@ fn extract_single_func<'tcx>(
                                 }
                             }
                             future_origins.insert(
-                                place_slot(&destination),
+                                canonical_place_slot(coro_layout.as_ref(), &destination),
                                 FutureState {
                                     kind,
                                     receiver: recv_key,
@@ -690,10 +773,16 @@ fn extract_single_func<'tcx>(
                                 },
                             );
                         }
-                    } else if let Some(fo) =
-                        extract_into_future_forward(&callee_path, &args, &future_origins)
-                    {
-                        future_origins.insert(place_slot(&destination), fo);
+                    } else if let Some(fo) = extract_into_future_forward(
+                        coro_layout.as_ref(),
+                        &callee_path,
+                        &args,
+                        &future_origins,
+                    ) {
+                        future_origins.insert(
+                            canonical_place_slot(coro_layout.as_ref(), &destination),
+                            fo,
+                        );
                     }
                 }
             }
@@ -762,15 +851,19 @@ fn extract_single_func<'tcx>(
             if path.contains("::poll")
                 && let Some(fut_place) = args.first().and_then(|a| a.node.place())
             {
-                let slot = place_slot(&fut_place);
+                let slot = canonical_place_slot(coro_layout.as_ref(), &fut_place);
                 if let Some(fo) = future_origins
                     .get(&slot)
                     .or_else(|| future_origins.get(&(fut_place.local, None, None)))
                 {
-                    let slots = poll_dest_to_guards
-                        .get(&destination.local)
-                        .cloned()
-                        .unwrap_or_else(|| vec![(destination.local, place_field(&destination))]);
+                    let slots = poll_dest_to_guards.get(&destination.local).cloned().unwrap_or_else(
+                        || {
+                            vec![(
+                                destination.local,
+                                canonical_place_field(coro_layout.as_ref(), &destination),
+                            )]
+                        },
+                    );
                     let canon = slots
                         .first()
                         .and_then(|s| guard_canonical_slot.get(s).copied())
@@ -871,6 +964,7 @@ fn extract_single_func<'tcx>(
                 bb_idx,
                 &bb.terminator,
                 is_coroutine,
+                coro_layout.as_ref(),
                 key_api_regex,
                 &blocking,
                 &local_ref_source,
@@ -906,7 +1000,13 @@ fn extract_single_func<'tcx>(
     // Register discovered Tokio 2-hop guards and semaphore permits in `cir_locals` / `projected_guards`.
     for ((local, field), (kind, recv_key)) in tokio_guards {
         let ty_str = db.intern("TokioLockGuard");
-        let var_name = local_var_names.get(&local).copied();
+        let sl_meta = field
+            .filter(|f| decode_saved_local(*f).is_some())
+            .and_then(|f| saved_local_meta.get(&f).copied());
+        let var_name = sl_meta
+            .and_then(|(v, _)| v)
+            .or_else(|| local_var_names.get(&local).copied());
+        let anchor = sl_meta.map(|(_, a)| a).unwrap_or(SourceAnchorId::NONE);
         let entry = CirLocal {
             idx: local.as_u32(),
             field,
@@ -917,7 +1017,7 @@ fn extract_single_func<'tcx>(
                 receiver: Some(recv_key),
                 field,
             }),
-            anchor: SourceAnchorId::NONE,
+            anchor,
         };
         if field.is_some() {
             projected_guards.push(entry);
@@ -927,7 +1027,13 @@ fn extract_single_func<'tcx>(
     }
     for ((local, field), (permits, recv_key)) in sem_permits {
         let ty_str = db.intern("TokioSemaphorePermit");
-        let var_name = local_var_names.get(&local).copied();
+        let sl_meta = field
+            .filter(|f| decode_saved_local(*f).is_some())
+            .and_then(|f| saved_local_meta.get(&f).copied());
+        let var_name = sl_meta
+            .and_then(|(v, _)| v)
+            .or_else(|| local_var_names.get(&local).copied());
+        let anchor = sl_meta.map(|(_, a)| a).unwrap_or(SourceAnchorId::NONE);
         let entry = CirLocal {
             idx: local.as_u32(),
             field,
@@ -938,7 +1044,7 @@ fn extract_single_func<'tcx>(
                 receiver: Some(recv_key),
                 field,
             }),
-            anchor: SourceAnchorId::NONE,
+            anchor,
         };
         if field.is_some() {
             projected_guards.push(entry);
@@ -971,6 +1077,7 @@ fn lower_mir_terminator<'tcx>(
     bb_idx: BasicBlock,
     term: &rustc_middle::mir::Terminator<'tcx>,
     is_coroutine: bool,
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
     key_api_regex: &KeyApiRegex,
     blocking: &BlockingCollector<'_, '_, 'tcx>,
     local_ref_source: &FxHashMap<Local, Local>,
@@ -1082,12 +1189,15 @@ fn lower_mir_terminator<'tcx>(
             anchor,
         },
         TerminatorKind::Drop { place, target, .. } => {
-            let field = place_field(place);
-            let drop_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                tcx,
-                TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
-            );
+            let field = canonical_place_field(coro_layout, place);
+            let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+                Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                    EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
+                ),
+            };
             let gid = LockGuardId::with_field(instance_id, place.local, field);
             if (field.is_none() || LockGuardTy::from_local_ty(drop_ty, tcx).is_some())
                 && let Some(info) = blocking.lockguards.get(&gid)
@@ -1208,7 +1318,7 @@ fn lower_mir_terminator<'tcx>(
             }
 
             // 1. Sync lock acquisition (including unwrap forwarding).
-            let dest_field = place_field(destination);
+            let dest_field = canonical_place_field(coro_layout, destination);
             let dest_gid = LockGuardId::with_field(instance_id, destination.local, dest_field);
             let arg_is_guard = args.iter().any(|a| {
                 a.node
@@ -1245,12 +1355,15 @@ fn lower_mir_terminator<'tcx>(
             // 2. Explicit std::mem::drop(guard)
             if callee_fmt.contains("::drop") {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let f = place_field(&arg0);
-                    let arg_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx,
-                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                        EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
-                    );
+                    let f = canonical_place_field(coro_layout, &arg0);
+                    let arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                        Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
+                        ),
+                    };
                     let gid = LockGuardId::with_field(instance_id, arg0.local, f);
                     if (f.is_none() || LockGuardTy::from_local_ty(arg_ty, tcx).is_some())
                         && let Some(info) = blocking.lockguards.get(&gid)
@@ -1299,7 +1412,7 @@ fn lower_mir_terminator<'tcx>(
             // 3. Tokio 2-hop Future::poll completion!
             if callee_def_path.contains("::poll") || callee_fmt.contains("::poll") {
                 if let Some(fut_place) = args.first().and_then(|a| a.node.place()) {
-                    let slot = place_slot(&fut_place);
+                    let slot = canonical_place_slot(coro_layout, &fut_place);
                     let fo_opt = future_origins
                         .get(&slot)
                         .or_else(|| future_origins.get(&(fut_place.local, None, None)))
@@ -1820,6 +1933,7 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
 }
 
 fn extract_into_future_forward<'tcx>(
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
     callee_path: &str,
     args: &[rustc_span::Spanned<Operand<'tcx>>],
     origins: &FxHashMap<PlaceSlot, FutureState>,
@@ -1831,7 +1945,7 @@ fn extract_into_future_forward<'tcx>(
     {
         if let Some(p) = args.first().and_then(|a| a.node.place()) {
             return origins
-                .get(&place_slot(&p))
+                .get(&canonical_place_slot(coro_layout, &p))
                 .or_else(|| origins.get(&(p.local, None, None)))
                 .cloned();
         }
