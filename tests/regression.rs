@@ -353,6 +353,41 @@ fn end_to_end_regression_suite() {
         "expected async hazard bug > 0 for `tokio-sync-lock-across-await` under `-m async`, got 0"
     );
 
+    let res_sel_ok = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-select-cancel-release-ok",
+        "tokio-select-cancel-release-ok",
+        "tokio-select-cancel-release-ok",
+        "all",
+        "",
+    );
+    assert_eq!(
+        res_sel_ok.bug_count, 0,
+        "expected 0 bugs under `-m all` for `tokio-select-cancel-release-ok`, got {}",
+        res_sel_ok.bug_count
+    );
+
+    let res_sel_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-select-branch-deadlock",
+        "tokio-select-branch-deadlock",
+        "tokio-select-branch-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_sel_dl.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-select-branch-deadlock`, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

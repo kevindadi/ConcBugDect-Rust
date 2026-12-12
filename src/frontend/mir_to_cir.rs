@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use pn_ir::{
     AliasKey, ApproximationWarning, AtomicOpKind, AtomicOrd, ChannelEndpoint, ChannelKind,
-    CirBlock, CirFunc, CirLocal, CirProgram, CirStmtOp, CirTerminator, DiagnosticDb, FileId,
-    FutureAcquireKind, LockKind, PrimitiveLocalTag, SourceAnchor, SourceAnchorId, SpawnKind, Spur,
+    CirBlock, CirCoroutineDropVariant, CirDropRelease, CirFunc, CirLocal, CirProgram,
+    CirSelectBranch, CirStmtOp, CirTerminator, DiagnosticDb, FileId, FutureAcquireKind, LockKind,
+    PrimitiveLocalTag, SourceAnchor, SourceAnchorId, SpawnKind, Spur,
 };
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
@@ -426,6 +427,7 @@ fn extract_single_func<'tcx>(
     // Track local copies/refs for JoinHandle Vecs and receiver/future/guard forwarding.
     let mut local_ref_source: FxHashMap<Local, Local> = FxHashMap::default();
     let mut local_copy_source: FxHashMap<Local, (Local, Option<u32>)> = FxHashMap::default();
+    let mut select_out_discr_locals: FxHashSet<Local> = FxHashSet::default();
     let mut future_origins: FxHashMap<PlaceSlot, FutureState> = FxHashMap::default();
     let mut joinhandle_vec_locals: FxHashSet<Local> = FxHashSet::default();
     let mut vec_alias_source: FxHashMap<Local, Local> = FxHashMap::default();
@@ -691,8 +693,17 @@ fn extract_single_func<'tcx>(
                                 .or_default()
                                 .push((dest.local, dest_field));
                         }
+                        Rvalue::Discriminant(p) => {
+                            let p_ty_str = format!("{:?}", p.ty(body, tcx).ty);
+                            if p_ty_str.contains("__tokio_select_util") {
+                                select_out_discr_locals.insert(dest.local);
+                            }
+                        }
                         Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) => {
                             local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            if select_out_discr_locals.contains(&p.local) {
+                                select_out_discr_locals.insert(dest.local);
+                            }
                             if let Some(fo) = future_origins
                                 .get(&canonical_place_slot(coro_layout.as_ref(), &p))
                                 .cloned()
@@ -889,6 +900,24 @@ fn extract_single_func<'tcx>(
         }
     }
 
+    // Map per-suspend-variant drop cleanup from `tcx.coroutine_layout` + `body.coroutine_drop()`.
+    let coroutine_drops = build_coroutine_drop_variants(
+        coro_layout.as_ref(),
+        func_id,
+        &blocking,
+        &tokio_guards,
+        &sem_permits,
+        &guard_canonical_slot,
+    );
+    let mut union_drop_releases: Vec<CirDropRelease> = Vec::new();
+    for var in &coroutine_drops {
+        for rel in &var.releases {
+            if !union_drop_releases.contains(rel) {
+                union_drop_releases.push(rel.clone());
+            }
+        }
+    }
+
     // Main pass over basic blocks -> CirBlock
     let mut blocks = Vec::with_capacity(body.basic_blocks.len());
     let mut any_concurrent = !blocking.lockguards.is_empty() || !blocking.condvars.is_empty();
@@ -969,6 +998,7 @@ fn extract_single_func<'tcx>(
                 &blocking,
                 &local_ref_source,
                 &local_copy_source,
+                &select_out_discr_locals,
                 &future_origins,
                 &joinhandle_vec_locals,
                 &mut vec_alias_source,
@@ -981,6 +1011,7 @@ fn extract_single_func<'tcx>(
                 &channel_pair_by_local,
                 &mut tokio_guards,
                 &mut sem_permits,
+                &union_drop_releases,
                 &local_var_names,
                 db,
                 all_alias_keys,
@@ -1061,6 +1092,7 @@ fn extract_single_func<'tcx>(
         is_concurrent_root: any_concurrent,
         locals: cir_locals,
         projected_guards,
+        coroutine_drops,
         blocks,
     }
 }
@@ -1082,6 +1114,7 @@ fn lower_mir_terminator<'tcx>(
     blocking: &BlockingCollector<'_, '_, 'tcx>,
     local_ref_source: &FxHashMap<Local, Local>,
     local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+    select_out_discr_locals: &FxHashSet<Local>,
     future_origins: &FxHashMap<PlaceSlot, FutureState>,
     joinhandle_vec_locals: &FxHashSet<Local>,
     vec_alias_source: &mut FxHashMap<Local, Local>,
@@ -1094,6 +1127,7 @@ fn lower_mir_terminator<'tcx>(
     channel_pair_by_local: &FxHashMap<Local, Spur>,
     tokio_guards: &mut FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)>,
     sem_permits: &mut FxHashMap<(Local, Option<u32>), (u16, AliasKey)>,
+    union_drop_releases: &[CirDropRelease],
     local_var_names: &FxHashMap<Local, Spur>,
     db: &mut DiagnosticDb,
     all_alias_keys: &mut Vec<AliasKey>,
@@ -1105,12 +1139,22 @@ fn lower_mir_terminator<'tcx>(
         TerminatorKind::Goto { target, .. } => CirTerminator::Goto {
             target: target.as_u32(),
         },
-        TerminatorKind::SwitchInt { targets, .. } => {
+        TerminatorKind::SwitchInt { discr, targets } => {
+            let is_select_switch = discr.place().is_some_and(|p| {
+                select_out_discr_locals.contains(&p.local)
+                    || local_copy_source
+                        .get(&p.local)
+                        .is_some_and(|(src, _)| select_out_discr_locals.contains(src))
+                    || format!("{:?}", p.ty(body, tcx).ty).contains("__tokio_select_util")
+            });
             let valid_targets: Vec<u32> = targets
                 .all_targets()
                 .iter()
                 .copied()
-                .filter(|&b| !matches!(body.basic_blocks[b].terminator.kind, TerminatorKind::Unreachable))
+                .filter(|&b| {
+                    !matches!(body.basic_blocks[b].terminator.kind, TerminatorKind::Unreachable)
+                        && (!is_select_switch || !is_select_disabled_panic_block(tcx, body, b))
+                })
                 .map(|b| b.as_u32())
                 .collect();
             let final_targets = if valid_targets.is_empty() {
@@ -1180,8 +1224,8 @@ fn lower_mir_terminator<'tcx>(
             anchor,
         },
         TerminatorKind::UnwindTerminate(_) => CirTerminator::Panic { anchor },
-        TerminatorKind::CoroutineDrop => CirTerminator::Terminal {
-            label: "coroutine_drop".into(),
+        TerminatorKind::CoroutineDrop => CirTerminator::CoroutineDrop {
+            releases: union_drop_releases.to_vec(),
             anchor,
         },
         TerminatorKind::TailCall { .. } => CirTerminator::Terminal {
@@ -1514,6 +1558,32 @@ fn lower_mir_terminator<'tcx>(
                                 };
                             }
                         }
+                    } else {
+                        // Awaiting a non-primitive Future (e.g. user `async fn` / `async {}` block):
+                        // only execute the coroutine when polled, not when constructed/wrapped.
+                        let raw_fut_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                            EarlyBinder::bind(tcx, fut_place.ty(body, tcx).ty),
+                        );
+                        let inner_fut_ty = unwrap_combinator_future_ty(tcx, raw_fut_ty);
+                        let coro_fid = match *inner_fut_ty.kind() {
+                            TyKind::Coroutine(cid, _) => func_id_by_def.get(&cid).copied(),
+                            TyKind::CoroutineClosure(cid, _) => func_id_by_def
+                                .get(&tcx.coroutine_for_closure(cid))
+                                .copied(),
+                            _ => None,
+                        };
+                        if let Some(fid) = coro_fid {
+                            *any_concurrent = true;
+                            return CirTerminator::Call {
+                                callee_funcs: vec![fid],
+                                callee_name: callee_sym,
+                                target: target_bb,
+                                unwind: unwind_bb,
+                                anchor,
+                            };
+                        }
                     }
                 }
             }
@@ -1646,15 +1716,69 @@ fn lower_mir_terminator<'tcx>(
             }
 
             // 8. Tokio select! / join! combinators (Tier 2 with circuit-breaker)
+            let is_poll_fn = callee_def_path.contains("tokio::macros::support::poll_fn")
+                || callee_def_path.contains("core::future::poll_fn")
+                || callee_def_path.contains("std::future::poll_fn")
+                || callee_def_path.ends_with("::poll_fn");
+            let dest_ty_dbg = if is_poll_fn {
+                format!("{:?}", destination.ty(body, tcx).ty)
+            } else {
+                String::new()
+            };
+            let span_dbg = if is_poll_fn {
+                format!("{:?}", term.source_info.span)
+            } else {
+                String::new()
+            };
+            let is_select = is_poll_fn
+                && (dest_ty_dbg.contains("__tokio_select_util") || span_dbg.contains("select"));
+            let extracted = if is_poll_fn {
+                args.first().and_then(|a| {
+                    extract_select_branches_from_poll_fn(
+                        tcx,
+                        instance,
+                        body,
+                        &a.node,
+                        func_id_by_def,
+                        is_select,
+                    )
+                })
+            } else {
+                None
+            };
+            let has_coro_branches = extracted
+                .as_ref()
+                .is_some_and(|bs| bs.iter().any(|b| matches!(b, CirSelectBranch::Coroutine(_))));
             if callee_def_path.contains("futures_util::future::join::join")
                 || callee_def_path.contains("tokio::macros::support::poll_fn")
+                || (is_poll_fn && (is_select || has_coro_branches))
             {
-                let is_select = format!("{:?}", term.source_info.span).contains("select");
-                let branch_funcs: Vec<u32> = args
-                    .iter()
-                    .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
-                    .collect();
-                let degraded = branch_funcs.is_empty();
+                let (branches, branch_funcs): (Vec<CirSelectBranch>, Vec<u32>) =
+                    if let Some(bs) = extracted
+                        && !bs.is_empty()
+                        && (is_select || bs.iter().any(|b| matches!(b, CirSelectBranch::Coroutine(_))))
+                    {
+                        let fids: Vec<u32> = bs
+                            .iter()
+                            .filter_map(|b| match b {
+                                CirSelectBranch::Coroutine(fid) => Some(*fid),
+                                _ => None,
+                            })
+                            .collect();
+                        (bs, fids)
+                    } else {
+                        let fids: Vec<u32> = args
+                            .iter()
+                            .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .collect();
+                        let bs = fids
+                            .iter()
+                            .copied()
+                            .map(CirSelectBranch::Coroutine)
+                            .collect();
+                        (bs, fids)
+                    };
+                let degraded = branches.is_empty();
                 if degraded {
                     db.push_warning(ApproximationWarning::DegradedSelectMacro {
                         func_name: tcx.def_path_str(def_id),
@@ -1664,6 +1788,7 @@ fn lower_mir_terminator<'tcx>(
                 return CirTerminator::AsyncCombinator {
                     is_select,
                     branch_funcs,
+                    branches,
                     degraded,
                     target: target_bb,
                     anchor,
@@ -1817,13 +1942,20 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 11. Normal call (or closure-taking helper call)
+            // 11. Normal call (or synchronous closure-taking helper call)
+            let is_future_wrapper_call = callee_def_path.contains("IntoFuture::into_future")
+                || callee_def_path.contains("maybe_done")
+                || callee_def_path.contains("::Pin")
+                || callee_def_path.contains("::pin")
+                || callee_def_path.contains("tokio::time::timeout");
             let mut callee_funcs = Vec::new();
             if let Some(&fid) = func_id_by_def.get(&callee_def_id) {
                 callee_funcs.push(fid);
-            } else {
+            } else if !is_future_wrapper_call {
                 for a in args.iter() {
-                    if let Some(fid) = resolve_operand_func_id(tcx, body, &a.node, func_id_by_def) {
+                    if let Some(fid) =
+                        resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
+                    {
                         callee_funcs.push(fid);
                         break;
                     }
@@ -2104,6 +2236,32 @@ fn is_atomic_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
     false
 }
 
+fn resolve_sync_callable_func_id<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    op: &Operand<'tcx>,
+    func_id_by_def: &FxHashMap<DefId, u32>,
+) -> Option<u32> {
+    let def_id = match op {
+        Operand::Move(place) | Operand::Copy(place) => {
+            let ty = place.ty(body, tcx).ty;
+            match ty.kind() {
+                TyKind::Closure(d, _) | TyKind::FnDef(d, _) => Some(*d),
+                _ => None,
+            }
+        }
+        Operand::Constant(c) => match c.const_ {
+            Const::Unevaluated(u, _) => Some(u.def),
+            _ => match c.ty().kind() {
+                TyKind::Closure(d, _) | TyKind::FnDef(d, _) => Some(*d),
+                _ => None,
+            },
+        },
+        _ => None,
+    }?;
+    func_id_by_def.get(&def_id).copied()
+}
+
 fn resolve_operand_func_id<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -2298,4 +2456,235 @@ fn find_suspend_continuation(body: &Body<'_>, suspend_bb: BasicBlock) -> Option<
         }
     }
     None
+}
+
+fn build_coroutine_drop_variants<'tcx>(
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    func_id: u32,
+    blocking: &BlockingCollector<'_, '_, 'tcx>,
+    tokio_guards: &FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)>,
+    sem_permits: &FxHashMap<(Local, Option<u32>), (u16, AliasKey)>,
+    guard_canonical_slot: &FxHashMap<(Local, Option<u32>), (Local, Option<u32>)>,
+) -> Vec<CirCoroutineDropVariant> {
+    let Some(cl) = coro_layout else {
+        return Vec::new();
+    };
+    let mut by_field: FxHashMap<u32, Vec<CirDropRelease>> = FxHashMap::default();
+
+    for (gid, info) in &blocking.lockguards {
+        if let Some(f) = gid.field {
+            let rel = CirDropRelease::Lock {
+                guard_key: AliasKey::with_field(func_id, gid.local.as_u32(), Some(f)),
+                kind: map_sync_lock_kind(&info.lockguard_ty),
+            };
+            let list = by_field.entry(f).or_default();
+            if !list.contains(&rel) {
+                list.push(rel);
+            }
+        }
+    }
+    for (&(local, field), &(kind, _)) in tokio_guards {
+        if let Some(f) = field {
+            let (cl_local, cl_field) = guard_canonical_slot
+                .get(&(local, Some(f)))
+                .copied()
+                .unwrap_or((local, Some(f)));
+            let rel = CirDropRelease::Lock {
+                guard_key: AliasKey::with_field(func_id, cl_local.as_u32(), cl_field),
+                kind,
+            };
+            let list = by_field.entry(f).or_default();
+            if !list.contains(&rel) {
+                list.push(rel);
+            }
+        }
+    }
+    for (&(local, field), &(permits, _)) in sem_permits {
+        if let Some(f) = field {
+            let (cl_local, cl_field) = guard_canonical_slot
+                .get(&(local, Some(f)))
+                .copied()
+                .unwrap_or((local, Some(f)));
+            let rel = CirDropRelease::Semaphore {
+                permit_key: AliasKey::with_field(func_id, cl_local.as_u32(), cl_field),
+                permits,
+            };
+            let list = by_field.entry(f).or_default();
+            if !list.contains(&rel) {
+                list.push(rel);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (v_idx, saved_locals) in cl.collect_variant_drop_saved_locals() {
+        let mut releases = Vec::new();
+        for sl in saved_locals {
+            let enc = encode_saved_local(sl);
+            if let Some(list) = by_field.get(&enc) {
+                for rel in list {
+                    if !releases.contains(rel) {
+                        releases.push(rel.clone());
+                    }
+                }
+            }
+        }
+        if !releases.is_empty() {
+            out.push(CirCoroutineDropVariant {
+                variant_idx: v_idx.as_u32(),
+                releases,
+            });
+        }
+    }
+    out
+}
+
+fn is_select_disabled_panic_block<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    start_bb: BasicBlock,
+) -> bool {
+    let mut cur = start_bb;
+    for _ in 0..8 {
+        let bdata = &body.basic_blocks[cur];
+        match &bdata.terminator.kind {
+            TerminatorKind::Call { func, target, .. } => {
+                if let Some((callee_def, _)) = func.const_fn_def() {
+                    let path = tcx.def_path_str(callee_def);
+                    if path.contains("core::panicking::")
+                        || path.contains("core::panic")
+                        || path.contains("begin_panic")
+                    {
+                        return true;
+                    }
+                    if path.contains("core::fmt::") || path.contains("Arguments::") {
+                        if let Some(next_bb) = target {
+                            cur = *next_bb;
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            }
+            TerminatorKind::UnwindTerminate(_) => return true,
+            TerminatorKind::Goto { target, .. }
+            | TerminatorKind::Drop { target, .. }
+            | TerminatorKind::Assert { target, .. }
+            | TerminatorKind::FalseEdge {
+                real_target: target,
+                ..
+            }
+            | TerminatorKind::FalseUnwind {
+                real_target: target,
+                ..
+            } => {
+                cur = *target;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn unwrap_combinator_future_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut ty: ty::Ty<'tcx>,
+) -> ty::Ty<'tcx> {
+    for _ in 0..5 {
+        match *ty.kind() {
+            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => {
+                ty = inner;
+            }
+            TyKind::Adt(adt, args) => {
+                let path = tcx.def_path_str(adt.did());
+                if path.ends_with("::Pin") || path.contains("MaybeDone") || path.contains("Timeout") {
+                    if let Some(inner) = args.types().next() {
+                        ty = inner;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    ty
+}
+
+fn extract_select_branches_from_poll_fn<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: &Instance<'tcx>,
+    body: &Body<'tcx>,
+    closure_op: &Operand<'tcx>,
+    func_id_by_def: &FxHashMap<DefId, u32>,
+    is_select: bool,
+) -> Option<Vec<CirSelectBranch>> {
+    let closure_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+        tcx,
+        TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()),
+        EarlyBinder::bind(tcx, closure_op.ty(body, tcx)),
+    );
+    let TyKind::Closure(_, c_substs) = closure_ty.kind() else {
+        return None;
+    };
+    let mut best_tuple = None;
+    for uty in c_substs.as_closure().upvar_tys() {
+        let mut cur = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()),
+            EarlyBinder::bind(tcx, uty),
+        );
+        for _ in 0..4 {
+            match *cur.kind() {
+                TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => cur = inner,
+                TyKind::Adt(adt, args) if tcx.def_path_str(adt.did()).ends_with("::Pin") => {
+                    if let Some(inner) = args.types().next() {
+                        cur = inner;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let TyKind::Tuple(elems) = cur.kind()
+            && !elems.is_empty()
+        {
+            best_tuple = Some(elems);
+            break;
+        }
+    }
+    let elems = best_tuple?;
+    let mut branches = Vec::with_capacity(elems.len());
+    for elem in elems.iter() {
+        let inner = unwrap_combinator_future_ty(tcx, elem);
+        match *inner.kind() {
+            TyKind::Coroutine(cid, _) => {
+                if let Some(&fid) = func_id_by_def.get(&cid) {
+                    branches.push(CirSelectBranch::Coroutine(fid));
+                } else if is_select {
+                    branches.push(CirSelectBranch::ExternalReady);
+                }
+            }
+            TyKind::CoroutineClosure(cid, _) => {
+                let coro_def = tcx.coroutine_for_closure(cid);
+                if let Some(&fid) = func_id_by_def.get(&coro_def) {
+                    branches.push(CirSelectBranch::Coroutine(fid));
+                } else if is_select {
+                    branches.push(CirSelectBranch::ExternalReady);
+                }
+            }
+            TyKind::Adt(adt, _)
+                if tcx.def_path_str(adt.did()).contains("tokio::time::sleep::Sleep") =>
+            {
+                branches.push(CirSelectBranch::Timer { duration_ns: None });
+            }
+            _ => {
+                if is_select {
+                    branches.push(CirSelectBranch::ExternalReady);
+                }
+            }
+        }
+    }
+    Some(branches)
 }

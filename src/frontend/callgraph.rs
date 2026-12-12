@@ -394,6 +394,53 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         }
         recorded
     }
+    fn collect_nested_callables(
+        &mut self,
+        local: Local,
+        ty: ty::Ty<'tcx>,
+        depth: usize,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        match *ty.kind() {
+            TyKind::Closure(def_id, substs) | TyKind::Coroutine(def_id, substs) => {
+                if let Some(callee_instance) = self.resolve_instance(def_id, substs) {
+                    self.callsites
+                        .push((callee_instance, CallSiteLocation::ClosureDef(local)));
+                }
+            }
+            TyKind::CoroutineClosure(def_id, substs) => {
+                let coro_def = self.tcx.coroutine_for_closure(def_id);
+                if let Some(callee_instance) = self.resolve_instance(coro_def, substs) {
+                    self.callsites
+                        .push((callee_instance, CallSiteLocation::ClosureDef(local)));
+                }
+            }
+            TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => {
+                self.collect_nested_callables(local, inner, depth + 1);
+            }
+            TyKind::Tuple(elems) => {
+                for elem in elems {
+                    self.collect_nested_callables(local, elem, depth + 1);
+                }
+            }
+            TyKind::Adt(adt, args) => {
+                let path = self.tcx.def_path_str(adt.did());
+                if path.ends_with("::Pin")
+                    || path.contains("MaybeDone")
+                    || path.contains("PollFn")
+                    || path.contains("Timeout")
+                    || path.contains("__tokio_select_util")
+                {
+                    for arg_ty in args.types() {
+                        self.collect_nested_callables(local, arg_ty, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
@@ -481,31 +528,9 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
             self.typing_env,
             ty::EarlyBinder::bind(self.tcx, local_decl.ty),
         );
-        match *func_ty.kind() {
-            TyKind::Closure(def_id, substs) | TyKind::Coroutine(def_id, substs) => {
-                match self.body.local_kind(local) {
-                    LocalKind::Arg | LocalKind::ReturnPointer => {}
-                    _ => {
-                        if let Some(callee_instance) = self.resolve_instance(def_id, substs) {
-                            self.callsites
-                                .push((callee_instance, CallSiteLocation::ClosureDef(local)));
-                        }
-                    }
-                }
-            }
-            TyKind::CoroutineClosure(def_id, substs) => {
-                match self.body.local_kind(local) {
-                    LocalKind::Arg | LocalKind::ReturnPointer => {}
-                    _ => {
-                        let coro_def = self.tcx.coroutine_for_closure(def_id);
-                        if let Some(callee_instance) = self.resolve_instance(coro_def, substs) {
-                            self.callsites
-                                .push((callee_instance, CallSiteLocation::ClosureDef(local)));
-                        }
-                    }
-                }
-            }
-            _ => {}
+        match self.body.local_kind(local) {
+            LocalKind::Arg | LocalKind::ReturnPointer => {}
+            _ => self.collect_nested_callables(local, func_ty, 0),
         }
         self.super_local_decl(local, local_decl);
     }

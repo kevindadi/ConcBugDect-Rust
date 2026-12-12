@@ -3,9 +3,10 @@ extern crate rustc_middle;
 extern crate rustc_span;
 
 use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    Body, CoroutineLayout, CoroutineSavedLocal, Place, ProjectionElem,
+    BasicBlock, Body, CoroutineLayout, CoroutineSavedLocal, Place, ProjectionElem, TerminatorKind,
 };
 use rustc_middle::ty::{EarlyBinder, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Span, Symbol};
@@ -203,6 +204,100 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
             .variant_fields
             .get(variant)
             .map(|fields| fields.raw.as_slice())
+    }
+
+    /// Collect saved locals dropped (or live) for each suspend variant (`variant_idx >= 3`),
+    /// inspecting both the compiler-generated `coroutine_drop()` shim and `layout.variant_fields`.
+    pub fn collect_variant_drop_saved_locals(&self) -> Vec<(VariantIdx, Vec<CoroutineSavedLocal>)> {
+        use std::collections::{BTreeMap, VecDeque};
+
+        let mut per_variant: BTreeMap<VariantIdx, Vec<CoroutineSavedLocal>> = BTreeMap::new();
+
+        // 1. Seed from `layout.variant_fields` for every suspend variant (>= 3).
+        for (v_idx, fields) in self.layout.variant_fields.iter_enumerated() {
+            if v_idx.as_usize() < 3 {
+                continue;
+            }
+            let entry = per_variant.entry(v_idx).or_default();
+            for &sl in fields {
+                if !entry.contains(&sl) {
+                    entry.push(sl);
+                }
+            }
+        }
+
+        // 2. Also walk `body.coroutine_drop()` shim if present to catch any drop-ladder
+        //    saved locals reached during mid-suspend cancellation.
+        let body = self.tcx.optimized_mir(self.def_id);
+        if let Some(drop_body) = body.coroutine_drop() {
+            let mut cur_bb = BasicBlock::from_usize(0);
+            let mut switch_targets = None;
+            for _ in 0..4 {
+                match &drop_body.basic_blocks[cur_bb].terminator.kind {
+                    TerminatorKind::SwitchInt { targets, .. } => {
+                        switch_targets = Some(targets);
+                        break;
+                    }
+                    TerminatorKind::Goto { target, .. } => {
+                        cur_bb = *target;
+                    }
+                    _ => break,
+                }
+            }
+
+            if let Some(targets) = switch_targets {
+                for (val, start_bb) in targets.iter() {
+                    if val < 3 {
+                        continue;
+                    }
+                    let v_idx = VariantIdx::from_usize(val as usize);
+                    let entry = per_variant.entry(v_idx).or_default();
+                    let mut visited = FxHashSet::default();
+                    let mut queue = VecDeque::new();
+                    if visited.insert(start_bb) {
+                        queue.push_back(start_bb);
+                    }
+                    while let Some(bb) = queue.pop_front() {
+                        let bdata = &drop_body.basic_blocks[bb];
+                        if bdata.is_cleanup {
+                            continue;
+                        }
+                        match &bdata.terminator.kind {
+                            TerminatorKind::Drop { place, .. } => {
+                                if let Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) =
+                                    self.resolve_place(place)
+                                {
+                                    if !entry.contains(&saved_local) {
+                                        entry.push(saved_local);
+                                    }
+                                }
+                            }
+                            TerminatorKind::Call { func, args, .. } => {
+                                if let Some((callee_def, _)) = func.const_fn_def()
+                                    && self.tcx.def_path_str(callee_def).contains("::drop")
+                                    && let Some(place) = args.first().and_then(|a| a.node.place())
+                                    && let Some(CoroutinePlaceSlot::SavedLocal {
+                                        saved_local, ..
+                                    }) = self.resolve_place(&place)
+                                {
+                                    if !entry.contains(&saved_local) {
+                                        entry.push(saved_local);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        for succ in bdata.terminator.successors() {
+                            if !drop_body.basic_blocks[succ].is_cleanup && visited.insert(succ) {
+                                queue.push_back(succ);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        per_variant.into_iter().collect()
     }
 }
 

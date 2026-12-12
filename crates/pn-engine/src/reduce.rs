@@ -41,16 +41,20 @@ impl VisibleSet {
         for t in &net.transitions {
             if t.action.is_observable() {
                 protected_transitions.insert(t.id);
-                for arc in net.arcs_of_trans(t.id) {
-                    if matches!(
-                        arc.kind,
-                        NetArcKind::Read(_) | NetArcKind::Inhibitor(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_)
-                    ) {
-                        protected_places.insert(arc.place);
-                    }
-                    if let NetArcKind::BroadcastTo(target) = arc.kind {
-                        protected_places.insert(target);
-                    }
+            }
+            for arc in net.arcs_of_trans(t.id) {
+                if matches!(
+                    arc.kind,
+                    NetArcKind::Read(_)
+                        | NetArcKind::Inhibitor(_)
+                        | NetArcKind::Reset
+                        | NetArcKind::BroadcastTo(_)
+                ) {
+                    protected_places.insert(arc.place);
+                    protected_transitions.insert(t.id);
+                }
+                if let NetArcKind::BroadcastTo(target) = arc.kind {
+                    protected_places.insert(target);
                 }
             }
         }

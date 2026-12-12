@@ -18,10 +18,11 @@ pub use plugin::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pn_ir::{
-        AliasKey, CirBlock, CirFunc, CirLocal, CirProgram, CirTerminator, DiagnosticDb, LockKind,
-        PointsToIndex, PrimitiveLocalTag, SourceAnchorId, SpawnKind,
-    };
+use pn_ir::{
+    AliasKey, CirBlock, CirFunc, CirLocal, CirProgram, CirSelectBranch, CirTerminator,
+    DiagnosticDb, LockKind, NetArcKind, PointsToIndex, PrimitiveLocalTag, SourceAnchorId,
+    SpawnKind,
+};
     use roaring::RoaringBitmap;
 
     #[test]
@@ -81,6 +82,7 @@ mod tests {
                     is_entry: true,
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -170,6 +172,7 @@ mod tests {
                     is_entry: false,
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -250,5 +253,544 @@ mod tests {
         assert_eq!(db.resources().len(), 2);
         assert!(net.places.len() >= 10);
         assert!(net.transitions.len() >= 10);
+    }
+
+    fn simulate_net_reachable(net: &pn_ir::CompiledNet, max_states: usize) -> (usize, bool) {
+        use std::collections::{HashSet, VecDeque};
+
+        let init = net.initial_marking_vec();
+        let mut seen: HashSet<Vec<u16>> = HashSet::new();
+        let mut queue = VecDeque::new();
+        seen.insert(init.clone());
+        queue.push_back(init);
+        let mut found_deadlock = false;
+
+        while let Some(m) = queue.pop_front() {
+            let mut any_enabled = false;
+            for t in &net.transitions {
+                let mut enabled = true;
+                for arc in net.arcs_of_trans(t.id) {
+                    let cur = m[arc.place.index()];
+                    match arc.kind {
+                        NetArcKind::Input(w) | NetArcKind::Read(w) => {
+                            if cur < w {
+                                enabled = false;
+                                break;
+                            }
+                        }
+                        NetArcKind::Inhibitor(w) => {
+                            if cur >= w {
+                                enabled = false;
+                                break;
+                            }
+                        }
+                        NetArcKind::Output(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {}
+                    }
+                }
+                if !enabled {
+                    continue;
+                }
+                any_enabled = true;
+                let mut next = m.clone();
+                for arc in net.arcs_of_trans(t.id) {
+                    if let NetArcKind::Input(w) = arc.kind {
+                        next[arc.place.index()] -= w;
+                    }
+                }
+                for arc in net.arcs_of_trans(t.id) {
+                    if let NetArcKind::Output(w) = arc.kind {
+                        let p = &net.places[arc.place.index()];
+                        let sum = next[arc.place.index()].saturating_add(w);
+                        next[arc.place.index()] = p.capacity.map_or(sum, |c| sum.min(c));
+                    }
+                }
+                for arc in net.arcs_of_trans(t.id) {
+                    if let NetArcKind::Reset = arc.kind {
+                        next[arc.place.index()] = 0;
+                    }
+                }
+                if seen.insert(next.clone()) && seen.len() < max_states {
+                    queue.push_back(next);
+                }
+            }
+            if !any_enabled && net.is_deadlock_marking(&m) {
+                found_deadlock = true;
+            }
+        }
+        (seen.len(), found_deadlock)
+    }
+
+    #[test]
+    fn select_mid_suspend_cancellation_releases_held_mutex() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_b0 = db.intern("branch0");
+        let f_b1 = db.intern("branch1");
+        let ty_guard = db.intern("TokioLockGuard");
+        let ty_notify = db.intern("TokioNotify");
+
+        let mut pts = PointsToIndex::default();
+        let mut bm_mtx = RoaringBitmap::new();
+        bm_mtx.insert(10);
+        let mut bm_notify = RoaringBitmap::new();
+        bm_notify.insert(20);
+
+        let r_main = AliasKey::new(0, 1);
+        let r_b0 = AliasKey::new(1, 1);
+        let n_main = AliasKey::new(0, 2);
+        let n_b0 = AliasKey::new(1, 2);
+        pts.insert_points_to(r_main, bm_mtx.clone());
+        pts.insert_points_to(r_b0, bm_mtx);
+        pts.insert_points_to(n_main, bm_notify.clone());
+        pts.insert_points_to(n_b0, bm_notify);
+
+        let prog = CirProgram {
+            crate_name: "select_cancel_demo".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                // 0: main runs select!(b0, b1), then acquires the same tokio Mutex afterwards.
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![
+                        CirLocal {
+                            idx: 2,
+                            field: None,
+                            var_name: Some(db.intern("n")),
+                            ty_str: ty_notify,
+                            tag: Some(PrimitiveLocalTag::TokioNotify),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: Some(db.intern("g_after")),
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r_main),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AsyncCombinator {
+                                is_select: true,
+                                branch_funcs: vec![1, 2],
+                                branches: vec![
+                                    CirSelectBranch::Coroutine(1),
+                                    CirSelectBranch::Coroutine(2),
+                                ],
+                                degraded: false,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(0, 3),
+                                receiver_key: r_main,
+                                target: Some(2),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(0, 3),
+                                kind: LockKind::TokioMutex,
+                                target: Some(3),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                // 1: branch0 locks m, then parks forever on notify.notified().await!
+                CirFunc {
+                    id: 1,
+                    def_path: f_b0,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![
+                        CirLocal {
+                            idx: 2,
+                            field: None,
+                            var_name: Some(db.intern("n")),
+                            ty_str: ty_notify,
+                            tag: Some(PrimitiveLocalTag::TokioNotify),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: Some(db.intern("g_b0")),
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r_b0),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(1, 3),
+                                receiver_key: r_b0,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::TokioNotifyWait {
+                                notify_key: n_b0,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(1, 3),
+                                kind: LockKind::TokioMutex,
+                                target: Some(3),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                // 2: branch1 completes immediately, winning select! and cancelling branch0.
+                CirFunc {
+                    id: 2,
+                    def_path: f_b1,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: Vec::new(),
+                    blocks: vec![CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+        assert!(
+            !has_deadlock,
+            "mid-suspend select! cancellation must release held mutex and unpark waiter"
+        );
+    }
+
+    #[test]
+    fn select_concurrent_branches_ab_ba_detects_deadlock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_b0 = db.intern("branch0");
+        let f_b1 = db.intern("branch1");
+        let ty_guard = db.intern("TokioLockGuard");
+
+        let mut pts = PointsToIndex::default();
+        let mut bm_a = RoaringBitmap::new();
+        bm_a.insert(1);
+        let mut bm_b = RoaringBitmap::new();
+        bm_b.insert(2);
+
+        let r0_a = AliasKey::new(1, 1);
+        let r0_b = AliasKey::new(1, 2);
+        let r1_a = AliasKey::new(2, 1);
+        let r1_b = AliasKey::new(2, 2);
+        pts.insert_points_to(r0_a, bm_a.clone());
+        pts.insert_points_to(r1_a, bm_a);
+        pts.insert_points_to(r0_b, bm_b.clone());
+        pts.insert_points_to(r1_b, bm_b);
+
+        let prog = CirProgram {
+            crate_name: "select_ab_ba".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AsyncCombinator {
+                                is_select: true,
+                                branch_funcs: vec![1, 2],
+                                branches: vec![
+                                    CirSelectBranch::Coroutine(1),
+                                    CirSelectBranch::Coroutine(2),
+                                ],
+                                degraded: false,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_b0,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r0_a),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 4,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r0_b),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(1, 3),
+                                receiver_key: r0_a,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(1, 4),
+                                receiver_key: r0_b,
+                                target: Some(2),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_b1,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r1_b),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 4,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(r1_a),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(2, 3),
+                                receiver_key: r1_b,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key: AliasKey::new(2, 4),
+                                receiver_key: r1_a,
+                                target: Some(2),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+        assert!(has_deadlock, "AB-BA select! branches must still detect deadlock");
     }
 }

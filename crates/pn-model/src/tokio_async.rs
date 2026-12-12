@@ -1,10 +1,13 @@
 use pn_ir::{
-    AliasKey, CirProgram, CirTerminator, DiagnosticDb, NetArcKind, NetBuilder, PlaceId,
-    PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+    AliasKey, CirDropRelease, CirProgram, CirSelectBranch, CirTerminator, DiagnosticDb,
+    NetArcKind, NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind,
+    SemanticAction,
 };
 
 use crate::alias_unifier::unify_alias_keys;
-use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
+use crate::plugin::{
+    LowerOptions, LoweringCtx, PendingSelectCancel, PrimitiveModel, ResourceTable,
+};
 
 pub struct TokioAsyncModel;
 
@@ -249,6 +252,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(res_id),
                 );
                 ctx.net.add_input(pool_place, enter_t, weight);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
+                    ctx.net.add_output(enter_t, hg.place, 1);
+                }
                 ctx.connect_to_target(enter_t, *target);
                 true
             }
@@ -282,6 +288,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
+                    ctx.net.add_input(hg.place, t, 1);
+                }
                 ctx.net.add_output(t, pool_place, weight);
                 ctx.connect_to_target(t, *target);
                 true
@@ -314,6 +323,9 @@ impl PrimitiveModel for TokioAsyncModel {
                             *anchor,
                         );
                         ctx.net.add_input(bb_last, t, 1);
+                        if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, ak)) {
+                            ctx.net.add_input(hg.place, t, 1);
+                        }
                         ctx.net.add_output(t, pool_place, weight);
                         ctx.connect_to_target(t, *target);
                         return true;
@@ -334,6 +346,9 @@ impl PrimitiveModel for TokioAsyncModel {
                         *anchor,
                     );
                     ctx.net.add_input(bb_last, t, 1);
+                    if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, ak)) {
+                        ctx.net.add_input(hg.place, t, 1);
+                    }
                     ctx.net.add_output(t, pool_place, count);
                     ctx.connect_to_target(t, *target);
                     return true;
@@ -380,6 +395,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(res_id),
                 );
                 ctx.net.add_input(pool, enter_t, *permits);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *permit_key)) {
+                    ctx.net.add_output(enter_t, hg.place, 1);
+                }
                 ctx.connect_to_target(enter_t, *target);
                 true
             }
@@ -407,6 +425,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *permit_key)) {
+                    ctx.net.add_input(hg.place, t, 1);
+                }
                 ctx.net.add_output(t, pool, *permits);
                 ctx.connect_to_target(t, *target);
                 true
@@ -460,6 +481,10 @@ impl PrimitiveModel for TokioAsyncModel {
                 // Therefore `notify_waiters()` uses `BroadcastTo(woke_all_p)` from `waiters_p`, and `wake_t`
                 // consumes either `(waiters_p + permit_p)` OR `woke_all_p`!
                 let _ = woke_token_p;
+                if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                    ctx.net.add_output(park_t, pw.place, 1);
+                    ctx.net.add_input(pw.place, wake_t, 1);
+                }
                 ctx.net.add_input(waiters_p, wake_t, 1);
                 ctx.net.add_input(permit_p, wake_t, 1);
                 ctx.connect_to_target(wake_t, *target);
@@ -572,11 +597,21 @@ impl PrimitiveModel for TokioAsyncModel {
             CirTerminator::AsyncCombinator {
                 is_select,
                 branch_funcs,
+                branches,
                 target,
                 anchor,
                 ..
             } => {
-                if branch_funcs.is_empty() {
+                let effective_branches: Vec<CirSelectBranch> = if !branches.is_empty() {
+                    branches.clone()
+                } else {
+                    branch_funcs
+                        .iter()
+                        .copied()
+                        .map(CirSelectBranch::Coroutine)
+                        .collect()
+                };
+                if effective_branches.is_empty() {
                     let t = ctx.net.add_transition(
                         format!("{fn_name}_bb{bb}_combinator_opaque"),
                         Some(ctx.unit),
@@ -594,14 +629,56 @@ impl PrimitiveModel for TokioAsyncModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, fork_t, 1);
-                let mut branch_ends = Vec::new();
-                for &bf in branch_funcs {
-                    if let Some(&(bs, be, bu)) = ctx.res.func_places.get(&bf) {
-                        ctx.net.add_output(fork_t, bs, 1);
-                        branch_ends.push((be, bu));
+
+                struct BranchWire {
+                    end_p: PlaceId,
+                    unit: Option<pn_ir::ExecUnitId>,
+                    func_id: Option<u32>,
+                    synthetic_places: Vec<PlaceId>,
+                }
+
+                let mut branch_wires: Vec<BranchWire> = Vec::new();
+                for (bi, br) in effective_branches.iter().enumerate() {
+                    match br {
+                        CirSelectBranch::Coroutine(bf) => {
+                            if let Some(&(bs, be, bu)) = ctx.res.func_places.get(bf) {
+                                ctx.net.add_output(fork_t, bs, 1);
+                                branch_wires.push(BranchWire {
+                                    end_p: be,
+                                    unit: Some(bu),
+                                    func_id: Some(*bf),
+                                    synthetic_places: Vec::new(),
+                                });
+                            }
+                        }
+                        CirSelectBranch::Timer { .. } | CirSelectBranch::ExternalReady => {
+                            let ext_start = ctx.add_control_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_start"),
+                                *anchor,
+                            );
+                            let ext_end = ctx.add_control_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_end"),
+                                *anchor,
+                            );
+                            let ext_t = ctx.net.add_transition(
+                                format!("{fn_name}_bb{bb}_branch{bi}_ready"),
+                                Some(ctx.unit),
+                                SemanticAction::NoopControl,
+                                *anchor,
+                            );
+                            ctx.net.add_output(fork_t, ext_start, 1);
+                            ctx.net.add_input(ext_start, ext_t, 1);
+                            ctx.net.add_output(ext_t, ext_end, 1);
+                            branch_wires.push(BranchWire {
+                                end_p: ext_end,
+                                unit: None,
+                                func_id: None,
+                                synthetic_places: vec![ext_start, ext_end],
+                            });
+                        }
                     }
                 }
-                if branch_ends.is_empty() {
+                if branch_wires.is_empty() {
                     ctx.connect_to_target(fork_t, *target);
                     return true;
                 }
@@ -612,31 +689,50 @@ impl PrimitiveModel for TokioAsyncModel {
                 ctx.net.add_output(fork_t, wait_p, 1);
 
                 if *is_select {
-                    // First branch reaching end wins; sibling branch ends are cancelled via Reset.
-                    for (i, &(win_end, win_unit)) in branch_ends.iter().enumerate() {
-                        let cancelled: Vec<_> = branch_ends
+                    let target_bb_start = target.and_then(|t| ctx.bb_start_of(t));
+                    // First branch reaching end wins; sibling branches are reset & deterministically
+                    // release any HeldGuard / ParkedWaiter tokens in Pass 4 (`finalize_select_cancellations`).
+                    for (i, bw) in branch_wires.iter().enumerate() {
+                        let cancelled_units: Vec<_> = branch_wires
                             .iter()
                             .enumerate()
                             .filter(|(j, _)| *j != i)
-                            .map(|(_, (_, u))| *u)
+                            .filter_map(|(_, other)| other.unit)
                             .collect();
+                        let cancelled_funcs: Vec<u32> = branch_wires
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != i)
+                            .filter_map(|(_, other)| other.func_id)
+                            .collect();
+                        let mut cancelled_synthetic_places = Vec::new();
+                        for (j, other) in branch_wires.iter().enumerate() {
+                            if j != i {
+                                cancelled_synthetic_places.extend_from_slice(&other.synthetic_places);
+                            }
+                        }
+                        let label = format!("{fn_name}_bb{bb}_select_win{i}");
                         let win_t = ctx.net.add_transition(
-                            format!("{fn_name}_bb{bb}_select_win{i}"),
+                            label.clone(),
                             Some(ctx.unit),
                             SemanticAction::SelectWinCancel {
-                                unit: win_unit,
-                                cancelled_units: cancelled,
+                                unit: bw.unit.unwrap_or(ctx.unit),
+                                cancelled_units,
                             },
                             *anchor,
                         );
                         ctx.net.add_input(wait_p, win_t, 1);
-                        ctx.net.add_input(win_end, win_t, 1);
-                        for (j, &(other_end, _)) in branch_ends.iter().enumerate() {
-                            if j != i {
-                                ctx.net.add_arc(other_end, win_t, NetArcKind::Reset);
-                            }
-                        }
-                        ctx.connect_to_target(win_t, *target);
+                        ctx.net.add_input(bw.end_p, win_t, 1);
+                        ctx.pending_select_cancels.push(PendingSelectCancel {
+                            parent_unit: ctx.unit,
+                            win_t,
+                            win_unit: bw.unit,
+                            cancelled_funcs,
+                            cancelled_synthetic_places,
+                            target_bb_start,
+                            anchor: *anchor,
+                            label,
+                        });
                     }
                 } else {
                     // join!: wait for every branch end to finish.
@@ -650,10 +746,105 @@ impl PrimitiveModel for TokioAsyncModel {
                         *anchor,
                     );
                     ctx.net.add_input(wait_p, join_t, 1);
-                    for &(be, _) in &branch_ends {
-                        ctx.net.add_input(be, join_t, 1);
+                    for bw in &branch_wires {
+                        ctx.net.add_input(bw.end_p, join_t, 1);
                     }
                     ctx.connect_to_target(join_t, *target);
+                }
+                true
+            }
+            CirTerminator::CoroutineDrop { releases, anchor } => {
+                if releases.is_empty() {
+                    return true;
+                }
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_coro_drop"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                for (ri, rel) in releases.iter().enumerate() {
+                    match rel {
+                        CirDropRelease::Lock { guard_key, kind } => {
+                            if let Some((res_id, pool_place, resolved_kind)) =
+                                ctx.res.lock_guard_to_resource.get(guard_key).copied()
+                            {
+                                let eff = if resolved_kind.is_rwlock() {
+                                    *kind
+                                } else {
+                                    resolved_kind
+                                };
+                                let is_write = eff.is_write_or_exclusive();
+                                let weight = if eff.is_rwlock() && is_write {
+                                    ctx.opts.rwlock_capacity
+                                } else {
+                                    1
+                                };
+                                let rel_t = ctx.net.add_transition(
+                                    format!("{fn_name}_bb{bb}_coro_drop_lock_{ri}"),
+                                    Some(ctx.unit),
+                                    SemanticAction::Release {
+                                        unit: ctx.unit,
+                                        res: res_id,
+                                        is_write,
+                                        is_cleanup: true,
+                                    },
+                                    *anchor,
+                                );
+                                let step_p = ctx.add_control_place(
+                                    format!("{fn_name}_bb{bb}_coro_drop_step_{ri}"),
+                                    *anchor,
+                                );
+                                ctx.net.add_output(t, step_p, 1);
+                                ctx.net.add_input(step_p, rel_t, 1);
+                                if let Some(hg) =
+                                    ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key))
+                                {
+                                    ctx.net.add_input(hg.place, rel_t, 1);
+                                }
+                                ctx.net.add_output(rel_t, pool_place, weight);
+                                if let Some(&(_, func_end, _)) = ctx.res.func_places.get(&ctx.func.id) {
+                                    ctx.net.add_output(rel_t, func_end, 1);
+                                }
+                            }
+                        }
+                        CirDropRelease::Semaphore {
+                            permit_key,
+                            permits,
+                        } => {
+                            if let Some((res_id, pool_place, _)) =
+                                ctx.res.semaphore_permit_to_resource.get(permit_key).copied()
+                            {
+                                let rel_t = ctx.net.add_transition(
+                                    format!("{fn_name}_bb{bb}_coro_drop_sem_{ri}"),
+                                    Some(ctx.unit),
+                                    SemanticAction::Release {
+                                        unit: ctx.unit,
+                                        res: res_id,
+                                        is_write: true,
+                                        is_cleanup: true,
+                                    },
+                                    *anchor,
+                                );
+                                let step_p = ctx.add_control_place(
+                                    format!("{fn_name}_bb{bb}_coro_drop_sem_step_{ri}"),
+                                    *anchor,
+                                );
+                                ctx.net.add_output(t, step_p, 1);
+                                ctx.net.add_input(step_p, rel_t, 1);
+                                if let Some(hg) =
+                                    ctx.res.held_guard_places.get(&(ctx.func.id, *permit_key))
+                                {
+                                    ctx.net.add_input(hg.place, rel_t, 1);
+                                }
+                                ctx.net.add_output(rel_t, pool_place, *permits);
+                                if let Some(&(_, func_end, _)) = ctx.res.func_places.get(&ctx.func.id) {
+                                    ctx.net.add_output(rel_t, func_end, 1);
+                                }
+                            }
+                        }
+                    }
                 }
                 true
             }

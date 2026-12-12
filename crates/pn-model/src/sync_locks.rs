@@ -163,6 +163,9 @@ impl PrimitiveModel for SyncLockModel {
                 );
                 let _ = try_t;
                 ctx.net.add_input(pool_place, enter_t, weight);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
+                    ctx.net.add_output(enter_t, hg.place, 1);
+                }
                 ctx.connect_to_target(enter_t, *target);
                 true
             }
@@ -201,6 +204,9 @@ impl PrimitiveModel for SyncLockModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
+                    ctx.net.add_input(hg.place, t, 1);
+                }
                 ctx.net.add_output(t, pool_place, weight);
                 ctx.connect_to_target(t, *target);
                 true
@@ -238,6 +244,9 @@ impl PrimitiveModel for SyncLockModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
+                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, gk)) {
+                    ctx.net.add_input(hg.place, t, 1);
+                }
                 ctx.net.add_output(t, pool_place, weight);
                 ctx.connect_to_target(t, *target);
                 true

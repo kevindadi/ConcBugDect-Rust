@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use pn_ir::{
-    AliasKey, AtomicOrd, CirFunc, CirProgram, CirStmtOp, CirTerminator, CompiledNet, DiagnosticDb,
-    ExecUnitId, ExecUnitKind, LockKind, NetBuilder, PlaceId, PlaceRoleKind, ResourceId,
-    SemanticAction, SharedAccessEvent, SourceAnchorId, TransId,
+    AliasKey, AtomicOrd, CirFunc, CirProgram, CirSelectBranch, CirStmtOp, CirTerminator,
+    CompiledNet, DiagnosticDb, ExecUnitId, ExecUnitKind, LockKind, NetArcKind, NetBuilder, PlaceId,
+    PlaceRoleKind, ResourceId, SemanticAction, SharedAccessEvent, SourceAnchorId, TransId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -44,6 +44,40 @@ pub struct ChannelPlaces {
     pub closed_flag: PlaceId,
 }
 
+#[derive(Debug, Clone)]
+pub struct HeldGuardMeta {
+    pub func_id: u32,
+    pub guard_key: AliasKey,
+    pub place: PlaceId,
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+    pub pool: PlaceId,
+    pub weight: u16,
+    pub is_write: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParkedWaiterMeta {
+    pub func_id: u32,
+    pub bb: u32,
+    pub place: PlaceId,
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+    pub waiters_pool: PlaceId,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSelectCancel {
+    pub parent_unit: ExecUnitId,
+    pub win_t: TransId,
+    pub win_unit: Option<ExecUnitId>,
+    pub cancelled_funcs: Vec<u32>,
+    pub cancelled_synthetic_places: Vec<PlaceId>,
+    pub target_bb_start: Option<PlaceId>,
+    pub anchor: SourceAnchorId,
+    pub label: String,
+}
+
 #[derive(Default)]
 pub struct ResourceTable {
     pub lock_guard_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, LockKind)>,
@@ -64,6 +98,10 @@ pub struct ResourceTable {
     pub atomic_lookup: InvertedAliasLookup<(ResourceId, PlaceId, AtomicOrd)>,
     pub shared_mem_lookup: InvertedAliasLookup<ResourceId>,
     pub func_places: FxHashMap<u32, (PlaceId, PlaceId, ExecUnitId)>,
+    pub func_callees: FxHashMap<u32, Vec<u32>>,
+    pub cancellable_funcs: FxHashSet<u32>,
+    pub held_guard_places: FxHashMap<(u32, AliasKey), HeldGuardMeta>,
+    pub parked_waiter_places: FxHashMap<(u32, u32), ParkedWaiterMeta>,
     pub unwind_sink: Option<PlaceId>,
 }
 
@@ -144,6 +182,7 @@ pub struct LoweringCtx<'a> {
     pub seqcst_place: Option<PlaceId>,
     pub pending_shared_ops: Vec<SharedAccessEvent>,
     pub excluded_bbs: FxHashSet<u32>,
+    pub pending_select_cancels: &'a mut Vec<PendingSelectCancel>,
 }
 
 impl<'a> LoweringCtx<'a> {
@@ -282,6 +321,11 @@ pub fn compile_cir_to_net(
         model.register_resources(prog, db, &mut net, &mut res, opts);
     }
 
+    // 2.5 Build intra-procedural callee map + cancellable select! branch closure and
+    // pre-allocate HeldGuard / ParkedWaiter tracker places for deterministic CoroutineDrop cleanup.
+    prepare_select_cancellable_resources(prog, &mut net, &mut res, opts);
+    let mut pending_select_cancels: Vec<PendingSelectCancel> = Vec::new();
+
     // Create global SeqCst synchronization place if atomics exist and ordering segments are enabled.
     let mut shared_seqcst_place = None;
     if opts.emit_atomic_ordering_segments && !prog.funcs.is_empty() {
@@ -327,6 +371,7 @@ pub fn compile_cir_to_net(
             seqcst_place: shared_seqcst_place,
             pending_shared_ops: Vec::new(),
             excluded_bbs: FxHashSet::default(),
+            pending_select_cancels: &mut pending_select_cancels,
         };
 
         if opts.emit_atomic_ordering_segments {
@@ -403,7 +448,417 @@ pub fn compile_cir_to_net(
         }
     }
 
+    // 4. Lower mid-suspend `select!` cancellation chains now that all units and HeldGuard /
+    // ParkedWaiter places exist.
+    finalize_select_cancellations(&mut net, &res, &pending_select_cancels);
+
     net.build()
+}
+
+fn collect_transitive_callees(
+    roots: &[u32],
+    func_callees: &FxHashMap<u32, Vec<u32>>,
+) -> FxHashSet<u32> {
+    let mut visited = FxHashSet::default();
+    let mut queue = VecDeque::new();
+    for &r in roots {
+        if visited.insert(r) {
+            queue.push_back(r);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(callees) = func_callees.get(&cur) {
+            for &c in callees {
+                if visited.insert(c) {
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn prepare_select_cancellable_resources(
+    prog: &CirProgram,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    opts: &LowerOptions,
+) {
+    let mut select_roots = Vec::new();
+    for func in &prog.funcs {
+        let mut callees = Vec::new();
+        for block in &func.blocks {
+            match &block.term {
+                CirTerminator::Call { callee_funcs, .. } => {
+                    callees.extend(callee_funcs.iter().copied());
+                }
+                CirTerminator::AsyncTimeout {
+                    inner_func: Some(fid),
+                    ..
+                } => {
+                    callees.push(*fid);
+                }
+                CirTerminator::AsyncCombinator {
+                    is_select,
+                    branches,
+                    branch_funcs,
+                    ..
+                } => {
+                    let fids: Vec<u32> = if !branches.is_empty() {
+                        branches
+                            .iter()
+                            .filter_map(|b| match b {
+                                CirSelectBranch::Coroutine(fid) => Some(*fid),
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        branch_funcs.clone()
+                    };
+                    if *is_select {
+                        select_roots.extend(fids.iter().copied());
+                    }
+                    callees.extend(fids);
+                }
+                _ => {}
+            }
+        }
+        callees.sort_unstable();
+        callees.dedup();
+        if !callees.is_empty() {
+            res.func_callees.insert(func.id, callees);
+        }
+    }
+
+    if select_roots.is_empty() {
+        return;
+    }
+
+    res.cancellable_funcs = collect_transitive_callees(&select_roots, &res.func_callees);
+
+    for func in &prog.funcs {
+        if !res.cancellable_funcs.contains(&func.id) {
+            continue;
+        }
+        let Some(&(_, _, unit)) = res.func_places.get(&func.id) else {
+            continue;
+        };
+        for block in &func.blocks {
+            match &block.term {
+                CirTerminator::LockAcquire {
+                    kind,
+                    guard_key,
+                    receiver_key,
+                    anchor,
+                    ..
+                } => {
+                    if let Some((res_id, pool_place, resolved_kind)) = res
+                        .lock_guard_to_resource
+                        .get(guard_key)
+                        .copied()
+                        .or_else(|| {
+                            res.lock_receiver_lookup
+                                .find_matches(receiver_key, &prog.pts)
+                                .into_iter()
+                                .next()
+                        })
+                    {
+                        let eff = if resolved_kind.is_rwlock() {
+                            *kind
+                        } else {
+                            resolved_kind
+                        };
+                        let is_write = eff.is_write_or_exclusive();
+                        let weight = if eff.is_rwlock() && is_write {
+                            opts.rwlock_capacity
+                        } else {
+                            1
+                        };
+                        res.held_guard_places
+                            .entry((func.id, *guard_key))
+                            .or_insert_with(|| {
+                                let p = net.add_place(
+                                    format!(
+                                        "held_u{}_r{}_l{}_{}",
+                                        unit.index(),
+                                        res_id.index(),
+                                        guard_key.local,
+                                        guard_key.field.unwrap_or(0)
+                                    ),
+                                    PlaceRoleKind::HeldGuard { unit, res: res_id },
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                HeldGuardMeta {
+                                    func_id: func.id,
+                                    guard_key: *guard_key,
+                                    place: p,
+                                    unit,
+                                    res: res_id,
+                                    pool: pool_place,
+                                    weight,
+                                    is_write,
+                                }
+                            });
+                    }
+                }
+                CirTerminator::SemaphoreAcquire {
+                    sem_key,
+                    permit_key,
+                    permits,
+                    anchor,
+                    ..
+                } => {
+                    if let Some((res_id, pool_place)) = res
+                        .semaphore_permit_to_resource
+                        .get(permit_key)
+                        .map(|(r, p, _)| (*r, *p))
+                        .or_else(|| {
+                            res.semaphore_lookup
+                                .find_matches(sem_key, &prog.pts)
+                                .into_iter()
+                                .next()
+                        })
+                    {
+                        res.held_guard_places
+                            .entry((func.id, *permit_key))
+                            .or_insert_with(|| {
+                                let p = net.add_place(
+                                    format!(
+                                        "held_sem_u{}_r{}_l{}",
+                                        unit.index(),
+                                        res_id.index(),
+                                        permit_key.local
+                                    ),
+                                    PlaceRoleKind::HeldGuard { unit, res: res_id },
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                HeldGuardMeta {
+                                    func_id: func.id,
+                                    guard_key: *permit_key,
+                                    place: p,
+                                    unit,
+                                    res: res_id,
+                                    pool: pool_place,
+                                    weight: *permits,
+                                    is_write: true,
+                                }
+                            });
+                    }
+                }
+                CirTerminator::TokioNotifyWait {
+                    notify_key,
+                    anchor,
+                    ..
+                } => {
+                    if let Some((res_id, waiters_p, _)) = res
+                        .notify_to_resource
+                        .get(notify_key)
+                        .copied()
+                        .or_else(|| {
+                            res.notify_lookup
+                                .find_matches(notify_key, &prog.pts)
+                                .into_iter()
+                                .next()
+                        })
+                    {
+                        res.parked_waiter_places
+                            .entry((func.id, block.id))
+                            .or_insert_with(|| {
+                                let p = net.add_place(
+                                    format!(
+                                        "parked_u{}_r{}_bb{}",
+                                        unit.index(),
+                                        res_id.index(),
+                                        block.id
+                                    ),
+                                    PlaceRoleKind::ParkedWaiter { unit, res: res_id },
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                ParkedWaiterMeta {
+                                    func_id: func.id,
+                                    bb: block.id,
+                                    place: p,
+                                    unit,
+                                    res: res_id,
+                                    waiters_pool: waiters_p,
+                                }
+                            });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn finalize_select_cancellations(
+    net: &mut NetBuilder,
+    res: &ResourceTable,
+    pending: &[PendingSelectCancel],
+) {
+    if pending.is_empty() {
+        return;
+    }
+
+    // Collect HeldGuard and ParkedWaiter items sorted deterministically.
+    let mut all_held: Vec<HeldGuardMeta> = res.held_guard_places.values().cloned().collect();
+    all_held.sort_unstable_by_key(|h| h.place.0);
+
+    let mut all_parked: Vec<ParkedWaiterMeta> = res.parked_waiter_places.values().cloned().collect();
+    all_parked.sort_unstable_by_key(|w| w.place.0);
+
+    for item in pending {
+        let closure_funcs = collect_transitive_callees(&item.cancelled_funcs, &res.func_callees);
+        let mut cancelled_units = FxHashSet::default();
+        for &fid in &closure_funcs {
+            if let Some(&(_, _, u)) = res.func_places.get(&fid) {
+                if u != item.parent_unit && item.win_unit != Some(u) {
+                    cancelled_units.insert(u);
+                }
+            }
+        }
+
+        // Reset all PC/wait places of every cancelled branch unit (and synthetic places),
+        // deliberately excluding HeldGuard / ParkedWaiter so the deterministic release chain
+        // can inspect them and return held tokens to ResourcePool.
+        let mut pc_to_reset: Vec<PlaceId> = Vec::new();
+        for p in net.places() {
+            match p.role {
+                PlaceRoleKind::FuncStart(u)
+                | PlaceRoleKind::FuncEnd(u)
+                | PlaceRoleKind::Control(u)
+                | PlaceRoleKind::ContendWait { unit: u, .. }
+                | PlaceRoleKind::ParkWait { unit: u, .. }
+                    if cancelled_units.contains(&u) =>
+                {
+                    pc_to_reset.push(p.id);
+                }
+                _ => {}
+            }
+        }
+        for &sp in &item.cancelled_synthetic_places {
+            if !pc_to_reset.contains(&sp) {
+                pc_to_reset.push(sp);
+            }
+        }
+        for p_id in pc_to_reset {
+            net.add_arc(p_id, item.win_t, NetArcKind::Reset);
+        }
+
+        let cancelled_held: Vec<&HeldGuardMeta> = all_held
+            .iter()
+            .filter(|h| closure_funcs.contains(&h.func_id) && cancelled_units.contains(&h.unit))
+            .collect();
+        let cancelled_parked: Vec<&ParkedWaiterMeta> = all_parked
+            .iter()
+            .filter(|w| closure_funcs.contains(&w.func_id) && cancelled_units.contains(&w.unit))
+            .collect();
+
+        if cancelled_held.is_empty() && cancelled_parked.is_empty() {
+            if let Some(dst) = item.target_bb_start {
+                net.add_output(item.win_t, dst, 1);
+            }
+            continue;
+        }
+
+        let total_steps = cancelled_held.len() + cancelled_parked.len();
+        let mut step_places = Vec::with_capacity(total_steps + 1);
+        for k in 0..total_steps {
+            let sp = net.add_place(
+                format!("{}_cancel_step{}", item.label, k),
+                PlaceRoleKind::Control(item.parent_unit),
+                0,
+                Some(1),
+                item.anchor,
+            );
+            step_places.push(sp);
+        }
+        net.add_output(item.win_t, step_places[0], 1);
+
+        let next_place_of = |step_idx: usize, places: &[PlaceId]| -> Option<PlaceId> {
+            if step_idx + 1 < places.len() {
+                Some(places[step_idx + 1])
+            } else {
+                item.target_bb_start
+            }
+        };
+
+        let mut step_idx = 0usize;
+        for hg in cancelled_held {
+            let cur_p = step_places[step_idx];
+            let next_p = next_place_of(step_idx, &step_places);
+
+            let rel_t = net.add_transition(
+                format!("{}_cancel_rel_{}", item.label, step_idx),
+                Some(hg.unit),
+                SemanticAction::Release {
+                    unit: hg.unit,
+                    res: hg.res,
+                    is_write: hg.is_write,
+                    is_cleanup: true,
+                },
+                item.anchor,
+            );
+            net.add_input(cur_p, rel_t, 1);
+            net.add_input(hg.place, rel_t, 1);
+            net.add_output(rel_t, hg.pool, hg.weight);
+            if let Some(np) = next_p {
+                net.add_output(rel_t, np, 1);
+            }
+
+            let skip_t = net.add_transition(
+                format!("{}_cancel_rel_skip_{}", item.label, step_idx),
+                Some(item.parent_unit),
+                SemanticAction::NoopControl,
+                item.anchor,
+            );
+            net.add_input(cur_p, skip_t, 1);
+            net.add_arc(hg.place, skip_t, NetArcKind::Inhibitor(1));
+            if let Some(np) = next_p {
+                net.add_output(skip_t, np, 1);
+            }
+
+            step_idx += 1;
+        }
+
+        for pw in cancelled_parked {
+            let cur_p = step_places[step_idx];
+            let next_p = next_place_of(step_idx, &step_places);
+
+            let unpark_t = net.add_transition(
+                format!("{}_cancel_unpark_{}", item.label, step_idx),
+                Some(item.parent_unit),
+                SemanticAction::NoopControl,
+                item.anchor,
+            );
+            net.add_input(cur_p, unpark_t, 1);
+            net.add_input(pw.place, unpark_t, 1);
+            net.add_input(pw.waiters_pool, unpark_t, 1);
+            if let Some(np) = next_p {
+                net.add_output(unpark_t, np, 1);
+            }
+
+            let skip_t = net.add_transition(
+                format!("{}_cancel_unpark_skip_{}", item.label, step_idx),
+                Some(item.parent_unit),
+                SemanticAction::NoopControl,
+                item.anchor,
+            );
+            net.add_input(cur_p, skip_t, 1);
+            net.add_arc(pw.place, skip_t, NetArcKind::Inhibitor(1));
+            if let Some(np) = next_p {
+                net.add_output(skip_t, np, 1);
+            }
+
+            step_idx += 1;
+        }
+    }
 }
 
 fn lower_default_terminator(

@@ -232,6 +232,25 @@ pub struct CirLocal {
     pub anchor: SourceAnchorId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CirDropRelease {
+    Lock { guard_key: AliasKey, kind: LockKind },
+    Semaphore { permit_key: AliasKey, permits: u16 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CirCoroutineDropVariant {
+    pub variant_idx: u32,
+    pub releases: Vec<CirDropRelease>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CirSelectBranch {
+    Coroutine(u32),
+    Timer { duration_ns: Option<u64> },
+    ExternalReady,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CirStmtOp {
     SharedMemAccess {
@@ -377,8 +396,14 @@ pub enum CirTerminator {
     AsyncCombinator {
         is_select: bool,
         branch_funcs: Vec<u32>,
+        #[serde(default)]
+        branches: Vec<CirSelectBranch>,
         degraded: bool,
         target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
+    CoroutineDrop {
+        releases: Vec<CirDropRelease>,
         anchor: SourceAnchorId,
     },
     AsyncTimeout {
@@ -426,6 +451,8 @@ pub struct CirFunc {
     pub is_concurrent_root: bool,
     pub locals: Vec<CirLocal>,
     pub projected_guards: Vec<CirLocal>,
+    #[serde(default)]
+    pub coroutine_drops: Vec<CirCoroutineDropVariant>,
     pub blocks: Vec<CirBlock>,
 }
 

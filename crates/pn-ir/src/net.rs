@@ -55,6 +55,16 @@ pub enum PlaceRoleKind {
         unit: ExecUnitId,
         seg: u16,
     },
+    /// Guard/permit ownership tracker token held across suspend points (for `select!` cancellation).
+    HeldGuard {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
+    /// Active Notify waiter tracker token (for `select!` cancellation).
+    ParkedWaiter {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
     SeqCstGlobal,
 }
 
@@ -67,6 +77,8 @@ impl PlaceRoleKind {
                 | Self::ChannelClosed(_)
                 | Self::BarrierPhase(_)
                 | Self::OrderingSeg { .. }
+                | Self::HeldGuard { .. }
+                | Self::ParkedWaiter { .. }
                 | Self::SeqCstGlobal
         )
     }
@@ -79,6 +91,8 @@ impl PlaceRoleKind {
         match self {
             Self::ContendWait { res, .. }
             | Self::ParkWait { res, .. }
+            | Self::HeldGuard { res, .. }
+            | Self::ParkedWaiter { res, .. }
             | Self::ResourcePool(res)
             | Self::ChannelSlotsFree(res)
             | Self::ChannelClosed(res)
@@ -94,6 +108,8 @@ impl PlaceRoleKind {
             | Self::Control(u)
             | Self::ContendWait { unit: u, .. }
             | Self::ParkWait { unit: u, .. }
+            | Self::HeldGuard { unit: u, .. }
+            | Self::ParkedWaiter { unit: u, .. }
             | Self::OrderingSeg { unit: u, .. } => Some(u),
             _ => None,
         }
@@ -523,6 +539,18 @@ impl NetBuilder {
 
     pub fn place(&self, id: PlaceId) -> Option<&PlaceMeta> {
         self.places.get(id.index())
+    }
+
+    pub fn places(&self) -> &[PlaceMeta] {
+        &self.places
+    }
+
+    pub fn transitions(&self) -> &[TransMeta] {
+        &self.transitions
+    }
+
+    pub fn arcs(&self) -> &[NetArc] {
+        &self.arcs
     }
 
     pub fn add_arc(&mut self, place: PlaceId, trans: TransId, kind: NetArcKind) {
