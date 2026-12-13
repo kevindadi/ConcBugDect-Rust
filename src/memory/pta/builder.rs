@@ -240,7 +240,9 @@ pub fn build_body<'a, 'tcx>(
     constraints: &mut ConstraintSet,
     closure_envs: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
     closure_env_paths: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
+    summary_nodes: &mut rustc_data_structures::fx::FxHashSet<LocId>,
 ) -> Vec<PendingCall<'tcx>> {
+    let loop_bbs = compute_mir_loop_bbs(body);
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
     let mut builder = ConstraintBuilder {
         tcx,
@@ -253,6 +255,8 @@ pub fn build_body<'a, 'tcx>(
         constraints,
         closure_envs,
         closure_env_paths,
+        summary_nodes,
+        loop_bbs,
         pending: Vec::new(),
         call_counter: 0,
         next_temp: 1_000_000,
@@ -283,6 +287,66 @@ pub fn build_body<'a, 'tcx>(
     builder.pending
 }
 
+fn compute_mir_loop_bbs<'tcx>(body: &Body<'tcx>) -> FxHashSet<u32> {
+    let n = body.basic_blocks.len();
+    if n == 0 {
+        return FxHashSet::default();
+    }
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u_bb, bb_data) in body.basic_blocks.iter_enumerated() {
+        let u = u_bb.index();
+        for tgt in bb_data.terminator.successors() {
+            let v = tgt.index();
+            if v < n {
+                succs[u].push(v);
+                preds[v].push(u);
+            }
+        }
+    }
+    let mut color = vec![0u8; n];
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    color[0] = 1;
+    while let Some((u_ref, pos)) = stack.last_mut() {
+        let u = *u_ref;
+        if *pos < succs[u].len() {
+            let v = succs[u][*pos];
+            *pos += 1;
+            if color[v] == 1 {
+                back_edges.push((u, v));
+            } else if color[v] == 0 {
+                color[v] = 1;
+                stack.push((v, 0));
+            }
+        } else {
+            color[u] = 2;
+            stack.pop();
+        }
+    }
+    let mut loop_bbs = FxHashSet::default();
+    for (tail, head) in back_edges {
+        let mut seen = FxHashSet::default();
+        seen.insert(head);
+        seen.insert(tail);
+        let mut q = std::collections::VecDeque::new();
+        if tail != head {
+            q.push_back(tail);
+        }
+        while let Some(cur) = q.pop_front() {
+            for &p in &preds[cur] {
+                if color[p] != 0 && seen.insert(p) {
+                    q.push_back(p);
+                }
+            }
+        }
+        for b in seen {
+            loop_bbs.insert(b as u32);
+        }
+    }
+    loop_bbs
+}
+
 struct ConstraintBuilder<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
@@ -302,6 +366,10 @@ struct ConstraintBuilder<'a, 'tcx> {
     /// to the driver so it can bind the closure body's env slots to the heap.
     closure_env_paths:
         &'a mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
+    /// LocIds allocated inside loops or returned from indexed container lookups.
+    summary_nodes: &'a mut rustc_data_structures::fx::FxHashSet<LocId>,
+    /// Basic blocks belonging to natural loops in `body`.
+    loop_bbs: rustc_data_structures::fx::FxHashSet<u32>,
     /// Call sites awaiting interprocedural resolution by the driver.
     pending: Vec<PendingCall<'tcx>>,
     /// Monotonic counter giving each call site a distinct fresh heap object.
@@ -801,6 +869,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             },
             empty,
         );
+        if self.loop_bbs.contains(&bb) {
+            self.summary_nodes.insert(fresh_heap);
+        }
 
         // Monomorphize the callee type in the caller's context (mirrors the
         // call-graph construction) so generic calls resolve correctly.
@@ -883,6 +954,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 args: arg_nodes,
                 fresh_heap,
             };
+            if ownership::is_index(def_id, self.tcx) {
+                self.summary_nodes.insert(nodes.dest);
+                if let Some(Some(container)) = nodes.args.first().copied() {
+                    self.summary_nodes.insert(container);
+                }
+            }
             if registry.try_specialized(self.tcx, def_id, substs, &nodes, self.constraints) {
                 return;
             }

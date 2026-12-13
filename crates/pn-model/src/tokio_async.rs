@@ -70,6 +70,9 @@ impl PrimitiveModel for TokioAsyncModel {
             {
                 let (_, _, first_kind, first_sym, first_anchor) = guards[group[0]];
                 let is_rw = first_kind.is_rwlock();
+                let is_summary = group
+                    .iter()
+                    .any(|&i| prog.pts.is_summary_key(&guards[i].1));
                 let (kind, cap, prefix) = if is_rw {
                     (
                         ResourceKind::AsyncRwLock {
@@ -79,7 +82,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         "TokioRwLock",
                     )
                 } else {
-                    (ResourceKind::AsyncMutex, 1, "TokioMutex")
+                    (ResourceKind::AsyncMutex, if is_summary { 2 } else { 1 }, "TokioMutex")
                 };
                 let var_sym = group.iter().find_map(|&i| guards[i].3).or(first_sym);
                 let name = match var_sym {
@@ -87,6 +90,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     None => format!("{prefix}_{gi}"),
                 };
                 let res_id = db.add_resource(name.clone(), var_sym, kind, first_anchor, cap, cap);
+                if is_summary {
+                    db.mark_summary_resource(res_id);
+                }
                 let pool = net.add_place(
                     name,
                     PlaceRoleKind::ResourcePool(res_id),

@@ -185,6 +185,7 @@ fn end_to_end_regression_suite() {
         "wait-lock-no-deadlock",
         "async-no-deadlock",
         "correlated-flag-no-deadlock",
+        "vec-mutex-shards-ok",
     ] {
         let res = run_bench_case(
             &repo_root,

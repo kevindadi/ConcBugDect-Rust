@@ -1224,4 +1224,110 @@ mod tests {
         assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::SpecViolation { .. })));
         assert!(report.stats.p_invariants_found > 0);
     }
+
+    #[test]
+    fn summary_lock_resource_suppresses_spurious_double_lock() {
+        let build_net_and_check = |mark_summary: bool| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("shard_worker");
+            let u0 = db.add_exec_unit(
+                pn_ir::ExecUnitKind::MainThread,
+                "shard_worker".into(),
+                f_main,
+                SourceAnchorId::NONE,
+            );
+            let cap = if mark_summary { 2 } else { 1 };
+            let res = db.add_resource(
+                "shards#0".into(),
+                None,
+                ResourceKind::SyncMutex,
+                SourceAnchorId::NONE,
+                cap,
+                cap,
+            );
+            if mark_summary {
+                db.mark_summary_resource(res);
+            }
+
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, None, SourceAnchorId::NONE);
+            let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, None, SourceAnchorId::NONE);
+            let p2_wait = b.add_place("p2_wait".into(), PlaceRoleKind::ContendWait { unit: u0, res }, 0, None, SourceAnchorId::NONE);
+            let pend = b.add_place("pend".into(), PlaceRoleKind::FuncEnd(u0), 0, None, SourceAnchorId::NONE);
+            let pool = b.add_place(
+                "shards_pool".into(),
+                PlaceRoleKind::ResourcePool(res),
+                cap,
+                Some(cap),
+                SourceAnchorId::NONE,
+            );
+
+            let t1 = b.add_transition(
+                "t_lock_0".into(),
+                Some(u0),
+                SemanticAction::AcquireEnter {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0, t1, 1);
+            b.add_input(pool, t1, 1);
+            b.add_output(t1, p1, 1);
+
+            let t2_try = b.add_transition(
+                "t_try_1".into(),
+                Some(u0),
+                SemanticAction::AcquireTry {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p1, t2_try, 1);
+            b.add_output(t2_try, p2_wait, 1);
+
+            let t2 = b.add_transition(
+                "t_lock_1".into(),
+                Some(u0),
+                SemanticAction::AcquireEnter {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p2_wait, t2, 1);
+            b.add_input(pool, t2, 1);
+            b.add_output(t2, pend, 1);
+            b.add_output(t2, pool, 2);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Deadlock],
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        let singleton_findings = build_net_and_check(false);
+        assert!(
+            singleton_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::DoubleLock { .. })),
+            "non-summary singleton mutex must report DoubleLock"
+        );
+
+        let summary_findings = build_net_and_check(true);
+        assert!(
+            !summary_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::DoubleLock { .. })),
+            "summary lock resource must suppress spurious DoubleLock, got {:?}",
+            summary_findings
+        );
+    }
 }

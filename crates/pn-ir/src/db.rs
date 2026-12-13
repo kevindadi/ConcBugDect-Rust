@@ -147,6 +147,8 @@ pub struct ResourceDecl {
     pub decl_anchor: SourceAnchorId,
     pub initial_tokens: u16,
     pub capacity: u16,
+    #[serde(default)]
+    pub is_summary_resource: bool,
 }
 
 /// Logical thread / async task / combinator branch execution unit identifier.
@@ -293,8 +295,21 @@ impl DiagnosticDb {
             decl_anchor,
             initial_tokens,
             capacity,
+            is_summary_resource: false,
         });
         id
+    }
+
+    pub fn mark_summary_resource(&mut self, id: ResourceId) {
+        if let Some(decl) = self.resources.get_mut(id.0 as usize) {
+            decl.is_summary_resource = true;
+        }
+    }
+
+    pub fn is_summary_resource(&self, id: ResourceId) -> bool {
+        self.resources
+            .get(id.0 as usize)
+            .is_some_and(|r| r.is_summary_resource)
     }
 
     pub fn resource(&self, id: ResourceId) -> Option<&ResourceDecl> {

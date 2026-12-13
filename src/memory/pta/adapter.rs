@@ -265,6 +265,7 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         let Some(result) = self.result.as_ref() else {
             return out;
         };
+        let summary_cikeys = self.pta.compute_summary_cikeys(result);
         let mut alloc_intern: HashMap<super::loc::CiKey, u32> = HashMap::new();
         let mut tparam_intern: HashMap<(usize, String), u32> = HashMap::new();
 
@@ -277,9 +278,13 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                 .collapsed_receiver_points_to(result, inst, ak.local, ak.field);
             let mut bm = RoaringBitmap::new();
             for ck in cikeys {
+                let is_sum = summary_cikeys.contains(&ck);
                 let next_id = alloc_intern.len() as u32;
                 let id = *alloc_intern.entry(ck).or_insert(next_id);
                 bm.insert(id);
+                if is_sum {
+                    out.mark_summary_alloc(id);
+                }
             }
             out.insert_points_to(ak, bm);
 

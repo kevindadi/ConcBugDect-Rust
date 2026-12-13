@@ -43,6 +43,9 @@ pub struct PointsToIndex {
     /// Optional fallback equivalence group for same-type/same-position function parameters
     /// (`may_alias_via_type_param` soundness heuristic).
     pub type_param_groups: HashMap<AliasKey, u32>,
+    /// Allocation IDs originating from loops, indexed containers, or summary contexts.
+    #[serde(default)]
+    pub summary_allocs: RoaringBitmap,
 }
 
 impl PointsToIndex {
@@ -54,6 +57,16 @@ impl PointsToIndex {
 
     pub fn insert_type_param_group(&mut self, key: AliasKey, group: u32) {
         self.type_param_groups.insert(key, group);
+    }
+
+    pub fn mark_summary_alloc(&mut self, alloc_id: u32) {
+        self.summary_allocs.insert(alloc_id);
+    }
+
+    pub fn is_summary_key(&self, key: &AliasKey) -> bool {
+        self.points_to
+            .get(key)
+            .is_some_and(|pa| !pa.is_disjoint(&self.summary_allocs))
     }
 
     pub fn may_alias(&self, a: &AliasKey, b: &AliasKey, conservative_on_empty: bool) -> bool {

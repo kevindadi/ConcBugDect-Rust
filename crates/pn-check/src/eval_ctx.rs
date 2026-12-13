@@ -206,7 +206,7 @@ impl<'a> EvalContext<'a> {
                                 }
                                 _ => true,
                             };
-                            if is_lock && conflicts {
+                            if is_lock && conflicts && !db.is_summary_resource(*res) {
                                 double_lock_state.insert(s as usize);
                                 double_lock_events.push(DoubleLockEvent {
                                     state: s,
