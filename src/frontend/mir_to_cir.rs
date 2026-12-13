@@ -2084,6 +2084,13 @@ fn lower_mir_terminator<'tcx>(
                                     anchor,
                                 };
                             }
+                            FutureAcquireKind::CancelUnsafeIo => {
+                                return CirTerminator::CancelUnsafeOp {
+                                    label: callee_sym,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
                         }
                     } else {
                         // Awaiting a non-primitive Future (e.g. user `async fn` / `async {}` block):
@@ -2631,6 +2638,15 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
         && callee_path.ends_with("::tick")
     {
         return Some((FutureAcquireKind::TokioIntervalTick, 0));
+    }
+    if callee_path.contains("tokio::io::")
+        && (callee_path.ends_with("::read_exact")
+            || callee_path.ends_with("::read_until")
+            || callee_path.ends_with("::read_line")
+            || callee_path.ends_with("::write_all")
+            || callee_path.ends_with("::flush"))
+    {
+        return Some((FutureAcquireKind::CancelUnsafeIo, 0));
     }
     None
 }

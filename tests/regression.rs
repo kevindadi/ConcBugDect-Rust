@@ -373,6 +373,23 @@ fn end_to_end_regression_suite() {
         res_sel_ok.bug_count
     );
 
+    let res_sel_unsafe = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-select-cancel-unsafe",
+        "tokio-select-cancel-unsafe",
+        "tokio-select-cancel-unsafe",
+        "async",
+        "",
+    );
+    assert!(
+        res_sel_unsafe.bug_count > 0,
+        "expected cancel-safety bugs > 0 for `tokio-select-cancel-unsafe` under `-m async`, got 0"
+    );
+
     let res_sel_dl = run_bench_case(
         &repo_root,
         &pn_bin,

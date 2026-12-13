@@ -1009,6 +1009,35 @@ impl PrimitiveModel for TokioAsyncModel {
                 }
                 true
             }
+            CirTerminator::CancelUnsafeOp {
+                label: _,
+                target,
+                anchor,
+            } => {
+                let eff_p = ctx.net.add_place(
+                    format!("{fn_name}_bb{bb}_uncommitted"),
+                    PlaceRoleKind::UncommittedEffect {
+                        unit: ctx.unit,
+                        site: bb,
+                    },
+                    0,
+                    Some(1),
+                    *anchor,
+                );
+                let (enter_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_cancel_unsafe"),
+                    bb_last,
+                    SemanticAction::SuspendAwait { unit: ctx.unit },
+                    SemanticAction::ResumeAwait { unit: ctx.unit },
+                    *anchor,
+                    None,
+                    None,
+                );
+                ctx.net.add_output(enter_t, eff_p, 1);
+                ctx.net.add_input(eff_p, wake_t, 1);
+                ctx.connect_to_target(wake_t, *target);
+                true
+            }
             _ => false,
         }
     }

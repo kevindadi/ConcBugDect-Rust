@@ -98,6 +98,10 @@ pub enum FindingKind {
         unit: ExecUnitId,
         res: ResourceId,
     },
+    CancelSafetyViolation {
+        unit: ExecUnitId,
+        site: u32,
+    },
     SpecViolation {
         spec_name: String,
     },
@@ -114,7 +118,9 @@ impl FindingKind {
             Self::DataRace { .. } => "datarace",
             Self::AtomicityViolation { .. } => "atomic",
             Self::OrderViolation { .. } => "order",
-            Self::SyncLockAcrossAwait { .. } | Self::ChannelClosedSendOrDeadlock { .. } => "async",
+            Self::SyncLockAcrossAwait { .. }
+            | Self::ChannelClosedSendOrDeadlock { .. }
+            | Self::CancelSafetyViolation { .. } => "async",
             Self::SpecViolation { .. } => "spec",
         }
     }
@@ -132,6 +138,7 @@ impl FindingKind {
             Self::OrderViolation { .. } => "PN030",
             Self::SyncLockAcrossAwait { .. } => "PN040",
             Self::ChannelClosedSendOrDeadlock { .. } => "PN041",
+            Self::CancelSafetyViolation { .. } => "PN042",
             Self::SpecViolation { .. } => "PN050",
         }
     }
@@ -894,6 +901,65 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             trace: Some(WitnessTrace::finite(steps, ev.target_state, "`.await` suspension with sync guard held")),
         });
     }
+
+    let mut seen_cancel: FxHashSet<(ExecUnitId, u32, TransId)> = FxHashSet::default();
+    for ev in &ctx.cancel_safety_events {
+        if !seen_cancel.insert((ev.cancelled_unit, ev.site, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.cancelled_unit);
+        let win_anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        let eff_anchor = ctx.net.places[ev.effect_place.index()].anchor;
+        let mut spans = Vec::new();
+        if eff_anchor.is_valid() {
+            spans.push(SpanLabel {
+                anchor: eff_anchor,
+                label: format!("{uname} performs uncommitted side-effect prior to suspension"),
+                primary: false,
+            });
+        }
+        if win_anchor.is_valid() {
+            spans.push(SpanLabel {
+                anchor: win_anchor,
+                label: format!("sibling `tokio::select!` branch wins and cancels {uname}"),
+                primary: true,
+            });
+        }
+        out.push(CheckFinding {
+            kind: FindingKind::CancelSafetyViolation {
+                unit: ev.cancelled_unit,
+                site: ev.site,
+            },
+            severity: Severity::Error,
+            title: format!("`tokio::select!` cancellation drops uncommitted effect in {uname}"),
+            summary: format!(
+                "Cancelled select! branch {uname} holds uncommitted side-effect at site {} across an `.await` point when dropped by a winning sibling branch.",
+                ev.site
+            ),
+            hint: "Use cancel-safe primitives outside `select!`, hoist state mutations past `.await`, or pin/reuse the future across iterations.".to_string(),
+            spans,
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                steps,
+                ev.target_state,
+                "`tokio::select!` branch cancelled with uncommitted effect",
+            )),
+        });
+    }
     out
 }
 
@@ -1328,6 +1394,165 @@ mod tests {
                 .any(|f| matches!(f.kind, FindingKind::DoubleLock { .. })),
             "summary lock resource must suppress spurious DoubleLock, got {:?}",
             summary_findings
+        );
+    }
+
+    #[test]
+    fn detects_select_cancel_unsafe_partial_mutation() {
+        let mut db = DiagnosticDb::new();
+        let f_sel = db.intern("select_parent");
+        let f_bad = db.intern("branch_unsafe");
+        let f_win = db.intern("branch_win");
+        let u_sel = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "select_parent".into(),
+            f_sel,
+            SourceAnchorId::NONE,
+        );
+        let u_bad = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "branch_unsafe".into(),
+            f_bad,
+            SourceAnchorId::NONE,
+        );
+        let u_win = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "branch_win".into(),
+            f_win,
+            SourceAnchorId::NONE,
+        );
+        let atom = db.add_resource(
+            "STATE".into(),
+            None,
+            ResourceKind::AtomicCell {
+                default_ord: pn_ir::AtomicOrd::SeqCst,
+            },
+            SourceAnchorId::NONE,
+            1,
+            1,
+        );
+
+        let mut b = NetBuilder::new();
+        let p_sel_wait = b.add_place(
+            "sel_wait".into(),
+            PlaceRoleKind::Control(u_sel),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_sel_done = b.add_place(
+            "sel_done".into(),
+            PlaceRoleKind::FuncEnd(u_sel),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_0 = b.add_place(
+            "bad_0".into(),
+            PlaceRoleKind::Control(u_bad),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_1 = b.add_place(
+            "bad_1".into(),
+            PlaceRoleKind::Control(u_bad),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_end = b.add_place(
+            "bad_end".into(),
+            PlaceRoleKind::FuncEnd(u_bad),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_win_0 = b.add_place(
+            "win_0".into(),
+            PlaceRoleKind::Control(u_win),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_win_end = b.add_place(
+            "win_end".into(),
+            PlaceRoleKind::FuncEnd(u_win),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_eff = b.add_place(
+            "bad_eff".into(),
+            PlaceRoleKind::UncommittedEffect {
+                unit: u_bad,
+                site: 1,
+            },
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+
+        let t_store = b.add_transition(
+            "bad_store".into(),
+            Some(u_bad),
+            SemanticAction::AtomicStore {
+                unit: u_bad,
+                res: atom,
+                ord: pn_ir::AtomicOrd::SeqCst,
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_bad_0, t_store, 1);
+        b.add_output(t_store, p_bad_1, 1);
+        b.add_output(t_store, p_eff, 1);
+
+        let t_ret = b.add_transition(
+            "bad_ret".into(),
+            Some(u_bad),
+            SemanticAction::FuncReturn { unit: u_bad },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_bad_1, t_ret, 1);
+        b.add_output(t_ret, p_bad_end, 1);
+        b.add_arc(p_eff, t_ret, pn_ir::NetArcKind::Reset);
+
+        let t_win = b.add_transition(
+            "win_finish".into(),
+            Some(u_win),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_win_0, t_win, 1);
+        b.add_output(t_win, p_win_end, 1);
+
+        let t_sel_win = b.add_transition(
+            "sel_win_cancel".into(),
+            Some(u_sel),
+            SemanticAction::SelectWinCancel {
+                unit: u_win,
+                cancelled_units: vec![u_bad],
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_sel_wait, t_sel_win, 1);
+        b.add_input(p_win_end, t_sel_win, 1);
+        b.add_output(t_sel_win, p_sel_done, 1);
+        b.add_arc(p_eff, t_sel_win, pn_ir::NetArcKind::Reset);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Async],
+            ..CheckConfig::default()
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::CancelSafetyViolation { .. })),
+            "expected CancelSafetyViolation PN042 when select! cancels branch holding UncommittedEffect"
         );
     }
 }

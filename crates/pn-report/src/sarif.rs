@@ -60,6 +60,7 @@ pub fn build_sarif(
         ("PN030", "OrderViolation", "Temporal ordering protocol violation"),
         ("PN040", "SyncLockAcrossAwait", "Blocking sync lock held across .await point"),
         ("PN041", "ChannelDeadlock", "Channel bounded/closed protocol violation"),
+        ("PN042", "CancelSafetyViolation", "Non-cancel-safe partial mutation dropped by tokio::select!"),
         ("PN050", "SpecViolation", "User temporal logic specification violation"),
     ];
 

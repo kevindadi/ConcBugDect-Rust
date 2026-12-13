@@ -205,6 +205,7 @@ pub enum FutureAcquireKind {
     TokioSleep,
     TokioIntervalTick,
     Timeout,
+    CancelUnsafeIo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +446,11 @@ pub enum CirTerminator {
         inner_func: Option<u32>,
         #[serde(default)]
         duration_ns: Option<u64>,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
+    CancelUnsafeOp {
+        label: Spur,
         target: Option<u32>,
         anchor: SourceAnchorId,
     },

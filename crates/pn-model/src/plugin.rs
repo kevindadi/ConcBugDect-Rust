@@ -552,6 +552,14 @@ pub fn compile_cir_to_net(
                 lower_default_terminator(&mut ctx, block.id, bb_last, func_end, &block.term);
             }
         }
+
+        // For any coroutine reachable from a `tokio::select!` branch that both performs an
+        // irreversible side-effect (channel send/recv, atomic store/rmw, shared write) AND
+        // contains an await/park suspension point, mark those side-effect transitions with a
+        // 1-safe `UncommittedEffect` place cleared on normal `FuncReturn` (`D-001` `PN042`).
+        if res.cancellable_funcs.contains(&func.id) {
+            attach_uncommitted_effects_for_unit(&mut net, unit, &fn_name);
+        }
     }
 
     // 4. Lower mid-suspend `select!` cancellation chains now that all units and HeldGuard /
@@ -851,6 +859,7 @@ fn finalize_select_cancellations(
                 | PlaceRoleKind::Control(u)
                 | PlaceRoleKind::ContendWait { unit: u, .. }
                 | PlaceRoleKind::ParkWait { unit: u, .. }
+                | PlaceRoleKind::UncommittedEffect { unit: u, .. }
                     if cancelled_units.contains(&u) =>
                 {
                     pc_to_reset.push(p.id);
@@ -1442,7 +1451,8 @@ fn lower_default_terminator(
                 | CirTerminator::RayonJoin { target, .. }
                 | CirTerminator::AsyncCombinator { target, .. }
                 | CirTerminator::AsyncTimerWait { target, .. }
-                | CirTerminator::AsyncTimeout { target, .. } => *target,
+                | CirTerminator::AsyncTimeout { target, .. }
+                | CirTerminator::CancelUnsafeOp { target, .. } => *target,
                 _ => None,
             };
             if target.is_some() {
@@ -1508,4 +1518,58 @@ fn lower_predicate_stmt(
     }
     ctx.bb_last.insert(bb, next_pc);
     true
+}
+
+fn attach_uncommitted_effects_for_unit(
+    net: &mut NetBuilder,
+    unit: ExecUnitId,
+    fn_name: &str,
+) {
+    let mut has_suspend = false;
+    let mut effect_trans: Vec<(TransId, SourceAnchorId)> = Vec::new();
+    let mut return_trans: Vec<TransId> = Vec::new();
+
+    for t in net.transitions() {
+        if t.unit != Some(unit) {
+            continue;
+        }
+        match &t.action {
+            SemanticAction::SuspendAwait { .. }
+            | SemanticAction::TimerWait { .. }
+            | SemanticAction::WaitPark { .. } => {
+                has_suspend = true;
+            }
+            SemanticAction::AtomicStore { .. }
+            | SemanticAction::AtomicRmw { .. }
+            | SemanticAction::ChannelSend { .. }
+            | SemanticAction::ChannelRecv { .. } => {
+                effect_trans.push((t.id, t.anchor));
+            }
+            SemanticAction::SharedMem(evs) if evs.iter().any(|e| e.is_write) => {
+                effect_trans.push((t.id, t.anchor));
+            }
+            SemanticAction::FuncReturn { .. } => {
+                return_trans.push(t.id);
+            }
+            _ => {}
+        }
+    }
+
+    if !has_suspend || effect_trans.is_empty() {
+        return;
+    }
+
+    for (tid, anchor) in effect_trans {
+        let eff_p = net.add_place(
+            format!("{fn_name}_eff_t{}", tid.0),
+            PlaceRoleKind::UncommittedEffect { unit, site: tid.0 },
+            0,
+            Some(1),
+            anchor,
+        );
+        net.add_output(tid, eff_p, 1);
+        for &rt in &return_trans {
+            net.add_arc(eff_p, rt, NetArcKind::Reset);
+        }
+    }
 }

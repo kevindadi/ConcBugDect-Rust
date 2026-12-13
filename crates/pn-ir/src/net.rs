@@ -72,6 +72,11 @@ pub enum PlaceRoleKind {
         id: u32,
         variant: u8,
     },
+    /// Uncommitted side-effect inside a `tokio::select!` cancellable branch (`D-001` `PN042`).
+    UncommittedEffect {
+        unit: ExecUnitId,
+        site: u32,
+    },
     SeqCstGlobal,
 }
 
@@ -88,6 +93,7 @@ impl PlaceRoleKind {
                 | Self::ParkedWaiter { .. }
                 | Self::TimerEpoch(_)
                 | Self::PredicateFlag { .. }
+                | Self::UncommittedEffect { .. }
                 | Self::SeqCstGlobal
         )
     }
@@ -120,7 +126,8 @@ impl PlaceRoleKind {
             | Self::HeldGuard { unit: u, .. }
             | Self::ParkedWaiter { unit: u, .. }
             | Self::TimerEpoch(u)
-            | Self::OrderingSeg { unit: u, .. } => Some(u),
+            | Self::OrderingSeg { unit: u, .. }
+            | Self::UncommittedEffect { unit: u, .. } => Some(u),
             _ => None,
         }
     }
