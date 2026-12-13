@@ -475,6 +475,23 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `tokio-timer-order-deadlock` with --timer-order, got 0"
     );
 
+    let res_rw_sandwich = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-rwlock-writer-sandwich-deadlock",
+        "tokio-rwlock-writer-sandwich-deadlock",
+        "tokio-rwlock-writer-sandwich-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_rw_sandwich.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-rwlock-writer-sandwich-deadlock`, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

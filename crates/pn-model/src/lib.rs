@@ -1491,4 +1491,341 @@ use pn_ir::{
             "overlapping interval(50ms) and sleep(20ms) AB-BA deadlock must remain reachable under --timer-order"
         );
     }
+
+    #[test]
+    fn rwlock_writer_preference_sandwich_deadlock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_t1 = db.intern("reader_parent");
+        let f_t2 = db.intern("writer_task");
+        let f_t3 = db.intern("reader_child");
+        let ty_guard = db.intern("RwLockGuard");
+
+        let mut pts = PointsToIndex::default();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(7);
+        let r1 = AliasKey::new(1, 1);
+        let r2 = AliasKey::new(2, 1);
+        let r3 = AliasKey::new(3, 1);
+        pts.insert_points_to(r1, bm.clone());
+        pts.insert_points_to(r2, bm.clone());
+        pts.insert_points_to(r3, bm);
+
+        let prog = CirProgram {
+            crate_name: "rwlock_sandwich".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(1),
+                                handle_local: Some(AliasKey::new(0, 1)),
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(2),
+                                handle_local: Some(AliasKey::new(0, 2)),
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: Some(AliasKey::new(0, 1)),
+                                matching_callees: vec![1],
+                                ordered_fallback: false,
+                                vec_root_local: None,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: Some(AliasKey::new(0, 2)),
+                                matching_callees: vec![2],
+                                ordered_fallback: false,
+                                vec_root_local: None,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                // T1: holds RwLockRead, spawns & joins T3, then drops RwLockRead
+                CirFunc {
+                    id: 1,
+                    def_path: f_t1,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 3,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::TokioRwLockRead,
+                            receiver: Some(r1),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioRwLockRead,
+                                guard_key: AliasKey::new(1, 3),
+                                receiver_key: r1,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(3),
+                                handle_local: Some(AliasKey::new(1, 4)),
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: Some(AliasKey::new(1, 4)),
+                                matching_callees: vec![3],
+                                ordered_fallback: false,
+                                vec_root_local: None,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(1, 3),
+                                kind: LockKind::TokioRwLockRead,
+                                target: Some(4),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                // T2: contends for RwLockWrite
+                CirFunc {
+                    id: 2,
+                    def_path: f_t2,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 3,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::TokioRwLockWrite,
+                            receiver: Some(r2),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioRwLockWrite,
+                                guard_key: AliasKey::new(2, 3),
+                                receiver_key: r2,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(2, 3),
+                                kind: LockKind::TokioRwLockWrite,
+                                target: Some(2),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                // T3: child reader blocked behind waiting writer T2
+                CirFunc {
+                    id: 3,
+                    def_path: f_t3,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 3,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::TokioRwLockRead,
+                            receiver: Some(r3),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioRwLockRead,
+                                guard_key: AliasKey::new(3, 3),
+                                receiver_key: r3,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(3, 3),
+                                kind: LockKind::TokioRwLockRead,
+                                target: Some(2),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 20_000);
+        assert!(
+            has_deadlock,
+            "write-preferring RwLock must detect Read -> WriterWaiting -> child Read sandwich deadlock"
+        );
+    }
 }

@@ -108,12 +108,15 @@ pub struct PendingContendYield {
     pub target_bb_start: Option<PlaceId>,
     pub anchor: SourceAnchorId,
     pub label: String,
+    pub writer_waiting_in: Option<PlaceId>,
+    pub writer_waiting_inhibitor: Option<PlaceId>,
 }
 
 #[derive(Default)]
 pub struct ResourceTable {
     pub lock_guard_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, LockKind)>,
     pub lock_receiver_lookup: InvertedAliasLookup<(ResourceId, PlaceId, LockKind)>,
+    pub rwlock_writer_waiting: FxHashMap<ResourceId, PlaceId>,
     pub condvar_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId)>,
     pub condvar_lookup: InvertedAliasLookup<(ResourceId, PlaceId)>,
     pub notify_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, PlaceId)>,
@@ -652,6 +655,35 @@ fn prepare_select_cancellable_resources(
                                     is_write,
                                 }
                             });
+                        if eff.is_rwlock()
+                            && is_write
+                            && let Some(&ww_p) = res.rwlock_writer_waiting.get(&res_id)
+                        {
+                            res.parked_waiter_places
+                                .entry((func.id, block.id))
+                                .or_insert_with(|| {
+                                    let p = net.add_place(
+                                        format!(
+                                            "parked_ww_u{}_r{}_bb{}",
+                                            unit.index(),
+                                            res_id.index(),
+                                            block.id
+                                        ),
+                                        PlaceRoleKind::ParkedWaiter { unit, res: res_id },
+                                        0,
+                                        Some(1),
+                                        *anchor,
+                                    );
+                                    ParkedWaiterMeta {
+                                        func_id: func.id,
+                                        bb: block.id,
+                                        place: p,
+                                        unit,
+                                        res: res_id,
+                                        waiters_pool: ww_p,
+                                    }
+                                });
+                        }
                     }
                 }
                 CirTerminator::SemaphoreAcquire {
@@ -1157,6 +1189,12 @@ fn finalize_timer_ordering(
         );
         net.add_input(parked_p, enter2_t, 1);
         net.add_input(pcy.pool_place, enter2_t, pcy.weight);
+        if let Some(ww_p) = pcy.writer_waiting_in {
+            net.add_input(ww_p, enter2_t, 1);
+        }
+        if let Some(ww_p) = pcy.writer_waiting_inhibitor {
+            net.add_arc(ww_p, enter2_t, NetArcKind::Inhibitor(1));
+        }
         if let Some(hg_p) = pcy.held_guard {
             net.add_output(enter2_t, hg_p, 1);
         }

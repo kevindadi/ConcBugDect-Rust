@@ -65,6 +65,8 @@ pub enum PlaceRoleKind {
         unit: ExecUnitId,
         res: ResourceId,
     },
+    /// Queued RwLock writers count (enforces write-preferring blocking of new readers).
+    WriterWaiting(ResourceId),
     /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
     TimerEpoch(ExecUnitId),
     SeqCstGlobal,
@@ -81,6 +83,7 @@ impl PlaceRoleKind {
                 | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
                 | Self::ParkedWaiter { .. }
+                | Self::WriterWaiting(_)
                 | Self::TimerEpoch(_)
                 | Self::SeqCstGlobal
         )
@@ -99,7 +102,8 @@ impl PlaceRoleKind {
             | Self::ResourcePool(res)
             | Self::ChannelSlotsFree(res)
             | Self::ChannelClosed(res)
-            | Self::BarrierPhase(res) => Some(res),
+            | Self::BarrierPhase(res)
+            | Self::WriterWaiting(res) => Some(res),
             _ => None,
         }
     }
