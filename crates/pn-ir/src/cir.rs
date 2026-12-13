@@ -253,6 +253,13 @@ pub enum CirSelectBranch {
     ExternalReady,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CirPredicateDecl {
+    pub id: u32,
+    pub num_variants: u8,
+    pub initial_variant: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CirStmtOp {
     SharedMemAccess {
@@ -260,6 +267,11 @@ pub enum CirStmtOp {
         is_write: bool,
         ty_name: Spur,
         bb: u32,
+        anchor: SourceAnchorId,
+    },
+    PredicateAssign {
+        pred_id: u32,
+        variant: Option<u8>,
         anchor: SourceAnchorId,
     },
 }
@@ -272,6 +284,8 @@ pub enum CirTerminator {
     Switch {
         targets: Vec<u32>,
         is_coroutine_entry_dispatch: bool,
+        #[serde(default)]
+        predicate_guard: Option<(u32, Vec<Option<u8>>)>,
     },
     Return {
         is_poll_pending: bool,
@@ -463,6 +477,8 @@ pub struct CirFunc {
     pub projected_guards: Vec<CirLocal>,
     #[serde(default)]
     pub coroutine_drops: Vec<CirCoroutineDropVariant>,
+    #[serde(default)]
+    pub predicates: Vec<CirPredicateDecl>,
     pub blocks: Vec<CirBlock>,
 }
 

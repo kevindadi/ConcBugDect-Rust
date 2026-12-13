@@ -77,7 +77,10 @@ impl PrimitiveModel for SharedMemModel {
             bb,
             anchor,
             ..
-        } = op;
+        } = op
+        else {
+            return false;
+        };
         let matches = ctx
             .res
             .shared_mem_lookup

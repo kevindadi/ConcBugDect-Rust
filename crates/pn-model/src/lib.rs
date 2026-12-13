@@ -83,6 +83,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -173,6 +174,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -359,6 +361,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 2,
@@ -448,6 +451,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 2,
@@ -531,6 +535,7 @@ use pn_ir::{
                     is_concurrent_root: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: Vec::new(),
                     blocks: vec![CirBlock {
                         id: 0,
@@ -597,6 +602,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: Vec::new(),
                     blocks: vec![
                         CirBlock {
@@ -637,6 +643,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -713,6 +720,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -831,6 +839,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: Vec::new(),
                     blocks: vec![
                         CirBlock {
@@ -913,6 +922,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -1028,6 +1038,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -1209,6 +1220,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: Vec::new(),
                     blocks: vec![
                         CirBlock {
@@ -1291,6 +1303,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -1392,6 +1405,7 @@ use pn_ir::{
                     is_concurrent_root: true,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -1489,6 +1503,189 @@ use pn_ir::{
         assert!(
             has_deadlock,
             "overlapping interval(50ms) and sleep(20ms) AB-BA deadlock must remain reachable under --timer-order"
+        );
+    }
+
+    #[test]
+    fn discriminant_predicate_prunes_infeasible_branch_without_unsoundness() {
+        use pn_ir::{CirPredicateDecl, CirStmtOp};
+
+        let run_case = |assign_variant: Option<u8>, bad_false_deadlock: bool| -> bool {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("main");
+            let ty_guard = db.intern("std::sync::MutexGuard<i32>");
+            let v_m = db.intern("m");
+            let r_m = AliasKey::new(0, 1);
+
+            let bb1_term = if bad_false_deadlock {
+                // Variant 0 acquires `m` a second time right away -> deadlock on variant 0.
+                CirTerminator::LockAcquire {
+                    kind: LockKind::StdMutex,
+                    guard_key: AliasKey::new(0, 2),
+                    receiver_key: r_m,
+                    target: Some(4),
+                    unwind: None,
+                    anchor: SourceAnchorId::NONE,
+                }
+            } else {
+                CirTerminator::Goto { target: 2 }
+            };
+
+            let prog = CirProgram {
+                crate_name: "predicate_flag_test".to_string(),
+                entry_func: Some(0),
+                pts: PointsToIndex::default(),
+                embedded_specs: Vec::new(),
+                funcs: vec![CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: vec![CirPredicateDecl {
+                        id: 0,
+                        num_variants: 2,
+                        initial_variant: None,
+                    }],
+                    locals: vec![
+                        CirLocal {
+                            idx: 2,
+                            field: None,
+                            var_name: Some(v_m),
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::StdMutex,
+                                receiver: Some(r_m),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: Some(v_m),
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::StdMutex,
+                                receiver: Some(r_m),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: vec![CirStmtOp::PredicateAssign {
+                                pred_id: 0,
+                                variant: assign_variant,
+                                anchor: SourceAnchorId::NONE,
+                            }],
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Switch {
+                                targets: vec![1, 5],
+                                is_coroutine_entry_dispatch: false,
+                                predicate_guard: Some((0, vec![Some(1), Some(0)])),
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::StdMutex,
+                                guard_key: AliasKey::new(0, 2),
+                                receiver_key: r_m,
+                                target: Some(2),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Switch {
+                                targets: vec![3, 4],
+                                is_coroutine_entry_dispatch: false,
+                                predicate_guard: Some((0, vec![Some(1), Some(0)])),
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: AliasKey::new(0, 2),
+                                kind: LockKind::StdMutex,
+                                target: Some(4),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::StdMutex,
+                                guard_key: AliasKey::new(0, 3),
+                                receiver_key: r_m,
+                                target: Some(6),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 5,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: bb1_term,
+                        },
+                        CirBlock {
+                            id: 6,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                }],
+            };
+
+            let net = compile_cir_to_net(
+                &prog,
+                &mut db,
+                &ModelRegistry::with_builtins(),
+                &LowerOptions::default(),
+            );
+            let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+            has_deadlock
+        };
+
+        assert!(
+            !run_case(Some(1), false),
+            "correlated `PredicateFlag == 1` must prune contradictory `1 -> 0` path and avoid false deadlock"
+        );
+        assert!(
+            !run_case(Some(1), true),
+            "deterministic `PredicateFlag == 1` safely prunes unreachable `0` arm"
+        );
+        assert!(
+            run_case(None, true),
+            "unknown `PredicateFlag` (`variant: None`) must explore both variants and preserve soundness"
         );
     }
 }

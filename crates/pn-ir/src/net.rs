@@ -67,6 +67,11 @@ pub enum PlaceRoleKind {
     },
     /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
     TimerEpoch(ExecUnitId),
+    /// Complementary 1-safe path-feasibility predicate place (`R-001` sound refinement).
+    PredicateFlag {
+        id: u32,
+        variant: u8,
+    },
     SeqCstGlobal,
 }
 
@@ -82,6 +87,7 @@ impl PlaceRoleKind {
                 | Self::HeldGuard { .. }
                 | Self::ParkedWaiter { .. }
                 | Self::TimerEpoch(_)
+                | Self::PredicateFlag { .. }
                 | Self::SeqCstGlobal
         )
     }

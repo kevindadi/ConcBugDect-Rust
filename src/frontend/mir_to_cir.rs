@@ -1352,6 +1352,19 @@ fn extract_single_func<'tcx>(
         }
     }
 
+    populate_bool_predicates(
+        tcx,
+        body,
+        &blocking,
+        is_coroutine,
+        any_concurrent,
+        &local_copy_source,
+        &mut blocks,
+        &mut cir_locals,
+    );
+
+    let predicates = collect_predicate_decls(tcx, body, &blocks);
+
     CirFunc {
         id: func_id,
         def_path,
@@ -1361,8 +1374,234 @@ fn extract_single_func<'tcx>(
         locals: cir_locals,
         projected_guards,
         coroutine_drops,
+        predicates,
         blocks,
     }
+}
+
+fn resolve_copy_root_local(
+    local: Local,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+) -> Local {
+    let mut cur = local;
+    for _ in 0..8 {
+        if let Some(&(src, None)) = local_copy_source.get(&cur) {
+            cur = src;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn populate_bool_predicates<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    body: &'tcx Body<'tcx>,
+    blocking: &BlockingCollector<'_, '_, 'tcx>,
+    is_coroutine: bool,
+    any_concurrent: bool,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+    blocks: &mut [CirBlock],
+    _cir_locals: &mut [CirLocal],
+) {
+    if !(any_concurrent || !blocking.lockguards.is_empty() || !blocking.condvars.is_empty()) {
+        return;
+    }
+
+    let mut switch_counts: FxHashMap<Local, usize> = FxHashMap::default();
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        if bb.is_cleanup || (is_coroutine && bb_idx.index() == 0) {
+            continue;
+        }
+        if let TerminatorKind::SwitchInt { discr, .. } = &bb.terminator.kind
+            && let Some(p) = discr.place()
+            && p.projection.is_empty()
+        {
+            let root = resolve_copy_root_local(p.local, local_copy_source);
+            if body.local_decls[root].ty.is_bool() {
+                *switch_counts.entry(root).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut const_assigned: FxHashSet<Local> = FxHashSet::default();
+    for bb in body.basic_blocks.iter() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if dest.projection.is_empty()
+                    && body.local_decls[dest.local].ty.is_bool()
+                    && let Rvalue::Use(Operand::Constant(c), _) = rvalue
+                    && c.const_.try_to_scalar_int().is_some()
+                {
+                    const_assigned.insert(dest.local);
+                }
+            }
+        }
+    }
+
+    let mut tracked_locals: Vec<Local> = switch_counts
+        .into_iter()
+        .filter_map(|(local, cnt)| {
+            if cnt >= 2 || (cnt >= 1 && const_assigned.contains(&local)) {
+                Some(local)
+            } else {
+                None
+            }
+        })
+        .collect();
+    tracked_locals.sort_by_key(|l| l.as_u32());
+    if tracked_locals.is_empty() {
+        return;
+    }
+
+    let pred_id_by_local: FxHashMap<Local, u32> = tracked_locals
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i as u32))
+        .collect();
+
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        if bb.is_cleanup {
+            continue;
+        }
+        let bb_id = bb_idx.index();
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if dest.projection.is_empty()
+                    && let Some(&pred_id) = pred_id_by_local.get(&dest.local)
+                {
+                    let variant = match rvalue {
+                        Rvalue::Use(Operand::Constant(c), _) => c
+                            .const_
+                            .try_to_scalar_int()
+                            .and_then(|s| (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)),
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                            if src.projection.is_empty()
+                                && resolve_copy_root_local(src.local, local_copy_source)
+                                    == dest.local =>
+                        {
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    if let Some(cir_blk) = blocks.get_mut(bb_id) {
+                        cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                            pred_id,
+                            variant,
+                            anchor: cir_blk.anchor,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let TerminatorKind::Call {
+            destination,
+            target: Some(tgt),
+            ..
+        } = &bb.terminator.kind
+            && destination.projection.is_empty()
+            && let Some(&pred_id) = pred_id_by_local.get(&destination.local)
+            && let Some(tgt_blk) = blocks.get_mut(tgt.index())
+        {
+            tgt_blk.ops.insert(
+                0,
+                CirStmtOp::PredicateAssign {
+                    pred_id,
+                    variant: None,
+                    anchor: tgt_blk.anchor,
+                },
+            );
+        }
+
+        if let TerminatorKind::SwitchInt { discr, targets } = &bb.terminator.kind
+            && !(is_coroutine && bb_id == 0)
+            && let Some(p) = discr.place()
+            && p.projection.is_empty()
+        {
+            let root = resolve_copy_root_local(p.local, local_copy_source);
+            if let Some(&pred_id) = pred_id_by_local.get(&root)
+                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                && let CirTerminator::Switch {
+                    targets: cir_targets,
+                    predicate_guard,
+                    ..
+                } = &mut cir_blk.term
+            {
+                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
+                let mut explicit_vals = Vec::new();
+                for (val, b) in targets.iter() {
+                    let v = (val <= 1).then_some(val as u8);
+                    explicit_vals.push(val);
+                    bb_variant
+                        .entry(b.as_u32())
+                        .and_modify(|e| {
+                            if *e != v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if explicit_vals.len() == 1 && explicit_vals[0] <= 1 {
+                    let other_v = Some(1 - explicit_vals[0] as u8);
+                    let other_bb = targets.otherwise().as_u32();
+                    bb_variant
+                        .entry(other_bb)
+                        .and_modify(|e| {
+                            if *e != other_v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(other_v);
+                }
+                let guards: Vec<Option<u8>> = cir_targets
+                    .iter()
+                    .map(|t| bb_variant.get(t).copied().flatten())
+                    .collect();
+                if guards.iter().any(Option::is_some) {
+                    *predicate_guard = Some((pred_id, guards));
+                }
+            }
+        }
+    }
+}
+
+fn collect_predicate_decls<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    _body: &'tcx Body<'tcx>,
+    blocks: &[CirBlock],
+) -> Vec<pn_ir::CirPredicateDecl> {
+    let mut ids: Vec<u32> = Vec::new();
+    for blk in blocks {
+        for op in &blk.ops {
+            if let CirStmtOp::PredicateAssign { pred_id, .. } = op
+                && !ids.contains(pred_id)
+            {
+                ids.push(*pred_id);
+            }
+        }
+        if let CirTerminator::Switch {
+            predicate_guard: Some((pred_id, _)),
+            ..
+        } = &blk.term
+            && !ids.contains(pred_id)
+        {
+            ids.push(*pred_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| pn_ir::CirPredicateDecl {
+            id,
+            num_variants: 2,
+            initial_variant: None,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1435,6 +1674,7 @@ fn lower_mir_terminator<'tcx>(
             CirTerminator::Switch {
                 targets: final_targets,
                 is_coroutine_entry_dispatch: bb_idx.index() == 0 && is_coroutine,
+                predicate_guard: None,
             }
         }
         TerminatorKind::Return => {

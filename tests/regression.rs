@@ -184,6 +184,7 @@ fn end_to_end_regression_suite() {
         "call-no-deadlock",
         "wait-lock-no-deadlock",
         "async-no-deadlock",
+        "correlated-flag-no-deadlock",
     ] {
         let res = run_bench_case(
             &repo_root,
