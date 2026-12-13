@@ -407,6 +407,40 @@ fn end_to_end_regression_suite() {
         "expected blocking-in-async bugs > 0 for `tokio-blocking-sleep-in-async` under `-m async`, got 0"
     );
 
+    let res_orphan_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang-dl",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_orphan_dl.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-orphan-sender-hang` under `-m deadlock`, got 0"
+    );
+
+    let res_orphan_async = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang-async",
+        "async",
+        "",
+    );
+    assert!(
+        res_orphan_async.bug_count > 0,
+        "expected async shutdown-hang bugs > 0 for `tokio-orphan-sender-hang` under `-m async`, got 0"
+    );
+
     let res_sel_dl = run_bench_case(
         &repo_root,
         &pn_bin,

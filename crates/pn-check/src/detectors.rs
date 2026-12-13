@@ -106,6 +106,10 @@ pub enum FindingKind {
         unit: ExecUnitId,
         api_name: String,
     },
+    ChannelShutdownHang {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
     SpecViolation {
         spec_name: String,
     },
@@ -125,7 +129,8 @@ impl FindingKind {
             Self::SyncLockAcrossAwait { .. }
             | Self::ChannelClosedSendOrDeadlock { .. }
             | Self::CancelSafetyViolation { .. }
-            | Self::BlockingInAsync { .. } => "async",
+            | Self::BlockingInAsync { .. }
+            | Self::ChannelShutdownHang { .. } => "async",
             Self::SpecViolation { .. } => "spec",
         }
     }
@@ -145,6 +150,7 @@ impl FindingKind {
             Self::ChannelClosedSendOrDeadlock { .. } => "PN041",
             Self::CancelSafetyViolation { .. } => "PN042",
             Self::BlockingInAsync { .. } => "PN043",
+            Self::ChannelShutdownHang { .. } => "PN044",
             Self::SpecViolation { .. } => "PN050",
         }
     }
@@ -1016,6 +1022,85 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
                 "Blocking syscall inside async poll",
             )),
         });
+    }
+
+    let mut live_senders_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
+    let mut items_ready_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
+    for p in &ctx.net.places {
+        match p.role {
+            PlaceRoleKind::ChannelLiveSenders(res) => {
+                live_senders_place.insert(res, p.id);
+            }
+            PlaceRoleKind::ResourcePool(res) => {
+                if let Some(r) = ctx.db.resource(res)
+                    && matches!(
+                        r.kind,
+                        pn_ir::ResourceKind::ChannelBounded { .. }
+                            | pn_ir::ResourceKind::ChannelUnbounded
+                            | pn_ir::ResourceKind::Oneshot
+                    )
+                {
+                    items_ready_place.insert(res, p.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !live_senders_place.is_empty() {
+        let mut seen_hang: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
+        for &s in &ctx.graph.deadlock_states {
+            let toks = ctx.graph.state_tokens(s);
+            for p in &ctx.net.places {
+                if let PlaceRoleKind::ParkWait { unit, res } = p.role
+                    && toks.get(p.id.index()).copied().unwrap_or(0) > 0
+                    && let Some(&ls_p) = live_senders_place.get(&res)
+                    && toks.get(ls_p.index()).copied().unwrap_or(0) > 0
+                    && items_ready_place
+                        .get(&res)
+                        .is_none_or(|&ip| toks.get(ip.index()).copied().unwrap_or(0) == 0)
+                    && seen_hang.insert((unit, res))
+                {
+                    let raw = ctx.graph.shortest_trace_to(s);
+                    let steps: Vec<crate::ast::TraceStep> = raw
+                        .into_iter()
+                        .map(|(f, t, to)| crate::ast::TraceStep {
+                            from_state: f,
+                            trans: t,
+                            to_state: to,
+                        })
+                        .collect();
+                    let uname = unit_label(ctx.db, unit);
+                    let rname = res_label(ctx.db, res);
+                    out.push(CheckFinding {
+                        kind: FindingKind::ChannelShutdownHang { unit, res },
+                        severity: Severity::Error,
+                        title: format!(
+                            "Channel `{rname}` receiver hang in {uname} due to live `Sender`"
+                        ),
+                        summary: format!(
+                            "{uname} waits indefinitely for `{rname}` EOF because at least one `Sender` clone remains alive in a blocked/parent scope."
+                        ),
+                        hint: "Drop all unused `Sender` handles before awaiting receiver loop termination (`while let Some(_) = rx.recv().await`).".to_string(),
+                        spans: if p.anchor.is_valid() {
+                            vec![SpanLabel {
+                                anchor: p.anchor,
+                                label: format!("{uname} parked awaiting `{rname}` while `Sender` ref-count > 0"),
+                                primary: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        blocked_units: collect_blocked_snapshot(ctx, s),
+                        trace: Some(WitnessTrace::finite(
+                            steps,
+                            s,
+                            format!("Channel `{rname}` shutdown hang at S{s}"),
+                        )),
+                    });
+                }
+            }
+        }
     }
     out
 }

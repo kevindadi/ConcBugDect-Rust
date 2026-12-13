@@ -1688,4 +1688,207 @@ use pn_ir::{
             "unknown `PredicateFlag` (`variant: None`) must explore both variants and preserve soundness"
         );
     }
+
+    #[test]
+    fn orphan_sender_clone_causes_receiver_shutdown_hang() {
+        use pn_ir::{ChannelEndpoint, ChannelKind};
+
+        let run_case = |drop_extra_sender: bool| -> bool {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("main_receiver");
+            let f_worker = db.intern("worker_sender");
+            let ty_tx = db.intern("tokio::sync::mpsc::Sender<i32>");
+            let ty_rx = db.intern("tokio::sync::mpsc::Receiver<i32>");
+            let pair_key = db.intern("orphan_sender_pair");
+            let tx_key = AliasKey::new(0, 1);
+            let rx_key = AliasKey::new(0, 2);
+            let tx_w_key = AliasKey::new(1, 1);
+
+            let prog = CirProgram {
+                crate_name: "orphan_sender_test".to_string(),
+                entry_func: Some(0),
+                pts: PointsToIndex::default(),
+                embedded_specs: Vec::new(),
+                funcs: vec![
+                    CirFunc {
+                        id: 0,
+                        def_path: f_main,
+                        is_coroutine: false,
+                        is_entry: true,
+                        is_concurrent_root: true,
+                        projected_guards: Vec::new(),
+                        coroutine_drops: Vec::new(),
+                        predicates: Vec::new(),
+                        locals: vec![
+                            CirLocal {
+                                idx: 1,
+                                field: None,
+                                var_name: Some(db.intern("tx")),
+                                ty_str: ty_tx,
+                                tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                    channel_kind: ChannelKind::TokioMpsc { bound: Some(4) },
+                                    endpoint: ChannelEndpoint::Sender,
+                                    pair_key,
+                                }),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                            CirLocal {
+                                idx: 2,
+                                field: None,
+                                var_name: Some(db.intern("rx")),
+                                ty_str: ty_rx,
+                                tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                    channel_kind: ChannelKind::TokioMpsc { bound: Some(4) },
+                                    endpoint: ChannelEndpoint::Receiver,
+                                    pair_key,
+                                }),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        ],
+                        blocks: vec![
+                            CirBlock {
+                                id: 0,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::ChannelClone {
+                                    chan_key: tx_key,
+                                    pair_key: Some(pair_key),
+                                    target: Some(1),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 1,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::Spawn {
+                                    kind: SpawnKind::TokioTask,
+                                    callee_func: Some(1),
+                                    handle_local: None,
+                                    vec_root_local: None,
+                                    target: Some(if drop_extra_sender { 2 } else { 3 }),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 2,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::ChannelClose {
+                                    chan_key: tx_key,
+                                    pair_key: Some(pair_key),
+                                    target: Some(3),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 3,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::ChannelRecv {
+                                    chan_key: rx_key,
+                                    pair_key: Some(pair_key),
+                                    target: Some(3),
+                                    eof_target: Some(4),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 4,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::Return {
+                                    is_poll_pending: false,
+                                    suspend_resume_bb: None,
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                        ],
+                    },
+                    CirFunc {
+                        id: 1,
+                        def_path: f_worker,
+                        is_coroutine: true,
+                        is_entry: false,
+                        is_concurrent_root: true,
+                        projected_guards: Vec::new(),
+                        coroutine_drops: Vec::new(),
+                        predicates: Vec::new(),
+                        locals: vec![CirLocal {
+                            idx: 1,
+                            field: None,
+                            var_name: Some(db.intern("tx_w")),
+                            ty_str: ty_tx,
+                            tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                channel_kind: ChannelKind::TokioMpsc { bound: Some(4) },
+                                endpoint: ChannelEndpoint::Sender,
+                                pair_key,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        }],
+                        blocks: vec![
+                            CirBlock {
+                                id: 0,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::ChannelSend {
+                                    chan_key: tx_w_key,
+                                    pair_key: Some(pair_key),
+                                    target: Some(1),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 1,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::ChannelClose {
+                                    chan_key: tx_w_key,
+                                    pair_key: Some(pair_key),
+                                    target: Some(2),
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                            CirBlock {
+                                id: 2,
+                                is_cleanup: false,
+                                ops: Vec::new(),
+                                anchor: SourceAnchorId::NONE,
+                                term: CirTerminator::Return {
+                                    is_poll_pending: false,
+                                    suspend_resume_bb: None,
+                                    anchor: SourceAnchorId::NONE,
+                                },
+                            },
+                        ],
+                    },
+                ],
+            };
+
+            let net = compile_cir_to_net(
+                &prog,
+                &mut db,
+                &ModelRegistry::with_builtins(),
+                &LowerOptions::default(),
+            );
+            let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+            has_deadlock
+        };
+
+        assert!(
+            run_case(false),
+            "leaked live Sender clone must keep ChannelLiveSenders > 0 and hang receiver EOF"
+        );
+        assert!(
+            !run_case(true),
+            "dropping all Sender clones must drain ChannelLiveSenders to 0 and let receiver exit via EOF"
+        );
+    }
 }

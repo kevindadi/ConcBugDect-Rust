@@ -248,6 +248,9 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
         SemanticAction::ChannelSend { res, .. } => format!("send on channel `{}`", res_name(db, *res)),
         SemanticAction::ChannelRecv { res, .. } => format!("recv from channel `{}`", res_name(db, *res)),
         SemanticAction::ChannelClose { res, .. } => format!("close channel `{}`", res_name(db, *res)),
+        SemanticAction::ChannelClone { res, .. } => {
+            format!("clone sender for channel `{}`", res_name(db, *res))
+        }
         SemanticAction::BarrierArrive { res, .. } => format!("arrive at barrier `{}`", res_name(db, *res)),
         SemanticAction::OnceRun { res, .. } => format!("once init `{}`", res_name(db, *res)),
         SemanticAction::SuspendAwait { .. } => "suspend at `.await`".to_string(),

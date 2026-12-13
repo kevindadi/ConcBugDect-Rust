@@ -44,6 +44,7 @@ pub struct ChannelPlaces {
     pub items_ready: PlaceId,
     pub slots_free: Option<PlaceId>,
     pub closed_flag: PlaceId,
+    pub live_senders: PlaceId,
 }
 
 #[derive(Debug, Clone)]
@@ -1443,6 +1444,7 @@ fn lower_default_terminator(
                 | CirTerminator::ChannelSend { target, .. }
                 | CirTerminator::ChannelRecv { target, .. }
                 | CirTerminator::ChannelClose { target, .. }
+                | CirTerminator::ChannelClone { target, .. }
                 | CirTerminator::BarrierWait { target, .. }
                 | CirTerminator::OnceCall { target, .. }
                 | CirTerminator::AtomicAccess { target, .. }

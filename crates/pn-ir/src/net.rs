@@ -49,6 +49,8 @@ pub enum PlaceRoleKind {
     ChannelSlotsFree(ResourceId),
     /// Channel closed flag (`Sender` dropped -> 1).
     ChannelClosed(ResourceId),
+    /// Bounded live `Sender` reference count for channel EOF & shutdown hang (`D-003` `PN044`).
+    ChannelLiveSenders(ResourceId),
     /// Barrier arrival counter or arrival phase.
     BarrierPhase(ResourceId),
     /// Per-thread atomic memory-ordering segment place.
@@ -88,6 +90,7 @@ impl PlaceRoleKind {
             Self::ResourcePool(_)
                 | Self::ChannelSlotsFree(_)
                 | Self::ChannelClosed(_)
+                | Self::ChannelLiveSenders(_)
                 | Self::BarrierPhase(_)
                 | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
@@ -112,6 +115,7 @@ impl PlaceRoleKind {
             | Self::ResourcePool(res)
             | Self::ChannelSlotsFree(res)
             | Self::ChannelClosed(res)
+            | Self::ChannelLiveSenders(res)
             | Self::BarrierPhase(res) => Some(res),
             _ => None,
         }
@@ -168,6 +172,7 @@ pub enum SemanticAction {
     ChannelSend { unit: ExecUnitId, res: ResourceId },
     ChannelRecv { unit: ExecUnitId, res: ResourceId },
     ChannelClose { unit: ExecUnitId, res: ResourceId },
+    ChannelClone { unit: ExecUnitId, res: ResourceId },
     BarrierArrive { unit: ExecUnitId, res: ResourceId },
     OnceRun { unit: ExecUnitId, res: ResourceId },
     SuspendAwait { unit: ExecUnitId },
@@ -212,6 +217,7 @@ impl SemanticAction {
             | Self::ChannelSend { unit, .. }
             | Self::ChannelRecv { unit, .. }
             | Self::ChannelClose { unit, .. }
+            | Self::ChannelClone { unit, .. }
             | Self::BarrierArrive { unit, .. }
             | Self::OnceRun { unit, .. }
             | Self::SuspendAwait { unit }
@@ -238,6 +244,7 @@ impl SemanticAction {
             | Self::ChannelSend { res, .. }
             | Self::ChannelRecv { res, .. }
             | Self::ChannelClose { res, .. }
+            | Self::ChannelClone { res, .. }
             | Self::BarrierArrive { res, .. }
             | Self::OnceRun { res, .. }
             | Self::AtomicLoad { res, .. }
@@ -265,6 +272,7 @@ impl SemanticAction {
             Self::ChannelSend { .. } => "send",
             Self::ChannelRecv { .. } => "recv",
             Self::ChannelClose { .. } => "close",
+            Self::ChannelClone { .. } => "chan_clone",
             Self::BarrierArrive { .. } => "barrier",
             Self::OnceRun { .. } => "once",
             Self::SuspendAwait { .. } => "await_suspend",
