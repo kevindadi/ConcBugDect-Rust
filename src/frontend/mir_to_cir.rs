@@ -2488,6 +2488,18 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
+            // 10b. Synchronous blocking stdlib/I/O operations (`D-002` `PN043`)
+            if key_api_regex.blocking_syscall.is_match(&callee_def_path)
+                || key_api_regex.blocking_syscall.is_match(&callee_fmt)
+            {
+                *any_concurrent = true;
+                return CirTerminator::BlockingSyscall {
+                    api_name: callee_sym,
+                    target: target_bb,
+                    anchor,
+                };
+            }
+
             // 11. Runtime::block_on(future) -> execute the entry async coroutine directly
             if callee_def_path.contains("Runtime::block_on") || callee_def_path.ends_with("::block_on") {
                 let mut callee_funcs = Vec::new();

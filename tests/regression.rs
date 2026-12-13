@@ -390,6 +390,23 @@ fn end_to_end_regression_suite() {
         "expected cancel-safety bugs > 0 for `tokio-select-cancel-unsafe` under `-m async`, got 0"
     );
 
+    let res_blk_async = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-blocking-sleep-in-async",
+        "tokio-blocking-sleep-in-async",
+        "tokio-blocking-sleep-in-async",
+        "async",
+        "",
+    );
+    assert!(
+        res_blk_async.bug_count > 0,
+        "expected blocking-in-async bugs > 0 for `tokio-blocking-sleep-in-async` under `-m async`, got 0"
+    );
+
     let res_sel_dl = run_bench_case(
         &repo_root,
         &pn_bin,

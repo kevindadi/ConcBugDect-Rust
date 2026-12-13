@@ -1452,7 +1452,8 @@ fn lower_default_terminator(
                 | CirTerminator::AsyncCombinator { target, .. }
                 | CirTerminator::AsyncTimerWait { target, .. }
                 | CirTerminator::AsyncTimeout { target, .. }
-                | CirTerminator::CancelUnsafeOp { target, .. } => *target,
+                | CirTerminator::CancelUnsafeOp { target, .. }
+                | CirTerminator::BlockingSyscall { target, .. } => *target,
                 _ => None,
             };
             if target.is_some() {

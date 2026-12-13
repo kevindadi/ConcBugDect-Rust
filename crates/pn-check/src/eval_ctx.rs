@@ -4,7 +4,7 @@ use fixedbitset::FixedBitSet;
 use pn_engine::CsrStateGraph;
 use pn_ir::{
     CompiledNet, DiagnosticDb, ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
-    SharedAccessEvent, TransId,
+    SharedAccessEvent, Spur, TransId,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -58,6 +58,15 @@ pub struct CancelSafetyEvent {
     pub site: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockingInAsyncEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub unit: ExecUnitId,
+    pub api_name: Spur,
+}
+
 /// Precomputed state & edge lookup tables over `(CompiledNet, DiagnosticDb, CsrStateGraph)`.
 pub struct EvalContext<'a> {
     pub net: &'a CompiledNet,
@@ -76,6 +85,7 @@ pub struct EvalContext<'a> {
     pub race_events: Vec<CoEnabledRaceEvent>,
     pub sync_lock_await_events: Vec<SyncLockAwaitEvent>,
     pub cancel_safety_events: Vec<CancelSafetyEvent>,
+    pub blocking_in_async_events: Vec<BlockingInAsyncEvent>,
 
     unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
     unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
@@ -195,6 +205,7 @@ impl<'a> EvalContext<'a> {
         let mut double_lock_events = Vec::new();
         let mut sync_lock_await_events = Vec::new();
         let mut cancel_safety_events = Vec::new();
+        let mut blocking_in_async_events = Vec::new();
 
         while let Some(s) = queue.pop_front() {
             let cur_held = held_locks[s as usize].clone();
@@ -280,6 +291,23 @@ impl<'a> EvalContext<'a> {
                             }
                         }
                     }
+                    SemanticAction::BlockingSyscall { unit, api_name } => {
+                        if db.exec_unit(*unit).is_some_and(|u| {
+                            matches!(
+                                u.kind,
+                                pn_ir::ExecUnitKind::AsyncTask
+                                    | pn_ir::ExecUnitKind::CombinatorBranch
+                            )
+                        }) {
+                            blocking_in_async_events.push(BlockingInAsyncEvent {
+                                state: s,
+                                trans: tid,
+                                target_state: d,
+                                unit: *unit,
+                                api_name: *api_name,
+                            });
+                        }
+                    }
                     _ => {}
                 }
 
@@ -307,6 +335,7 @@ impl<'a> EvalContext<'a> {
             race_events,
             sync_lock_await_events,
             cancel_safety_events,
+            blocking_in_async_events,
             unit_places,
             unit_terminal_places,
             contend_places,

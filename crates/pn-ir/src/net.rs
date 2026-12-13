@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
+use lasso::Spur;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{AtomicOrd, ExecUnitId, ResourceId, SourceAnchorId};
@@ -185,6 +186,7 @@ pub enum SemanticAction {
     AtomicLoad { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicStore { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicRmw { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
+    BlockingSyscall { unit: ExecUnitId, api_name: Spur },
     SharedMem(Vec<SharedAccessEvent>),
     UnwindPanic { unit: ExecUnitId },
 }
@@ -220,6 +222,7 @@ impl SemanticAction {
             | Self::AtomicLoad { unit, .. }
             | Self::AtomicStore { unit, .. }
             | Self::AtomicRmw { unit, .. }
+            | Self::BlockingSyscall { unit, .. }
             | Self::UnwindPanic { unit } => Some(*unit),
         }
     }
@@ -272,6 +275,7 @@ impl SemanticAction {
             Self::AtomicLoad { .. } => "atomic_load",
             Self::AtomicStore { .. } => "atomic_store",
             Self::AtomicRmw { .. } => "atomic_rmw",
+            Self::BlockingSyscall { .. } => "blocking_syscall",
             Self::SharedMem(_) => "shared_mem",
             Self::UnwindPanic { .. } => "panic_unwind",
         }

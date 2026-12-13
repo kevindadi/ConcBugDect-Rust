@@ -1038,6 +1038,24 @@ impl PrimitiveModel for TokioAsyncModel {
                 ctx.connect_to_target(wake_t, *target);
                 true
             }
+            CirTerminator::BlockingSyscall {
+                api_name,
+                target,
+                anchor,
+            } => {
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_blocking"),
+                    Some(ctx.unit),
+                    SemanticAction::BlockingSyscall {
+                        unit: ctx.unit,
+                        api_name: *api_name,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.connect_to_target(t, *target);
+                true
+            }
             _ => false,
         }
     }

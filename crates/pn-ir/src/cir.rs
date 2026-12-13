@@ -454,6 +454,11 @@ pub enum CirTerminator {
         target: Option<u32>,
         anchor: SourceAnchorId,
     },
+    BlockingSyscall {
+        api_name: Spur,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
     Call {
         callee_funcs: Vec<u32>,
         callee_name: Spur,

@@ -56,6 +56,8 @@ pub struct PnConfig {
     pub atomic_load: Vec<String>,
     #[serde(default = "default_atomic_store")]
     pub atomic_store: Vec<String>,
+    #[serde(default = "default_blocking_syscall")]
+    pub blocking_syscall: Vec<String>,
     /// Unknown-alias policy: conservative (sound) treats Unknown as Possibly; optimistic treats Unknown as Unlikely.
     #[serde(default = "default_alias_unknown_policy")]
     pub alias_unknown_policy: AliasUnknownPolicy,
@@ -111,6 +113,7 @@ impl Default for PnConfig {
             channel_recv: default_channel_recv(),
             atomic_load: default_atomic_load(),
             atomic_store: default_atomic_store(),
+            blocking_syscall: default_blocking_syscall(),
             alias_unknown_policy: default_alias_unknown_policy(),
             pta_k: default_pta_k(),
             report_level: ReportLevel::Developer,
@@ -242,4 +245,13 @@ fn default_atomic_load() -> Vec<String> {
 
 fn default_atomic_store() -> Vec<String> {
     vec![r"atomic[:a-zA-Z0-9]*::store".to_string()]
+}
+
+fn default_blocking_syscall() -> Vec<String> {
+    vec![
+        r"std::thread::sleep\b".to_string(),
+        r"std::fs::(?:read|read_to_string|write|File::open|File::create|metadata|copy|remove_file|create_dir)".to_string(),
+        r"std::net::(?:TcpStream::connect|TcpListener::bind|TcpListener::accept|UdpSocket::bind)".to_string(),
+        r"std::process::Command::(?:output|status)".to_string(),
+    ]
 }

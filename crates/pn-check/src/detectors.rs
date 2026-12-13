@@ -102,6 +102,10 @@ pub enum FindingKind {
         unit: ExecUnitId,
         site: u32,
     },
+    BlockingInAsync {
+        unit: ExecUnitId,
+        api_name: String,
+    },
     SpecViolation {
         spec_name: String,
     },
@@ -120,7 +124,8 @@ impl FindingKind {
             Self::OrderViolation { .. } => "order",
             Self::SyncLockAcrossAwait { .. }
             | Self::ChannelClosedSendOrDeadlock { .. }
-            | Self::CancelSafetyViolation { .. } => "async",
+            | Self::CancelSafetyViolation { .. }
+            | Self::BlockingInAsync { .. } => "async",
             Self::SpecViolation { .. } => "spec",
         }
     }
@@ -139,6 +144,7 @@ impl FindingKind {
             Self::SyncLockAcrossAwait { .. } => "PN040",
             Self::ChannelClosedSendOrDeadlock { .. } => "PN041",
             Self::CancelSafetyViolation { .. } => "PN042",
+            Self::BlockingInAsync { .. } => "PN043",
             Self::SpecViolation { .. } => "PN050",
         }
     }
@@ -960,6 +966,57 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             )),
         });
     }
+
+    let mut seen_blocking: FxHashSet<(ExecUnitId, TransId)> = FxHashSet::default();
+    for ev in &ctx.blocking_in_async_events {
+        if !seen_blocking.insert((ev.unit, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.unit);
+        let api_name = ctx.db.resolve(ev.api_name).to_string();
+        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        out.push(CheckFinding {
+            kind: FindingKind::BlockingInAsync {
+                unit: ev.unit,
+                api_name: api_name.clone(),
+            },
+            severity: Severity::Error,
+            title: format!("Blocking call `{api_name}` inside async context {uname}"),
+            summary: format!(
+                "Async execution unit {uname} invokes synchronous blocking operation `{api_name}`, risking executor worker starvation or runtime deadlock."
+            ),
+            hint: "Move blocking I/O or `std::thread::sleep` into `tokio::task::spawn_blocking` or replace with an async equivalent (`tokio::time::sleep`, `tokio::fs`, `tokio::net`).".to_string(),
+            spans: if anchor.is_valid() {
+                vec![SpanLabel {
+                    anchor,
+                    label: format!("synchronous blocking call `{api_name}` inside async task"),
+                    primary: true,
+                }]
+            } else {
+                Vec::new()
+            },
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                steps,
+                ev.target_state,
+                "Blocking syscall inside async poll",
+            )),
+        });
+    }
     out
 }
 
@@ -1553,6 +1610,55 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.kind, FindingKind::CancelSafetyViolation { .. })),
             "expected CancelSafetyViolation PN042 when select! cancels branch holding UncommittedEffect"
+        );
+    }
+
+    #[test]
+    fn detects_sync_blocking_call_inside_async_poll() {
+        let run_case = |kind: pn_ir::ExecUnitKind| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let fn_sym = db.intern("worker");
+            let api_sym = db.intern("std::thread::sleep");
+            let u0 = db.add_exec_unit(kind, "worker".into(), fn_sym, SourceAnchorId::NONE);
+
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, None, SourceAnchorId::NONE);
+            let pend = b.add_place("pend".into(), PlaceRoleKind::FuncEnd(u0), 0, None, SourceAnchorId::NONE);
+            let t_blk = b.add_transition(
+                "t_blocking".into(),
+                Some(u0),
+                SemanticAction::BlockingSyscall {
+                    unit: u0,
+                    api_name: api_sym,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0, t_blk, 1);
+            b.add_output(t_blk, pend, 1);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Async],
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        let async_findings = run_case(pn_ir::ExecUnitKind::AsyncTask);
+        assert!(
+            async_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::BlockingInAsync { .. })),
+            "AsyncTask calling std::thread::sleep must report BlockingInAsync PN043"
+        );
+
+        let os_findings = run_case(pn_ir::ExecUnitKind::OsThread);
+        assert!(
+            !os_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::BlockingInAsync { .. })),
+            "OsThread calling std::thread::sleep must not report BlockingInAsync"
         );
     }
 }
