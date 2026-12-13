@@ -434,8 +434,18 @@ pub fn compile_cir_to_net(
             }
         }
 
+        let include_cleanup = opts.model_unwind_cleanup
+            || func.blocks.iter().any(|b| {
+                b.is_cleanup
+                    && matches!(
+                        b.term,
+                        CirTerminator::DropGlueCall { .. }
+                            | CirTerminator::LockAcquire { .. }
+                            | CirTerminator::LockRelease { .. }
+                    )
+            });
         for block in &func.blocks {
-            if block.is_cleanup && !opts.model_unwind_cleanup {
+            if block.is_cleanup && !include_cleanup {
                 ctx.excluded_bbs.insert(block.id);
                 continue;
             }
@@ -545,6 +555,9 @@ fn prepare_select_cancellable_resources(
             match &block.term {
                 CirTerminator::Call { callee_funcs, .. } => {
                     callees.extend(callee_funcs.iter().copied());
+                }
+                CirTerminator::DropGlueCall { callee_func, .. } => {
+                    callees.push(*callee_func);
                 }
                 CirTerminator::AsyncTimeout {
                     inner_func: Some(fid),
@@ -1339,6 +1352,36 @@ fn lower_default_terminator(
             ctx.net.add_input(bb_last, t, 1);
             ctx.connect_to_target(t, *target);
         }
+        CirTerminator::DropGlueCall {
+            callee_func,
+            target,
+            anchor,
+            ..
+        } => {
+            if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(callee_func) {
+                let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_drop_glue"),
+                    bb_last,
+                    SemanticAction::NoopControl,
+                    SemanticAction::NoopControl,
+                    *anchor,
+                    None,
+                    None,
+                );
+                ctx.net.add_output(enter_t, c_start, 1);
+                ctx.net.add_input(c_end, ret_t, 1);
+                ctx.connect_to_target(ret_t, *target);
+                return;
+            }
+            let t = ctx.net.add_transition(
+                format!("{fn_name}_bb{bb}_drop_glue_opaque"),
+                Some(ctx.unit),
+                SemanticAction::NoopControl,
+                *anchor,
+            );
+            ctx.net.add_input(bb_last, t, 1);
+            ctx.connect_to_target(t, *target);
+        }
         CirTerminator::Fallthrough { target, label } => {
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_{label}"),
@@ -1406,6 +1449,7 @@ fn lower_default_terminator(
                 | CirTerminator::Join { target, .. }
                 | CirTerminator::RayonJoin { target, .. }
                 | CirTerminator::AsyncCombinator { target, .. }
+                | CirTerminator::DropGlueCall { target, .. }
                 | CirTerminator::AsyncTimerWait { target, .. }
                 | CirTerminator::AsyncTimeout { target, .. } => *target,
                 _ => None,

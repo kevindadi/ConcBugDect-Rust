@@ -443,6 +443,58 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     }
 }
 
+pub fn collect_local_custom_drop_defs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: ty::Ty<'tcx>,
+    depth: usize,
+) -> Vec<(DefId, GenericArgs<'tcx>)> {
+    let mut out = Vec::new();
+    if depth > 3 || !ty.needs_drop(tcx, typing_env) {
+        return out;
+    }
+    match *ty.kind() {
+        TyKind::Adt(adt, args) => {
+            if let Some(dtor) = adt.destructor(tcx)
+                && dtor.did.is_local()
+            {
+                out.push((dtor.did, args));
+            }
+            for variant in adt.variants() {
+                for field in &variant.fields {
+                    let fty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, args));
+                    out.extend(collect_local_custom_drop_defs(
+                        tcx,
+                        typing_env,
+                        fty,
+                        depth + 1,
+                    ));
+                }
+            }
+        }
+        TyKind::Tuple(elems) => {
+            for elem in elems {
+                out.extend(collect_local_custom_drop_defs(
+                    tcx,
+                    typing_env,
+                    elem,
+                    depth + 1,
+                ));
+            }
+        }
+        TyKind::Array(elem, _) => {
+            out.extend(collect_local_custom_drop_defs(
+                tcx,
+                typing_env,
+                elem,
+                depth + 1,
+            ));
+        }
+        _ => {}
+    }
+    out
+}
+
 impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
     fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
         if let TerminatorKind::Call {
@@ -514,6 +566,20 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                 }
 
                 if let Some(callee) = self.resolve_instance(def_id, substs) {
+                    self.callsites
+                        .push((callee, CallSiteLocation::Direct(location)));
+                }
+            }
+        } else if let TerminatorKind::Drop { place, .. } = terminator.kind {
+            let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                self.typing_env,
+                ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
+            );
+            for (dtor_did, dtor_substs) in
+                collect_local_custom_drop_defs(self.tcx, self.typing_env, drop_ty, 0)
+            {
+                if let Some(callee) = self.resolve_instance(dtor_did, dtor_substs) {
                     self.callsites
                         .push((callee, CallSiteLocation::Direct(location)));
                 }

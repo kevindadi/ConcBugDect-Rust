@@ -274,6 +274,8 @@ pub fn build_body<'a, 'tcx>(
         } = &term.kind
         {
             builder.process_call(bb.as_u32(), callee, args, destination, registry);
+        } else if let TerminatorKind::Drop { place, .. } = &term.kind {
+            builder.process_drop(bb.as_u32(), place);
         }
     }
     // Address-taken seeding disabled until precision is improved: it still
@@ -683,6 +685,47 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             dst: dst_slot,
             obj: clo_heap,
         });
+    }
+
+    fn process_drop(&mut self, bb: u32, place: &Place<'tcx>) {
+        let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            self.typing_env,
+            ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
+        );
+        let dtor_defs = crate::frontend::callgraph::collect_local_custom_drop_defs(
+            self.tcx,
+            self.typing_env,
+            drop_ty,
+            0,
+        );
+        if dtor_defs.is_empty() {
+            return;
+        }
+        let proj = Self::proj_kinds(place.projection);
+        let mut w = self.walk();
+        let self_addr = w.place_addr(place.local.as_u32(), &proj);
+        for (dtor_did, dtor_substs) in dtor_defs {
+            self.call_counter += 1;
+            let empty = self.arena.empty_path();
+            let fresh_heap = self.arena.heap(
+                AllocSite {
+                    func: self.func,
+                    bb,
+                    idx: self.call_counter,
+                },
+                empty,
+            );
+            let mut w2 = self.walk();
+            let dest = w2.fresh();
+            self.pending.push(PendingCall {
+                callee: Some((dtor_did, dtor_substs)),
+                bb,
+                dest,
+                args: smallvec::smallvec![Some(self_addr)],
+                fresh_heap,
+            });
+        }
     }
 
     fn process_call(

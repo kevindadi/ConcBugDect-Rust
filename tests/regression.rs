@@ -492,6 +492,23 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `tokio-rwlock-writer-sandwich-deadlock`, got 0"
     );
 
+    let res_custom_drop = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/custom-drop-lock-deadlock",
+        "custom-drop-lock-deadlock",
+        "custom-drop-lock-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_custom_drop.bug_count > 0,
+        "expected deadlock bugs > 0 for `custom-drop-lock-deadlock`, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

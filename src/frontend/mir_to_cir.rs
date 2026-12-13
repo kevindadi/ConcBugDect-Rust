@@ -26,7 +26,7 @@ use crate::frontend::api_regex::KeyApiRegex;
 use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
 use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
-    classify_thread_control,
+    classify_thread_control, collect_local_custom_drop_defs,
 };
 use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
@@ -1502,7 +1502,16 @@ fn lower_mir_terminator<'tcx>(
             label: "tail_call".into(),
             anchor,
         },
-        TerminatorKind::Drop { place, target, .. } => {
+        TerminatorKind::Drop {
+            place,
+            target,
+            unwind,
+            ..
+        } => {
+            let unwind_bb = match unwind {
+                rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
+                _ => None,
+            };
             let field = canonical_place_field(coro_layout, place);
             let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
                 Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
@@ -1564,6 +1573,25 @@ fn lower_mir_terminator<'tcx>(
                         chan_key: AliasKey::new(func_id, place.local.as_u32()),
                         pair_key: Some(pair_key),
                         target: Some(target.as_u32()),
+                        anchor,
+                    };
+                }
+            }
+            let drop_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+            for (dtor_did, dtor_substs) in
+                collect_local_custom_drop_defs(tcx, drop_typing_env, drop_ty, 0)
+            {
+                if let Ok(Some(inst)) =
+                    Instance::try_resolve(tcx, drop_typing_env, dtor_did, dtor_substs)
+                    && let Some(&fid) = func_id_by_def.get(&inst.def_id())
+                {
+                    *any_concurrent = true;
+                    return CirTerminator::DropGlueCall {
+                        callee_func: fid,
+                        local: place.local.as_u32(),
+                        is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                        target: Some(target.as_u32()),
+                        unwind: unwind_bb,
                         anchor,
                     };
                 }
