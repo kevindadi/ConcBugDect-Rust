@@ -8,11 +8,11 @@
 
 > Items below carry machine-verifiable probes (`<!-- probe: ... -->`) evaluated automatically by [`scripts/sync_roadmap_checklist.py`](../scripts/sync_roadmap_checklist.py) and [`.github/workflows/roadmap-auto-check.yml`](../.github/workflows/roadmap-auto-check.yml) whenever implementation commits land on `roadmap/**` or `main`.
 
-- [ ] **[R-001] Sound Boolean & Discriminant Path-Feasibility Places（路径可行性布尔与 `Result`/`Option` 判别式谓词库所精化）** <!-- probe: id=R-001; all=symbol:crates/pn-ir/src/net.rs:PredicateFlag,test:crates/pn-model/src/lib.rs:discriminant_predicate_prunes_infeasible_branch_without_unsoundness -->
-- [ ] **[R-002] PTA Must-Singleton vs Summary Resource Distinction（唯一实例强更新与集合/循环汇总资源池区分）** <!-- probe: id=R-002; all=symbol:crates/pn-ir/src/db.rs:is_summary_resource,test:crates/pn-check/src/detectors.rs:summary_lock_resource_suppresses_spurious_double_lock -->
-- [ ] **[D-001] `tokio::select!` Cancellation-Safety Violation Detector（`select!` 取消安全性违例双阶段副作用检测 `PN042`）** <!-- probe: id=D-001; all=symbol:crates/pn-check/src/detectors.rs:CancelSafetyViolation,test:crates/pn-check/src/detectors.rs:detects_select_cancel_unsafe_partial_mutation -->
-- [ ] **[D-002] Blocking-in-Async I/O & Worker-Pool Starvation Detector（异步上下文同步阻塞与执行器饥饿检测 `PN043`）** <!-- probe: id=D-002; all=symbol:crates/pn-check/src/detectors.rs:BlockingInAsync,test:crates/pn-check/src/detectors.rs:detects_sync_blocking_call_inside_async_poll -->
-- [ ] **[D-003] Channel `Sender` Ref-Count & Orphan-Task Shutdown Hang Detector（通道引用计数泄漏与关闭挂起检测 `PN044`）** <!-- probe: id=D-003; all=symbol:crates/pn-ir/src/net.rs:ChannelLiveSenders,test:crates/pn-model/src/lib.rs:orphan_sender_clone_causes_receiver_shutdown_hang -->
+- [x] **[R-001] Sound Boolean & Discriminant Path-Feasibility Places（路径可行性布尔与 `Result`/`Option` 判别式谓词库所精化）** <!-- probe: id=R-001; all=symbol:crates/pn-ir/src/net.rs:PredicateFlag,test:crates/pn-model/src/lib.rs:discriminant_predicate_prunes_infeasible_branch_without_unsoundness -->
+- [x] **[R-002] PTA Must-Singleton vs Summary Resource Distinction（唯一实例强更新与集合/循环汇总资源池区分）** <!-- probe: id=R-002; all=symbol:crates/pn-ir/src/db.rs:is_summary_resource,test:crates/pn-check/src/detectors.rs:summary_lock_resource_suppresses_spurious_double_lock -->
+- [x] **[D-001] `tokio::select!` Cancellation-Safety Violation Detector（`select!` 取消安全性违例双阶段副作用检测 `PN042`）** <!-- probe: id=D-001; all=symbol:crates/pn-check/src/detectors.rs:CancelSafetyViolation,test:crates/pn-check/src/detectors.rs:detects_select_cancel_unsafe_partial_mutation -->
+- [x] **[D-002] Blocking-in-Async I/O & Worker-Pool Starvation Detector（异步上下文同步阻塞与执行器饥饿检测 `PN043`）** <!-- probe: id=D-002; all=symbol:crates/pn-check/src/detectors.rs:BlockingInAsync,test:crates/pn-check/src/detectors.rs:detects_sync_blocking_call_inside_async_poll -->
+- [x] **[D-003] Channel `Sender` Ref-Count & Orphan-Task Shutdown Hang Detector（通道引用计数泄漏与关闭挂起检测 `PN044`）** <!-- probe: id=D-003; all=symbol:crates/pn-ir/src/net.rs:ChannelLiveSenders,test:crates/pn-model/src/lib.rs:orphan_sender_clone_causes_receiver_shutdown_hang -->
 
 ---
 
