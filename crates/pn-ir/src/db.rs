@@ -78,6 +78,16 @@ pub enum AtomicOrd {
     SeqCst,
 }
 
+impl AtomicOrd {
+    pub fn is_release_or_stronger(self) -> bool {
+        matches!(self, Self::Release | Self::AcqRel | Self::SeqCst)
+    }
+
+    pub fn is_acquire_or_stronger(self) -> bool {
+        matches!(self, Self::Acquire | Self::AcqRel | Self::SeqCst)
+    }
+}
+
 /// Shared concurrency resource identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ResourceId(pub u32);

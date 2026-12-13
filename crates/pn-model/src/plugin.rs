@@ -22,6 +22,7 @@ pub struct LowerOptions {
     pub emit_atomic_ordering_segments: bool,
     pub emit_shared_mem: bool,
     pub timer_ordering: bool,
+    pub model_weak_memory_store_buffer: bool,
 }
 
 impl Default for LowerOptions {
@@ -34,6 +35,7 @@ impl Default for LowerOptions {
             emit_atomic_ordering_segments: true,
             emit_shared_mem: true,
             timer_ordering: false,
+            model_weak_memory_store_buffer: true,
         }
     }
 }
@@ -108,12 +110,15 @@ pub struct PendingContendYield {
     pub target_bb_start: Option<PlaceId>,
     pub anchor: SourceAnchorId,
     pub label: String,
+    pub writer_waiting_in: Option<PlaceId>,
+    pub writer_waiting_inhibitor: Option<PlaceId>,
 }
 
 #[derive(Default)]
 pub struct ResourceTable {
     pub lock_guard_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, LockKind)>,
     pub lock_receiver_lookup: InvertedAliasLookup<(ResourceId, PlaceId, LockKind)>,
+    pub rwlock_writer_waiting: FxHashMap<ResourceId, PlaceId>,
     pub condvar_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId)>,
     pub condvar_lookup: InvertedAliasLookup<(ResourceId, PlaceId)>,
     pub notify_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, PlaceId)>,
@@ -431,8 +436,18 @@ pub fn compile_cir_to_net(
             }
         }
 
+        let include_cleanup = opts.model_unwind_cleanup
+            || func.blocks.iter().any(|b| {
+                b.is_cleanup
+                    && matches!(
+                        b.term,
+                        CirTerminator::DropGlueCall { .. }
+                            | CirTerminator::LockAcquire { .. }
+                            | CirTerminator::LockRelease { .. }
+                    )
+            });
         for block in &func.blocks {
-            if block.is_cleanup && !opts.model_unwind_cleanup {
+            if block.is_cleanup && !include_cleanup {
                 ctx.excluded_bbs.insert(block.id);
                 continue;
             }
@@ -503,7 +518,48 @@ pub fn compile_cir_to_net(
         &pending_contend_yields,
     );
 
+    // 4c. Enforce StoreBuffer drainage before Release/AcqRel/SeqCst atomics & function returns.
+    finalize_store_buffer_barriers(&mut net, opts);
+
     net.build()
+}
+
+fn finalize_store_buffer_barriers(net: &mut NetBuilder, opts: &LowerOptions) {
+    if !opts.model_weak_memory_store_buffer {
+        return;
+    }
+    let mut by_unit: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+    for p in net.places() {
+        if let PlaceRoleKind::StoreBuffer { unit, .. } = p.role {
+            by_unit.entry(unit).or_default().push(p.id);
+        }
+    }
+    if by_unit.is_empty() {
+        return;
+    }
+    let mut barriers: Vec<(PlaceId, TransId)> = Vec::new();
+    for t in net.transitions() {
+        let flush_unit = match t.action {
+            SemanticAction::AtomicStore { unit, ord, .. }
+            | SemanticAction::AtomicRmw { unit, ord, .. }
+                if ord.is_release_or_stronger() =>
+            {
+                Some(unit)
+            }
+            SemanticAction::FuncReturn { unit } => Some(unit),
+            _ => None,
+        };
+        if let Some(u) = flush_unit
+            && let Some(sb_places) = by_unit.get(&u)
+        {
+            for &sb_place in sb_places {
+                barriers.push((sb_place, t.id));
+            }
+        }
+    }
+    for (sb_place, tid) in barriers {
+        net.add_arc(sb_place, tid, NetArcKind::Inhibitor(1));
+    }
 }
 
 fn collect_transitive_callees(
@@ -542,6 +598,9 @@ fn prepare_select_cancellable_resources(
             match &block.term {
                 CirTerminator::Call { callee_funcs, .. } => {
                     callees.extend(callee_funcs.iter().copied());
+                }
+                CirTerminator::DropGlueCall { callee_func, .. } => {
+                    callees.push(*callee_func);
                 }
                 CirTerminator::AsyncTimeout {
                     inner_func: Some(fid),
@@ -652,6 +711,35 @@ fn prepare_select_cancellable_resources(
                                     is_write,
                                 }
                             });
+                        if eff.is_rwlock()
+                            && is_write
+                            && let Some(&ww_p) = res.rwlock_writer_waiting.get(&res_id)
+                        {
+                            res.parked_waiter_places
+                                .entry((func.id, block.id))
+                                .or_insert_with(|| {
+                                    let p = net.add_place(
+                                        format!(
+                                            "parked_ww_u{}_r{}_bb{}",
+                                            unit.index(),
+                                            res_id.index(),
+                                            block.id
+                                        ),
+                                        PlaceRoleKind::ParkedWaiter { unit, res: res_id },
+                                        0,
+                                        Some(1),
+                                        *anchor,
+                                    );
+                                    ParkedWaiterMeta {
+                                        func_id: func.id,
+                                        bb: block.id,
+                                        place: p,
+                                        unit,
+                                        res: res_id,
+                                        waiters_pool: ww_p,
+                                    }
+                                });
+                        }
                     }
                 }
                 CirTerminator::SemaphoreAcquire {
@@ -1157,6 +1245,12 @@ fn finalize_timer_ordering(
         );
         net.add_input(parked_p, enter2_t, 1);
         net.add_input(pcy.pool_place, enter2_t, pcy.weight);
+        if let Some(ww_p) = pcy.writer_waiting_in {
+            net.add_input(ww_p, enter2_t, 1);
+        }
+        if let Some(ww_p) = pcy.writer_waiting_inhibitor {
+            net.add_arc(ww_p, enter2_t, NetArcKind::Inhibitor(1));
+        }
         if let Some(hg_p) = pcy.held_guard {
             net.add_output(enter2_t, hg_p, 1);
         }
@@ -1265,10 +1359,14 @@ fn lower_default_terminator(
             anchor,
             ..
         } => {
-            if let Some(&callee_id) = callee_funcs.first() {
-                if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&callee_id) {
+            let resolved: Vec<(PlaceId, PlaceId)> = callee_funcs
+                .iter()
+                .filter_map(|fid| ctx.res.func_places.get(fid).map(|&(cs, ce, _)| (cs, ce)))
+                .collect();
+            if !resolved.is_empty() {
+                for (ci, (c_start, c_end)) in resolved.into_iter().enumerate() {
                     let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
-                        &format!("{fn_name}_bb{bb}_call"),
+                        &format!("{fn_name}_bb{bb}_call{ci}"),
                         bb_last,
                         SemanticAction::NoopControl,
                         SemanticAction::NoopControl,
@@ -1279,8 +1377,8 @@ fn lower_default_terminator(
                     ctx.net.add_output(enter_t, c_start, 1);
                     ctx.net.add_input(c_end, ret_t, 1);
                     ctx.connect_to_target(ret_t, *target);
-                    return;
                 }
+                return;
             }
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_opaque_call"),
@@ -1294,6 +1392,36 @@ fn lower_default_terminator(
         CirTerminator::Drop { target, anchor, .. } => {
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_drop"),
+                Some(ctx.unit),
+                SemanticAction::NoopControl,
+                *anchor,
+            );
+            ctx.net.add_input(bb_last, t, 1);
+            ctx.connect_to_target(t, *target);
+        }
+        CirTerminator::DropGlueCall {
+            callee_func,
+            target,
+            anchor,
+            ..
+        } => {
+            if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(callee_func) {
+                let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_drop_glue"),
+                    bb_last,
+                    SemanticAction::NoopControl,
+                    SemanticAction::NoopControl,
+                    *anchor,
+                    None,
+                    None,
+                );
+                ctx.net.add_output(enter_t, c_start, 1);
+                ctx.net.add_input(c_end, ret_t, 1);
+                ctx.connect_to_target(ret_t, *target);
+                return;
+            }
+            let t = ctx.net.add_transition(
+                format!("{fn_name}_bb{bb}_drop_glue_opaque"),
                 Some(ctx.unit),
                 SemanticAction::NoopControl,
                 *anchor,
@@ -1368,6 +1496,7 @@ fn lower_default_terminator(
                 | CirTerminator::Join { target, .. }
                 | CirTerminator::RayonJoin { target, .. }
                 | CirTerminator::AsyncCombinator { target, .. }
+                | CirTerminator::DropGlueCall { target, .. }
                 | CirTerminator::AsyncTimerWait { target, .. }
                 | CirTerminator::AsyncTimeout { target, .. } => *target,
                 _ => None,

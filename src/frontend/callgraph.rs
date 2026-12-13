@@ -15,7 +15,8 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{
-    Body, Local, LocalDecl, LocalKind, Location, Operand, Place, Terminator, TerminatorKind,
+    BasicBlock, Body, Local, LocalDecl, LocalKind, Location, Operand, Place, Terminator,
+    TerminatorKind,
 };
 use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Spanned;
@@ -94,6 +95,7 @@ pub struct CallGraph<'tcx> {
     pub graph: Graph<CallGraphNode<'tcx>, Vec<CallSiteLocation>, Directed>,
 
     pub spawn_calls: FxHashMap<DefId, FxHashMap<AliasId, FxHashSet<DefId>>>,
+    pub indirect_call_targets: FxHashMap<(DefId, BasicBlock), Vec<DefId>>,
     instance_index: FxHashMap<Instance<'tcx>, InstanceId>,
 }
 
@@ -102,8 +104,122 @@ impl<'tcx> CallGraph<'tcx> {
         Self {
             graph: Graph::new(),
             spawn_calls: FxHashMap::default(),
+            indirect_call_targets: FxHashMap::default(),
             instance_index: FxHashMap::default(),
         }
+    }
+
+    pub fn get_indirect_callees(&self, caller: DefId, bb: BasicBlock) -> &[DefId] {
+        self.indirect_call_targets
+            .get(&(caller, bb))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn collect_indirect_callees_via_pta<'a>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        alias_engine: &crate::memory::alias_engine::AliasEngine<'a, 'tcx>,
+    ) -> Vec<(InstanceId, DefId, BasicBlock, Location, Vec<Instance<'tcx>>)> {
+        let mut results = Vec::new();
+        for idx in self.graph.node_indices() {
+            let CallGraphNode::WithBody(caller) = self.graph[idx] else {
+                continue;
+            };
+            let body = tcx.instance_mir(caller.def);
+            if body.source.promoted.is_some() {
+                continue;
+            }
+            let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
+            for (bb_idx, bb_data) in body.basic_blocks.iter_enumerated() {
+                let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
+                    continue;
+                };
+                let func_ty = caller.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    typing_env,
+                    ty::EarlyBinder::bind(tcx, func.ty(body, tcx)),
+                );
+                let query_local = match *func_ty.kind() {
+                    TyKind::FnPtr(..) => func.place().map(|p| p.local),
+                    TyKind::FnDef(did, _) => {
+                        let path = tcx.def_path_str(did);
+                        if path.contains("Fn::call")
+                            || path.contains("FnMut::call_mut")
+                            || path.contains("FnOnce::call_once")
+                        {
+                            args.first().and_then(|a| a.node.place()).map(|p| p.local)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(qlocal) = query_local else {
+                    continue;
+                };
+                let targets = alias_engine.resolve_indirect_callees(caller, qlocal);
+                if targets.is_empty() {
+                    continue;
+                }
+                let loc = Location {
+                    block: bb_idx,
+                    statement_index: bb_data.statements.len(),
+                };
+                results.push((idx, caller.def_id(), bb_idx, loc, targets));
+            }
+        }
+        results
+    }
+
+    pub fn resolve_indirect_callees_via_pta(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        discovered: Vec<(InstanceId, DefId, BasicBlock, Location, Vec<Instance<'tcx>>)>,
+        key_api_regex: &KeyApiRegex,
+    ) -> bool {
+        let mut new_instances: Vec<Instance<'tcx>> = Vec::new();
+        for (caller_idx, caller_def, bb_idx, loc, targets) in discovered {
+            {
+                let entry = self
+                    .indirect_call_targets
+                    .entry((caller_def, bb_idx))
+                    .or_default();
+                for target_inst in &targets {
+                    let tdef = target_inst.def_id();
+                    if !entry.contains(&tdef) {
+                        entry.push(tdef);
+                    }
+                }
+            }
+            for target_inst in targets {
+                let tdef = target_inst.def_id();
+                let expand = tdef.is_local() && tcx.is_mir_available(tdef);
+                let was_new = !self.instance_index.contains_key(&target_inst);
+                let target_idx = self.insert_instance(if expand {
+                    CallGraphNode::WithBody(target_inst)
+                } else {
+                    CallGraphNode::WithoutBody(target_inst)
+                });
+                if expand && was_new {
+                    new_instances.push(target_inst);
+                }
+                if let Some(edge_idx) = self.graph.find_edge(caller_idx, target_idx) {
+                    self.graph
+                        .edge_weight_mut(edge_idx)
+                        .unwrap()
+                        .push(CallSiteLocation::Direct(loc));
+                } else {
+                    self.graph
+                        .add_edge(caller_idx, target_idx, vec![CallSiteLocation::Direct(loc)]);
+                }
+            }
+        }
+        if new_instances.is_empty() {
+            return false;
+        }
+        self.analyze(new_instances, tcx, key_api_regex);
+        true
     }
 
     pub fn format_spawn_calls(&self, tcx: TyCtxt<'tcx>) -> String {
@@ -443,6 +559,58 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     }
 }
 
+pub fn collect_local_custom_drop_defs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: ty::Ty<'tcx>,
+    depth: usize,
+) -> Vec<(DefId, GenericArgs<'tcx>)> {
+    let mut out = Vec::new();
+    if depth > 3 || !ty.needs_drop(tcx, typing_env) {
+        return out;
+    }
+    match *ty.kind() {
+        TyKind::Adt(adt, args) => {
+            if let Some(dtor) = adt.destructor(tcx)
+                && dtor.did.is_local()
+            {
+                out.push((dtor.did, args));
+            }
+            for variant in adt.variants() {
+                for field in &variant.fields {
+                    let fty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, args));
+                    out.extend(collect_local_custom_drop_defs(
+                        tcx,
+                        typing_env,
+                        fty,
+                        depth + 1,
+                    ));
+                }
+            }
+        }
+        TyKind::Tuple(elems) => {
+            for elem in elems {
+                out.extend(collect_local_custom_drop_defs(
+                    tcx,
+                    typing_env,
+                    elem,
+                    depth + 1,
+                ));
+            }
+        }
+        TyKind::Array(elem, _) => {
+            out.extend(collect_local_custom_drop_defs(
+                tcx,
+                typing_env,
+                elem,
+                depth + 1,
+            ));
+        }
+        _ => {}
+    }
+    out
+}
+
 impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
     fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
         if let TerminatorKind::Call {
@@ -514,6 +682,20 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                 }
 
                 if let Some(callee) = self.resolve_instance(def_id, substs) {
+                    self.callsites
+                        .push((callee, CallSiteLocation::Direct(location)));
+                }
+            }
+        } else if let TerminatorKind::Drop { place, .. } = terminator.kind {
+            let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                self.typing_env,
+                ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
+            );
+            for (dtor_did, dtor_substs) in
+                collect_local_custom_drop_defs(self.tcx, self.typing_env, drop_ty, 0)
+            {
+                if let Some(callee) = self.resolve_instance(dtor_did, dtor_substs) {
                     self.callsites
                         .push((callee, CallSiteLocation::Direct(location)));
                 }

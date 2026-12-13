@@ -1,0 +1,56 @@
+name: Roadmap Capability Auto-Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+      - "roadmap/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-checklist:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Evaluate probes & update roadmap docs
+        run: python3 scripts/sync_roadmap_checklist.py --write
+
+      - name: Commit auto-checked roadmap docs on roadmap branches
+        if: >-
+          (github.event_name == 'pull_request' && startsWith(github.event.pull_request.head.ref, 'roadmap/')) ||
+          (github.event_name == 'push' && startsWith(github.ref_name, 'roadmap/'))
+        run: |
+          if [ -n "$(git status --porcelain docs/roadmap-*.md 2>/dev/null || true)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docs/roadmap-*.md
+            git commit -m "chore(roadmap): auto-check implemented capabilities [skip ci]"
+            git push
+          fi
+
+      - name: Auto-check task boxes in GitHub Pull Request descriptions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/sync_roadmap_checklist.py --pr-number "${{ github.event.pull_request.number }}"
+          else
+            python3 scripts/sync_roadmap_checklist.py --sync-open-prs
+          fi

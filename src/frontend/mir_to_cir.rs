@@ -4,6 +4,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use pn_ir::{
@@ -22,11 +23,12 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{self, EarlyBinder, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{BytePos, Span};
 
+use crate::config::CycleRetentionPolicy;
 use crate::frontend::api_regex::KeyApiRegex;
 use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
 use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
-    classify_thread_control,
+    classify_thread_control, collect_local_custom_drop_defs,
 };
 use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
@@ -107,6 +109,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
             body,
             entry_def_id == Some(def_id),
             detected_mpsc_bound,
+            options.config.effective_cycle_policy(),
             key_api_regex,
             &mut db,
             &mut all_alias_keys,
@@ -403,6 +406,7 @@ fn extract_single_func<'tcx>(
     body: &'tcx Body<'tcx>,
     is_entry: bool,
     detected_mpsc_bound: Option<u16>,
+    cycle_policy: CycleRetentionPolicy,
     key_api_regex: &KeyApiRegex,
     db: &mut DiagnosticDb,
     all_alias_keys: &mut Vec<AliasKey>,
@@ -497,7 +501,7 @@ fn extract_single_func<'tcx>(
         {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Condvar);
-        } else if let Some(ch_tag) = classify_channel_local(tcx, db, ty, detected_mpsc_bound) {
+        } else if let Some(ch_tag) = classify_channel_local(tcx, db, peel_refs(ty), detected_mpsc_bound) {
             if let PrimitiveLocalTag::ChannelEndpoint { pair_key, .. } = &ch_tag {
                 channel_pair_by_local.insert(local, *pair_key);
             }
@@ -1352,6 +1356,8 @@ fn extract_single_func<'tcx>(
         }
     }
 
+    apply_cfg_cycle_policy(&mut blocks, cycle_policy);
+
     CirFunc {
         id: func_id,
         def_path,
@@ -1362,6 +1368,230 @@ fn extract_single_func<'tcx>(
         projected_guards,
         coroutine_drops,
         blocks,
+    }
+}
+
+fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
+    match term {
+        CirTerminator::Goto { target } => vec![*target],
+        CirTerminator::Switch { targets, .. } => targets.clone(),
+        CirTerminator::Unwind { cleanup_target, .. } => cleanup_target.into_iter().copied().collect(),
+        CirTerminator::LockAcquire { target, unwind, .. }
+        | CirTerminator::Call { target, unwind, .. }
+        | CirTerminator::DropGlueCall { target, unwind, .. } => {
+            target.into_iter().chain(unwind.iter()).copied().collect()
+        }
+        CirTerminator::LockRelease { target, .. }
+        | CirTerminator::SemaphoreAcquire { target, .. }
+        | CirTerminator::SemaphoreRelease { target, .. }
+        | CirTerminator::CondvarWait { target, .. }
+        | CirTerminator::CondvarNotify { target, .. }
+        | CirTerminator::TokioNotifyWait { target, .. }
+        | CirTerminator::TokioNotifySignal { target, .. }
+        | CirTerminator::ChannelSend { target, .. }
+        | CirTerminator::ChannelRecv { target, .. }
+        | CirTerminator::ChannelClose { target, .. }
+        | CirTerminator::BarrierWait { target, .. }
+        | CirTerminator::OnceCall { target, .. }
+        | CirTerminator::AtomicAccess { target, .. }
+        | CirTerminator::Spawn { target, .. }
+        | CirTerminator::Join { target, .. }
+        | CirTerminator::RayonJoin { target, .. }
+        | CirTerminator::AsyncCombinator { target, .. }
+        | CirTerminator::AsyncTimerWait { target, .. }
+        | CirTerminator::AsyncTimeout { target, .. }
+        | CirTerminator::Drop { target, .. }
+        | CirTerminator::Fallthrough { target, .. } => target.into_iter().copied().collect(),
+        CirTerminator::Return { .. }
+        | CirTerminator::Panic { .. }
+        | CirTerminator::CoroutineDrop { .. }
+        | CirTerminator::Terminal { .. } => Vec::new(),
+    }
+}
+
+fn cir_block_touches_resources(block: &CirBlock) -> bool {
+    if !block.ops.is_empty() {
+        return true;
+    }
+    match &block.term {
+        CirTerminator::LockAcquire { .. }
+        | CirTerminator::LockRelease { .. }
+        | CirTerminator::SemaphoreAcquire { .. }
+        | CirTerminator::SemaphoreRelease { .. }
+        | CirTerminator::CondvarWait { .. }
+        | CirTerminator::CondvarNotify { .. }
+        | CirTerminator::TokioNotifyWait { .. }
+        | CirTerminator::TokioNotifySignal { .. }
+        | CirTerminator::ChannelSend { .. }
+        | CirTerminator::ChannelRecv { .. }
+        | CirTerminator::ChannelClose { .. }
+        | CirTerminator::BarrierWait { .. }
+        | CirTerminator::OnceCall { .. }
+        | CirTerminator::AtomicAccess { .. }
+        | CirTerminator::Spawn { .. }
+        | CirTerminator::Join { .. }
+        | CirTerminator::RayonJoin { .. }
+        | CirTerminator::AsyncCombinator { .. }
+        | CirTerminator::AsyncTimerWait { .. }
+        | CirTerminator::AsyncTimeout { .. }
+        | CirTerminator::CoroutineDrop { .. }
+        | CirTerminator::DropGlueCall { .. } => true,
+        CirTerminator::Return {
+            is_poll_pending: true,
+            ..
+        } => true,
+        CirTerminator::Call { callee_funcs, .. } => !callee_funcs.is_empty(),
+        CirTerminator::Goto { .. }
+        | CirTerminator::Switch { .. }
+        | CirTerminator::Return {
+            is_poll_pending: false,
+            ..
+        }
+        | CirTerminator::Unwind { .. }
+        | CirTerminator::Panic { .. }
+        | CirTerminator::Drop { .. }
+        | CirTerminator::Fallthrough { .. }
+        | CirTerminator::Terminal { .. } => false,
+    }
+}
+
+fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
+    let fallback_anchor = block.anchor;
+    match &mut block.term {
+        CirTerminator::Goto { target } if *target == head_bb => {
+            block.term = CirTerminator::Terminal {
+                label: "cycle_cut".to_string(),
+                anchor: fallback_anchor,
+            };
+        }
+        CirTerminator::Switch { targets, .. } => {
+            targets.retain(|&t| t != head_bb);
+            if targets.is_empty() {
+                block.term = CirTerminator::Terminal {
+                    label: "cycle_cut".to_string(),
+                    anchor: fallback_anchor,
+                };
+            }
+        }
+        CirTerminator::Unwind { cleanup_target, .. } => {
+            if *cleanup_target == Some(head_bb) {
+                *cleanup_target = None;
+            }
+        }
+        CirTerminator::LockAcquire { target, unwind, .. }
+        | CirTerminator::Call { target, unwind, .. }
+        | CirTerminator::DropGlueCall { target, unwind, .. } => {
+            if *target == Some(head_bb) {
+                *target = None;
+            }
+            if *unwind == Some(head_bb) {
+                *unwind = None;
+            }
+        }
+        CirTerminator::LockRelease { target, .. }
+        | CirTerminator::SemaphoreAcquire { target, .. }
+        | CirTerminator::SemaphoreRelease { target, .. }
+        | CirTerminator::CondvarWait { target, .. }
+        | CirTerminator::CondvarNotify { target, .. }
+        | CirTerminator::TokioNotifyWait { target, .. }
+        | CirTerminator::TokioNotifySignal { target, .. }
+        | CirTerminator::ChannelSend { target, .. }
+        | CirTerminator::ChannelRecv { target, .. }
+        | CirTerminator::ChannelClose { target, .. }
+        | CirTerminator::BarrierWait { target, .. }
+        | CirTerminator::OnceCall { target, .. }
+        | CirTerminator::AtomicAccess { target, .. }
+        | CirTerminator::Spawn { target, .. }
+        | CirTerminator::Join { target, .. }
+        | CirTerminator::RayonJoin { target, .. }
+        | CirTerminator::AsyncCombinator { target, .. }
+        | CirTerminator::AsyncTimerWait { target, .. }
+        | CirTerminator::AsyncTimeout { target, .. }
+        | CirTerminator::Drop { target, .. }
+        | CirTerminator::Fallthrough { target, .. } => {
+            if *target == Some(head_bb) {
+                *target = None;
+            }
+        }
+        CirTerminator::Goto { .. }
+        | CirTerminator::Return { .. }
+        | CirTerminator::Panic { .. }
+        | CirTerminator::CoroutineDrop { .. }
+        | CirTerminator::Terminal { .. } => {}
+    }
+}
+
+/// Apply `CycleRetentionPolicy` on extracted CIR blocks using DFS back-edge
+/// detection and natural-loop reverse BFS.
+pub fn apply_cfg_cycle_policy(blocks: &mut [CirBlock], policy: CycleRetentionPolicy) {
+    if blocks.is_empty() || matches!(policy, CycleRetentionPolicy::KeepAll) {
+        return;
+    }
+
+    let id_to_idx: FxHashMap<u32, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (u_idx, blk) in blocks.iter().enumerate() {
+        for tgt in cir_term_cfg_targets(&blk.term) {
+            if let Some(&v_idx) = id_to_idx.get(&tgt) {
+                succs[u_idx].push(v_idx);
+                preds[v_idx].push(u_idx);
+            }
+        }
+    }
+
+    let mut color = vec![0u8; blocks.len()];
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    let entry_idx = id_to_idx.get(&0).copied().unwrap_or(0);
+    let mut dfs_stack: Vec<(usize, usize)> = vec![(entry_idx, 0)];
+    color[entry_idx] = 1;
+
+    while let Some((u_idx, edge_pos)) = dfs_stack.last_mut() {
+        let u = *u_idx;
+        if *edge_pos < succs[u].len() {
+            let v = succs[u][*edge_pos];
+            *edge_pos += 1;
+            if color[v] == 1 {
+                back_edges.push((u, v));
+            } else if color[v] == 0 {
+                color[v] = 1;
+                dfs_stack.push((v, 0));
+            }
+        } else {
+            color[u] = 2;
+            dfs_stack.pop();
+        }
+    }
+
+    for (tail_idx, head_idx) in back_edges {
+        if matches!(policy, CycleRetentionPolicy::ResourceTouching) {
+            let mut loop_nodes: FxHashSet<usize> = FxHashSet::default();
+            loop_nodes.insert(head_idx);
+            loop_nodes.insert(tail_idx);
+            let mut queue = VecDeque::new();
+            if tail_idx != head_idx {
+                queue.push_back(tail_idx);
+            }
+            while let Some(cur) = queue.pop_front() {
+                for &pred_idx in &preds[cur] {
+                    if color[pred_idx] != 0 && loop_nodes.insert(pred_idx) {
+                        queue.push_back(pred_idx);
+                    }
+                }
+            }
+            if loop_nodes
+                .iter()
+                .any(|&idx| cir_block_touches_resources(&blocks[idx]))
+            {
+                continue;
+            }
+        }
+        let head_bb = blocks[head_idx].id;
+        strip_cfg_back_edge(&mut blocks[tail_idx], head_bb);
     }
 }
 
@@ -1502,7 +1732,16 @@ fn lower_mir_terminator<'tcx>(
             label: "tail_call".into(),
             anchor,
         },
-        TerminatorKind::Drop { place, target, .. } => {
+        TerminatorKind::Drop {
+            place,
+            target,
+            unwind,
+            ..
+        } => {
+            let unwind_bb = match unwind {
+                rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
+                _ => None,
+            };
             let field = canonical_place_field(coro_layout, place);
             let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
                 Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
@@ -1557,13 +1796,34 @@ fn lower_mir_terminator<'tcx>(
                     anchor,
                 };
             }
-            if let Some(&pair_key) = channel_pair_by_local.get(&place.local) {
+            if let Some(&pair_key) = channel_pair_by_local.get(&place.local)
+                && !matches!(place.ty(body, tcx).ty.kind(), TyKind::Ref(..))
+            {
                 let ty_s = format!("{:?}", place.ty(body, tcx).ty);
                 if ty_s.contains("Sender") {
                     return CirTerminator::ChannelClose {
                         chan_key: AliasKey::new(func_id, place.local.as_u32()),
                         pair_key: Some(pair_key),
                         target: Some(target.as_u32()),
+                        anchor,
+                    };
+                }
+            }
+            let drop_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+            for (dtor_did, dtor_substs) in
+                collect_local_custom_drop_defs(tcx, drop_typing_env, drop_ty, 0)
+            {
+                if let Ok(Some(inst)) =
+                    Instance::try_resolve(tcx, drop_typing_env, dtor_did, dtor_substs)
+                    && let Some(&fid) = func_id_by_def.get(&inst.def_id())
+                {
+                    *any_concurrent = true;
+                    return CirTerminator::DropGlueCall {
+                        callee_func: fid,
+                        local: place.local.as_u32(),
+                        is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                        target: Some(target.as_u32()),
+                        unwind: unwind_bb,
                         anchor,
                     };
                 }
@@ -1590,8 +1850,16 @@ fn lower_mir_terminator<'tcx>(
             let callee_ty = func.ty(body, tcx);
             let callee_def_id = match callee_ty.kind() {
                 TyKind::FnPtr(..) => {
+                    let callee_funcs: Vec<u32> = callgraph
+                        .get_indirect_callees(def_id, bb_idx)
+                        .iter()
+                        .filter_map(|cd| func_id_by_def.get(cd).copied())
+                        .collect();
+                    if !callee_funcs.is_empty() {
+                        *any_concurrent = true;
+                    }
                     return CirTerminator::Call {
-                        callee_funcs: Vec::new(),
+                        callee_funcs,
                         callee_name: db.intern("<fn_ptr>"),
                         target: target_bb,
                         unwind: unwind_bb,
@@ -2272,13 +2540,22 @@ fn lower_mir_terminator<'tcx>(
             if let Some(&fid) = func_id_by_def.get(&callee_def_id) {
                 callee_funcs.push(fid);
             } else if !is_future_wrapper_call {
-                for a in args.iter() {
-                    if let Some(fid) =
-                        resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
-                    {
+                for cd in callgraph.get_indirect_callees(def_id, bb_idx) {
+                    if let Some(&fid) = func_id_by_def.get(cd) {
                         callee_funcs.push(fid);
-                        break;
                     }
+                }
+                if callee_funcs.is_empty() {
+                    for a in args.iter() {
+                        if let Some(fid) =
+                            resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
+                        {
+                            callee_funcs.push(fid);
+                            break;
+                        }
+                    }
+                } else {
+                    *any_concurrent = true;
                 }
             }
             let _ = local_var_names;

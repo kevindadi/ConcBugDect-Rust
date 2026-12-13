@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypingEnv};
+use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
 use smallvec::SmallVec;
 
 use super::builder::{PendingCall, build_body};
@@ -57,6 +57,12 @@ pub struct PointerAnalysis<'tcx> {
     /// flow. Used by [`Self::stored_into`] to match a value (e.g. the result of
     /// `Condvar::new()`) to the references that point at its heap slot.
     value_flow_succ: FxHashMap<LocId, FxHashSet<LocId>>,
+    /// Maps tagged fn-item globals and closure heaps (by `CiKey`) to their monomorphized `Instance`.
+    fn_targets: FxHashMap<CiKey, Instance<'tcx>>,
+    fn_obj_ids: FxHashMap<Instance<'tcx>, u64>,
+    /// Unresolved indirect / `dyn Fn` calls awaiting fixed-point target discovery inside `solve`.
+    indirect_calls: Vec<(Instance<'tcx>, u32, Context, PendingCall<'tcx>)>,
+    bound_indirect: FxHashSet<(u32, u32, Instance<'tcx>)>,
 }
 
 impl<'tcx> PointerAnalysis<'tcx> {
@@ -80,6 +86,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
             built_closures: Vec::new(),
             temp_counter: 1_000_000,
             value_flow_succ: FxHashMap::default(),
+            fn_targets: FxHashMap::default(),
+            fn_obj_ids: FxHashMap::default(),
+            indirect_calls: Vec::new(),
+            bound_indirect: FxHashSet::default(),
         }
     }
 
@@ -95,8 +105,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
     where
         I: IntoIterator<Item = Instance<'tcx>>,
     {
-        let mut queue: VecDeque<(Instance<'tcx>, Context)> =
+        let queue: VecDeque<(Instance<'tcx>, Context)> =
             roots.into_iter().map(|i| (i, Context::empty())).collect();
+        self.build_queue(queue);
+    }
+
+    fn build_queue(&mut self, mut queue: VecDeque<(Instance<'tcx>, Context)>) {
         while let Some((inst, ctx)) = queue.pop_front() {
             if !self.built.insert((inst, ctx.clone())) {
                 continue;
@@ -122,6 +136,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.constraints,
                 &mut self.closure_envs,
                 &mut self.closure_env_paths,
+                &mut self.fn_targets,
+                &mut self.fn_obj_ids,
             );
             if Self::is_closure(self.tcx, inst) {
                 self.built_closures.push((inst, ctx.clone(), func));
@@ -236,7 +252,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 }
             }
         }
-        // Indirect, unresolved, intrinsic/shim, or no MIR: conservative model.
+        // Indirect, unresolved, intrinsic/shim, or no MIR: record if `callee_node` is present
+        // so `solve()` can bind resolved `fn_targets` iteratively, plus apply conservative fallback.
+        if pc.callee_node.is_some() {
+            self.indirect_calls
+                .push((caller, caller_func, caller_ctx.clone(), pc.clone()));
+        }
         self.apply_unknown(pc);
     }
 
@@ -353,7 +374,57 @@ impl<'tcx> PointerAnalysis<'tcx> {
 
     /// Solve the accumulated constraints and return a query facade.
     pub fn solve(&mut self) -> PointsToResult {
-        let pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+        let mut pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+
+        for _round in 0..2 {
+            let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
+            let indirect = self.indirect_calls.clone();
+            for (_caller, caller_func, caller_ctx, pc) in indirect {
+                let Some(cnode) = pc.callee_node else {
+                    continue;
+                };
+                let mut resolved_insts: Vec<Instance<'tcx>> = Vec::new();
+                for &pt in pts.points_to(cnode) {
+                    if let Some(&inst) = self.fn_targets.get(&self.arena.ci_key(pt)) {
+                        resolved_insts.push(inst);
+                    }
+                    for &pt2 in pts.points_to(pt) {
+                        if let Some(&inst) = self.fn_targets.get(&self.arena.ci_key(pt2)) {
+                            resolved_insts.push(inst);
+                        }
+                    }
+                }
+                for callee in resolved_insts {
+                    if !callee.def_id().is_local()
+                        || callee.args.has_non_region_param()
+                        || !Self::is_user_item(self.tcx, callee)
+                    {
+                        continue;
+                    }
+                    if !self.bound_indirect.insert((caller_func, pc.bb, callee)) {
+                        continue;
+                    }
+                    let body = self.tcx.instance_mir(callee.def);
+                    if body.source.promoted.is_some() {
+                        continue;
+                    }
+                    let site = CallSite {
+                        func: caller_func,
+                        bb: pc.bb,
+                    };
+                    let callee_ctx = self.policy.extend(caller_ctx.clone(), site);
+                    self.bind_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
+                    if !self.built.contains(&(callee, callee_ctx.clone())) {
+                        new_targets.push_back((callee, callee_ctx));
+                    }
+                }
+            }
+            if new_targets.is_empty() {
+                break;
+            }
+            self.build_queue(new_targets);
+            pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+        }
 
         // Build the reverse value-flow graph once from the constraints and the
         // solved relation:
@@ -404,6 +475,35 @@ impl<'tcx> PointerAnalysis<'tcx> {
             {
                 if *f == func && *base == local && self.arena.path(*path).is_empty() {
                     out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn resolve_indirect_callees(
+        &self,
+        result: &PointsToResult,
+        caller: Instance<'tcx>,
+        local: u32,
+    ) -> Vec<Instance<'tcx>> {
+        let mut out: Vec<Instance<'tcx>> = Vec::new();
+        let mut seen: FxHashSet<Instance<'tcx>> = FxHashSet::default();
+        for node in self.var_nodes(caller, local) {
+            for &pt in result.points_to(node) {
+                let ck1 = self.arena.ci_key(pt);
+                if let Some(&inst) = self.fn_targets.get(&ck1)
+                    && seen.insert(inst)
+                {
+                    out.push(inst);
+                }
+                for &pt2 in result.points_to(pt) {
+                    let ck2 = self.arena.ci_key(pt2);
+                    if let Some(&inst) = self.fn_targets.get(&ck2)
+                        && seen.insert(inst)
+                    {
+                        out.push(inst);
+                    }
                 }
             }
         }
