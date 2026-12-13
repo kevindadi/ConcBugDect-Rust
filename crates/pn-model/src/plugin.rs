@@ -46,6 +46,7 @@ pub struct ChannelPlaces {
     pub items_ready: PlaceId,
     pub slots_free: Option<PlaceId>,
     pub closed_flag: PlaceId,
+    pub live_senders: PlaceId,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +225,8 @@ pub struct LoweringCtx<'a> {
     pub pending_select_cancels: &'a mut Vec<PendingSelectCancel>,
     pub pending_timer_waits: &'a mut Vec<PendingTimerWait>,
     pub pending_contend_yields: &'a mut Vec<PendingContendYield>,
+    pub predicate_places: FxHashMap<(u32, u8), PlaceId>,
+    pub predicate_variants: FxHashMap<u32, u8>,
 }
 
 impl<'a> LoweringCtx<'a> {
@@ -418,7 +421,28 @@ pub fn compile_cir_to_net(
             pending_select_cancels: &mut pending_select_cancels,
             pending_timer_waits: &mut pending_timer_waits,
             pending_contend_yields: &mut pending_contend_yields,
+            predicate_places: FxHashMap::default(),
+            predicate_variants: FxHashMap::default(),
         };
+
+        for decl in &func.predicates {
+            let k = decl.num_variants.max(1);
+            ctx.predicate_variants.insert(decl.id, k);
+            let init_v = decl.initial_variant.filter(|&v| v < k).unwrap_or(0);
+            for v in 0..k {
+                let p = ctx.net.add_place(
+                    format!("{fn_name}_pred{}_v{}", decl.id, v),
+                    PlaceRoleKind::PredicateFlag {
+                        id: decl.id,
+                        variant: v,
+                    },
+                    u16::from(v == init_v),
+                    Some(1),
+                    SourceAnchorId::NONE,
+                );
+                ctx.predicate_places.insert((decl.id, v), p);
+            }
+        }
 
         if opts.emit_atomic_ordering_segments {
             let uses_atomics = func.blocks.iter().any(|b| {
@@ -462,7 +486,7 @@ pub fn compile_cir_to_net(
             ctx.bb_last.insert(block.id, p);
         }
 
-        // Entry start -> bb0
+        // Entry start -> (optional unknown-predicate havoc chain) -> bb0
         if let Some(bb0) = ctx.bb_start_of(0) {
             let start_t = ctx.net.add_transition(
                 format!("{fn_name}_start_t"),
@@ -471,7 +495,46 @@ pub fn compile_cir_to_net(
                 func.blocks.first().map_or(SourceAnchorId::NONE, |b| b.anchor),
             );
             ctx.net.add_input(func_start, start_t, 1);
-            ctx.net.add_output(start_t, bb0, 1);
+
+            let unknown_preds: Vec<_> = func
+                .predicates
+                .iter()
+                .filter(|d| d.initial_variant.is_none() && d.num_variants > 1)
+                .collect();
+            if unknown_preds.is_empty() {
+                ctx.net.add_output(start_t, bb0, 1);
+            } else {
+                let mut cur_pc = ctx.add_control_place(
+                    format!("{fn_name}_pred_init0"),
+                    SourceAnchorId::NONE,
+                );
+                ctx.net.add_output(start_t, cur_pc, 1);
+                for (step, decl) in unknown_preds.iter().enumerate() {
+                    let next_pc = if step + 1 == unknown_preds.len() {
+                        bb0
+                    } else {
+                        ctx.add_control_place(
+                            format!("{fn_name}_pred_init{}", step + 1),
+                            SourceAnchorId::NONE,
+                        )
+                    };
+                    let p0 = ctx.predicate_places[&(decl.id, 0)];
+                    for v in 0..decl.num_variants {
+                        let pv = ctx.predicate_places[&(decl.id, v)];
+                        let ht = ctx.net.add_transition(
+                            format!("{fn_name}_pred{}_init_{v}", decl.id),
+                            Some(unit),
+                            SemanticAction::NoopControl,
+                            SourceAnchorId::NONE,
+                        );
+                        ctx.net.add_input(cur_pc, ht, 1);
+                        ctx.net.add_input(p0, ht, 1);
+                        ctx.net.add_output(ht, next_pc, 1);
+                        ctx.net.add_output(ht, pv, 1);
+                    }
+                    cur_pc = next_pc;
+                }
+            }
         }
 
         for block in &func.blocks {
@@ -479,7 +542,10 @@ pub fn compile_cir_to_net(
                 continue;
             }
 
-            for op in &block.ops {
+            for (op_idx, op) in block.ops.iter().enumerate() {
+                if lower_predicate_stmt(&mut ctx, &fn_name, block.id, op_idx, op) {
+                    continue;
+                }
                 for model in &registry.models {
                     if model.lower_stmt(&mut ctx, block.id, op) {
                         break;
@@ -501,6 +567,14 @@ pub fn compile_cir_to_net(
             if !handled {
                 lower_default_terminator(&mut ctx, block.id, bb_last, func_end, &block.term);
             }
+        }
+
+        // For any coroutine reachable from a `tokio::select!` branch that both performs an
+        // irreversible side-effect (channel send/recv, atomic store/rmw, shared write) AND
+        // contains an await/park suspension point, mark those side-effect transitions with a
+        // 1-safe `UncommittedEffect` place cleared on normal `FuncReturn` (`D-001` `PN042`).
+        if res.cancellable_funcs.contains(&func.id) {
+            attach_uncommitted_effects_for_unit(&mut net, unit, &fn_name);
         }
     }
 
@@ -874,6 +948,7 @@ fn finalize_select_cancellations(
                 | PlaceRoleKind::Control(u)
                 | PlaceRoleKind::ContendWait { unit: u, .. }
                 | PlaceRoleKind::ParkWait { unit: u, .. }
+                | PlaceRoleKind::UncommittedEffect { unit: u, .. }
                     if cancelled_units.contains(&u) =>
                 {
                     pc_to_reset.push(p.id);
@@ -1110,6 +1185,7 @@ fn prepare_timer_epoch_places(
                     CirTerminator::Switch {
                         targets,
                         is_coroutine_entry_dispatch: true,
+                        ..
                     } => {
                         cur_idx = targets.first().and_then(|t| block_by_id.get(t).copied());
                     }
@@ -1293,6 +1369,7 @@ fn lower_default_terminator(
         CirTerminator::Switch {
             targets,
             is_coroutine_entry_dispatch,
+            predicate_guard,
         } => {
             for (idx, &target) in targets.iter().enumerate() {
                 if *is_coroutine_entry_dispatch && idx > 0 {
@@ -1306,6 +1383,12 @@ fn lower_default_terminator(
                         SourceAnchorId::NONE,
                     );
                     ctx.net.add_input(bb_last, t, 1);
+                    if let Some((pred_id, variants)) = predicate_guard
+                        && let Some(Some(v)) = variants.get(idx).copied()
+                        && let Some(&pred_p) = ctx.predicate_places.get(&(*pred_id, v))
+                    {
+                        ctx.net.add_arc(pred_p, t, NetArcKind::Read(1));
+                    }
                     ctx.net.add_output(t, dst, 1);
                 }
             }
@@ -1489,6 +1572,7 @@ fn lower_default_terminator(
                 | CirTerminator::ChannelSend { target, .. }
                 | CirTerminator::ChannelRecv { target, .. }
                 | CirTerminator::ChannelClose { target, .. }
+                | CirTerminator::ChannelClone { target, .. }
                 | CirTerminator::BarrierWait { target, .. }
                 | CirTerminator::OnceCall { target, .. }
                 | CirTerminator::AtomicAccess { target, .. }
@@ -1498,7 +1582,9 @@ fn lower_default_terminator(
                 | CirTerminator::AsyncCombinator { target, .. }
                 | CirTerminator::DropGlueCall { target, .. }
                 | CirTerminator::AsyncTimerWait { target, .. }
-                | CirTerminator::AsyncTimeout { target, .. } => *target,
+                | CirTerminator::AsyncTimeout { target, .. }
+                | CirTerminator::CancelUnsafeOp { target, .. }
+                | CirTerminator::BlockingSyscall { target, .. } => *target,
                 _ => None,
             };
             if target.is_some() {
@@ -1511,6 +1597,111 @@ fn lower_default_terminator(
                 ctx.net.add_input(bb_last, t, 1);
                 ctx.connect_to_target(t, target);
             }
+        }
+    }
+}
+
+fn lower_predicate_stmt(
+    ctx: &mut LoweringCtx<'_>,
+    fn_name: &str,
+    bb: u32,
+    op_idx: usize,
+    op: &CirStmtOp,
+) -> bool {
+    let CirStmtOp::PredicateAssign {
+        pred_id,
+        variant,
+        anchor,
+    } = op
+    else {
+        return false;
+    };
+    let Some(&k) = ctx.predicate_variants.get(pred_id) else {
+        return true;
+    };
+    let cur_pc = ctx.bb_last[&bb];
+    let next_pc = ctx.add_control_place(
+        format!("{fn_name}_bb{bb}_pred{pred_id}_op{op_idx}"),
+        *anchor,
+    );
+    let new_variants: Vec<u8> = match variant {
+        Some(v) if *v < k => vec![*v],
+        _ => (0..k).collect(),
+    };
+    for old_v in 0..k {
+        let Some(&p_old) = ctx.predicate_places.get(&(*pred_id, old_v)) else {
+            continue;
+        };
+        for &new_v in &new_variants {
+            let Some(&p_new) = ctx.predicate_places.get(&(*pred_id, new_v)) else {
+                continue;
+            };
+            let t = ctx.net.add_transition(
+                format!("{fn_name}_bb{bb}_pred{pred_id}_{op_idx}_{old_v}_to_{new_v}"),
+                Some(ctx.unit),
+                SemanticAction::NoopControl,
+                *anchor,
+            );
+            ctx.net.add_input(cur_pc, t, 1);
+            ctx.net.add_input(p_old, t, 1);
+            ctx.net.add_output(t, next_pc, 1);
+            ctx.net.add_output(t, p_new, 1);
+        }
+    }
+    ctx.bb_last.insert(bb, next_pc);
+    true
+}
+
+fn attach_uncommitted_effects_for_unit(
+    net: &mut NetBuilder,
+    unit: ExecUnitId,
+    fn_name: &str,
+) {
+    let mut has_suspend = false;
+    let mut effect_trans: Vec<(TransId, SourceAnchorId)> = Vec::new();
+    let mut return_trans: Vec<TransId> = Vec::new();
+
+    for t in net.transitions() {
+        if t.unit != Some(unit) {
+            continue;
+        }
+        match &t.action {
+            SemanticAction::SuspendAwait { .. }
+            | SemanticAction::TimerWait { .. }
+            | SemanticAction::WaitPark { .. } => {
+                has_suspend = true;
+            }
+            SemanticAction::AtomicStore { .. }
+            | SemanticAction::AtomicRmw { .. }
+            | SemanticAction::ChannelSend { .. }
+            | SemanticAction::ChannelRecv { .. } => {
+                effect_trans.push((t.id, t.anchor));
+            }
+            SemanticAction::SharedMem(evs) if evs.iter().any(|e| e.is_write) => {
+                effect_trans.push((t.id, t.anchor));
+            }
+            SemanticAction::FuncReturn { .. } => {
+                return_trans.push(t.id);
+            }
+            _ => {}
+        }
+    }
+
+    if !has_suspend || effect_trans.is_empty() {
+        return;
+    }
+
+    for (tid, anchor) in effect_trans {
+        let eff_p = net.add_place(
+            format!("{fn_name}_eff_t{}", tid.0),
+            PlaceRoleKind::UncommittedEffect { unit, site: tid.0 },
+            0,
+            Some(1),
+            anchor,
+        );
+        net.add_output(tid, eff_p, 1);
+        for &rt in &return_trans {
+            net.add_arc(eff_p, rt, NetArcKind::Reset);
         }
     }
 }

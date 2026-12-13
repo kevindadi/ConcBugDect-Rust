@@ -15,6 +15,7 @@ pub struct KeyApiRegex {
     pub channel_recv: Regex,
     pub atomic_load: Regex,
     pub atomic_store: Regex,
+    pub blocking_syscall: Regex,
 }
 
 impl KeyApiRegex {
@@ -42,6 +43,7 @@ impl KeyApiRegex {
             channel_recv: make_regex(&config.channel_recv),
             atomic_load: make_regex(&config.atomic_load),
             atomic_store: make_regex(&config.atomic_store),
+            blocking_syscall: make_regex(&config.blocking_syscall),
         }
     }
 }

@@ -98,6 +98,18 @@ pub enum FindingKind {
         unit: ExecUnitId,
         res: ResourceId,
     },
+    CancelSafetyViolation {
+        unit: ExecUnitId,
+        site: u32,
+    },
+    BlockingInAsync {
+        unit: ExecUnitId,
+        api_name: String,
+    },
+    ChannelShutdownHang {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
     SpecViolation {
         spec_name: String,
     },
@@ -114,7 +126,11 @@ impl FindingKind {
             Self::DataRace { .. } => "datarace",
             Self::AtomicityViolation { .. } => "atomic",
             Self::OrderViolation { .. } => "order",
-            Self::SyncLockAcrossAwait { .. } | Self::ChannelClosedSendOrDeadlock { .. } => "async",
+            Self::SyncLockAcrossAwait { .. }
+            | Self::ChannelClosedSendOrDeadlock { .. }
+            | Self::CancelSafetyViolation { .. }
+            | Self::BlockingInAsync { .. }
+            | Self::ChannelShutdownHang { .. } => "async",
             Self::SpecViolation { .. } => "spec",
         }
     }
@@ -132,6 +148,9 @@ impl FindingKind {
             Self::OrderViolation { .. } => "PN030",
             Self::SyncLockAcrossAwait { .. } => "PN040",
             Self::ChannelClosedSendOrDeadlock { .. } => "PN041",
+            Self::CancelSafetyViolation { .. } => "PN042",
+            Self::BlockingInAsync { .. } => "PN043",
+            Self::ChannelShutdownHang { .. } => "PN044",
             Self::SpecViolation { .. } => "PN050",
         }
     }
@@ -894,6 +913,195 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             trace: Some(WitnessTrace::finite(steps, ev.target_state, "`.await` suspension with sync guard held")),
         });
     }
+
+    let mut seen_cancel: FxHashSet<(ExecUnitId, u32, TransId)> = FxHashSet::default();
+    for ev in &ctx.cancel_safety_events {
+        if !seen_cancel.insert((ev.cancelled_unit, ev.site, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.cancelled_unit);
+        let win_anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        let eff_anchor = ctx.net.places[ev.effect_place.index()].anchor;
+        let mut spans = Vec::new();
+        if eff_anchor.is_valid() {
+            spans.push(SpanLabel {
+                anchor: eff_anchor,
+                label: format!("{uname} performs uncommitted side-effect prior to suspension"),
+                primary: false,
+            });
+        }
+        if win_anchor.is_valid() {
+            spans.push(SpanLabel {
+                anchor: win_anchor,
+                label: format!("sibling `tokio::select!` branch wins and cancels {uname}"),
+                primary: true,
+            });
+        }
+        out.push(CheckFinding {
+            kind: FindingKind::CancelSafetyViolation {
+                unit: ev.cancelled_unit,
+                site: ev.site,
+            },
+            severity: Severity::Error,
+            title: format!("`tokio::select!` cancellation drops uncommitted effect in {uname}"),
+            summary: format!(
+                "Cancelled select! branch {uname} holds uncommitted side-effect at site {} across an `.await` point when dropped by a winning sibling branch.",
+                ev.site
+            ),
+            hint: "Use cancel-safe primitives outside `select!`, hoist state mutations past `.await`, or pin/reuse the future across iterations.".to_string(),
+            spans,
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                steps,
+                ev.target_state,
+                "`tokio::select!` branch cancelled with uncommitted effect",
+            )),
+        });
+    }
+
+    let mut seen_blocking: FxHashSet<(ExecUnitId, TransId)> = FxHashSet::default();
+    for ev in &ctx.blocking_in_async_events {
+        if !seen_blocking.insert((ev.unit, ev.trans)) {
+            continue;
+        }
+        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let mut steps: Vec<crate::ast::TraceStep> = raw
+            .into_iter()
+            .map(|(f, t, to)| crate::ast::TraceStep {
+                from_state: f,
+                trans: t,
+                to_state: to,
+            })
+            .collect();
+        steps.push(crate::ast::TraceStep {
+            from_state: ev.state,
+            trans: ev.trans,
+            to_state: ev.target_state,
+        });
+        let uname = unit_label(ctx.db, ev.unit);
+        let api_name = ctx.db.resolve(ev.api_name).to_string();
+        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        out.push(CheckFinding {
+            kind: FindingKind::BlockingInAsync {
+                unit: ev.unit,
+                api_name: api_name.clone(),
+            },
+            severity: Severity::Error,
+            title: format!("Blocking call `{api_name}` inside async context {uname}"),
+            summary: format!(
+                "Async execution unit {uname} invokes synchronous blocking operation `{api_name}`, risking executor worker starvation or runtime deadlock."
+            ),
+            hint: "Move blocking I/O or `std::thread::sleep` into `tokio::task::spawn_blocking` or replace with an async equivalent (`tokio::time::sleep`, `tokio::fs`, `tokio::net`).".to_string(),
+            spans: if anchor.is_valid() {
+                vec![SpanLabel {
+                    anchor,
+                    label: format!("synchronous blocking call `{api_name}` inside async task"),
+                    primary: true,
+                }]
+            } else {
+                Vec::new()
+            },
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                steps,
+                ev.target_state,
+                "Blocking syscall inside async poll",
+            )),
+        });
+    }
+
+    let mut live_senders_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
+    let mut items_ready_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
+    for p in &ctx.net.places {
+        match p.role {
+            PlaceRoleKind::ChannelLiveSenders(res) => {
+                live_senders_place.insert(res, p.id);
+            }
+            PlaceRoleKind::ResourcePool(res) => {
+                if let Some(r) = ctx.db.resource(res)
+                    && matches!(
+                        r.kind,
+                        pn_ir::ResourceKind::ChannelBounded { .. }
+                            | pn_ir::ResourceKind::ChannelUnbounded
+                            | pn_ir::ResourceKind::Oneshot
+                    )
+                {
+                    items_ready_place.insert(res, p.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !live_senders_place.is_empty() {
+        let mut seen_hang: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
+        for &s in &ctx.graph.deadlock_states {
+            let toks = ctx.graph.state_tokens(s);
+            for p in &ctx.net.places {
+                if let PlaceRoleKind::ParkWait { unit, res } = p.role
+                    && toks.get(p.id.index()).copied().unwrap_or(0) > 0
+                    && let Some(&ls_p) = live_senders_place.get(&res)
+                    && toks.get(ls_p.index()).copied().unwrap_or(0) > 0
+                    && items_ready_place
+                        .get(&res)
+                        .is_none_or(|&ip| toks.get(ip.index()).copied().unwrap_or(0) == 0)
+                    && seen_hang.insert((unit, res))
+                {
+                    let raw = ctx.graph.shortest_trace_to(s);
+                    let steps: Vec<crate::ast::TraceStep> = raw
+                        .into_iter()
+                        .map(|(f, t, to)| crate::ast::TraceStep {
+                            from_state: f,
+                            trans: t,
+                            to_state: to,
+                        })
+                        .collect();
+                    let uname = unit_label(ctx.db, unit);
+                    let rname = res_label(ctx.db, res);
+                    out.push(CheckFinding {
+                        kind: FindingKind::ChannelShutdownHang { unit, res },
+                        severity: Severity::Error,
+                        title: format!(
+                            "Channel `{rname}` receiver hang in {uname} due to live `Sender`"
+                        ),
+                        summary: format!(
+                            "{uname} waits indefinitely for `{rname}` EOF because at least one `Sender` clone remains alive in a blocked/parent scope."
+                        ),
+                        hint: "Drop all unused `Sender` handles before awaiting receiver loop termination (`while let Some(_) = rx.recv().await`).".to_string(),
+                        spans: if p.anchor.is_valid() {
+                            vec![SpanLabel {
+                                anchor: p.anchor,
+                                label: format!("{uname} parked awaiting `{rname}` while `Sender` ref-count > 0"),
+                                primary: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        blocked_units: collect_blocked_snapshot(ctx, s),
+                        trace: Some(WitnessTrace::finite(
+                            steps,
+                            s,
+                            format!("Channel `{rname}` shutdown hang at S{s}"),
+                        )),
+                    });
+                }
+            }
+        }
+    }
     out
 }
 
@@ -1223,5 +1431,319 @@ mod tests {
         assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::DataRace { .. })));
         assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::SpecViolation { .. })));
         assert!(report.stats.p_invariants_found > 0);
+    }
+
+    #[test]
+    fn summary_lock_resource_suppresses_spurious_double_lock() {
+        let build_net_and_check = |mark_summary: bool| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("shard_worker");
+            let u0 = db.add_exec_unit(
+                pn_ir::ExecUnitKind::MainThread,
+                "shard_worker".into(),
+                f_main,
+                SourceAnchorId::NONE,
+            );
+            let cap = if mark_summary { 2 } else { 1 };
+            let res = db.add_resource(
+                "shards#0".into(),
+                None,
+                ResourceKind::SyncMutex,
+                SourceAnchorId::NONE,
+                cap,
+                cap,
+            );
+            if mark_summary {
+                db.mark_summary_resource(res);
+            }
+
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, None, SourceAnchorId::NONE);
+            let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, None, SourceAnchorId::NONE);
+            let p2_wait = b.add_place("p2_wait".into(), PlaceRoleKind::ContendWait { unit: u0, res }, 0, None, SourceAnchorId::NONE);
+            let pend = b.add_place("pend".into(), PlaceRoleKind::FuncEnd(u0), 0, None, SourceAnchorId::NONE);
+            let pool = b.add_place(
+                "shards_pool".into(),
+                PlaceRoleKind::ResourcePool(res),
+                cap,
+                Some(cap),
+                SourceAnchorId::NONE,
+            );
+
+            let t1 = b.add_transition(
+                "t_lock_0".into(),
+                Some(u0),
+                SemanticAction::AcquireEnter {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0, t1, 1);
+            b.add_input(pool, t1, 1);
+            b.add_output(t1, p1, 1);
+
+            let t2_try = b.add_transition(
+                "t_try_1".into(),
+                Some(u0),
+                SemanticAction::AcquireTry {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p1, t2_try, 1);
+            b.add_output(t2_try, p2_wait, 1);
+
+            let t2 = b.add_transition(
+                "t_lock_1".into(),
+                Some(u0),
+                SemanticAction::AcquireEnter {
+                    unit: u0,
+                    res,
+                    is_write: true,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p2_wait, t2, 1);
+            b.add_input(pool, t2, 1);
+            b.add_output(t2, pend, 1);
+            b.add_output(t2, pool, 2);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Deadlock],
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        let singleton_findings = build_net_and_check(false);
+        assert!(
+            singleton_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::DoubleLock { .. })),
+            "non-summary singleton mutex must report DoubleLock"
+        );
+
+        let summary_findings = build_net_and_check(true);
+        assert!(
+            !summary_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::DoubleLock { .. })),
+            "summary lock resource must suppress spurious DoubleLock, got {:?}",
+            summary_findings
+        );
+    }
+
+    #[test]
+    fn detects_select_cancel_unsafe_partial_mutation() {
+        let mut db = DiagnosticDb::new();
+        let f_sel = db.intern("select_parent");
+        let f_bad = db.intern("branch_unsafe");
+        let f_win = db.intern("branch_win");
+        let u_sel = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "select_parent".into(),
+            f_sel,
+            SourceAnchorId::NONE,
+        );
+        let u_bad = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "branch_unsafe".into(),
+            f_bad,
+            SourceAnchorId::NONE,
+        );
+        let u_win = db.add_exec_unit(
+            pn_ir::ExecUnitKind::AsyncTask,
+            "branch_win".into(),
+            f_win,
+            SourceAnchorId::NONE,
+        );
+        let atom = db.add_resource(
+            "STATE".into(),
+            None,
+            ResourceKind::AtomicCell {
+                default_ord: pn_ir::AtomicOrd::SeqCst,
+            },
+            SourceAnchorId::NONE,
+            1,
+            1,
+        );
+
+        let mut b = NetBuilder::new();
+        let p_sel_wait = b.add_place(
+            "sel_wait".into(),
+            PlaceRoleKind::Control(u_sel),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_sel_done = b.add_place(
+            "sel_done".into(),
+            PlaceRoleKind::FuncEnd(u_sel),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_0 = b.add_place(
+            "bad_0".into(),
+            PlaceRoleKind::Control(u_bad),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_1 = b.add_place(
+            "bad_1".into(),
+            PlaceRoleKind::Control(u_bad),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_bad_end = b.add_place(
+            "bad_end".into(),
+            PlaceRoleKind::FuncEnd(u_bad),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_win_0 = b.add_place(
+            "win_0".into(),
+            PlaceRoleKind::Control(u_win),
+            1,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_win_end = b.add_place(
+            "win_end".into(),
+            PlaceRoleKind::FuncEnd(u_win),
+            0,
+            None,
+            SourceAnchorId::NONE,
+        );
+        let p_eff = b.add_place(
+            "bad_eff".into(),
+            PlaceRoleKind::UncommittedEffect {
+                unit: u_bad,
+                site: 1,
+            },
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+
+        let t_store = b.add_transition(
+            "bad_store".into(),
+            Some(u_bad),
+            SemanticAction::AtomicStore {
+                unit: u_bad,
+                res: atom,
+                ord: pn_ir::AtomicOrd::SeqCst,
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_bad_0, t_store, 1);
+        b.add_output(t_store, p_bad_1, 1);
+        b.add_output(t_store, p_eff, 1);
+
+        let t_ret = b.add_transition(
+            "bad_ret".into(),
+            Some(u_bad),
+            SemanticAction::FuncReturn { unit: u_bad },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_bad_1, t_ret, 1);
+        b.add_output(t_ret, p_bad_end, 1);
+        b.add_arc(p_eff, t_ret, pn_ir::NetArcKind::Reset);
+
+        let t_win = b.add_transition(
+            "win_finish".into(),
+            Some(u_win),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_win_0, t_win, 1);
+        b.add_output(t_win, p_win_end, 1);
+
+        let t_sel_win = b.add_transition(
+            "sel_win_cancel".into(),
+            Some(u_sel),
+            SemanticAction::SelectWinCancel {
+                unit: u_win,
+                cancelled_units: vec![u_bad],
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_sel_wait, t_sel_win, 1);
+        b.add_input(p_win_end, t_sel_win, 1);
+        b.add_output(t_sel_win, p_sel_done, 1);
+        b.add_arc(p_eff, t_sel_win, pn_ir::NetArcKind::Reset);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Async],
+            ..CheckConfig::default()
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::CancelSafetyViolation { .. })),
+            "expected CancelSafetyViolation PN042 when select! cancels branch holding UncommittedEffect"
+        );
+    }
+
+    #[test]
+    fn detects_sync_blocking_call_inside_async_poll() {
+        let run_case = |kind: pn_ir::ExecUnitKind| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let fn_sym = db.intern("worker");
+            let api_sym = db.intern("std::thread::sleep");
+            let u0 = db.add_exec_unit(kind, "worker".into(), fn_sym, SourceAnchorId::NONE);
+
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, None, SourceAnchorId::NONE);
+            let pend = b.add_place("pend".into(), PlaceRoleKind::FuncEnd(u0), 0, None, SourceAnchorId::NONE);
+            let t_blk = b.add_transition(
+                "t_blocking".into(),
+                Some(u0),
+                SemanticAction::BlockingSyscall {
+                    unit: u0,
+                    api_name: api_sym,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0, t_blk, 1);
+            b.add_output(t_blk, pend, 1);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Async],
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        let async_findings = run_case(pn_ir::ExecUnitKind::AsyncTask);
+        assert!(
+            async_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::BlockingInAsync { .. })),
+            "AsyncTask calling std::thread::sleep must report BlockingInAsync PN043"
+        );
+
+        let os_findings = run_case(pn_ir::ExecUnitKind::OsThread);
+        assert!(
+            !os_findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::BlockingInAsync { .. })),
+            "OsThread calling std::thread::sleep must not report BlockingInAsync"
+        );
     }
 }

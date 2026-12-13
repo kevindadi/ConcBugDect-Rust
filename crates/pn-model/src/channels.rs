@@ -101,11 +101,19 @@ impl PrimitiveModel for ChannelModel {
                 Some(1),
                 first_anchor,
             );
+            let live_senders = net.add_place(
+                format!("{name}_live_senders"),
+                PlaceRoleKind::ChannelLiveSenders(res_id),
+                1,
+                Some(32),
+                first_anchor,
+            );
             let places = ChannelPlaces {
                 resource: res_id,
                 items_ready,
                 slots_free,
                 closed_flag,
+                live_senders,
             };
             res.channel_by_pair.insert(pair_key, places.clone());
             for (ak, _, _, _, _) in endpoints {
@@ -172,12 +180,13 @@ impl PrimitiveModel for ChannelModel {
                 chan_key,
                 pair_key,
                 target,
+                eof_target,
                 anchor,
             } => {
                 let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
                     return false;
                 };
-                let (_, _, wake_t) = ctx.add_wait_ret_subnet(
+                let (_, wait_p, wake_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_recv"),
                     bb_last,
                     SemanticAction::WaitPark {
@@ -197,6 +206,21 @@ impl PrimitiveModel for ChannelModel {
                     ctx.net.add_output(wake_t, slots, 1);
                 }
                 ctx.connect_to_target(wake_t, *target);
+
+                if let Some(eof_bb) = *eof_target {
+                    if let Some(eof_dst) = ctx.bb_start_of(eof_bb) {
+                        let eof_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_recv_eof"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, eof_t, 1);
+                        ctx.net.add_arc(ch.items_ready, eof_t, NetArcKind::Inhibitor(1));
+                        ctx.net.add_arc(ch.live_senders, eof_t, NetArcKind::Inhibitor(1));
+                        ctx.net.add_output(eof_t, eof_dst, 1);
+                    }
+                }
                 true
             }
             CirTerminator::ChannelClose {
@@ -208,7 +232,7 @@ impl PrimitiveModel for ChannelModel {
                 let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
                     return false;
                 };
-                let t = ctx.net.add_transition(
+                let t_dec = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_chan_close"),
                     Some(ctx.unit),
                     SemanticAction::ChannelClose {
@@ -217,8 +241,41 @@ impl PrimitiveModel for ChannelModel {
                     },
                     *anchor,
                 );
+                ctx.net.add_input(bb_last, t_dec, 1);
+                ctx.net.add_input(ch.live_senders, t_dec, 1);
+                ctx.connect_to_target(t_dec, *target);
+
+                let t_zero = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_chan_close_noop"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t_zero, 1);
+                ctx.net.add_arc(ch.live_senders, t_zero, NetArcKind::Inhibitor(1));
+                ctx.connect_to_target(t_zero, *target);
+                true
+            }
+            CirTerminator::ChannelClone {
+                chan_key,
+                pair_key,
+                target,
+                anchor,
+            } => {
+                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                    return false;
+                };
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_chan_clone"),
+                    Some(ctx.unit),
+                    SemanticAction::ChannelClone {
+                        unit: ctx.unit,
+                        res: ch.resource,
+                    },
+                    *anchor,
+                );
                 ctx.net.add_input(bb_last, t, 1);
-                ctx.net.add_arc(ch.closed_flag, t, NetArcKind::Output(1));
+                ctx.net.add_output(t, ch.live_senders, 1);
                 ctx.connect_to_target(t, *target);
                 true
             }

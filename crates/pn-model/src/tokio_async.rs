@@ -70,6 +70,9 @@ impl PrimitiveModel for TokioAsyncModel {
             {
                 let (_, _, first_kind, first_sym, first_anchor) = guards[group[0]];
                 let is_rw = first_kind.is_rwlock();
+                let is_summary = group
+                    .iter()
+                    .any(|&i| prog.pts.is_summary_key(&guards[i].1));
                 let (kind, cap, prefix) = if is_rw {
                     (
                         ResourceKind::AsyncRwLock {
@@ -79,7 +82,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         "TokioRwLock",
                     )
                 } else {
-                    (ResourceKind::AsyncMutex, 1, "TokioMutex")
+                    (ResourceKind::AsyncMutex, if is_summary { 2 } else { 1 }, "TokioMutex")
                 };
                 let var_sym = group.iter().find_map(|&i| guards[i].3).or(first_sym);
                 let name = match var_sym {
@@ -87,6 +90,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     None => format!("{prefix}_{gi}"),
                 };
                 let res_id = db.add_resource(name.clone(), var_sym, kind, first_anchor, cap, cap);
+                if is_summary {
+                    db.mark_summary_resource(res_id);
+                }
                 let pool = net.add_place(
                     name.clone(),
                     PlaceRoleKind::ResourcePool(res_id),
@@ -1033,6 +1039,53 @@ impl PrimitiveModel for TokioAsyncModel {
                         }
                     }
                 }
+                true
+            }
+            CirTerminator::CancelUnsafeOp {
+                label: _,
+                target,
+                anchor,
+            } => {
+                let eff_p = ctx.net.add_place(
+                    format!("{fn_name}_bb{bb}_uncommitted"),
+                    PlaceRoleKind::UncommittedEffect {
+                        unit: ctx.unit,
+                        site: bb,
+                    },
+                    0,
+                    Some(1),
+                    *anchor,
+                );
+                let (enter_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                    &format!("{fn_name}_bb{bb}_cancel_unsafe"),
+                    bb_last,
+                    SemanticAction::SuspendAwait { unit: ctx.unit },
+                    SemanticAction::ResumeAwait { unit: ctx.unit },
+                    *anchor,
+                    None,
+                    None,
+                );
+                ctx.net.add_output(enter_t, eff_p, 1);
+                ctx.net.add_input(eff_p, wake_t, 1);
+                ctx.connect_to_target(wake_t, *target);
+                true
+            }
+            CirTerminator::BlockingSyscall {
+                api_name,
+                target,
+                anchor,
+            } => {
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_blocking"),
+                    Some(ctx.unit),
+                    SemanticAction::BlockingSyscall {
+                        unit: ctx.unit,
+                        api_name: *api_name,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.connect_to_target(t, *target);
                 true
             }
             _ => false,

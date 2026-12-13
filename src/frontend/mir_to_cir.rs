@@ -1356,7 +1356,22 @@ fn extract_single_func<'tcx>(
         }
     }
 
+    populate_channel_recv_eof_targets(tcx, body, is_coroutine, &mut blocks);
+
+    populate_bool_predicates(
+        tcx,
+        body,
+        &blocking,
+        is_coroutine,
+        any_concurrent,
+        &local_copy_source,
+        &mut blocks,
+        &mut cir_locals,
+    );
+
     apply_cfg_cycle_policy(&mut blocks, cycle_policy);
+
+    let predicates = collect_predicate_decls(tcx, body, &blocks);
 
     CirFunc {
         id: func_id,
@@ -1367,8 +1382,353 @@ fn extract_single_func<'tcx>(
         locals: cir_locals,
         projected_guards,
         coroutine_drops,
+        predicates,
         blocks,
     }
+}
+
+fn resolve_copy_root_local(
+    local: Local,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+) -> Local {
+    let mut cur = local;
+    for _ in 0..8 {
+        if let Some(&(src, None)) = local_copy_source.get(&cur) {
+            cur = src;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn populate_bool_predicates<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    body: &'tcx Body<'tcx>,
+    blocking: &BlockingCollector<'_, '_, 'tcx>,
+    is_coroutine: bool,
+    any_concurrent: bool,
+    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+    blocks: &mut [CirBlock],
+    _cir_locals: &mut [CirLocal],
+) {
+    if !(any_concurrent || !blocking.lockguards.is_empty() || !blocking.condvars.is_empty()) {
+        return;
+    }
+
+    let mut switch_counts: FxHashMap<Local, usize> = FxHashMap::default();
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        if bb.is_cleanup || (is_coroutine && bb_idx.index() == 0) {
+            continue;
+        }
+        if let TerminatorKind::SwitchInt { discr, .. } = &bb.terminator.kind
+            && let Some(p) = discr.place()
+            && p.projection.is_empty()
+        {
+            let root = resolve_copy_root_local(p.local, local_copy_source);
+            if body.local_decls[root].ty.is_bool() {
+                *switch_counts.entry(root).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut const_assigned: FxHashSet<Local> = FxHashSet::default();
+    for bb in body.basic_blocks.iter() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if dest.projection.is_empty()
+                    && body.local_decls[dest.local].ty.is_bool()
+                    && let Rvalue::Use(Operand::Constant(c), _) = rvalue
+                    && c.const_.try_to_scalar_int().is_some()
+                {
+                    const_assigned.insert(dest.local);
+                }
+            }
+        }
+    }
+
+    let mut tracked_locals: Vec<Local> = switch_counts
+        .into_iter()
+        .filter_map(|(local, cnt)| {
+            if cnt >= 2 || (cnt >= 1 && const_assigned.contains(&local)) {
+                Some(local)
+            } else {
+                None
+            }
+        })
+        .collect();
+    tracked_locals.sort_by_key(|l| l.as_u32());
+    if tracked_locals.is_empty() {
+        return;
+    }
+
+    let pred_id_by_local: FxHashMap<Local, u32> = tracked_locals
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i as u32))
+        .collect();
+
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        if bb.is_cleanup {
+            continue;
+        }
+        let bb_id = bb_idx.index();
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if dest.projection.is_empty()
+                    && let Some(&pred_id) = pred_id_by_local.get(&dest.local)
+                {
+                    let variant = match rvalue {
+                        Rvalue::Use(Operand::Constant(c), _) => c
+                            .const_
+                            .try_to_scalar_int()
+                            .and_then(|s| (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)),
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                            if src.projection.is_empty()
+                                && resolve_copy_root_local(src.local, local_copy_source)
+                                    == dest.local =>
+                        {
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    if let Some(cir_blk) = blocks.get_mut(bb_id) {
+                        cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                            pred_id,
+                            variant,
+                            anchor: cir_blk.anchor,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let TerminatorKind::Call {
+            destination,
+            target: Some(tgt),
+            ..
+        } = &bb.terminator.kind
+            && destination.projection.is_empty()
+            && let Some(&pred_id) = pred_id_by_local.get(&destination.local)
+            && let Some(tgt_blk) = blocks.get_mut(tgt.index())
+        {
+            tgt_blk.ops.insert(
+                0,
+                CirStmtOp::PredicateAssign {
+                    pred_id,
+                    variant: None,
+                    anchor: tgt_blk.anchor,
+                },
+            );
+        }
+
+        if let TerminatorKind::SwitchInt { discr, targets } = &bb.terminator.kind
+            && !(is_coroutine && bb_id == 0)
+            && let Some(p) = discr.place()
+            && p.projection.is_empty()
+        {
+            let root = resolve_copy_root_local(p.local, local_copy_source);
+            if let Some(&pred_id) = pred_id_by_local.get(&root)
+                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                && let CirTerminator::Switch {
+                    targets: cir_targets,
+                    predicate_guard,
+                    ..
+                } = &mut cir_blk.term
+            {
+                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
+                let mut explicit_vals = Vec::new();
+                for (val, b) in targets.iter() {
+                    let v = (val <= 1).then_some(val as u8);
+                    explicit_vals.push(val);
+                    bb_variant
+                        .entry(b.as_u32())
+                        .and_modify(|e| {
+                            if *e != v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if explicit_vals.len() == 1 && explicit_vals[0] <= 1 {
+                    let other_v = Some(1 - explicit_vals[0] as u8);
+                    let other_bb = targets.otherwise().as_u32();
+                    bb_variant
+                        .entry(other_bb)
+                        .and_modify(|e| {
+                            if *e != other_v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(other_v);
+                }
+                let guards: Vec<Option<u8>> = cir_targets
+                    .iter()
+                    .map(|t| bb_variant.get(t).copied().flatten())
+                    .collect();
+                if guards.iter().any(Option::is_some) {
+                    *predicate_guard = Some((pred_id, guards));
+                }
+            }
+        }
+    }
+}
+
+fn populate_channel_recv_eof_targets<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx Body<'tcx>,
+    is_coroutine: bool,
+    blocks: &mut [CirBlock],
+) {
+    let mut updates: Vec<(usize, u32, usize, u32)> = Vec::new();
+    for recv_idx in 0..blocks.len() {
+        let Some(mut cur_bb) = (match &blocks[recv_idx].term {
+            CirTerminator::ChannelRecv {
+                target: Some(t),
+                eof_target: None,
+                ..
+            } => Some(*t),
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        let mut visited = FxHashSet::default();
+        for _hop in 0..8 {
+            if !visited.insert(cur_bb) {
+                break;
+            }
+            let cur_usize = cur_bb as usize;
+            let Some(mir_bb) = body.basic_blocks.get(BasicBlock::from_usize(cur_usize)) else {
+                break;
+            };
+            if mir_bb.is_cleanup || (is_coroutine && cur_usize == 0) {
+                break;
+            }
+
+            if let TerminatorKind::SwitchInt { discr, targets } = &mir_bb.terminator.kind
+                && let Some(discr_p) = discr.place()
+            {
+                // Determine whether `discr_p` inspects an `Option` vs `Poll` discriminant.
+                let mut is_option_discr = false;
+                let mut is_poll_discr = false;
+                for stmt in &mir_bb.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind
+                        && assign.0.local == discr_p.local
+                        && let Rvalue::Discriminant(adt_p) = &assign.1
+                    {
+                        let adt_ty = format!("{:?}", adt_p.ty(body, tcx).ty);
+                        if adt_ty.contains("task::poll::Poll") || adt_ty.contains("Poll<") {
+                            is_poll_discr = true;
+                        } else if adt_ty.contains("option::Option") || adt_ty.contains("Option<") {
+                            is_option_discr = true;
+                        }
+                    }
+                }
+                if !is_option_discr && !is_poll_discr {
+                    for b in targets.all_targets() {
+                        if let Some(CirTerminator::Return {
+                            is_poll_pending: true,
+                            ..
+                        }) = blocks.get(b.index()).map(|cb| &cb.term)
+                        {
+                            is_poll_discr = true;
+                            break;
+                        }
+                    }
+                }
+                if is_poll_discr {
+                    // Advance along Poll::Ready (discriminant 0).
+                    if let Some(ready_bb) = targets.iter().find(|(v, _)| *v == 0).map(|(_, b)| b.as_u32()) {
+                        cur_bb = ready_bb;
+                        continue;
+                    }
+                    break;
+                }
+                if is_option_discr {
+                    // Option::None is discriminant 0, Option::Some is discriminant 1.
+                    let none_bb = targets
+                        .iter()
+                        .find(|(v, _)| *v == 0)
+                        .map(|(_, b)| b.as_u32())
+                        .or_else(|| {
+                            let explicit: Vec<_> = targets.iter().collect();
+                            if explicit.len() == 1 && explicit[0].0 == 1 {
+                                Some(targets.otherwise().as_u32())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(eof_bb) = none_bb {
+                        updates.push((recv_idx, eof_bb, cur_usize, eof_bb));
+                    }
+                    break;
+                }
+            }
+
+            match blocks.get(cur_usize).map(|b| &b.term) {
+                Some(CirTerminator::Goto { target }) => {
+                    cur_bb = *target;
+                }
+                Some(CirTerminator::Drop { target: Some(t), .. })
+                | Some(CirTerminator::Fallthrough { target: Some(t), .. })
+                | Some(CirTerminator::Call { target: Some(t), .. }) => {
+                    cur_bb = *t;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    for (recv_idx, eof_bb, sw_idx, strip_bb) in updates {
+        if let CirTerminator::ChannelRecv { eof_target, .. } = &mut blocks[recv_idx].term {
+            *eof_target = Some(eof_bb);
+        }
+        if let Some(sw_blk) = blocks.get_mut(sw_idx)
+            && let CirTerminator::Switch { targets, .. } = &mut sw_blk.term
+            && targets.len() >= 2
+        {
+            targets.retain(|&t| t != strip_bb);
+        }
+    }
+}
+
+fn collect_predicate_decls<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    _body: &'tcx Body<'tcx>,
+    blocks: &[CirBlock],
+) -> Vec<pn_ir::CirPredicateDecl> {
+    let mut ids: Vec<u32> = Vec::new();
+    for blk in blocks {
+        for op in &blk.ops {
+            if let CirStmtOp::PredicateAssign { pred_id, .. } = op
+                && !ids.contains(pred_id)
+            {
+                ids.push(*pred_id);
+            }
+        }
+        if let CirTerminator::Switch {
+            predicate_guard: Some((pred_id, _)),
+            ..
+        } = &blk.term
+            && !ids.contains(pred_id)
+        {
+            ids.push(*pred_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| pn_ir::CirPredicateDecl {
+            id,
+            num_variants: 2,
+            initial_variant: None,
+        })
+        .collect()
 }
 
 fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
@@ -1381,6 +1741,9 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
         | CirTerminator::DropGlueCall { target, unwind, .. } => {
             target.into_iter().chain(unwind.iter()).copied().collect()
         }
+        CirTerminator::ChannelRecv {
+            target, eof_target, ..
+        } => target.into_iter().chain(eof_target.iter()).copied().collect(),
         CirTerminator::LockRelease { target, .. }
         | CirTerminator::SemaphoreAcquire { target, .. }
         | CirTerminator::SemaphoreRelease { target, .. }
@@ -1389,8 +1752,8 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
         | CirTerminator::TokioNotifyWait { target, .. }
         | CirTerminator::TokioNotifySignal { target, .. }
         | CirTerminator::ChannelSend { target, .. }
-        | CirTerminator::ChannelRecv { target, .. }
         | CirTerminator::ChannelClose { target, .. }
+        | CirTerminator::ChannelClone { target, .. }
         | CirTerminator::BarrierWait { target, .. }
         | CirTerminator::OnceCall { target, .. }
         | CirTerminator::AtomicAccess { target, .. }
@@ -1400,6 +1763,8 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
         | CirTerminator::AsyncCombinator { target, .. }
         | CirTerminator::AsyncTimerWait { target, .. }
         | CirTerminator::AsyncTimeout { target, .. }
+        | CirTerminator::CancelUnsafeOp { target, .. }
+        | CirTerminator::BlockingSyscall { target, .. }
         | CirTerminator::Drop { target, .. }
         | CirTerminator::Fallthrough { target, .. } => target.into_iter().copied().collect(),
         CirTerminator::Return { .. }
@@ -1410,7 +1775,11 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
 }
 
 fn cir_block_touches_resources(block: &CirBlock) -> bool {
-    if !block.ops.is_empty() {
+    if block
+        .ops
+        .iter()
+        .any(|op| matches!(op, CirStmtOp::SharedMemAccess { .. }))
+    {
         return true;
     }
     match &block.term {
@@ -1425,6 +1794,7 @@ fn cir_block_touches_resources(block: &CirBlock) -> bool {
         | CirTerminator::ChannelSend { .. }
         | CirTerminator::ChannelRecv { .. }
         | CirTerminator::ChannelClose { .. }
+        | CirTerminator::ChannelClone { .. }
         | CirTerminator::BarrierWait { .. }
         | CirTerminator::OnceCall { .. }
         | CirTerminator::AtomicAccess { .. }
@@ -1434,6 +1804,8 @@ fn cir_block_touches_resources(block: &CirBlock) -> bool {
         | CirTerminator::AsyncCombinator { .. }
         | CirTerminator::AsyncTimerWait { .. }
         | CirTerminator::AsyncTimeout { .. }
+        | CirTerminator::CancelUnsafeOp { .. }
+        | CirTerminator::BlockingSyscall { .. }
         | CirTerminator::CoroutineDrop { .. }
         | CirTerminator::DropGlueCall { .. } => true,
         CirTerminator::Return {
@@ -1488,6 +1860,16 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
                 *unwind = None;
             }
         }
+        CirTerminator::ChannelRecv {
+            target, eof_target, ..
+        } => {
+            if *target == Some(head_bb) {
+                *target = None;
+            }
+            if *eof_target == Some(head_bb) {
+                *eof_target = None;
+            }
+        }
         CirTerminator::LockRelease { target, .. }
         | CirTerminator::SemaphoreAcquire { target, .. }
         | CirTerminator::SemaphoreRelease { target, .. }
@@ -1496,8 +1878,8 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
         | CirTerminator::TokioNotifyWait { target, .. }
         | CirTerminator::TokioNotifySignal { target, .. }
         | CirTerminator::ChannelSend { target, .. }
-        | CirTerminator::ChannelRecv { target, .. }
         | CirTerminator::ChannelClose { target, .. }
+        | CirTerminator::ChannelClone { target, .. }
         | CirTerminator::BarrierWait { target, .. }
         | CirTerminator::OnceCall { target, .. }
         | CirTerminator::AtomicAccess { target, .. }
@@ -1507,6 +1889,8 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
         | CirTerminator::AsyncCombinator { target, .. }
         | CirTerminator::AsyncTimerWait { target, .. }
         | CirTerminator::AsyncTimeout { target, .. }
+        | CirTerminator::CancelUnsafeOp { target, .. }
+        | CirTerminator::BlockingSyscall { target, .. }
         | CirTerminator::Drop { target, .. }
         | CirTerminator::Fallthrough { target, .. } => {
             if *target == Some(head_bb) {
@@ -1665,6 +2049,7 @@ fn lower_mir_terminator<'tcx>(
             CirTerminator::Switch {
                 targets: final_targets,
                 is_coroutine_entry_dispatch: bb_idx.index() == 0 && is_coroutine,
+                predicate_guard: None,
             }
         }
         TerminatorKind::Return => {
@@ -1796,8 +2181,24 @@ fn lower_mir_terminator<'tcx>(
                     anchor,
                 };
             }
-            if let Some(&pair_key) = channel_pair_by_local.get(&place.local)
+            if !body.basic_blocks[bb_idx].is_cleanup
+                && let Some(PrimitiveLocalTag::ChannelEndpoint {
+                    endpoint: ChannelEndpoint::Sender,
+                    pair_key,
+                    ..
+                }) = classify_channel_local(tcx, db, drop_ty, None)
+            {
+                *any_concurrent = true;
+                return CirTerminator::ChannelClose {
+                    chan_key: AliasKey::with_field(func_id, place.local.as_u32(), field),
+                    pair_key: Some(pair_key),
+                    target: Some(target.as_u32()),
+                    anchor,
+                };
+            }
+            if !body.basic_blocks[bb_idx].is_cleanup
                 && !matches!(place.ty(body, tcx).ty.kind(), TyKind::Ref(..))
+                && let Some(&pair_key) = channel_pair_by_local.get(&place.local)
             {
                 let ty_s = format!("{:?}", place.ty(body, tcx).ty);
                 if ty_s.contains("Sender") {
@@ -1988,6 +2389,50 @@ fn lower_mir_terminator<'tcx>(
                             anchor,
                         };
                     }
+                    if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                        endpoint: ChannelEndpoint::Sender,
+                        pair_key,
+                        ..
+                    }) = classify_channel_local(tcx, db, arg_ty, None)
+                    {
+                        *any_concurrent = true;
+                        return CirTerminator::ChannelClose {
+                            chan_key: AliasKey::with_field(func_id, arg0.local.as_u32(), f),
+                            pair_key: Some(pair_key),
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                }
+            }
+
+            // 2b. Channel Sender::clone (`D-003` live sender tracking)
+            if callee_def_path.ends_with("::clone") || callee_fmt.contains("::clone") {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                        Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
+                        ),
+                    };
+                    if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                        endpoint: ChannelEndpoint::Sender,
+                        pair_key,
+                        ..
+                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), None)
+                    {
+                        let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        all_alias_keys.push(ck);
+                        *any_concurrent = true;
+                        return CirTerminator::ChannelClone {
+                            chan_key: ck,
+                            pair_key: Some(pair_key),
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
                 }
             }
 
@@ -2073,6 +2518,7 @@ fn lower_mir_terminator<'tcx>(
                                     chan_key: fo.receiver,
                                     pair_key: fo.pair_key,
                                     target: target_bb,
+                                    eof_target: None,
                                     anchor,
                                 };
                             }
@@ -2108,6 +2554,13 @@ fn lower_mir_terminator<'tcx>(
                                 return CirTerminator::AsyncTimeout {
                                     inner_func: fo.inner_func,
                                     duration_ns: fo.duration_ns,
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
+                            FutureAcquireKind::CancelUnsafeIo => {
+                                return CirTerminator::CancelUnsafeOp {
+                                    label: callee_sym,
                                     target: target_bb,
                                     anchor,
                                 };
@@ -2265,6 +2718,7 @@ fn lower_mir_terminator<'tcx>(
                         chan_key: ck,
                         pair_key: channel_pair_by_local.get(&arg0.local).copied(),
                         target: target_bb,
+                        eof_target: None,
                         anchor,
                     };
                 }
@@ -2509,6 +2963,18 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
+            // 10b. Synchronous blocking stdlib/I/O operations (`D-002` `PN043`)
+            if key_api_regex.blocking_syscall.is_match(&callee_def_path)
+                || key_api_regex.blocking_syscall.is_match(&callee_fmt)
+            {
+                *any_concurrent = true;
+                return CirTerminator::BlockingSyscall {
+                    api_name: callee_sym,
+                    target: target_bb,
+                    anchor,
+                };
+            }
+
             // 11. Runtime::block_on(future) -> execute the entry async coroutine directly
             if callee_def_path.contains("Runtime::block_on") || callee_def_path.ends_with("::block_on") {
                 let mut callee_funcs = Vec::new();
@@ -2668,6 +3134,15 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
         && callee_path.ends_with("::tick")
     {
         return Some((FutureAcquireKind::TokioIntervalTick, 0));
+    }
+    if callee_path.contains("tokio::io::")
+        && (callee_path.ends_with("::read_exact")
+            || callee_path.ends_with("::read_until")
+            || callee_path.ends_with("::read_line")
+            || callee_path.ends_with("::write_all")
+            || callee_path.ends_with("::flush"))
+    {
+        return Some((FutureAcquireKind::CancelUnsafeIo, 0));
     }
     None
 }

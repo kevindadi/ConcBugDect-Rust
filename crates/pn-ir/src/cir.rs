@@ -43,6 +43,9 @@ pub struct PointsToIndex {
     /// Optional fallback equivalence group for same-type/same-position function parameters
     /// (`may_alias_via_type_param` soundness heuristic).
     pub type_param_groups: HashMap<AliasKey, u32>,
+    /// Allocation IDs originating from loops, indexed containers, or summary contexts.
+    #[serde(default)]
+    pub summary_allocs: RoaringBitmap,
 }
 
 impl PointsToIndex {
@@ -54,6 +57,16 @@ impl PointsToIndex {
 
     pub fn insert_type_param_group(&mut self, key: AliasKey, group: u32) {
         self.type_param_groups.insert(key, group);
+    }
+
+    pub fn mark_summary_alloc(&mut self, alloc_id: u32) {
+        self.summary_allocs.insert(alloc_id);
+    }
+
+    pub fn is_summary_key(&self, key: &AliasKey) -> bool {
+        self.points_to
+            .get(key)
+            .is_some_and(|pa| !pa.is_disjoint(&self.summary_allocs))
     }
 
     pub fn may_alias(&self, a: &AliasKey, b: &AliasKey, conservative_on_empty: bool) -> bool {
@@ -192,6 +205,7 @@ pub enum FutureAcquireKind {
     TokioSleep,
     TokioIntervalTick,
     Timeout,
+    CancelUnsafeIo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +267,13 @@ pub enum CirSelectBranch {
     ExternalReady,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CirPredicateDecl {
+    pub id: u32,
+    pub num_variants: u8,
+    pub initial_variant: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CirStmtOp {
     SharedMemAccess {
@@ -260,6 +281,11 @@ pub enum CirStmtOp {
         is_write: bool,
         ty_name: Spur,
         bb: u32,
+        anchor: SourceAnchorId,
+    },
+    PredicateAssign {
+        pred_id: u32,
+        variant: Option<u8>,
         anchor: SourceAnchorId,
     },
 }
@@ -272,6 +298,8 @@ pub enum CirTerminator {
     Switch {
         targets: Vec<u32>,
         is_coroutine_entry_dispatch: bool,
+        #[serde(default)]
+        predicate_guard: Option<(u32, Vec<Option<u8>>)>,
     },
     Return {
         is_poll_pending: bool,
@@ -347,9 +375,17 @@ pub enum CirTerminator {
         chan_key: AliasKey,
         pair_key: Option<Spur>,
         target: Option<u32>,
+        #[serde(default)]
+        eof_target: Option<u32>,
         anchor: SourceAnchorId,
     },
     ChannelClose {
+        chan_key: AliasKey,
+        pair_key: Option<Spur>,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
+    ChannelClone {
         chan_key: AliasKey,
         pair_key: Option<Spur>,
         target: Option<u32>,
@@ -421,6 +457,16 @@ pub enum CirTerminator {
         target: Option<u32>,
         anchor: SourceAnchorId,
     },
+    CancelUnsafeOp {
+        label: Spur,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
+    BlockingSyscall {
+        api_name: Spur,
+        target: Option<u32>,
+        anchor: SourceAnchorId,
+    },
     Call {
         callee_funcs: Vec<u32>,
         callee_name: Spur,
@@ -471,6 +517,8 @@ pub struct CirFunc {
     pub projected_guards: Vec<CirLocal>,
     #[serde(default)]
     pub coroutine_drops: Vec<CirCoroutineDropVariant>,
+    #[serde(default)]
+    pub predicates: Vec<CirPredicateDecl>,
     pub blocks: Vec<CirBlock>,
 }
 

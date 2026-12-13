@@ -57,6 +57,9 @@ impl PrimitiveModel for SyncLockModel {
         for (group_idx, group) in groups.into_iter().enumerate() {
             let (_, first_recv, first_kind, first_sym, first_anchor) = guards[group[0]];
             let is_rw = first_kind.is_rwlock();
+            let is_summary = group
+                .iter()
+                .any(|&idx| prog.pts.is_summary_key(&guards[idx].1));
             let (kind, cap, prefix) = if is_rw {
                 (
                     ResourceKind::SyncRwLock {
@@ -66,7 +69,7 @@ impl PrimitiveModel for SyncLockModel {
                     "RwLock",
                 )
             } else {
-                (ResourceKind::SyncMutex, 1, "Mutex")
+                (ResourceKind::SyncMutex, if is_summary { 2 } else { 1 }, "Mutex")
             };
             let var_sym = group.iter().find_map(|&idx| guards[idx].3).or(first_sym);
             let display_name = match var_sym {
@@ -81,6 +84,9 @@ impl PrimitiveModel for SyncLockModel {
                 cap,
                 cap,
             );
+            if is_summary {
+                db.mark_summary_resource(res_id);
+            }
             let pool_place = net.add_place(
                 display_name.clone(),
                 PlaceRoleKind::ResourcePool(res_id),

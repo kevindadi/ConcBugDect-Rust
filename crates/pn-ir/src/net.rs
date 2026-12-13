@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
+use lasso::Spur;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{AtomicOrd, ExecUnitId, ResourceId, SourceAnchorId};
@@ -48,6 +49,8 @@ pub enum PlaceRoleKind {
     ChannelSlotsFree(ResourceId),
     /// Channel closed flag (`Sender` dropped -> 1).
     ChannelClosed(ResourceId),
+    /// Bounded live `Sender` reference count for channel EOF & shutdown hang (`D-003` `PN044`).
+    ChannelLiveSenders(ResourceId),
     /// Barrier arrival counter or arrival phase.
     BarrierPhase(ResourceId),
     /// Per-thread atomic memory-ordering segment place.
@@ -74,6 +77,16 @@ pub enum PlaceRoleKind {
     },
     /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
     TimerEpoch(ExecUnitId),
+    /// Complementary 1-safe path-feasibility predicate place (`R-001` sound refinement).
+    PredicateFlag {
+        id: u32,
+        variant: u8,
+    },
+    /// Uncommitted side-effect inside a `tokio::select!` cancellable branch (`D-001` `PN042`).
+    UncommittedEffect {
+        unit: ExecUnitId,
+        site: u32,
+    },
     SeqCstGlobal,
 }
 
@@ -84,6 +97,7 @@ impl PlaceRoleKind {
             Self::ResourcePool(_)
                 | Self::ChannelSlotsFree(_)
                 | Self::ChannelClosed(_)
+                | Self::ChannelLiveSenders(_)
                 | Self::BarrierPhase(_)
                 | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
@@ -91,6 +105,8 @@ impl PlaceRoleKind {
                 | Self::WriterWaiting(_)
                 | Self::StoreBuffer { .. }
                 | Self::TimerEpoch(_)
+                | Self::PredicateFlag { .. }
+                | Self::UncommittedEffect { .. }
                 | Self::SeqCstGlobal
         )
     }
@@ -108,6 +124,7 @@ impl PlaceRoleKind {
             | Self::ResourcePool(res)
             | Self::ChannelSlotsFree(res)
             | Self::ChannelClosed(res)
+            | Self::ChannelLiveSenders(res)
             | Self::BarrierPhase(res)
             | Self::WriterWaiting(res)
             | Self::StoreBuffer { res, .. } => Some(res),
@@ -126,7 +143,8 @@ impl PlaceRoleKind {
             | Self::ParkedWaiter { unit: u, .. }
             | Self::TimerEpoch(u)
             | Self::OrderingSeg { unit: u, .. }
-            | Self::StoreBuffer { unit: u, .. } => Some(u),
+            | Self::StoreBuffer { unit: u, .. }
+            | Self::UncommittedEffect { unit: u, .. } => Some(u),
             _ => None,
         }
     }
@@ -166,6 +184,7 @@ pub enum SemanticAction {
     ChannelSend { unit: ExecUnitId, res: ResourceId },
     ChannelRecv { unit: ExecUnitId, res: ResourceId },
     ChannelClose { unit: ExecUnitId, res: ResourceId },
+    ChannelClone { unit: ExecUnitId, res: ResourceId },
     BarrierArrive { unit: ExecUnitId, res: ResourceId },
     OnceRun { unit: ExecUnitId, res: ResourceId },
     SuspendAwait { unit: ExecUnitId },
@@ -184,6 +203,7 @@ pub enum SemanticAction {
     AtomicLoad { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicStore { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicRmw { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
+    BlockingSyscall { unit: ExecUnitId, api_name: Spur },
     AtomicFlush { unit: ExecUnitId, res: ResourceId },
     SharedMem(Vec<SharedAccessEvent>),
     UnwindPanic { unit: ExecUnitId },
@@ -210,6 +230,7 @@ impl SemanticAction {
             | Self::ChannelSend { unit, .. }
             | Self::ChannelRecv { unit, .. }
             | Self::ChannelClose { unit, .. }
+            | Self::ChannelClone { unit, .. }
             | Self::BarrierArrive { unit, .. }
             | Self::OnceRun { unit, .. }
             | Self::SuspendAwait { unit }
@@ -220,6 +241,7 @@ impl SemanticAction {
             | Self::AtomicLoad { unit, .. }
             | Self::AtomicStore { unit, .. }
             | Self::AtomicRmw { unit, .. }
+            | Self::BlockingSyscall { unit, .. }
             | Self::AtomicFlush { unit, .. }
             | Self::UnwindPanic { unit } => Some(*unit),
         }
@@ -236,6 +258,7 @@ impl SemanticAction {
             | Self::ChannelSend { res, .. }
             | Self::ChannelRecv { res, .. }
             | Self::ChannelClose { res, .. }
+            | Self::ChannelClone { res, .. }
             | Self::BarrierArrive { res, .. }
             | Self::OnceRun { res, .. }
             | Self::AtomicLoad { res, .. }
@@ -264,6 +287,7 @@ impl SemanticAction {
             Self::ChannelSend { .. } => "send",
             Self::ChannelRecv { .. } => "recv",
             Self::ChannelClose { .. } => "close",
+            Self::ChannelClone { .. } => "chan_clone",
             Self::BarrierArrive { .. } => "barrier",
             Self::OnceRun { .. } => "once",
             Self::SuspendAwait { .. } => "await_suspend",
@@ -274,6 +298,7 @@ impl SemanticAction {
             Self::AtomicLoad { .. } => "atomic_load",
             Self::AtomicStore { .. } => "atomic_store",
             Self::AtomicRmw { .. } => "atomic_rmw",
+            Self::BlockingSyscall { .. } => "blocking_syscall",
             Self::AtomicFlush { .. } => "atomic_flush",
             Self::SharedMem(_) => "shared_mem",
             Self::UnwindPanic { .. } => "panic_unwind",

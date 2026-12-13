@@ -50,6 +50,8 @@ pub struct PointerAnalysis<'tcx> {
     built_closures: Vec<(Instance<'tcx>, Context, u32)>,
     /// Monotonic counter for temporary loc ids used by interprocedural binding.
     temp_counter: u32,
+    /// LocIds belonging to loop allocations or container-indexed elements.
+    summary_nodes: FxHashSet<LocId>,
     /// Reverse value-flow edges `src -> dst`: a value at `src` flows to `dst`
     /// through `Copy` (moves/copies) or is stored into `dst` (a pointee of a
     /// `Store` address). Ownership-insensitive: moves carry the value just like
@@ -85,6 +87,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             closure_env_paths: FxHashMap::default(),
             built_closures: Vec::new(),
             temp_counter: 1_000_000,
+            summary_nodes: FxHashSet::default(),
             value_flow_succ: FxHashMap::default(),
             fn_targets: FxHashMap::default(),
             fn_obj_ids: FxHashMap::default(),
@@ -136,6 +139,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.constraints,
                 &mut self.closure_envs,
                 &mut self.closure_env_paths,
+                &mut self.summary_nodes,
                 &mut self.fn_targets,
                 &mut self.fn_obj_ids,
             );
@@ -659,6 +663,18 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
         keys
+    }
+
+    /// May-alias for receivers that may carry a single field projection.
+    pub fn compute_summary_cikeys(&self, result: &PointsToResult) -> FxHashSet<CiKey> {
+        let mut out = FxHashSet::default();
+        for &loc in &self.summary_nodes {
+            out.insert(self.arena.ci_key(loc));
+            for &pt in result.points_to(loc) {
+                out.insert(self.arena.ci_key(pt));
+            }
+        }
+        out
     }
 
     /// May-alias for receivers that may carry a single field projection.

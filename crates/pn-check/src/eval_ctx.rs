@@ -4,7 +4,7 @@ use fixedbitset::FixedBitSet;
 use pn_engine::CsrStateGraph;
 use pn_ir::{
     CompiledNet, DiagnosticDb, ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
-    SharedAccessEvent, TransId,
+    SharedAccessEvent, Spur, TransId,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -48,6 +48,25 @@ pub struct SyncLockAwaitEvent {
     pub res: ResourceId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelSafetyEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub cancelled_unit: ExecUnitId,
+    pub effect_place: PlaceId,
+    pub site: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockingInAsyncEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub unit: ExecUnitId,
+    pub api_name: Spur,
+}
+
 /// Precomputed state & edge lookup tables over `(CompiledNet, DiagnosticDb, CsrStateGraph)`.
 pub struct EvalContext<'a> {
     pub net: &'a CompiledNet,
@@ -65,6 +84,8 @@ pub struct EvalContext<'a> {
     pub double_lock_events: Vec<DoubleLockEvent>,
     pub race_events: Vec<CoEnabledRaceEvent>,
     pub sync_lock_await_events: Vec<SyncLockAwaitEvent>,
+    pub cancel_safety_events: Vec<CancelSafetyEvent>,
+    pub blocking_in_async_events: Vec<BlockingInAsyncEvent>,
 
     unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
     unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
@@ -87,6 +108,8 @@ impl<'a> EvalContext<'a> {
             FxHashMap::default();
         let mut park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
             FxHashMap::default();
+        let mut uncommitted_effects: FxHashMap<ExecUnitId, Vec<(PlaceId, u32)>> =
+            FxHashMap::default();
 
         for p in &net.places {
             match p.role {
@@ -103,6 +126,12 @@ impl<'a> EvalContext<'a> {
                 PlaceRoleKind::ParkWait { unit, res } => {
                     unit_places.entry(unit).or_default().push(p.id);
                     park_places.entry((unit, res)).or_default().push(p.id);
+                }
+                PlaceRoleKind::UncommittedEffect { unit, site } => {
+                    uncommitted_effects
+                        .entry(unit)
+                        .or_default()
+                        .push((p.id, site));
                 }
                 _ => {}
             }
@@ -175,6 +204,8 @@ impl<'a> EvalContext<'a> {
 
         let mut double_lock_events = Vec::new();
         let mut sync_lock_await_events = Vec::new();
+        let mut cancel_safety_events = Vec::new();
+        let mut blocking_in_async_events = Vec::new();
 
         while let Some(s) = queue.pop_front() {
             let cur_held = held_locks[s as usize].clone();
@@ -206,7 +237,7 @@ impl<'a> EvalContext<'a> {
                                 }
                                 _ => true,
                             };
-                            if is_lock && conflicts {
+                            if is_lock && conflicts && !db.is_summary_resource(*res) {
                                 double_lock_state.insert(s as usize);
                                 double_lock_events.push(DoubleLockEvent {
                                     state: s,
@@ -239,6 +270,44 @@ impl<'a> EvalContext<'a> {
                             }
                         }
                     }
+                    SemanticAction::SelectWinCancel {
+                        cancelled_units, ..
+                    } if !cancelled_units.is_empty() && !uncommitted_effects.is_empty() => {
+                        let toks = graph.state_tokens(s);
+                        for &cu in cancelled_units {
+                            if let Some(places) = uncommitted_effects.get(&cu) {
+                                for &(ep, site) in places {
+                                    if toks.get(ep.index()).copied().unwrap_or(0) > 0 {
+                                        cancel_safety_events.push(CancelSafetyEvent {
+                                            state: s,
+                                            trans: tid,
+                                            target_state: d,
+                                            cancelled_unit: cu,
+                                            effect_place: ep,
+                                            site,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SemanticAction::BlockingSyscall { unit, api_name } => {
+                        if db.exec_unit(*unit).is_some_and(|u| {
+                            matches!(
+                                u.kind,
+                                pn_ir::ExecUnitKind::AsyncTask
+                                    | pn_ir::ExecUnitKind::CombinatorBranch
+                            )
+                        }) {
+                            blocking_in_async_events.push(BlockingInAsyncEvent {
+                                state: s,
+                                trans: tid,
+                                target_state: d,
+                                unit: *unit,
+                                api_name: *api_name,
+                            });
+                        }
+                    }
                     _ => {}
                 }
 
@@ -265,6 +334,8 @@ impl<'a> EvalContext<'a> {
             double_lock_events,
             race_events,
             sync_lock_await_events,
+            cancel_safety_events,
+            blocking_in_async_events,
             unit_places,
             unit_terminal_places,
             contend_places,

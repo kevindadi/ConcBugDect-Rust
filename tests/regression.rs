@@ -184,6 +184,8 @@ fn end_to_end_regression_suite() {
         "call-no-deadlock",
         "wait-lock-no-deadlock",
         "async-no-deadlock",
+        "correlated-flag-no-deadlock",
+        "vec-mutex-shards-ok",
     ] {
         let res = run_bench_case(
             &repo_root,
@@ -370,6 +372,74 @@ fn end_to_end_regression_suite() {
         res_sel_ok.bug_count, 0,
         "expected 0 bugs under `-m all` for `tokio-select-cancel-release-ok`, got {}",
         res_sel_ok.bug_count
+    );
+
+    let res_sel_unsafe = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-select-cancel-unsafe",
+        "tokio-select-cancel-unsafe",
+        "tokio-select-cancel-unsafe",
+        "async",
+        "",
+    );
+    assert!(
+        res_sel_unsafe.bug_count > 0,
+        "expected cancel-safety bugs > 0 for `tokio-select-cancel-unsafe` under `-m async`, got 0"
+    );
+
+    let res_blk_async = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-blocking-sleep-in-async",
+        "tokio-blocking-sleep-in-async",
+        "tokio-blocking-sleep-in-async",
+        "async",
+        "",
+    );
+    assert!(
+        res_blk_async.bug_count > 0,
+        "expected blocking-in-async bugs > 0 for `tokio-blocking-sleep-in-async` under `-m async`, got 0"
+    );
+
+    let res_orphan_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang-dl",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_orphan_dl.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-orphan-sender-hang` under `-m deadlock`, got 0"
+    );
+
+    let res_orphan_async = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang",
+        "tokio-orphan-sender-hang-async",
+        "async",
+        "",
+    );
+    assert!(
+        res_orphan_async.bug_count > 0,
+        "expected async shutdown-hang bugs > 0 for `tokio-orphan-sender-hang` under `-m async`, got 0"
     );
 
     let res_sel_dl = run_bench_case(
