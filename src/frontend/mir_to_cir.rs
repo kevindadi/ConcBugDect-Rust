@@ -1618,8 +1618,16 @@ fn lower_mir_terminator<'tcx>(
             let callee_ty = func.ty(body, tcx);
             let callee_def_id = match callee_ty.kind() {
                 TyKind::FnPtr(..) => {
+                    let callee_funcs: Vec<u32> = callgraph
+                        .get_indirect_callees(def_id, bb_idx)
+                        .iter()
+                        .filter_map(|cd| func_id_by_def.get(cd).copied())
+                        .collect();
+                    if !callee_funcs.is_empty() {
+                        *any_concurrent = true;
+                    }
                     return CirTerminator::Call {
-                        callee_funcs: Vec::new(),
+                        callee_funcs,
                         callee_name: db.intern("<fn_ptr>"),
                         target: target_bb,
                         unwind: unwind_bb,
@@ -2300,13 +2308,22 @@ fn lower_mir_terminator<'tcx>(
             if let Some(&fid) = func_id_by_def.get(&callee_def_id) {
                 callee_funcs.push(fid);
             } else if !is_future_wrapper_call {
-                for a in args.iter() {
-                    if let Some(fid) =
-                        resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
-                    {
+                for cd in callgraph.get_indirect_callees(def_id, bb_idx) {
+                    if let Some(&fid) = func_id_by_def.get(cd) {
                         callee_funcs.push(fid);
-                        break;
                     }
+                }
+                if callee_funcs.is_empty() {
+                    for a in args.iter() {
+                        if let Some(fid) =
+                            resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
+                        {
+                            callee_funcs.push(fid);
+                            break;
+                        }
+                    }
+                } else {
+                    *any_concurrent = true;
                 }
             }
             let _ = local_var_names;

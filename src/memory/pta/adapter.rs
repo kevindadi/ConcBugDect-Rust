@@ -229,6 +229,19 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         }
     }
 
+    /// Resolve all possible indirect / trait-object / closure callees referenced by `(caller, local)`.
+    pub fn resolve_indirect_callees(
+        &self,
+        caller: Instance<'tcx>,
+        local: Local,
+    ) -> Vec<Instance<'tcx>> {
+        let Some(result) = self.result.as_ref() else {
+            return Vec::new();
+        };
+        self.pta
+            .resolve_indirect_callees(result, caller, local.as_u32())
+    }
+
     /// May `pointer` point to `pointee`?
     pub fn points_to(&mut self, pointer: AliasId, pointee: AliasId) -> ApproximateAliasKind {
         let ip = self.instance_of(pointer);

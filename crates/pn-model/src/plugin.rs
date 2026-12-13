@@ -1316,10 +1316,14 @@ fn lower_default_terminator(
             anchor,
             ..
         } => {
-            if let Some(&callee_id) = callee_funcs.first() {
-                if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&callee_id) {
+            let resolved: Vec<(PlaceId, PlaceId)> = callee_funcs
+                .iter()
+                .filter_map(|fid| ctx.res.func_places.get(fid).map(|&(cs, ce, _)| (cs, ce)))
+                .collect();
+            if !resolved.is_empty() {
+                for (ci, (c_start, c_end)) in resolved.into_iter().enumerate() {
                     let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
-                        &format!("{fn_name}_bb{bb}_call"),
+                        &format!("{fn_name}_bb{bb}_call{ci}"),
                         bb_last,
                         SemanticAction::NoopControl,
                         SemanticAction::NoopControl,
@@ -1330,8 +1334,8 @@ fn lower_default_terminator(
                     ctx.net.add_output(enter_t, c_start, 1);
                     ctx.net.add_input(c_end, ret_t, 1);
                     ctx.connect_to_target(ret_t, *target);
-                    return;
                 }
+                return;
             }
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_opaque_call"),

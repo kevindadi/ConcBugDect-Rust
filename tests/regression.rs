@@ -509,6 +509,23 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `custom-drop-lock-deadlock`, got 0"
     );
 
+    let res_indirect = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/fn-ptr-indirect-deadlock",
+        "fn-ptr-indirect-deadlock",
+        "fn-ptr-indirect-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_indirect.bug_count > 0,
+        "expected deadlock bugs > 0 for `fn-ptr-indirect-deadlock`, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

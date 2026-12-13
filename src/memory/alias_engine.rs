@@ -43,6 +43,14 @@ impl<'a, 'tcx> AliasEngine<'a, 'tcx> {
         self.pta.points_to(pointer, pointee)
     }
 
+    pub fn resolve_indirect_callees(
+        &self,
+        caller: Instance<'tcx>,
+        local: rustc_middle::mir::Local,
+    ) -> Vec<Instance<'tcx>> {
+        self.pta.resolve_indirect_callees(caller, local)
+    }
+
     /// The PTA engine is built whole-program, so no lazy pre-fill is needed.
     /// Kept for API stability with the previous on-demand engine.
     pub fn ensure_pts_for_instances(&mut self, _instances: &[Instance<'tcx>]) {}
