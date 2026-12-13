@@ -68,6 +68,13 @@ pub enum PlaceRoleKind {
         unit: ExecUnitId,
         res: ResourceId,
     },
+    /// Queued RwLock writers count (enforces write-preferring blocking of new readers).
+    WriterWaiting(ResourceId),
+    /// Per-unit StoreBuffer for non-Release atomic stores (weak-memory over-approximation).
+    StoreBuffer {
+        unit: ExecUnitId,
+        res: ResourceId,
+    },
     /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
     TimerEpoch(ExecUnitId),
     /// Complementary 1-safe path-feasibility predicate place (`R-001` sound refinement).
@@ -95,6 +102,8 @@ impl PlaceRoleKind {
                 | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
                 | Self::ParkedWaiter { .. }
+                | Self::WriterWaiting(_)
+                | Self::StoreBuffer { .. }
                 | Self::TimerEpoch(_)
                 | Self::PredicateFlag { .. }
                 | Self::UncommittedEffect { .. }
@@ -116,7 +125,9 @@ impl PlaceRoleKind {
             | Self::ChannelSlotsFree(res)
             | Self::ChannelClosed(res)
             | Self::ChannelLiveSenders(res)
-            | Self::BarrierPhase(res) => Some(res),
+            | Self::BarrierPhase(res)
+            | Self::WriterWaiting(res)
+            | Self::StoreBuffer { res, .. } => Some(res),
             _ => None,
         }
     }
@@ -132,6 +143,7 @@ impl PlaceRoleKind {
             | Self::ParkedWaiter { unit: u, .. }
             | Self::TimerEpoch(u)
             | Self::OrderingSeg { unit: u, .. }
+            | Self::StoreBuffer { unit: u, .. }
             | Self::UncommittedEffect { unit: u, .. } => Some(u),
             _ => None,
         }
@@ -192,6 +204,7 @@ pub enum SemanticAction {
     AtomicStore { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicRmw { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     BlockingSyscall { unit: ExecUnitId, api_name: Spur },
+    AtomicFlush { unit: ExecUnitId, res: ResourceId },
     SharedMem(Vec<SharedAccessEvent>),
     UnwindPanic { unit: ExecUnitId },
 }
@@ -229,6 +242,7 @@ impl SemanticAction {
             | Self::AtomicStore { unit, .. }
             | Self::AtomicRmw { unit, .. }
             | Self::BlockingSyscall { unit, .. }
+            | Self::AtomicFlush { unit, .. }
             | Self::UnwindPanic { unit } => Some(*unit),
         }
     }
@@ -249,7 +263,8 @@ impl SemanticAction {
             | Self::OnceRun { res, .. }
             | Self::AtomicLoad { res, .. }
             | Self::AtomicStore { res, .. }
-            | Self::AtomicRmw { res, .. } => Some(*res),
+            | Self::AtomicRmw { res, .. }
+            | Self::AtomicFlush { res, .. } => Some(*res),
             _ => None,
         }
     }
@@ -284,6 +299,7 @@ impl SemanticAction {
             Self::AtomicStore { .. } => "atomic_store",
             Self::AtomicRmw { .. } => "atomic_rmw",
             Self::BlockingSyscall { .. } => "blocking_syscall",
+            Self::AtomicFlush { .. } => "atomic_flush",
             Self::SharedMem(_) => "shared_mem",
             Self::UnwindPanic { .. } => "panic_unwind",
         }

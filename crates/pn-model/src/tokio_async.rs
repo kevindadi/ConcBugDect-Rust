@@ -94,12 +94,22 @@ impl PrimitiveModel for TokioAsyncModel {
                     db.mark_summary_resource(res_id);
                 }
                 let pool = net.add_place(
-                    name,
+                    name.clone(),
                     PlaceRoleKind::ResourcePool(res_id),
                     cap,
                     Some(cap),
                     first_anchor,
                 );
+                if is_rw {
+                    let ww_place = net.add_place(
+                        format!("{name}_writer_waiting"),
+                        PlaceRoleKind::WriterWaiting(res_id),
+                        0,
+                        Some(16),
+                        first_anchor,
+                    );
+                    res.rwlock_writer_waiting.insert(res_id, ww_place);
+                }
                 for idx in group {
                     let (gk, rk, gkind, _, _) = guards[idx];
                     res.lock_guard_to_resource
@@ -246,7 +256,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     res: res_id,
                     is_write,
                 };
-                let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
+                let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_async_lock"),
                     bb_last,
                     SemanticAction::AcquireTry {
@@ -260,6 +270,24 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(res_id),
                 );
                 ctx.net.add_input(pool_place, enter_t, weight);
+                let mut writer_waiting_in = None;
+                let mut writer_waiting_inhibitor = None;
+                if effective_kind.is_rwlock()
+                    && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
+                {
+                    if is_write {
+                        ctx.net.add_output(try_t, ww_p, 1);
+                        ctx.net.add_input(ww_p, enter_t, 1);
+                        if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                            ctx.net.add_output(try_t, pw.place, 1);
+                            ctx.net.add_input(pw.place, enter_t, 1);
+                        }
+                        writer_waiting_in = Some(ww_p);
+                    } else {
+                        ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
+                        writer_waiting_inhibitor = Some(ww_p);
+                    }
+                }
                 let held_guard = ctx
                     .res
                     .held_guard_places
@@ -280,6 +308,8 @@ impl PrimitiveModel for TokioAsyncModel {
                         target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
                         anchor: *anchor,
                         label: format!("{fn_name}_bb{bb}_async_lock"),
+                        writer_waiting_in,
+                        writer_waiting_inhibitor,
                     });
                 }
                 ctx.connect_to_target(enter_t, *target);
@@ -443,6 +473,8 @@ impl PrimitiveModel for TokioAsyncModel {
                         target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
                         anchor: *anchor,
                         label: format!("{fn_name}_bb{bb}_sem_acq"),
+                        writer_waiting_in: None,
+                        writer_waiting_inhibitor: None,
                     });
                 }
                 ctx.connect_to_target(enter_t, *target);

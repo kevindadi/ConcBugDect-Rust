@@ -1,6 +1,7 @@
 use pn_ir::{
-    AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb, NetBuilder,
-    PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction, SourceAnchorId,
+    AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb, NetArcKind,
+    NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
+    SourceAnchorId,
 };
 
 use crate::alias_unifier::unify_alias_keys;
@@ -143,6 +144,47 @@ impl PrimitiveModel for AtomicModel {
             ctx.net.add_input(intermediate, t, 1);
             ctx.net.add_input(res_place, t, 1);
             ctx.net.add_output(t, res_place, 1);
+            if ctx.opts.model_weak_memory_store_buffer
+                && matches!(op, AtomicOpKind::Store)
+                && !ord.is_release_or_stronger()
+            {
+                let sb_place = if let Some(existing) = ctx.net.places().iter().find_map(|p| {
+                    match p.role {
+                        PlaceRoleKind::StoreBuffer { unit, res }
+                            if unit == ctx.unit && res == res_id =>
+                        {
+                            Some(p.id)
+                        }
+                        _ => None,
+                    }
+                }) {
+                    existing
+                } else {
+                    let sb_p = ctx.net.add_place(
+                        format!("sb_u{}_r{}", ctx.unit.index(), res_id.index()),
+                        PlaceRoleKind::StoreBuffer {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        0,
+                        Some(1),
+                        *anchor,
+                    );
+                    let t_flush = ctx.net.add_transition(
+                        format!("flush_u{}_r{}", ctx.unit.index(), res_id.index()),
+                        Some(ctx.unit),
+                        SemanticAction::AtomicFlush {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(sb_p, t_flush, 1);
+                    sb_p
+                };
+                ctx.net.add_arc(sb_place, t, NetArcKind::Inhibitor(1));
+                ctx.net.add_output(t, sb_place, 1);
+            }
             for &(seg_p, is_in) in &seg_arcs {
                 if is_in {
                     ctx.net.add_input(seg_p, t, 1);

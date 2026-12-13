@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use pn_ir::{ExecUnitId, ResourceId, SemanticAction, SourceAnchorId, TransId};
+use pn_ir::{ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction, SourceAnchorId, TransId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::{TraceStep, WitnessTrace};
@@ -16,6 +16,8 @@ pub enum AtomicityPattern {
     Av3LoadStoreLoad,
     /// Cross-`.await` suspension breaking an atomic read/write sequence in an async task.
     AsyncAwaitInterruption,
+    /// Weak-memory message-passing race (missing Release-Acquire synchronization or unflushed StoreBuffer).
+    WeakMemoryMessagePassing,
 }
 
 impl AtomicityPattern {
@@ -25,6 +27,19 @@ impl AtomicityPattern {
             Self::Av2StoreStoreLoad => "AV2",
             Self::Av3LoadStoreLoad => "AV3",
             Self::AsyncAwaitInterruption => "AsyncAwaitAV",
+            Self::WeakMemoryMessagePassing => "WeakMP",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Av1LoadStoreStore => "Load -> Intruder Store -> Store (lost update)",
+            Self::Av2StoreStoreLoad => "Store -> Intruder Store -> Load (stale read)",
+            Self::Av3LoadStoreLoad => "Load -> Intruder Store -> Load (non-repeatable read)",
+            Self::AsyncAwaitInterruption => "Atomic sequence interrupted across .await",
+            Self::WeakMemoryMessagePassing => {
+                "Weak-memory message-passing race (missing Release-Acquire synchronization)"
+            }
         }
     }
 }
@@ -137,6 +152,19 @@ pub fn find_atomicity_violations(ctx: &EvalContext<'_>) -> Vec<AtomicityWitness>
         }
     }
 
+    for w in run_weak_memory_mp_dfa(ctx, n) {
+        if dedup_keys.insert((
+            w.pattern,
+            w.resource,
+            w.victim_unit,
+            w.op1_trans,
+            w.op2_trans,
+            w.op3_trans,
+        )) {
+            witnesses.push(w);
+        }
+    }
+
     witnesses
 }
 
@@ -155,7 +183,8 @@ fn run_dfa_for_pattern(
         AtomicityPattern::Av1LoadStoreStore => (EvKind::Load, EvKind::Store),
         AtomicityPattern::Av2StoreStoreLoad => (EvKind::Store, EvKind::Load),
         AtomicityPattern::Av3LoadStoreLoad => (EvKind::Load, EvKind::Load),
-        AtomicityPattern::AsyncAwaitInterruption => unreachable!(),
+        AtomicityPattern::AsyncAwaitInterruption
+        | AtomicityPattern::WeakMemoryMessagePassing => unreachable!(),
     };
 
     // Total product vertices = num_states * 3 (stages 0, 1, 2; hitting stage 3 returns immediately!).
@@ -384,6 +413,298 @@ fn extract_matched_ops(
     (op1, op2)
 }
 
+/// Detect weak-memory Message-Passing (`WeakMP`) races where `producer` writes `data_res` and
+/// sets `flag_res`, and `consumer` observes `flag_res` and reads `data_res` without a matching
+/// Release-Acquire pair (or while `StoreBuffer(producer, data_res)` remains unflushed).
+fn run_weak_memory_mp_dfa(ctx: &EvalContext<'_>, num_states: usize) -> Vec<AtomicityWitness> {
+    if num_states == 0 {
+        return Vec::new();
+    }
+
+    let store_buffer_place: FxHashMap<(ExecUnitId, ResourceId), PlaceId> = ctx
+        .net
+        .places
+        .iter()
+        .filter_map(|p| match p.role {
+            PlaceRoleKind::StoreBuffer { unit, res } => Some(((unit, res), p.id)),
+            _ => None,
+        })
+        .collect();
+
+    let mut data_writers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
+    let mut data_readers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
+    let mut atomic_writers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
+    let mut atomic_readers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
+
+    for tm in &ctx.net.transitions {
+        match &tm.action {
+            SemanticAction::AtomicLoad { unit, res, .. } => {
+                data_readers.entry(*res).or_default().insert(*unit);
+                atomic_readers.entry(*res).or_default().insert(*unit);
+            }
+            SemanticAction::AtomicStore { unit, res, .. } => {
+                data_writers.entry(*res).or_default().insert(*unit);
+                atomic_writers.entry(*res).or_default().insert(*unit);
+            }
+            SemanticAction::AtomicRmw { unit, res, .. } => {
+                data_writers.entry(*res).or_default().insert(*unit);
+                data_readers.entry(*res).or_default().insert(*unit);
+                atomic_writers.entry(*res).or_default().insert(*unit);
+                atomic_readers.entry(*res).or_default().insert(*unit);
+            }
+            SemanticAction::SharedMem(evs) => {
+                if let Some(u) = tm.unit {
+                    for ev in evs {
+                        if ev.is_write {
+                            data_writers.entry(ev.res).or_default().insert(u);
+                        } else {
+                            data_readers.entry(ev.res).or_default().insert(u);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut data_resources: Vec<ResourceId> = data_writers.keys().copied().collect();
+    data_resources.sort_unstable();
+    let mut flag_resources: Vec<ResourceId> = atomic_writers.keys().copied().collect();
+    flag_resources.sort_unstable();
+
+    for &data_res in &data_resources {
+        let Some(dw_units) = data_writers.get(&data_res) else {
+            continue;
+        };
+        let Some(dr_units) = data_readers.get(&data_res) else {
+            continue;
+        };
+
+        for &flag_res in &flag_resources {
+            if flag_res == data_res {
+                continue;
+            }
+            let Some(fw_units) = atomic_writers.get(&flag_res) else {
+                continue;
+            };
+            let Some(fr_units) = atomic_readers.get(&flag_res) else {
+                continue;
+            };
+
+            let mut producers: Vec<ExecUnitId> =
+                dw_units.intersection(fw_units).copied().collect();
+            producers.sort_unstable();
+            let mut consumers: Vec<ExecUnitId> =
+                dr_units.intersection(fr_units).copied().collect();
+            consumers.sort_unstable();
+
+            for &producer in &producers {
+                for &consumer in &consumers {
+                    if consumer == producer {
+                        continue;
+                    }
+                    if let Some(w) = run_single_weak_mp_bfs(
+                        ctx,
+                        &store_buffer_place,
+                        data_res,
+                        flag_res,
+                        producer,
+                        consumer,
+                        num_states,
+                    ) {
+                        out.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn trans_writes_resource(tm: &pn_ir::TransMeta, unit: ExecUnitId, res: ResourceId) -> bool {
+    match &tm.action {
+        SemanticAction::AtomicStore {
+            unit: u, res: r, ..
+        }
+        | SemanticAction::AtomicRmw {
+            unit: u, res: r, ..
+        } => *u == unit && *r == res,
+        SemanticAction::SharedMem(evs) => {
+            tm.unit == Some(unit) && evs.iter().any(|ev| ev.res == res && ev.is_write)
+        }
+        _ => false,
+    }
+}
+
+fn trans_reads_resource(tm: &pn_ir::TransMeta, unit: ExecUnitId, res: ResourceId) -> bool {
+    match &tm.action {
+        SemanticAction::AtomicLoad {
+            unit: u, res: r, ..
+        }
+        | SemanticAction::AtomicRmw {
+            unit: u, res: r, ..
+        } => *u == unit && *r == res,
+        SemanticAction::SharedMem(evs) => {
+            tm.unit == Some(unit) && evs.iter().any(|ev| ev.res == res && !ev.is_write)
+        }
+        _ => false,
+    }
+}
+
+fn run_single_weak_mp_bfs(
+    ctx: &EvalContext<'_>,
+    store_buffer_place: &FxHashMap<(ExecUnitId, ResourceId), PlaceId>,
+    data_res: ResourceId,
+    flag_res: ResourceId,
+    producer: ExecUnitId,
+    consumer: ExecUnitId,
+    num_states: usize,
+) -> Option<AtomicityWitness> {
+    const STRIDE: usize = 5;
+    let total = num_states * STRIDE;
+    let mut visited = vec![false; total];
+    let mut parent = vec![u32::MAX; total];
+    let mut via_trans = vec![TransId(0); total];
+    let mut q = VecDeque::new();
+
+    let start_pid = ctx.graph.initial as usize * STRIDE;
+    visited[start_pid] = true;
+    q.push_back(start_pid);
+
+    let sb_place = store_buffer_place.get(&(producer, data_res)).copied();
+
+    while let Some(pid) = q.pop_front() {
+        let s = (pid / STRIDE) as u32;
+        let stage = pid % STRIDE;
+
+        for (d, tid) in ctx.graph.out_edges(s) {
+            let tm = &ctx.net.transitions[tid.index()];
+            let mut next_stage = stage;
+            match stage {
+                0 => {
+                    if trans_writes_resource(tm, producer, data_res) {
+                        next_stage = 1;
+                    }
+                }
+                1 => {
+                    if let SemanticAction::AtomicStore { unit, res, ord }
+                    | SemanticAction::AtomicRmw { unit, res, ord } = tm.action
+                        && unit == producer
+                        && res == flag_res
+                    {
+                        let sb_unflushed = sb_place.is_some_and(|p| {
+                            ctx.graph
+                                .state_tokens(d)
+                                .get(p.index())
+                                .copied()
+                                .unwrap_or(0)
+                                > 0
+                        });
+                        if sb_unflushed || !ord.is_release_or_stronger() {
+                            next_stage = 2;
+                        } else {
+                            next_stage = 3;
+                        }
+                    }
+                }
+                2 => {
+                    if let SemanticAction::AtomicLoad { unit, res, .. }
+                    | SemanticAction::AtomicRmw { unit, res, .. } = tm.action
+                        && unit == consumer
+                        && res == flag_res
+                    {
+                        next_stage = 4;
+                    }
+                }
+                3 => {
+                    if let SemanticAction::AtomicLoad { unit, res, ord }
+                    | SemanticAction::AtomicRmw { unit, res, ord } = tm.action
+                        && unit == consumer
+                        && res == flag_res
+                        && !ord.is_acquire_or_stronger()
+                    {
+                        next_stage = 4;
+                    }
+                }
+                4 => {
+                    if trans_reads_resource(tm, consumer, data_res) {
+                        let mut steps = reconstruct_steps(pid, &parent, &via_trans, STRIDE);
+                        steps.push(TraceStep {
+                            from_state: s,
+                            trans: tid,
+                            to_state: d,
+                        });
+                        let op1 = steps
+                            .iter()
+                            .find(|st| {
+                                trans_writes_resource(
+                                    &ctx.net.transitions[st.trans.index()],
+                                    producer,
+                                    data_res,
+                                )
+                            })
+                            .map(|st| st.trans)
+                            .unwrap_or(tid);
+                        let op2 = steps
+                            .iter()
+                            .find(|st| {
+                                matches!(
+                                    ctx.net.transitions[st.trans.index()].action,
+                                    SemanticAction::AtomicStore { unit, res, .. }
+                                        | SemanticAction::AtomicRmw { unit, res, .. }
+                                        if unit == producer && res == flag_res
+                                )
+                            })
+                            .map(|st| st.trans)
+                            .unwrap_or(tid);
+                        let data_name = ctx
+                            .db
+                            .resource(data_res)
+                            .map(|r| r.display_name.as_str())
+                            .unwrap_or("data");
+                        let flag_name = ctx
+                            .db
+                            .resource(flag_res)
+                            .map(|r| r.display_name.as_str())
+                            .unwrap_or("flag");
+                        return Some(AtomicityWitness {
+                            pattern: AtomicityPattern::WeakMemoryMessagePassing,
+                            resource: data_res,
+                            victim_unit: consumer,
+                            intruder_unit: producer,
+                            op1_trans: op1,
+                            op2_trans: op2,
+                            op3_trans: tid,
+                            op1_anchor: ctx.net.transitions[op1.index()].anchor,
+                            op2_anchor: ctx.net.transitions[op2.index()].anchor,
+                            op3_anchor: ctx.net.transitions[tid.index()].anchor,
+                            trace: WitnessTrace::finite(
+                                steps,
+                                d,
+                                format!(
+                                    "WeakMP race on `{data_name}` via unsynchronized flag `{flag_name}`"
+                                ),
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+
+            let next_pid = d as usize * STRIDE + next_stage;
+            if !visited[next_pid] {
+                visited[next_pid] = true;
+                parent[next_pid] = pid as u32;
+                via_trans[next_pid] = tid;
+                q.push_back(next_pid);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +744,196 @@ mod tests {
         let ctx = EvalContext::new(&net, &db, &graph);
         let found = find_atomicity_violations(&ctx);
         assert!(found.iter().any(|w| w.pattern == AtomicityPattern::Av1LoadStoreStore));
+    }
+
+    #[test]
+    fn weak_memory_relaxed_mp_detects_unsynchronized_race() {
+        use pn_ir::NetArcKind;
+
+        let build_and_check = |use_release_acquire: bool| {
+            let mut db = DiagnosticDb::new();
+            let s0 = db.intern("producer");
+            let s1 = db.intern("consumer");
+            let u0 = db.add_exec_unit(
+                pn_ir::ExecUnitKind::OsThread,
+                "producer".into(),
+                s0,
+                SourceAnchorId::NONE,
+            );
+            let u1 = db.add_exec_unit(
+                pn_ir::ExecUnitKind::OsThread,
+                "consumer".into(),
+                s1,
+                SourceAnchorId::NONE,
+            );
+            let data_res = db.add_resource(
+                "DATA".into(),
+                None,
+                ResourceKind::AtomicCell {
+                    default_ord: AtomicOrd::Relaxed,
+                },
+                SourceAnchorId::NONE,
+                0,
+                0,
+            );
+            let flag_res = db.add_resource(
+                "READY".into(),
+                None,
+                ResourceKind::AtomicCell {
+                    default_ord: AtomicOrd::Relaxed,
+                },
+                SourceAnchorId::NONE,
+                0,
+                0,
+            );
+
+            let mut b = NetBuilder::new();
+            let p0_0 = b.add_place(
+                "p0_0".into(),
+                PlaceRoleKind::Control(u0),
+                1,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let p0_1 = b.add_place(
+                "p0_1".into(),
+                PlaceRoleKind::Control(u0),
+                0,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let p0_end = b.add_place(
+                "p0_end".into(),
+                PlaceRoleKind::FuncEnd(u0),
+                0,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let p1_0 = b.add_place(
+                "p1_0".into(),
+                PlaceRoleKind::Control(u1),
+                1,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let p1_1 = b.add_place(
+                "p1_1".into(),
+                PlaceRoleKind::Control(u1),
+                0,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let p1_end = b.add_place(
+                "p1_end".into(),
+                PlaceRoleKind::FuncEnd(u1),
+                0,
+                None,
+                SourceAnchorId::NONE,
+            );
+            let sb_p = b.add_place(
+                "sb_u0_data".into(),
+                PlaceRoleKind::StoreBuffer {
+                    unit: u0,
+                    res: data_res,
+                },
+                0,
+                Some(1),
+                SourceAnchorId::NONE,
+            );
+
+            let t_flush = b.add_transition(
+                "flush_data".into(),
+                Some(u0),
+                SemanticAction::AtomicFlush {
+                    unit: u0,
+                    res: data_res,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(sb_p, t_flush, 1);
+
+            let t_data_store = b.add_transition(
+                "p_store_data".into(),
+                Some(u0),
+                SemanticAction::AtomicStore {
+                    unit: u0,
+                    res: data_res,
+                    ord: AtomicOrd::Relaxed,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0_0, t_data_store, 1);
+            b.add_arc(sb_p, t_data_store, NetArcKind::Inhibitor(1));
+            b.add_output(t_data_store, sb_p, 1);
+            b.add_output(t_data_store, p0_1, 1);
+
+            let flag_store_ord = if use_release_acquire {
+                AtomicOrd::Release
+            } else {
+                AtomicOrd::Relaxed
+            };
+            let t_flag_store = b.add_transition(
+                "p_store_flag".into(),
+                Some(u0),
+                SemanticAction::AtomicStore {
+                    unit: u0,
+                    res: flag_res,
+                    ord: flag_store_ord,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p0_1, t_flag_store, 1);
+            if use_release_acquire {
+                b.add_arc(sb_p, t_flag_store, NetArcKind::Inhibitor(1));
+            }
+            b.add_output(t_flag_store, p0_end, 1);
+
+            let flag_load_ord = if use_release_acquire {
+                AtomicOrd::Acquire
+            } else {
+                AtomicOrd::Relaxed
+            };
+            let t_flag_load = b.add_transition(
+                "c_load_flag".into(),
+                Some(u1),
+                SemanticAction::AtomicLoad {
+                    unit: u1,
+                    res: flag_res,
+                    ord: flag_load_ord,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p1_0, t_flag_load, 1);
+            b.add_output(t_flag_load, p1_1, 1);
+
+            let t_data_load = b.add_transition(
+                "c_load_data".into(),
+                Some(u1),
+                SemanticAction::AtomicLoad {
+                    unit: u1,
+                    res: data_res,
+                    ord: AtomicOrd::Relaxed,
+                },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p1_1, t_data_load, 1);
+            b.add_output(t_data_load, p1_end, 1);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let ctx = EvalContext::new(&net, &db, &graph);
+            find_atomicity_violations(&ctx)
+                .into_iter()
+                .any(|w| w.pattern == AtomicityPattern::WeakMemoryMessagePassing)
+        };
+
+        assert!(
+            build_and_check(false),
+            "Relaxed message passing with StoreBuffer must report WeakMP race"
+        );
+        assert!(
+            !build_and_check(true),
+            "Release-Acquire synchronized message passing must clear StoreBuffer and report no WeakMP race"
+        );
     }
 }

@@ -231,6 +231,7 @@ fn end_to_end_regression_suite() {
         "av1-load-store-store",
         "av2-store-store-load",
         "av3-load-store-load",
+        "weak-mp-relaxed",
     ] {
         let res = run_bench_case(
             &repo_root,
@@ -543,6 +544,74 @@ fn end_to_end_regression_suite() {
     assert!(
         res_timer_dl.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-timer-order-deadlock` with --timer-order, got 0"
+    );
+
+    let res_rw_sandwich = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-rwlock-writer-sandwich-deadlock",
+        "tokio-rwlock-writer-sandwich-deadlock",
+        "tokio-rwlock-writer-sandwich-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_rw_sandwich.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-rwlock-writer-sandwich-deadlock`, got 0"
+    );
+
+    let res_custom_drop = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/custom-drop-lock-deadlock",
+        "custom-drop-lock-deadlock",
+        "custom-drop-lock-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_custom_drop.bug_count > 0,
+        "expected deadlock bugs > 0 for `custom-drop-lock-deadlock`, got 0"
+    );
+
+    let res_indirect = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/fn-ptr-indirect-deadlock",
+        "fn-ptr-indirect-deadlock",
+        "fn-ptr-indirect-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_indirect.bug_count > 0,
+        "expected deadlock bugs > 0 for `fn-ptr-indirect-deadlock`, got 0"
+    );
+
+    let res_loop_mpsc = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-loop-bounded-mpsc-deadlock",
+        "tokio-loop-bounded-mpsc-deadlock",
+        "tokio-loop-bounded-mpsc-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_loop_mpsc.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-loop-bounded-mpsc-deadlock`, got 0"
     );
 
     // 6. Custom temporal formula DSL & rich output artifact verification

@@ -479,6 +479,14 @@ pub enum CirTerminator {
         target: Option<u32>,
         anchor: SourceAnchorId,
     },
+    DropGlueCall {
+        callee_func: u32,
+        local: u32,
+        is_cleanup: bool,
+        target: Option<u32>,
+        unwind: Option<u32>,
+        anchor: SourceAnchorId,
+    },
     Fallthrough {
         target: Option<u32>,
         label: String,

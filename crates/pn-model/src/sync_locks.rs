@@ -1,5 +1,5 @@
 use pn_ir::{
-    AliasKey, CirProgram, CirTerminator, DiagnosticDb, LockKind, NetBuilder, PlaceId,
+    AliasKey, CirProgram, CirTerminator, DiagnosticDb, LockKind, NetArcKind, NetBuilder, PlaceId,
     PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 use rustc_hash::FxHashMap;
@@ -88,12 +88,22 @@ impl PrimitiveModel for SyncLockModel {
                 db.mark_summary_resource(res_id);
             }
             let pool_place = net.add_place(
-                display_name,
+                display_name.clone(),
                 PlaceRoleKind::ResourcePool(res_id),
                 cap,
                 Some(cap),
                 first_anchor,
             );
+            if is_rw {
+                let ww_place = net.add_place(
+                    format!("{display_name}_writer_waiting"),
+                    PlaceRoleKind::WriterWaiting(res_id),
+                    0,
+                    Some(16),
+                    first_anchor,
+                );
+                res.rwlock_writer_waiting.insert(res_id, ww_place);
+            }
             let _ = first_recv;
             for idx in group {
                 let (gk, rk, gkind, _, _) = guards[idx];
@@ -168,8 +178,21 @@ impl PrimitiveModel for SyncLockModel {
                     None,
                     Some(res_id),
                 );
-                let _ = try_t;
                 ctx.net.add_input(pool_place, enter_t, weight);
+                let mut writer_waiting_in = None;
+                let mut writer_waiting_inhibitor = None;
+                if effective_kind.is_rwlock()
+                    && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
+                {
+                    if is_write {
+                        ctx.net.add_output(try_t, ww_p, 1);
+                        ctx.net.add_input(ww_p, enter_t, 1);
+                        writer_waiting_in = Some(ww_p);
+                    } else {
+                        ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
+                        writer_waiting_inhibitor = Some(ww_p);
+                    }
+                }
                 let held_guard = ctx
                     .res
                     .held_guard_places
@@ -190,6 +213,8 @@ impl PrimitiveModel for SyncLockModel {
                         target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
                         anchor: *anchor,
                         label: format!("{fn_name}_bb{bb}_lock"),
+                        writer_waiting_in,
+                        writer_waiting_inhibitor,
                     });
                 }
                 ctx.connect_to_target(enter_t, *target);

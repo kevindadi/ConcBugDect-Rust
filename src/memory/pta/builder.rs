@@ -21,7 +21,7 @@ use rustc_middle::mir::{
     AggregateKind, Body, Const, LocalKind, Operand, Place, PlaceElem, ProjectionElem, Rvalue,
     StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Spanned;
 
 use super::constraint::{Constraint, ConstraintSet};
@@ -34,10 +34,13 @@ use crate::memory::ownership;
 /// A call site recorded during constraint building, to be resolved by the
 /// driver (which owns the cross-function `FuncMap`). For analyzable callees the
 /// driver emits interprocedural binding; otherwise the conservative model.
+#[derive(Clone)]
 pub struct PendingCall<'tcx> {
     /// Monomorphized callee, if the call is a direct `FnDef`; `None` for
     /// indirect calls (fn pointers / dynamic dispatch).
     pub callee: Option<(DefId, GenericArgs<'tcx>)>,
+    /// Value node for the callee function pointer or callable object on indirect/virtual calls.
+    pub callee_node: Option<LocId>,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
@@ -241,6 +244,8 @@ pub fn build_body<'a, 'tcx>(
     closure_envs: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
     closure_env_paths: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
     summary_nodes: &mut rustc_data_structures::fx::FxHashSet<LocId>,
+    fn_targets: &mut rustc_data_structures::fx::FxHashMap<super::loc::CiKey, Instance<'tcx>>,
+    fn_obj_ids: &mut rustc_data_structures::fx::FxHashMap<Instance<'tcx>, u64>,
 ) -> Vec<PendingCall<'tcx>> {
     let loop_bbs = compute_mir_loop_bbs(body);
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
@@ -257,6 +262,8 @@ pub fn build_body<'a, 'tcx>(
         closure_env_paths,
         summary_nodes,
         loop_bbs,
+        fn_targets,
+        fn_obj_ids,
         pending: Vec::new(),
         call_counter: 0,
         next_temp: 1_000_000,
@@ -278,6 +285,8 @@ pub fn build_body<'a, 'tcx>(
         } = &term.kind
         {
             builder.process_call(bb.as_u32(), callee, args, destination, registry);
+        } else if let TerminatorKind::Drop { place, .. } = &term.kind {
+            builder.process_drop(bb.as_u32(), place);
         }
     }
     // Address-taken seeding disabled until precision is improved: it still
@@ -370,6 +379,8 @@ struct ConstraintBuilder<'a, 'tcx> {
     summary_nodes: &'a mut rustc_data_structures::fx::FxHashSet<LocId>,
     /// Basic blocks belonging to natural loops in `body`.
     loop_bbs: rustc_data_structures::fx::FxHashSet<u32>,
+    fn_targets: &'a mut rustc_data_structures::fx::FxHashMap<super::loc::CiKey, Instance<'tcx>>,
+    fn_obj_ids: &'a mut rustc_data_structures::fx::FxHashMap<Instance<'tcx>, u64>,
     /// Call sites awaiting interprocedural resolution by the driver.
     pending: Vec<PendingCall<'tcx>>,
     /// Monotonic counter giving each call site a distinct fresh heap object.
@@ -430,7 +441,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let mut w = self.walk();
                 Some(w.place_value(p.local.as_u32(), &proj))
             }
-            Operand::Constant(c) => self.static_ref_global(c.const_),
+            Operand::Constant(c) => self
+                .static_ref_global(c.const_)
+                .or_else(|| self.fn_item_global(c.ty())),
             _ => None,
         }
     }
@@ -454,6 +467,54 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         // Return a node that *points to* the static object (the const value is
         // `&STATIC`), so `dst = const` copies `pts(temp) = {Global}` into the
         // destination rather than the empty points-to set of the object itself.
+        let temp = {
+            let mut w = self.walk();
+            w.fresh()
+        };
+        self.constraints.add(Constraint::AddressOf {
+            dst: temp,
+            obj: global,
+        });
+        Some(temp)
+    }
+
+    fn fn_item_global(&mut self, raw_ty: ty::Ty<'tcx>) -> Option<LocId> {
+        let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            self.typing_env,
+            ty::EarlyBinder::bind(self.tcx, raw_ty),
+        );
+        let inst = match *ty.kind() {
+            ty::TyKind::FnDef(did, substs) => {
+                if !did.is_local() || substs.has_non_region_param() {
+                    return None;
+                }
+                Instance::try_resolve(self.tcx, self.typing_env, did, substs.skip_binder())
+                    .ok()
+                    .flatten()?
+            }
+            ty::TyKind::Closure(did, substs) => {
+                if !did.is_local() || substs.has_non_region_param() {
+                    return None;
+                }
+                Instance::try_resolve(self.tcx, self.typing_env, did, substs)
+                    .ok()
+                    .flatten()?
+            }
+            _ => return None,
+        };
+        if !inst.def_id().is_local() || inst.args.has_non_region_param() {
+            return None;
+        }
+        let empty = self.arena.empty_path();
+        let next_idx = self.fn_obj_ids.len() as u64 + 1;
+        let gid = *self
+            .fn_obj_ids
+            .entry(inst)
+            .or_insert_with(|| 0x8000_0000_0000_0000 | next_idx);
+        let global = self.arena.global(gid, empty);
+        let ck = self.arena.ci_key(global);
+        self.fn_targets.insert(ck, inst);
         let temp = {
             let mut w = self.walk();
             w.fresh()
@@ -568,12 +629,18 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 AggregateKind::Closure(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> =
                         substs.as_closure().upvar_tys().into_iter().collect();
-                    self.process_closure_aggregate(lhs_local, *def_id, &upvar_tys, fields);
+                    self.process_closure_aggregate(
+                        lhs_local,
+                        *def_id,
+                        Some(*substs),
+                        &upvar_tys,
+                        fields,
+                    );
                 }
                 AggregateKind::Coroutine(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> =
                         substs.as_coroutine().upvar_tys().into_iter().collect();
-                    self.process_closure_aggregate(lhs_local, *def_id, &upvar_tys, fields);
+                    self.process_closure_aggregate(lhs_local, *def_id, None, &upvar_tys, fields);
                 }
                 AggregateKind::CoroutineClosure(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> = substs
@@ -581,7 +648,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .upvar_tys()
                         .into_iter()
                         .collect();
-                    self.process_closure_aggregate(lhs_local, *def_id, &upvar_tys, fields);
+                    self.process_closure_aggregate(lhs_local, *def_id, None, &upvar_tys, fields);
                 }
                 other => {
                     self.assign_aggregate(lhs_local, &lhs_proj, other, fields);
@@ -655,6 +722,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         &mut self,
         dst_local: u32,
         def_id: DefId,
+        closure_substs: Option<GenericArgs<'tcx>>,
         upvar_tys: &[ty::Ty<'tcx>],
         fields: &rustc_index::IndexVec<rustc_abi::FieldIdx, Operand<'tcx>>,
     ) {
@@ -670,6 +738,16 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             },
             empty,
         );
+        if let Some(substs) = closure_substs
+            && def_id.is_local()
+            && !substs.has_non_region_param()
+            && let Ok(Some(inst)) = Instance::try_resolve(self.tcx, self.typing_env, def_id, substs)
+            && inst.def_id().is_local()
+            && !inst.args.has_non_region_param()
+        {
+            let ck = self.arena.ci_key(clo_heap);
+            self.fn_targets.insert(ck, inst);
+        }
 
         // Record the def-site environment heap so the closure/coroutine body's
         // env param (`_1`) can later be bound to it by the driver. A closure may
@@ -751,6 +829,48 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             dst: dst_slot,
             obj: clo_heap,
         });
+    }
+
+    fn process_drop(&mut self, bb: u32, place: &Place<'tcx>) {
+        let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            self.typing_env,
+            ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
+        );
+        let dtor_defs = crate::frontend::callgraph::collect_local_custom_drop_defs(
+            self.tcx,
+            self.typing_env,
+            drop_ty,
+            0,
+        );
+        if dtor_defs.is_empty() {
+            return;
+        }
+        let proj = Self::proj_kinds(place.projection);
+        let mut w = self.walk();
+        let self_addr = w.place_addr(place.local.as_u32(), &proj);
+        for (dtor_did, dtor_substs) in dtor_defs {
+            self.call_counter += 1;
+            let empty = self.arena.empty_path();
+            let fresh_heap = self.arena.heap(
+                AllocSite {
+                    func: self.func,
+                    bb,
+                    idx: self.call_counter,
+                },
+                empty,
+            );
+            let mut w2 = self.walk();
+            let dest = w2.fresh();
+            self.pending.push(PendingCall {
+                callee: Some((dtor_did, dtor_substs)),
+                callee_node: None,
+                bb,
+                dest,
+                args: smallvec::smallvec![Some(self_addr)],
+                fresh_heap,
+            });
+        }
     }
 
     fn process_call(
@@ -847,6 +967,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
                 self.pending.push(PendingCall {
                     callee: Some((clo_def, clo_substs)),
+                    callee_node: None,
                     bb,
                     dest: clo_dest,
                     args: {
@@ -963,9 +1084,19 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             if registry.try_specialized(self.tcx, def_id, substs, &nodes, self.constraints) {
                 return;
             }
+            let def_path = self.tcx.def_path_str(def_id);
+            let is_fn_trait_call = def_path.contains("Fn::call")
+                || def_path.contains("FnMut::call_mut")
+                || def_path.contains("FnOnce::call_once");
             // Analyzable-or-not is decided by the driver; record for binding.
+            let callee_node = if is_fn_trait_call {
+                nodes.args.first().copied().flatten()
+            } else {
+                None
+            };
             self.pending.push(PendingCall {
                 callee: Some((def_id, substs)),
+                callee_node,
                 bb,
                 dest: nodes.dest,
                 args: nodes.args,
@@ -973,8 +1104,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             });
         } else {
             // Indirect call (fn pointer / dynamic dispatch).
+            let callee_node = self.operand_value(callee);
             self.pending.push(PendingCall {
                 callee: None,
+                callee_node,
                 bb,
                 dest,
                 args: arg_nodes,

@@ -23,9 +23,12 @@ pub struct PnConfig {
     /// Reduce the Petri net before state-graph construction.
     #[serde(default = "default_reduce_net")]
     pub reduce_net: bool,
-    /// Break CFG back edges at MIR level (remove simple cycles).
+    /// Break CFG back edges at MIR level (legacy switch: `false` maps to `KeepAll`).
     #[serde(default = "default_true")]
     pub break_cfg_cycles: bool,
+    /// CFG cycle retention policy for loop modeling (`resource_touching` by default).
+    #[serde(default)]
+    pub cycle_retention_policy: CycleRetentionPolicy,
     /// Enable partial-order reduction (POR) to skip redundant interleavings of independent transitions.
     #[serde(default)]
     pub por_enabled: bool,
@@ -81,6 +84,20 @@ pub struct PnConfig {
     pub specs: BTreeMap<String, String>,
 }
 
+/// CFG back-edge retention policy for MIR -> CIR translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CycleRetentionPolicy {
+    /// Cut every CFG back-edge cleanly (legacy acyclic abstraction).
+    BreakAll,
+    /// Retain natural loops whose blocks touch concurrency resources, atomics,
+    /// awaits, spawns/joins, or shared memory; cut pure arithmetic loops.
+    #[default]
+    ResourceTouching,
+    /// Retain all CFG back-edges.
+    KeepAll,
+}
+
 /// Policy for pointer-analysis results that are Unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +116,7 @@ impl Default for PnConfig {
             entry_reachable: true,
             reduce_net: default_reduce_net(),
             break_cfg_cycles: default_true(),
+            cycle_retention_policy: CycleRetentionPolicy::default(),
             por_enabled: false,
             translate_concurrent_roots: default_true(),
             thread_spawn: default_thread_spawn(),
@@ -138,6 +156,18 @@ fn default_pta_k() -> usize {
 }
 
 impl PnConfig {
+    /// Resolve the effective CFG cycle retention policy, preserving backward
+    /// compatibility when `break_cfg_cycles = false` is set explicitly.
+    pub fn effective_cycle_policy(&self) -> CycleRetentionPolicy {
+        if !self.break_cfg_cycles
+            && self.cycle_retention_policy == CycleRetentionPolicy::ResourceTouching
+        {
+            CycleRetentionPolicy::KeepAll
+        } else {
+            self.cycle_retention_policy
+        }
+    }
+
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         if !path.exists() {
