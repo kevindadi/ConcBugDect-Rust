@@ -2196,4 +2196,123 @@ use pn_ir::{
             "multi-callee indirect Call fan-out must preserve deadlock on second callee"
         );
     }
+
+    #[test]
+    fn loop_backedge_detects_second_iteration_channel_deadlock() {
+        use pn_ir::{ChannelEndpoint, ChannelKind};
+
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let ty_sender = db.intern("tokio::sync::mpsc::Sender<i32>");
+        let ty_receiver = db.intern("tokio::sync::mpsc::Receiver<i32>");
+        let pair_key = db.intern("loop_mpsc_pair");
+        let var_tx = db.intern("tx");
+        let var_rx = db.intern("_rx");
+        let tx_key = AliasKey::new(0, 1);
+        let rx_key = AliasKey::new(0, 2);
+
+        let build_prog = |retain_backedge: bool| CirProgram {
+            crate_name: "loop_mpsc_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: true,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                locals: vec![
+                    CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(var_tx),
+                        ty_str: ty_sender,
+                        tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                            channel_kind: ChannelKind::TokioMpsc { bound: Some(1) },
+                            endpoint: ChannelEndpoint::Sender,
+                            pair_key,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 2,
+                        field: None,
+                        var_name: Some(var_rx),
+                        ty_str: ty_receiver,
+                        tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                            channel_kind: ChannelKind::TokioMpsc { bound: Some(1) },
+                            endpoint: ChannelEndpoint::Receiver,
+                            pair_key,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                ],
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Switch {
+                            targets: vec![1, 2],
+                            is_coroutine_entry_dispatch: false,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::ChannelSend {
+                            chan_key: tx_key,
+                            pair_key: Some(pair_key),
+                            target: Some(if retain_backedge { 0 } else { 2 }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        // Keep unused variable clean while reflecting both endpoints registered in CIR.
+        let _ = rx_key;
+
+        let net_with_cycle = compile_cir_to_net(
+            &build_prog(true),
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net_with_cycle, 10_000);
+        assert!(
+            has_deadlock,
+            "retaining resource-touching loop back-edge must detect capacity-1 channel deadlock on second send"
+        );
+
+        let net_cut_cycle = compile_cir_to_net(
+            &build_prog(false),
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states_cut, has_deadlock_cut) = simulate_net_reachable(&net_cut_cycle, 10_000);
+        assert!(
+            !has_deadlock_cut,
+            "cutting loop back-edge would miss the second-iteration capacity-1 channel deadlock"
+        );
+    }
 }

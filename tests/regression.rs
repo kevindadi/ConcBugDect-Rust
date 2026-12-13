@@ -526,6 +526,23 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `fn-ptr-indirect-deadlock`, got 0"
     );
 
+    let res_loop_mpsc = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/tokio-async/tokio-loop-bounded-mpsc-deadlock",
+        "tokio-loop-bounded-mpsc-deadlock",
+        "tokio-loop-bounded-mpsc-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_loop_mpsc.bug_count > 0,
+        "expected deadlock bugs > 0 for `tokio-loop-bounded-mpsc-deadlock`, got 0"
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,
