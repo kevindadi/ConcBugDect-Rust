@@ -278,6 +278,9 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
         SemanticAction::AtomicRmw { res, ord, .. } => {
             format!("atomic RMW `{}` ({ord:?})", res_name(db, *res))
         }
+        SemanticAction::AtomicFlush { res, .. } => {
+            format!("flush buffered store to `{}`", res_name(db, *res))
+        }
         SemanticAction::SharedMem(evs) => {
             let names: Vec<String> = evs
                 .iter()

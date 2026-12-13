@@ -22,6 +22,7 @@ pub struct LowerOptions {
     pub emit_atomic_ordering_segments: bool,
     pub emit_shared_mem: bool,
     pub timer_ordering: bool,
+    pub model_weak_memory_store_buffer: bool,
 }
 
 impl Default for LowerOptions {
@@ -34,6 +35,7 @@ impl Default for LowerOptions {
             emit_atomic_ordering_segments: true,
             emit_shared_mem: true,
             timer_ordering: false,
+            model_weak_memory_store_buffer: true,
         }
     }
 }
@@ -516,7 +518,48 @@ pub fn compile_cir_to_net(
         &pending_contend_yields,
     );
 
+    // 4c. Enforce StoreBuffer drainage before Release/AcqRel/SeqCst atomics & function returns.
+    finalize_store_buffer_barriers(&mut net, opts);
+
     net.build()
+}
+
+fn finalize_store_buffer_barriers(net: &mut NetBuilder, opts: &LowerOptions) {
+    if !opts.model_weak_memory_store_buffer {
+        return;
+    }
+    let mut by_unit: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+    for p in net.places() {
+        if let PlaceRoleKind::StoreBuffer { unit, .. } = p.role {
+            by_unit.entry(unit).or_default().push(p.id);
+        }
+    }
+    if by_unit.is_empty() {
+        return;
+    }
+    let mut barriers: Vec<(PlaceId, TransId)> = Vec::new();
+    for t in net.transitions() {
+        let flush_unit = match t.action {
+            SemanticAction::AtomicStore { unit, ord, .. }
+            | SemanticAction::AtomicRmw { unit, ord, .. }
+                if ord.is_release_or_stronger() =>
+            {
+                Some(unit)
+            }
+            SemanticAction::FuncReturn { unit } => Some(unit),
+            _ => None,
+        };
+        if let Some(u) = flush_unit
+            && let Some(sb_places) = by_unit.get(&u)
+        {
+            for &sb_place in sb_places {
+                barriers.push((sb_place, t.id));
+            }
+        }
+    }
+    for (sb_place, tid) in barriers {
+        net.add_arc(sb_place, tid, NetArcKind::Inhibitor(1));
+    }
 }
 
 fn collect_transitive_callees(

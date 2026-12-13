@@ -229,6 +229,7 @@ fn end_to_end_regression_suite() {
         "av1-load-store-store",
         "av2-store-store-load",
         "av3-load-store-load",
+        "weak-mp-relaxed",
     ] {
         let res = run_bench_case(
             &repo_root,
