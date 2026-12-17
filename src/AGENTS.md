@@ -1,0 +1,44 @@
+# src/AGENTS.md — Compiler Driver, MIR Frontend & k-CFA PTA
+
+This directory contains everything that links against `rustc_private` (pinned to `nightly-2026-11-30` in [`../rust-toolchain.toml`](../rust-toolchain.toml)). Its sole purpose is to extract a compiler-independent `pn_ir::CirProgram` and `pn_ir::DiagnosticDb`, then drive the `crates/` analysis pipeline.
+
+---
+
+## 1. Module Map
+
+| File / Dir | Key Entry Points | Role |
+| --- | --- | --- |
+| `src/bin/pn.rs`, `src/lib.rs` | `run()` | `RUSTC_WRAPPER` binary; injects `--sysroot` and `-Zalways-encode-mir`, parses `PN_FLAGS`, enters `rustc_driver` |
+| `src/bin/cargo-pn.rs` | `in_cargo_pta()` | `cargo pn` subcommand; configures sysroot shared-lib env (`PATH`/`LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH`) and normalizes `--pn-analysis-dir` |
+| `src/callback.rs` | `PTACallbacks` | Compiler callbacks: forces `OptLevel::No` + `DebugInfo::None`; drives `CallGraph` -> `AliasEngine` -> 1-round indirect expansion -> `extract_mir_cir` -> `pn-model` -> `pn-engine` -> `pn-check` -> `pn-report` |
+| `src/options.rs`, `src/config.rs` | `Options`, `PnConfig` | CLI flag parsing (`clap`) and `pn.toml` deserialization (`CycleRetentionPolicy`, `AliasUnknownPolicy`, `KeyApiRegex` patterns) |
+| `src/frontend/callgraph.rs` | `CallGraph` | Monomorphized CGU `MonoItem::Fn` BFS, spawn/join classification (`classify_async_join_by_ty` on `JoinHandle::poll`), nested callable discovery, local custom `Drop` glue discovery, 1-round PTA indirect callee expansion |
+| `src/frontend/coroutine_layout.rs` | `CoroutineLayoutResolver` | Maps coroutine `Downcast(variant).field` via `tcx.coroutine_layout` into `COROUTINE_SAVED_FIELD_TAG` (`0x8000_0000`) canonical slots and inspects `body.coroutine_drop()` |
+| `src/frontend/blocking.rs` | `BlockingCollector` | Detects sync `MutexGuard` / `RwLock*Guard` / `Condvar` (excluding async/tokio/loom paths) and traces receiver lock objects |
+| `src/frontend/mir_to_cir.rs` | `extract_mir_cir()` | Reachability scoping, 3-pass 2-hop Tokio Future tracking, `select!`/`join!` `poll_fn` lowering, channel pairing & EOF target discovery, `CycleRetentionPolicy`, `PredicateFlag` bool tracking, `SharedMemAccess` & atomic lowering |
+| `src/frontend/api_regex.rs`, `mir_utils.rs` | `KeyApiRegex`, `atomic_api_from_name` | Regex API matchers and MIR helper utilities |
+| `src/memory/pointsto.rs`, `alias_engine.rs` | `AliasId`, `AliasEngine` | Query interface & eager wrapper over `PtaAliasAnalysis` |
+| `src/memory/ownership.rs` | `is_arc_or_rc_clone`, `is_lock_acquire`, etc. | Path-string recognizers used by `BlockingCollector` and PTA models |
+| `src/memory/pta/` | `PointerAnalysis`, `PtaAliasAnalysis`, `ConstraintBuilder`, `Solver` | Andersen inclusion k-CFA pointer analysis (`builder.rs`, `analysis.rs`, `solver.rs`, `loc.rs`, `model/*.rs`, `adapter.rs`) |
+
+---
+
+## 2. Critical Contracts & Known Traps When Editing `src/`
+
+1. **Compiler Settings**: `PTACallbacks::config` sets `OptLevel::No` and `DebugInfo::None`. Because `OptLevel::No` emits `TerminatorKind::Assert` on arithmetic/bounds checks, be aware of `mir_to_cir.rs:1201-1202` (`skip_stmts` on `Assert` blocks) when touching shared-memory collection.
+2. **Indirect Call Expansion Ordering**: `callback.rs:222-231` runs `AliasEngine::new`, discovers `FnPtr` / `Fn*` targets once, drops `AliasEngine`, updates `CallGraph`, and rebuilds `AliasEngine`. Any change to `CallGraph` reachability must happen before `extract_mir_cir`.
+3. **Coroutine Environment vs Closure Environment**: In `src/memory/pta/analysis.rs`, closures bind `_1.field_i ⊇ clo_heap.field_i`, whereas coroutines (`tcx.is_coroutine(def_id)`) bind `_1.0` (`Pin<&mut State>`) to `clo_heap` so `(*_1.0 as variant#N).k` resolves correctly.
+4. **Coroutine Guard Encoding**: `CoroutineLayoutResolver` encodes saved locals with `COROUTINE_SAVED_FIELD_TAG = 0x8000_0000` so they never collide with upvar indices (`0, 1, 2, ...`).
+5. **POR Gating**: `callback.rs:384` disables POR (`use_por = false`) whenever `DataRace`, `All`, `Check`, or `--spec` is active (`needs_shared_mem`), while leaving `--por` enabled for `Deadlock`, `Starvation`, `Atomic`, `Async`, `Order`.
+6. **Known Frontend/PTA Bugs**: Before diagnosing unexpected analysis results or modifying `mir_to_cir.rs` / `pta/`, check Section 2.1 and 3.1 of [`../docs/false-positives-and-negatives.md`](../docs/false-positives-and-negatives.md) (e.g., `seen_defs` monomorphization dedup, `RawPtr` assign write bug, `UnknownModel` missing `&mut` write-through, `leaf_field_paths` enum gap, `pn.toml` `'r...'` typo).
+
+---
+
+## 3. Testing `src/`
+
+Ensure the `rustc` sysroot library directory is on `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`:
+```bash
+cargo test --lib
+cargo test --test regression -- --nocapture
+```
+Use `cargo test --test regression` after any change to `src/` — it builds `pn` and runs end-to-end checks across `bench/deadlock/`, `bench/data-race/`, `bench/atomic-violation/`, and `bench/tokio-async/`.
