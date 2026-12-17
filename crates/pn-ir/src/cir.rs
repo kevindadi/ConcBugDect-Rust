@@ -101,9 +101,10 @@ impl PointsToIndex {
             }
         }
 
-        if conservative_on_empty && (!self.points_to.contains_key(a) || !self.points_to.contains_key(b))
+        if conservative_on_empty
+            && (!self.points_to.contains_key(a) || !self.points_to.contains_key(b))
         {
-            return false;
+            return true;
         }
         false
     }

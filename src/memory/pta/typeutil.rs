@@ -29,6 +29,14 @@ pub fn leaf_field_paths<'tcx>(
     flatten(tcx, typing_env, ty, empty, 0, arena, &mut out);
     if out.is_empty() {
         out.push(empty);
+    } else {
+        let mut seen = Vec::with_capacity(out.len());
+        for p in out.drain(..) {
+            if !seen.contains(&p) {
+                seen.push(p);
+            }
+        }
+        out = seen;
     }
     out
 }
@@ -60,6 +68,20 @@ fn flatten<'tcx>(
                 let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, *args));
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, fty, p, depth + 1, arena, out);
+            }
+        }
+        TyKind::Adt(def, args) if def.is_enum() => {
+            let mut has_fields = false;
+            for variant in def.variants() {
+                for (i, f) in variant.fields.iter().enumerate() {
+                    has_fields = true;
+                    let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, *args));
+                    let p = arena.extend_path(path, ProjElem::Field(i as u32));
+                    flatten(tcx, env, fty, p, depth + 1, arena, out);
+                }
+            }
+            if !has_fields {
+                out.push(path);
             }
         }
         TyKind::Closure(_, args) => {

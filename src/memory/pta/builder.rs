@@ -46,6 +46,7 @@ pub struct PendingCall<'tcx> {
     pub bb: u32,
     pub dest: LocId,
     pub args: SmallVec<[Option<LocId>; 4]>,
+    pub mut_ref_args: SmallVec<[bool; 4]>,
     pub fresh_heap: LocId,
 }
 
@@ -596,6 +597,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             })
             .collect();
         let has_deref = src_proj.iter().any(|e| matches!(e, ProjKind::Deref));
+        if has_deref {
+            return;
+        }
 
         let paths = leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
         for p in paths {
@@ -605,12 +609,16 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             let dst = self
                 .arena
                 .var_ctx(self.ctx.clone(), self.func, lhs_local, p);
-            let src_slot_path = if has_deref {
+            let src_slot_path = if src_prefix.is_empty() {
                 p
             } else {
-                let mut combined = p;
-                for e in src_prefix.iter().rev() {
+                let tail: Vec<ProjElem> = self.arena.path(p).to_vec();
+                let mut combined = self.arena.empty_path();
+                for e in &src_prefix {
                     combined = self.arena.extend_path(combined, *e);
+                }
+                for e in tail {
+                    combined = self.arena.extend_path(combined, e);
                 }
                 combined
             };
@@ -868,6 +876,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 bb,
                 dest,
                 args: smallvec::smallvec![Some(self_addr)],
+                mut_ref_args: smallvec::smallvec![true],
                 fresh_heap,
             });
         }
@@ -912,8 +921,20 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         };
 
         let mut arg_nodes: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
+        let mut mut_ref_args: SmallVec<[bool; 4]> = SmallVec::new();
         for a in args {
             arg_nodes.push(self.operand_value(&a.node));
+            let arg_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                self.typing_env,
+                ty::EarlyBinder::bind(self.tcx, a.node.ty(self.body, self.tcx)),
+            );
+            let is_mut = matches!(
+                arg_ty.kind(),
+                ty::Ref(_, _, rustc_middle::mir::Mutability::Mut)
+                    | ty::RawPtr(_, rustc_middle::mir::Mutability::Mut)
+            );
+            mut_ref_args.push(is_mut);
         }
 
         // Closures are interprocedural: any closure passed by value will be invoked
@@ -975,6 +996,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         v.push(Some(clo_obj));
                         v
                     },
+                    mut_ref_args: smallvec::smallvec![],
                     fresh_heap: clo_heap,
                 });
             }
@@ -1073,6 +1095,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             let nodes = CallNodes {
                 dest,
                 args: arg_nodes,
+                mut_ref_args: mut_ref_args.clone(),
                 fresh_heap,
             };
             if ownership::is_index(def_id, self.tcx) {
@@ -1100,6 +1123,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 bb,
                 dest: nodes.dest,
                 args: nodes.args,
+                mut_ref_args: nodes.mut_ref_args,
                 fresh_heap: nodes.fresh_heap,
             });
         } else {
@@ -1111,6 +1135,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 bb,
                 dest,
                 args: arg_nodes,
+                mut_ref_args,
                 fresh_heap,
             });
         }

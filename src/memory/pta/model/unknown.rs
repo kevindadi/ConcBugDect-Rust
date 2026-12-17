@@ -39,13 +39,36 @@ impl CallModel for UnknownModel {
                 });
             }
         }
+        for (i, arg) in nodes.args.iter().enumerate() {
+            if nodes.mut_ref_args.get(i) == Some(&true)
+                && let Some(mut_dst) = arg
+            {
+                out.add(Constraint::Store {
+                    dst: *mut_dst,
+                    src: nodes.fresh_heap,
+                });
+                for (j, other) in nodes.args.iter().enumerate() {
+                    if j != i
+                        && let Some(other_arg) = other
+                    {
+                        out.add(Constraint::Store {
+                            dst: *mut_dst,
+                            src: *other_arg,
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::pta::context::Context;
+    use crate::memory::pta::loc::LocArena;
     use crate::memory::pta::model::CallNodes;
+    use crate::memory::pta::solver::Solver;
     use smallvec::smallvec;
 
     #[test]
@@ -54,6 +77,7 @@ mod tests {
         let nodes = CallNodes {
             dest: 0,
             args: smallvec![Some(1u32), None, Some(2u32)],
+            mut_ref_args: smallvec![false, false, false],
             fresh_heap: 9,
         };
         let mut cs = ConstraintSet::default();
@@ -64,5 +88,46 @@ mod tests {
             .any(|c| *c == Constraint::AddressOf { dst: 0, obj: 9 }));
         assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: 0, src: 1 }));
         assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: 0, src: 2 }));
+    }
+
+    #[test]
+    fn unknown_writes_other_args_into_mut_ref_slots() {
+        let model = UnknownModel;
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let ctx = Context::empty();
+        let dest = arena.var_ctx(ctx.clone(), 0, 0, empty);
+        let out_ref = arena.var_ctx(ctx.clone(), 0, 1, empty);
+        let out_slot = arena.var_ctx(ctx.clone(), 0, 2, empty);
+        let src_ptr = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let target_obj = arena.var_ctx(ctx.clone(), 0, 4, empty);
+        let loaded_out = arena.var_ctx(ctx.clone(), 0, 5, empty);
+        let fresh_heap = arena.var_ctx(ctx, 0, 6, empty);
+
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf {
+            dst: out_ref,
+            obj: out_slot,
+        });
+        cs.add(Constraint::AddressOf {
+            dst: src_ptr,
+            obj: target_obj,
+        });
+
+        let nodes = CallNodes {
+            dest,
+            args: smallvec![Some(out_ref), Some(src_ptr)],
+            mut_ref_args: smallvec![true, false],
+            fresh_heap,
+        };
+        model.emit(&nodes, &mut cs);
+        cs.add(Constraint::Load {
+            dst: loaded_out,
+            src: out_ref,
+        });
+
+        let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
+        assert!(pts.points_to(out_slot).contains(&target_obj));
+        assert!(pts.points_to(loaded_out).contains(&target_obj));
     }
 }

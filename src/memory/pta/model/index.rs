@@ -47,6 +47,7 @@ mod tests {
         let nodes = CallNodes {
             dest: 5,
             args: smallvec![Some(2u32), None],
+            mut_ref_args: smallvec![false, false],
             fresh_heap: 9,
         };
         let mut cs = ConstraintSet::default();

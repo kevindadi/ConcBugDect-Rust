@@ -46,6 +46,32 @@ use pn_ir::{
     }
 
     #[test]
+    fn alias_unifier_honors_conservative_on_empty_with_field_guard() {
+        let pts = PointsToIndex::default();
+        let f0 = AliasKey::with_field(0, 1, Some(0));
+        let f1_same_field = AliasKey::with_field(1, 2, Some(0));
+        let f1_diff_field = AliasKey::with_field(1, 3, Some(1));
+
+        let (groups_cons, merges_cons) = alias_unifier::unify_alias_keys_tracked(
+            &[f0, f1_same_field, f1_diff_field],
+            &pts,
+            true,
+        );
+        assert_eq!(merges_cons, 1);
+        assert_eq!(groups_cons.len(), 2);
+        assert_eq!(groups_cons[0], vec![0, 1]);
+        assert_eq!(groups_cons[1], vec![2]);
+
+        let (groups_strict, merges_strict) = alias_unifier::unify_alias_keys_tracked(
+            &[f0, f1_same_field, f1_diff_field],
+            &pts,
+            false,
+        );
+        assert_eq!(merges_strict, 0);
+        assert_eq!(groups_strict.len(), 3);
+    }
+
+    #[test]
     fn compiles_ab_ba_cir_to_compiled_net_with_two_mutexes() {
         let mut db = DiagnosticDb::new();
         let f_main = db.intern("main");

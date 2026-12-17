@@ -26,6 +26,7 @@ pub mod unknown;
 pub struct CallNodes {
     pub dest: LocId,
     pub args: SmallVec<[Option<LocId>; 4]>,
+    pub mut_ref_args: SmallVec<[bool; 4]>,
     /// A fresh allocation object available to conservative models.
     pub fresh_heap: LocId,
 }
@@ -63,6 +64,7 @@ impl ModelRegistry {
                 Box::new(arc_rc::ArcRcDerefModel),
                 Box::new(index::IndexModel),
                 Box::new(atomic::AtomicPtrStoreModel),
+                Box::new(atomic::AtomicPtrLoadModel),
             ],
             fallback: unknown::UnknownModel,
         }

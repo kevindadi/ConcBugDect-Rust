@@ -24,10 +24,20 @@ impl UnifyKey for CandKey {
 pub fn unify_alias_keys(
     candidates: &[AliasKey],
     pts: &PointsToIndex,
-    _conservative_on_empty: bool,
+    conservative_on_empty: bool,
 ) -> Vec<Vec<usize>> {
+    unify_alias_keys_tracked(candidates, pts, conservative_on_empty).0
+}
+
+/// Group `candidates` into equivalence classes and also return the count of
+/// cross-function unknown-provenance merges performed when `conservative_on_empty` is set.
+pub fn unify_alias_keys_tracked(
+    candidates: &[AliasKey],
+    pts: &PointsToIndex,
+    conservative_on_empty: bool,
+) -> (Vec<Vec<usize>>, usize) {
     if candidates.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let mut uf: InPlaceUnificationTable<CandKey> = InPlaceUnificationTable::new();
@@ -88,6 +98,35 @@ pub fn unify_alias_keys(
         }
     }
 
+    let mut conservative_merges = 0usize;
+    if conservative_on_empty {
+        let is_unknown = |ak: &AliasKey| {
+            !pts.points_to.contains_key(ak) && !pts.type_param_groups.contains_key(ak)
+        };
+        let unknown_indices: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ak)| is_unknown(ak).then_some(idx))
+            .collect();
+        for i_pos in 0..unknown_indices.len() {
+            let i = unknown_indices[i_pos];
+            for &j in &unknown_indices[(i_pos + 1)..] {
+                let a = &candidates[i];
+                let b = &candidates[j];
+                if a.func_id == b.func_id {
+                    continue;
+                }
+                let field_conflict = matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
+                let arr_conflict =
+                    matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
+                if !field_conflict && !arr_conflict && uf.find(keys[i]) != uf.find(keys[j]) {
+                    uf.union(keys[i], keys[j]);
+                    conservative_merges += 1;
+                }
+            }
+        }
+    }
+
     let mut buckets: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
     let mut order: Vec<u32> = Vec::new();
     for (idx, &k) in keys.iter().enumerate() {
@@ -101,10 +140,11 @@ pub fn unify_alias_keys(
             .push(idx);
     }
 
-    order
+    let groups = order
         .into_iter()
         .filter_map(|r| buckets.remove(&r))
-        .collect()
+        .collect();
+    (groups, conservative_merges)
 }
 
 /// Inverted alias lookup index for querying "which registered resource keys may alias `query`?"

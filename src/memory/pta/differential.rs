@@ -118,6 +118,7 @@ mod tests {
         let nodes = CallNodes {
             dest,
             args: SmallVec::from_vec(vec![Some(arg_ptr)]),
+            mut_ref_args: SmallVec::from_vec(vec![false]),
             fresh_heap: heap,
         };
         registry.apply_unknown(&nodes, &mut cand_cs);

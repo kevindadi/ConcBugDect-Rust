@@ -86,6 +86,7 @@ mod tests {
         let nodes = CallNodes {
             dest: 0,
             args: smallvec![Some(1u32)],
+            mut_ref_args: smallvec![false],
             fresh_heap: 9,
         };
         let mut cs = ConstraintSet::default();
@@ -102,6 +103,7 @@ mod tests {
         let nodes = CallNodes {
             dest: 0,
             args: smallvec![None],
+            mut_ref_args: smallvec![false],
             fresh_heap: 9,
         };
         let mut cs = ConstraintSet::default();
@@ -115,6 +117,7 @@ mod tests {
         let nodes = CallNodes {
             dest: 0,
             args: smallvec![Some(1u32)],
+            mut_ref_args: smallvec![false],
             fresh_heap: 9,
         };
         let mut cs = ConstraintSet::default();

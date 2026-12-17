@@ -116,4 +116,17 @@ mod tests {
         assert!(!net.is_deadlock_marking(&[0, 1, 0]));
         assert!(net.all_units_finished(&[0, 1, 0]));
     }
+
+    #[test]
+    fn points_to_may_alias_honors_conservative_on_empty_flag() {
+        let mut pts = PointsToIndex::default();
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert(1);
+        let k_known = AliasKey::new(0, 1);
+        let k_unknown = AliasKey::new(1, 2);
+        pts.insert_points_to(k_known, bm);
+
+        assert!(pts.may_alias(&k_known, &k_unknown, true));
+        assert!(!pts.may_alias(&k_known, &k_unknown, false));
+    }
 }

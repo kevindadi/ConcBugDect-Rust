@@ -371,6 +371,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let nodes = CallNodes {
             dest: pc.dest,
             args: pc.args,
+            mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,
         };
         self.registry.apply_unknown(&nodes, &mut self.constraints);
