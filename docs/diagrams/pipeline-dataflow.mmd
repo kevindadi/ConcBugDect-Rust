@@ -1,0 +1,48 @@
+flowchart TD
+    START["cargo pn / RUSTC_WRAPPER=pn (OptLevel::No, -Zalways-encode-mir)"]
+    MONO["tcx.collect_and_partition_mono_items() -> MonoItem::Fn"]
+    CG["CallGraph::analyze(instances, KeyApiRegex)"]
+    VIZ_MIR["Dump mir/*.dot (--viz-mir) & callgraph.dot (--viz-callgraph)"]
+    STOP_CG{"--stop-after mir | callgraph?"}
+
+    PTA1["AliasEngine::new() -> PtaAliasAnalysis::with_k(pta_k)"]
+    IND["CallGraph::collect_indirect_callees_via_pta()"]
+    PTA2{"Discovered indirect callees?"}
+    REBUILD["resolve_indirect_callees_via_pta() + Rebuild AliasEngine"]
+
+    CIR["extract_mir_cir() -> (CirProgram, DiagnosticDb)"]
+    VIZ_CIR["Dump cir.txt (--viz-cir) & points_to_report.txt (--viz-pointsto)"]
+    STOP_PTA{"--stop-after pointsto or -m pointsto?"}
+
+    SPECS["Parse --spec, pn.toml [specs], #[pn::spec]"]
+    COMPILE["pn_model::compile_cir_to_net(&cir, &mut db, &registry, &lower_opts)"]
+    VIZ_RAW["Dump petrinet_raw.dot (--viz-petrinet)"]
+    REDUCE{"reduce_net enabled?"}
+    REDUCER["PropertyPreservingReducer::reduce(&raw_net, &VisibleSet)"]
+    STOP_PN{"--stop-after petrinet?"}
+
+    EXPLORE["pn_engine::explore(&net, &ExploreConfig) -> CsrStateGraph"]
+    TRUNC{"csr_graph.truncated?"}
+    WARN_TRUNC["db.push_warning(StateSpaceTruncated)"]
+    STOP_SG{"--stop-after stategraph?"}
+
+    CHECKS["pn_check::run_checks(&net, &db, &csr_graph, &check_cfg)"]
+    SUMMARY["write_summary() -> summary.json"]
+    REPORT["pn_report::emit_all_outputs() -> report.txt / report.html / report.sarif / slice.dot / report.json"]
+
+    START --> MONO --> CG --> VIZ_MIR --> STOP_CG
+    STOP_CG -->|"Yes"| END_EARLY["Stop Early"]
+    STOP_CG -->|"No"| PTA1 --> IND --> PTA2
+    PTA2 -->|"Yes (1 round)"| REBUILD --> CIR
+    PTA2 -->|"No"| CIR
+    CIR --> VIZ_CIR --> STOP_PTA
+    STOP_PTA -->|"Yes"| END_EARLY
+    STOP_PTA -->|"No"| SPECS --> COMPILE --> VIZ_RAW --> REDUCE
+    REDUCE -->|"Yes"| REDUCER --> STOP_PN
+    REDUCE -->|"No"| STOP_PN
+    STOP_PN -->|"Yes"| END_EARLY
+    STOP_PN -->|"No"| EXPLORE --> TRUNC
+    TRUNC -->|"Yes"| WARN_TRUNC --> STOP_SG
+    TRUNC -->|"No"| STOP_SG
+    STOP_SG -->|"Yes"| SUMMARY --> END_EARLY
+    STOP_SG -->|"No"| CHECKS --> SUMMARY --> REPORT

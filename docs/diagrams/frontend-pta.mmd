@@ -1,0 +1,31 @@
+flowchart TD
+    subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
+        MONO_FN["CGU MonoItem::Fn (local bodies)"]
+        CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_local_custom_drop_defs"]
+        IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
+        SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]
+        MONO_FN --> CS --> IND_CG --> SCOPE
+    end
+
+    subgraph MEMORY["2. Whole-Program k-CFA PTA (src/memory/pta/)"]
+        BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
+        MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
+        SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
+        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 2-Round Indirect Call Resolution"]
+        EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
+        BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
+    end
+
+    subgraph LOWERING["3. MIR -> CirProgram Lowering (src/frontend/mir_to_cir.rs)"]
+        CORO_RES["CoroutineLayoutResolver (tcx.coroutine_layout, COROUTINE_SAVED_FIELD_TAG, coroutine_drop)"]
+        FUT["3-Pass 2-Hop Future Provenance (Tokio locks, Notify, mpsc, oneshot, sleep/interval/timeout, CancelUnsafeIo)"]
+        BLK["BlockingCollector (Sync Mutex/RwLock guards & Condvar receiver tracing)"]
+        PRED["populate_bool_predicates (PredicateFlag) & populate_channel_recv_eof_targets"]
+        LOOP["apply_cfg_cycle_policy (BreakAll / ResourceTouching / KeepAll)"]
+        OUT_CIR["CirProgram + DiagnosticDb (with ApproximationWarning)"]
+        CORO_RES --> FUT --> BLK --> PRED --> LOOP --> OUT_CIR
+    end
+
+    CS --> BUILDER
+    SCOPE --> CORO_RES
+    EXPORT --> OUT_CIR

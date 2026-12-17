@@ -1,0 +1,42 @@
+flowchart LR
+    subgraph RWLOCK["Write-Preferring RwLock"]
+        RW_W_BB["Writer bb_last"] --> RW_TRY["AcquireTry (w_try_t)"]
+        RW_TRY -->|"+1"| WW(("WriterWaiting"))
+        RW_TRY --> RW_WAIT["ContendWait (writer)"]
+        RW_WAIT --> RW_ENT["AcquireEnter (w_enter_t)"]
+        WW -->|"-1"| RW_ENT
+        RW_POOL(("ResourcePool (cap=10)")) -->|"-10"| RW_ENT
+        RW_R_WAIT["ContendWait (reader)"] --> RW_R_ENT["AcquireEnter (r_enter_t)"]
+        RW_POOL -->|"-1"| RW_R_ENT
+        WW -. "Inhibitor(1)" .-> RW_R_ENT
+    end
+
+    subgraph SELECT["tokio::select! Cancel & PN042"]
+        SEL_FORK["select! fork_t"] --> BR_A["Branch A Coroutine"]
+        SEL_FORK --> BR_B["Branch B Coroutine"]
+        BR_A -->|"side effect"| EFF(("UncommittedEffect"))
+        BR_A -->|"acquire/wait"| HG_PW(("HeldGuard / ParkedWaiter"))
+        BR_B -->|"win"| WIN["SelectWinCancel (win_t)"]
+        WIN -. "Reset & check >0 (PN042)" .-> EFF
+        WIN -->|"cleanup chain"| CLEAN["Release HeldGuard / Unpark ParkedWaiter"]
+        HG_PW -.-> CLEAN
+    end
+
+    subgraph CHAN["Channel & EOF Hang (PN044)"]
+        CH_SEND["ChannelSend"] -->|"-1"| CH_FREE(("ChannelSlotsFree"))
+        CH_SEND -->|"+1"| CH_ITEMS(("items_ready"))
+        CH_CLONE["ChannelClone"] -->|"+1"| CH_LIVE(("ChannelLiveSenders"))
+        CH_CLOSE["ChannelClose"] -->|"-1"| CH_LIVE
+        CH_ITEMS -->|"-1"| CH_RECV["ChannelRecv (wake)"]
+        CH_RECV -->|"+1"| CH_FREE
+        CH_PARK["ParkWait (recv)"] --> CH_EOF["EOF None Branch"]
+        CH_ITEMS -. "Inhibitor(1)" .-> CH_EOF
+        CH_LIVE -. "Inhibitor(1)" .-> CH_EOF
+    end
+
+    subgraph WEAKMEM["Weak Memory StoreBuffer"]
+        ST_REL["AtomicStore (Relaxed)"] -->|"+1"| SB(("StoreBuffer(unit, res)"))
+        SB -->|"-1"| FLUSH["AtomicFlush (autonomous)"]
+        REL_BAR["Release / AcqRel / SeqCst / FuncReturn"]
+        SB -. "Inhibitor(1)" .-> REL_BAR
+    end

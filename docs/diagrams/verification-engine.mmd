@@ -1,0 +1,45 @@
+flowchart TD
+    NET["CompiledNet (from pn-model)"]
+    VIS["VisibleSet::from_net (protects resource, terminal, FuncStart, ContendWait, ParkWait, observable transitions)"]
+    RED["PropertyPreservingReducer (Pass 1 Self-Loops -> Pass 2 Linear Sequences <=8 -> Pass 3 Dup Noops)"]
+    ENG["CompiledEngineNet (OneSafe bitset + Multi u16 counts + watcher lists)"]
+
+    MODE{"Explore Dispatch"}
+    SEQ["explore_sequential (BFS / DFS + optional StaticPor Ample & Sleep-Set)"]
+    PAR["explore_parallel (threads > 1, !por: papaya + crossbeam-deque)"]
+    CSR["CsrStateGraph (forward/reverse CSR, blocked_states, deadlock_states, truncated)"]
+
+    NET --> VIS --> RED --> ENG --> MODE
+    MODE -->|"Sequential or --por"| SEQ --> CSR
+    MODE -->|"--threads N (>1, no POR)"| PAR --> CSR
+
+    subgraph CHECK["pn-check Verification Suite"]
+        FARKAS["p_semiflows (Farkas i128, <=256 places)"]
+        LP["StateEquationPruner (microlp LP pruning for PN003/PN005/PN006)"]
+        EV["EvalContext (held_locks BFS, shared-mem & async hazards)"]
+        CTL["CTL & Fair-CTL (bitset fixpoints + Tarjan SCC)"]
+        LTL["State-Event LTL (GPWV GBA + Tarjan SCC) & ptLTL (64-bit monitor)"]
+        AUTO["Trace Automata (AV1-AV3, AsyncAwaitAV, WeakMP)"]
+        DET["Detectors: PN001-PN006, PN010, PN020, PN030, PN040, PN042-PN044, PN050"]
+        FARKAS --> DET
+        LP --> DET
+        EV --> DET
+        CTL --> DET
+        LTL --> DET
+        AUTO --> DET
+    end
+
+    CSR --> FARKAS
+    CSR --> LP
+    CSR --> EV
+    CSR --> CTL
+    CSR --> LTL
+    CSR --> AUTO
+
+    subgraph REPORT["pn-report Output Pipeline"]
+        FOATA["refine_finding_trace (Foata min-switch commuting + NoopControl elision)"]
+        OUT["report.txt (ariadne) / report.html (offline) / report.sarif / slice.dot / report.json"]
+        FOATA --> OUT
+    end
+
+    DET --> FOATA

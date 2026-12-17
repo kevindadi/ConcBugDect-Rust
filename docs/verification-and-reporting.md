@@ -1,0 +1,133 @@
+# 验证引擎、检测器与报告生成
+
+本文档涵盖 Petri 网约简与状态空间探索（`crates/pn-engine`）、代数/时序模型检验与内置检测器（`crates/pn-check`），以及反例精化与多格式输出（`crates/pn-report`）。
+
+独立源文件：[diagrams/verification-engine.mmd](diagrams/verification-engine.mmd)
+
+```mermaid
+flowchart TD
+    NET["CompiledNet (from pn-model)"]
+    VIS["VisibleSet::from_net (protects resource, terminal, FuncStart, ContendWait, ParkWait, observable transitions)"]
+    RED["PropertyPreservingReducer (Pass 1 Self-Loops -> Pass 2 Linear Sequences <=8 -> Pass 3 Dup Noops)"]
+    ENG["CompiledEngineNet (OneSafe bitset + Multi u16 counts + watcher lists)"]
+
+    MODE{"Explore Dispatch"}
+    SEQ["explore_sequential (BFS / DFS + optional StaticPor Ample & Sleep-Set)"]
+    PAR["explore_parallel (threads > 1, !por: papaya + crossbeam-deque)"]
+    CSR["CsrStateGraph (forward/reverse CSR, blocked_states, deadlock_states, truncated)"]
+
+    NET --> VIS --> RED --> ENG --> MODE
+    MODE -->|"Sequential or --por"| SEQ --> CSR
+    MODE -->|"--threads N (>1, no POR)"| PAR --> CSR
+
+    subgraph CHECK["pn-check Verification Suite"]
+        FARKAS["p_semiflows (Farkas i128, <=256 places)"]
+        LP["StateEquationPruner (microlp LP pruning for PN003/PN005/PN006)"]
+        EV["EvalContext (held_locks BFS, shared-mem & async hazards)"]
+        CTL["CTL & Fair-CTL (bitset fixpoints + Tarjan SCC)"]
+        LTL["State-Event LTL (GPWV GBA + Tarjan SCC) & ptLTL (64-bit monitor)"]
+        AUTO["Trace Automata (AV1-AV3, AsyncAwaitAV, WeakMP)"]
+        DET["Detectors: PN001-PN006, PN010, PN020, PN030, PN040, PN042-PN044, PN050"]
+        FARKAS --> DET
+        LP --> DET
+        EV --> DET
+        CTL --> DET
+        LTL --> DET
+        AUTO --> DET
+    end
+
+    CSR --> FARKAS
+    CSR --> LP
+    CSR --> EV
+    CSR --> CTL
+    CSR --> LTL
+    CSR --> AUTO
+
+    subgraph REPORT["pn-report Output Pipeline"]
+        FOATA["refine_finding_trace (Foata min-switch commuting + NoopControl elision)"]
+        OUT["report.txt (ariadne) / report.html (offline) / report.sarif / slice.dot / report.json"]
+        FOATA --> OUT
+    end
+
+    DET --> FOATA
+```
+
+---
+
+## 1. 状态空间引擎（`crates/pn-engine`）
+
+### 1.1 位压缩标记与执行语义（`marking.rs`, `explore.rs`）
+
+- **`CompactMarking`**：`NetLayout` 将 `capacity == Some(1) && initial <= 1` 的库所划入 1-safe 位图（`bits: SmallVec<[u64; 4]>`，256 个库所内零堆分配），其余库所划入 `counts: SmallVec<[u16; 4]>`。
+- **增量使能更新**：`CompiledEngineNet` 为每个变迁预编译按字对齐的使能/抑制/清除/置位掩码及观察者列表 `watchers`。每次点火仅重算受影响变迁的使能位。
+- **弱饱和容量语义**：`is_enabled` 仅检查输入、读弧与抑制弧，**不检查输出容量上限**；`fire_enabled` 按“1-safe 位更新 → 多令牌输入扣减 → 多令牌输出饱和钳位（`min(cap)` 或 `u16::MAX`）→ `Reset` 清零 → `BroadcastTo` 搬移”顺序执行。
+
+### 1.2 保性质净网约简（`reduce.rs`）
+
+`VisibleSet::from_net` 保护初值非零库所、`is_resource()`、`is_terminal()`、`FuncStart`、`ContendWait`、`ParkWait`、特殊弧（`Read`/`Inhibitor`/`Reset`/`BroadcastTo`）邻接库所/变迁以及所有可观测变迁（`!NoopControl`）。`PropertyPreservingReducer::reduce` 依次运行 3 趟：
+1. `remove_pure_self_loops`：移除无弧或输入输出多重集完全相等的无保护 `NoopControl` 变迁。
+2. `fuse_linear_sequences`（最多 8 轮）：对入度/出度均为 1 且 `initial == 0, capacity == Some(1)` 的无保护中间库所，将后继无保护 `NoopControl` 变迁融合进前驱变迁。
+3. `eliminate_intermediate_and_dups`：合并相同 `(unit, arc_signature)` 的重复无保护 `NoopControl` 变迁。
+
+### 1.3 静态偏序约简（`por.rs`）与状态探索
+
+- **静态独立性与 Ample/Sleep 集合**：`StaticPor::build` 将共享同一库所且至少一方含非 `Read` 弧的变迁对标为依赖（`Read`-`Read` 保持独立）。`explore_sequential` 启用 `--por` 时：选定不含可见变迁且所有静态依赖变迁均已使能的最小 Ample 子集，辅以弱 BFS 环条件（`all_hit_existing`）与 Sleep-set 传播（遇到已访问状态且 Sleep 集合缩小时重入队）。CLI 层对包含 `DataRace`/`All`/`Check` 或 `--spec` 的运行自动关闭 POR。
+- **串行 vs 并行探索与 `CsrStateGraph`**：当 `threads > 1 && !use_por && !fail_fast_deadlock` 时分发至 `explore_parallel`（基于 `papaya::HashMap` 无锁表与 `crossbeam_deque` 工作窃取）。结果收敛为紧凑双向压缩稀疏行图 `CsrStateGraph`（含正/反向邻接表、`bfs_parent` 最短路径树、`blocked_states` 与 `deadlock_states`）。默认 `state_limit = 50_000` 触发时设 `truncated = true`。
+
+---
+
+## 2. 代数分析、时序检验与检测器（`crates/pn-check`）
+
+### 2.1 Farkas P-半流与 LP 状态方程剪枝（`algebraic.rs`）
+
+- **`p_semiflows`**：基于检查溢出的 `i128` Farkas/Fourier-Motzkin 消元计算非负最小支撑 $y^T C = 0$（上限 `MAX_PLACES_FARKAS = 256`、`MAX_ROWS = 2048`，跳过 `Reset`/`BroadcastTo` 非线性部分），统计结果记入 `summary.json` 的 `p_invariants`。
+- **`StateEquationPruner`**：调用 `microlp` 求解连续松弛 $M = M_0 + C^T x - s \ge \text{req}$。为有界库所引入容量排空松弛变量 `drain >= 0` 以保证有界饱和语义下的可靠性；当全网存在任意 `Reset`/`BroadcastTo` 弧时返回 `SkippedNonConservative`。目前 `PN003`、`PN005`、`PN006` 在运行 CTL 前调用该剪枝器（`--no-state-eq-prune` 可关闭）。
+
+### 2.2 时序逻辑与跟踪自动机引擎
+
+- **`INV` / `CTL` / `Fair-CTL`（`ctl.rs`）**：基于 `FixedBitSet` 不动点与迭代 Tarjan SCC 实现公平性检查（`Justice` / `Compassion`，仅评估状态命题）。对无出边状态补隐式自环（stuttering）。
+- **`State-Event LTL`（`ltl.rs`）**：使用 Gerth-Peled-Vardi-Wolper（GPWV）算法构建广义 Büchi 自动机（GBA，限制 $\le 48$ 个 `U`/`F` 子公式、$\le 512$ 状态），经同步积与迭代 Tarjan SCC 检验反例套索（lasso）；纯 `G(past_only)` 公式直接快速分发至 `ptLTL`。
+- **`ptLTL`（`ptltl.rs`）**：64 位位掩码监视器（最多 64 个子节点），支持过去时态算子 `Y`（Yesterday）、`O`（Once）、`H`（Historically）、`S`（Since），在 `(target_state, incoming_trans)` 上迭代不动点验证全局安全不变量。
+- **跟踪自动机（`trace_automata.rs`）**：直接在 `CsrStateGraph` 上运行多阶段 BFS DFA，检测同资源跨线程原子破坏模式（`AV1`–`AV3`）、异步协程 `.await` 跨挂起中断（`AsyncAwaitAV`）以及弱内存 `Relaxed` 消息发布竞态（`WeakMP`）。
+
+### 2.3 内置检测规则全表（`detectors.rs`）
+
+| 规则码 | `FindingKind` | 默认模式 | 严重性 | 触发条件与去重策略 |
+| --- | --- | --- | --- | --- |
+| `PN001` | `GlobalDeadlock` | `deadlock`, `all` | Error | `deadlock_states` 非空；按排序后的阻塞快照去重；**命中时提前返回并跳过 `PN002`** |
+| `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | 仅当 `deadlock_states` 为空时运行；检查 `M[ContendWait] > 0` 子图是否存在环，命中首个即 `break` |
+| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | 经 LP 剪枝后验证 `AG(contends -> EF(!contends))`；若证伪终态属于 `deadlock_states` 则过滤 |
+| `PN004` | `DoubleLock` | `deadlock`, `all` | Error | 在 `EvalContext` 单次 BFS 中对同一非摘要（`!is_summary_resource`）锁重入加锁；按 `(unit, res, trans)` 去重 |
+| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | 经 LP 剪枝后对 `ParkWait` 验证 `AG(waiting -> EF(!waiting))` |
+| `PN006` | `Starvation` | `starvation`, `all` | Warning | 在 `EF(!contends)` 成立前提下验证非公平 `AG(contends -> AF(!contends))` 失败 |
+| `PN010` | `DataRace` | `datarace`, `all` | Error | 同一状态同时使能两个不同执行单元对同一 `SharedMemLoc` 的访问且至少一方为写 |
+| `PN020` | `AtomicityViolation` | `atomic`, `all` | Error | 5 类 DFA：`AV1`(L-S-S)、`AV2`(S-S-L)、`AV3`(L-S-L)、`AsyncAwaitAV`、`WeakMP`（弱内存 MP） |
+| `PN030` | `OrderViolation` | `order`, `all` | Error | 利用 `ptLTL` 验证 `unlock_before_lock`：`fired(unlock) -> O(fired(lock \| read_lock))` |
+| `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | 在持有同步阻塞锁期间执行 `SuspendAwait` 或 `TimerWait` |
+| `PN041` | `ChannelClosedSendOrDeadlock` | *（预留未实现）* | — | 已在 `FindingKind` 与 SARIF 注册，当前检测逻辑**从未发射** |
+| `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` 触发时，任意被取消分支前置状态存在 `M[UncommittedEffect] > 0` |
+| `PN043` | `BlockingInAsync` | `async`, `all` | Error | `AsyncTask` / `CombinatorBranch` 单元执行 `BlockingSyscall` |
+| `PN044` | `ChannelShutdownHang` | `async`, `all` | Error | 在 `deadlock_states` 中存在 `ParkWait` 接收者且 `ChannelLiveSenders > 0` 与 `items_ready == 0` |
+| `PN050` | `SpecViolation` | `check` 或含 `--spec` | Error | 验证 `--spec`、`pn.toml [specs]` 或 `#[pn::spec]` 公式失败 |
+
+### 2.4 时序规约 DSL（`--spec`）语法（`dsl.rs`, `ast.rs`）
+
+支持通过 CLI `--spec "<FORMULA>"`、TOML `[specs]` 或源码属性 `#[pn::spec("...")]` 传入：
+- **顶层前缀**：`INV:`、`CTL:`、`LTL:`，可前缀或后接公平性约束 `FAIR(J(expr), C(trig, resp), ...) =>`。
+- **运算符（按优先级从低到高）**：`<->`、`->`、`||` / `\/`、`&&` / `/\`、二元时序 `U` / `R` / `W` / `S`、前缀一元 `!` / `EX` / `AX` / `EF` / `AF` / `EG` / `AG` / `X` / `F` / `G` / `Y` / `O` / `H`，以及路径量词 `E[a U b]`、`A[a U b]`。
+- **原子命题**：
+  - 状态常量与内建谓词：`true`、`false`、`deadlocked`、`all_finished`、`co_enabled_race`、`sync_lock_at_await`、`double_lock`
+  - 资源/单元谓词：`holds(u, r)`、`contends(u, r)`、`waiting(u, r)`、`unit_active(u)`、`unit_finished(u)`
+  - 库所计数：`place(p) <cmp> N` 或 `M[p] <cmp> N`（`<cmp> ∈ {==, =, !=, <=, >=, <, >}`）
+  - 变迁谓词：`enabled(filter)`、`fired(filter)` / `stepped(filter)`，其中 `filter` 支持 `!`/`&&`/`||` 组合 `any`/`*`、`unit=<u>`、`res=<r>`、`verb=<v>`、`trans=<id>`。
+
+---
+
+## 3. 诊断精化与多格式报告（`crates/pn-report`）
+
+1. **Foata 最小上下文切换精化（`refiner.rs`）**：分别在套索的 `stem` 与 `loop_tail` 段内执行贪心局部冒泡交换（`commute_for_min_switches`），依据 `StaticPor::are_independent` 将相邻的同执行单元独立变迁聚拢以减少上下文切换数，并折叠所有 `NoopControl` 步（计入 `elided_noop_count`）。同时基于 `finding.blocked_units` 构造 `WaitForEdge` 等待环。
+2. **多格式输出**：
+   - `terminal.rs`：利用 `ariadne` 渲染多 span 彩色源码片段、Wait-For 环、泳道时间线、规约说明与近似警告。
+   - `html.rs`：生成严格离线的 `report.html`，内置反例步进器、±8 行源码视图与内联 SVG Petri 网切片。
+   - `sarif.rs`：输出 SARIF 2.1.0（含 `codeFlows.threadFlows` 轨迹）。
+   - `slice_dot.rs`：为每个告警生成 1-hop 反例 Petri 网 DOT 切片 `incident_<k>_slice.dot`。

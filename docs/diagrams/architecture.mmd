@@ -1,0 +1,25 @@
+flowchart LR
+    subgraph DRIVER["rustc_private Driver & MIR Frontend (src/)"]
+        CLI["cargo-pn / pn (RUSTC_WRAPPER)"]
+        CB["PTACallbacks::after_analysis (src/callback.rs)"]
+        CG["CallGraph & BlockingCollector (src/frontend/)"]
+        CORO["CoroutineLayoutResolver & mir_to_cir"]
+        PTA["AliasEngine & k-CFA PTA Solver (src/memory/)"]
+        CLI --> CB
+        CB --> CG
+        CB --> PTA
+        CG --> CORO
+        PTA --> CORO
+    end
+
+    subgraph BACKEND["Compiler-Independent Analysis Workspace (crates/)"]
+        IR["pn-ir: CirProgram, PointsToIndex, DiagnosticDb, CompiledNet"]
+        MODEL["pn-model: AliasUnifier + 7 PrimitiveModel Plugins"]
+        ENGINE["pn-engine: PropertyPreservingReducer, CompactMarking, StaticPor, BFS/Parallel Explorer, CsrStateGraph"]
+        CHECK["pn-check: Farkas p_semiflows, microlp StateEquationPruner, EvalContext, CTL/SE-LTL/ptLTL, Trace Automata, PN001-PN050"]
+        REPORT["pn-report: Foata refiner, ariadne report.txt, offline report.html, SARIF 2.1.0, 1-hop slice.dot, report.json"]
+        IR --> MODEL --> ENGINE --> CHECK --> REPORT
+    end
+
+    CORO -->|"extract_mir_cir()"| IR
+    PTA -->|"export_points_to_index()"| IR
