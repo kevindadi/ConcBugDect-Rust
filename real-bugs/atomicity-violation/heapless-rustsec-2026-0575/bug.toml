@@ -1,0 +1,13 @@
+id = "heapless-rustsec-2026-0575"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0575.html"
+crate_name = "heapless"
+vulnerable_version = "0.9.3"
+patched_version = ">= 0.9.4"
+driver_crate = "realbug-heapless-rustsec-2026-0575"
+upstream_crate = "heapless"
+mode = "atomic"
+expected_rules = ["PN020", "PN010"]
+summary = "Spsc::peek uses Ordering::Relaxed instead of Ordering::Acquire in heapless 0.9.3 (RUSTSEC-2026-0575)"

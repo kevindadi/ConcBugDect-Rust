@@ -1,0 +1,13 @@
+id = "crossbeam-deque-rustsec-2021-0093"
+category = "data-race"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2021-0093.html"
+crate_name = "crossbeam-deque"
+vulnerable_version = "rev 25f569c064141f312c47710d79dc44a18574087d (pre-fix 0.8.0)"
+patched_version = ">= 0.7.4, < 0.8.0 || >= 0.8.1"
+driver_crate = "realbug-crossbeam-deque-rustsec-2021-0093"
+upstream_crate = "crossbeam-deque"
+mode = "all"
+expected_rules = ["PN010", "PN020"]
+summary = "Task double-pop / data race in Stealer::steal_batch_and_pop (RUSTSEC-2021-0093 / CVE-2021-32810)"

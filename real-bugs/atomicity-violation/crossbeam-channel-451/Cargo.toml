@@ -1,0 +1,9 @@
+[package]
+name = "realbug-crossbeam-channel-451"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+crossbeam-channel = "=0.4.2"

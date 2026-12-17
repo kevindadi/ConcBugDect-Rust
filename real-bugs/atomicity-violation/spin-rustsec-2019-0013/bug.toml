@@ -1,0 +1,13 @@
+id = "spin-rustsec-2019-0013"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2019-0013.html"
+crate_name = "spin"
+vulnerable_version = "0.5.0"
+patched_version = ">= 0.5.2"
+driver_crate = "realbug-spin-rustsec-2019-0013"
+upstream_crate = "spin"
+mode = "atomic"
+expected_rules = ["PN020", "PN010"]
+summary = "spin::RwLock write guard Drop used Ordering::Relaxed in spin 0.5.0 (RUSTSEC-2019-0013 / CVE-2019-16137)"

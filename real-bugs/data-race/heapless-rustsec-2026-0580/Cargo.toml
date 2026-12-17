@@ -1,0 +1,9 @@
+[package]
+name = "realbug-heapless-rustsec-2026-0580"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+heapless = { version = "=0.9.3", features = ["portable-atomic"] }

@@ -1,0 +1,13 @@
+id = "oneshot-rustsec-2026-0005"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0005.html"
+crate_name = "oneshot"
+vulnerable_version = "0.1.11"
+patched_version = ">= 0.1.12"
+driver_crate = "realbug-oneshot-rustsec-2026-0005"
+upstream_crate = "oneshot"
+mode = "all"
+expected_rules = ["PN042", "PN010", "PN020"]
+summary = "Race condition / UAF on async oneshot::Receiver cancellation drop in oneshot 0.1.11 (RUSTSEC-2026-0005)"

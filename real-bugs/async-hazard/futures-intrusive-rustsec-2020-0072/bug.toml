@@ -1,0 +1,13 @@
+id = "futures-intrusive-rustsec-2020-0072"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2020-0072.html"
+crate_name = "futures-intrusive"
+vulnerable_version = "0.3.1"
+patched_version = ">= 0.4.0"
+driver_crate = "realbug-futures-intrusive-rustsec-2020-0072"
+upstream_crate = "futures-intrusive"
+mode = "all"
+expected_rules = ["PN010"]
+summary = "GenericMutexGuard implements Sync without T: Sync in futures-intrusive 0.3.1 (RUSTSEC-2020-0072 / CVE-2020-35915)"

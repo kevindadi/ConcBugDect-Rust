@@ -1,0 +1,12 @@
+id = "firecracker-issue2486"
+category = "atomicity-violation"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/firecracker-microvm/firecracker/issues/2486"
+crate_name = "firecracker"
+vulnerable_version = "commit 9e94be71f4a0 (src/logger/src/metrics.rs)"
+patched_version = "post issue #2486"
+driver_crate = "realbug-firecracker-issue2486"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "AtomicBool load-check-store atomicity violation in logger metrics initialization"

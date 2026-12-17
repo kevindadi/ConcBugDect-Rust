@@ -1,0 +1,9 @@
+[package]
+name = "realbug-tokio-rustsec-2021-0124"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+tokio = { version = "=1.13.0", features = ["sync", "rt-multi-thread", "macros"] }

@@ -1,0 +1,13 @@
+id = "tokio-rustsec-2021-0124"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2021-0124.html"
+crate_name = "tokio"
+vulnerable_version = "1.13.0"
+patched_version = ">= 1.8.4, < 1.9.0 || >= 1.13.1"
+driver_crate = "realbug-tokio-rustsec-2021-0124"
+upstream_crate = "tokio"
+mode = "all"
+expected_rules = ["PN041", "PN010", "PN020"]
+summary = "Data race when sending and receiving after closing tokio::sync::oneshot in tokio 1.13.0 (RUSTSEC-2021-0124)"

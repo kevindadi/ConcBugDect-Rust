@@ -1,0 +1,13 @@
+id = "crossbeam-channel-451"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "lockbud"
+reference = "https://github.com/crossbeam-rs/crossbeam/issues/451"
+crate_name = "crossbeam-channel"
+vulnerable_version = "0.4.2"
+patched_version = "0.4.3 / PR #452"
+driver_crate = "realbug-crossbeam-channel-451"
+upstream_crate = "crossbeam-channel"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "Atomicity violation in SyncWaker::notify AtomicBool load-then-store in crossbeam-channel 0.4.2"

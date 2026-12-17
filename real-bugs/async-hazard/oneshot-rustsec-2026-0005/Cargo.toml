@@ -1,0 +1,10 @@
+[package]
+name = "realbug-oneshot-rustsec-2026-0005"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+oneshot = { version = "=0.1.11", features = ["async"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

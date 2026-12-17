@@ -1,0 +1,9 @@
+[package]
+name = "realbug-crossbeam-deque-rustsec-2021-0093"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "25f569c064141f312c47710d79dc44a18574087d" }

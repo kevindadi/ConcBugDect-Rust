@@ -1,0 +1,13 @@
+id = "rand-911"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "lockbud"
+reference = "https://github.com/rust-random/rand/issues/911"
+crate_name = "rand"
+vulnerable_version = "0.7.2"
+patched_version = "0.7.3"
+driver_crate = "realbug-rand-911"
+upstream_crate = "rand"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "Atomicity violation on ReseedingRng FORK_HANDLER_REGISTERED AtomicBool in rand 0.7.2"

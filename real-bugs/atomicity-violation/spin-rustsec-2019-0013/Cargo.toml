@@ -1,0 +1,9 @@
+[package]
+name = "realbug-spin-rustsec-2019-0013"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+spin = "=0.5.0"

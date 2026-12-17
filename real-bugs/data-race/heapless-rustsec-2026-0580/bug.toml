@@ -1,0 +1,13 @@
+id = "heapless-rustsec-2026-0580"
+category = "data-race"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0580.html"
+crate_name = "heapless"
+vulnerable_version = "0.9.3"
+patched_version = ">= 0.9.4"
+driver_crate = "realbug-heapless-rustsec-2026-0580"
+upstream_crate = "heapless"
+mode = "all"
+expected_rules = ["PN010", "PN020"]
+summary = "Treiber stack pool race condition in heapless::box_pool 0.9.3 (RUSTSEC-2026-0580)"

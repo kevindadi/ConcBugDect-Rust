@@ -1,0 +1,9 @@
+[package]
+name = "realbug-futures-intrusive-rustsec-2020-0072"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+futures-intrusive = "=0.3.1"
