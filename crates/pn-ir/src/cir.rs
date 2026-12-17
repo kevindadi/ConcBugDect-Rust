@@ -276,6 +276,8 @@ pub struct CirPredicateDecl {
     pub id: u32,
     pub num_variants: u8,
     pub initial_variant: Option<u8>,
+    #[serde(default)]
+    pub lazy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

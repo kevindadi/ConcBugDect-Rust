@@ -18,7 +18,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, ProjectionElem,
-    RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, VarDebugInfoContents,
+    RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, UnOp, VarDebugInfoContents,
 };
 use rustc_middle::ty::{self, EarlyBinder, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{BytePos, Span};
@@ -1412,9 +1412,10 @@ fn extract_single_func<'tcx>(
 
     populate_channel_recv_eof_targets(tcx, body, is_coroutine, &mut blocks);
 
-    populate_bool_predicates(
+    let pred_meta = populate_bool_predicates(
         tcx,
         body,
+        coro_layout.as_ref(),
         &blocking,
         is_coroutine,
         any_concurrent,
@@ -1425,7 +1426,7 @@ fn extract_single_func<'tcx>(
 
     apply_cfg_cycle_policy(&mut blocks, cycle_policy);
 
-    let predicates = collect_predicate_decls(tcx, body, &blocks);
+    let predicates = collect_predicate_decls(tcx, body, &blocks, &pred_meta);
 
     CirFunc {
         id: func_id,
@@ -1456,21 +1457,129 @@ fn resolve_copy_root_local(
     cur
 }
 
+#[derive(Clone, Debug)]
+struct EnumPredicateTypeInfo {
+    num_variants: u8,
+    variant_to_slot: FxHashMap<u32, u8>,
+    discr_to_slot: FxHashMap<u128, u8>,
+}
+
+fn classify_enum_predicate_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: rustc_middle::ty::Ty<'tcx>,
+) -> Option<EnumPredicateTypeInfo> {
+    let TyKind::Adt(def, _) = ty.kind() else {
+        return None;
+    };
+    if !def.is_enum() {
+        return None;
+    }
+    let n = def.variants().len();
+    if !(2..=8).contains(&n) {
+        return None;
+    }
+    let def_path = tcx.def_path_str(def.did());
+    if def_path.contains("task::poll::Poll") || def_path.contains("CoroutineState") {
+        return None;
+    }
+    let mut variant_to_slot = FxHashMap::default();
+    let mut discr_to_slot = FxHashMap::default();
+    for (slot_idx, (vidx, discr)) in def.discriminants(tcx).enumerate() {
+        let s = slot_idx as u8;
+        variant_to_slot.insert(vidx.as_u32(), s);
+        discr_to_slot.insert(discr.val, s);
+    }
+    Some(EnumPredicateTypeInfo {
+        num_variants: n as u8,
+        variant_to_slot,
+        discr_to_slot,
+    })
+}
+
 fn populate_bool_predicates<'tcx>(
-    _tcx: TyCtxt<'tcx>,
+    tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
     blocking: &BlockingCollector<'_, '_, 'tcx>,
     is_coroutine: bool,
     any_concurrent: bool,
     local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
     blocks: &mut [CirBlock],
     _cir_locals: &mut [CirLocal],
-) {
+) -> FxHashMap<u32, (u8, bool)> {
+    let mut decl_meta: FxHashMap<u32, (u8, bool)> = FxHashMap::default();
     if !(any_concurrent || !blocking.lockguards.is_empty() || !blocking.condvars.is_empty()) {
-        return;
+        return decl_meta;
+    }
+
+    // Track negated bool temps (`_t = !flag`), enum discriminant locals (`_d = discriminant(e)`),
+    // and coroutine-saved bool loads (`_t = ((*env as ...).f)`).
+    let mut negated_bool_source: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut discr_source: FxHashMap<Local, ((Local, Option<u32>), EnumPredicateTypeInfo)> =
+        FxHashMap::default();
+    let mut coro_bool_source: FxHashMap<Local, (Local, Option<u32>)> = FxHashMap::default();
+    let mut enum_slot_info: FxHashMap<(Local, Option<u32>), EnumPredicateTypeInfo> =
+        FxHashMap::default();
+
+    for (l_idx, decl) in body.local_decls.iter_enumerated() {
+        if let Some(info) = classify_enum_predicate_ty(tcx, decl.ty) {
+            enum_slot_info.insert((l_idx, None), info);
+        }
+    }
+
+    for bb in body.basic_blocks.iter() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if !dest.projection.is_empty() {
+                    continue;
+                }
+                match rvalue {
+                    Rvalue::UnaryOp(UnOp::Not, Operand::Copy(src) | Operand::Move(src))
+                        if src.projection.is_empty() && body.local_decls[src.local].ty.is_bool() =>
+                    {
+                        let root = resolve_copy_root_local(src.local, local_copy_source);
+                        negated_bool_source.insert(dest.local, root);
+                    }
+                    Rvalue::Discriminant(adt_p) => {
+                        let (slot, adt_ty) = match coro_layout.and_then(|cl| cl.resolve_place(adt_p)) {
+                            Some(CoroutinePlaceSlot::SavedLocal {
+                                saved_local, ty, ..
+                            }) => ((adt_p.local, Some(encode_saved_local(saved_local))), ty),
+                            _ if adt_p.projection.is_empty() => {
+                                let r = resolve_copy_root_local(adt_p.local, local_copy_source);
+                                ((r, None), body.local_decls[r].ty)
+                            }
+                            _ => continue,
+                        };
+                        if let Some(info) = classify_enum_predicate_ty(tcx, adt_ty) {
+                            enum_slot_info.insert(slot, info.clone());
+                            discr_source.insert(dest.local, (slot, info));
+                        }
+                    }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
+                        if let Some(CoroutinePlaceSlot::SavedLocal {
+                            saved_local, ty, ..
+                        }) = coro_layout.and_then(|cl| cl.resolve_place(src))
+                            && ty.is_bool()
+                        {
+                            coro_bool_source.insert(
+                                dest.local,
+                                (src.local, Some(encode_saved_local(saved_local))),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     let mut switch_counts: FxHashMap<Local, usize> = FxHashMap::default();
+    let mut lazy_switch_counts: FxHashMap<(Local, Option<u32>), (usize, u8)> = FxHashMap::default();
     for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
         if bb.is_cleanup || (is_coroutine && bb_idx.index() == 0) {
             continue;
@@ -1481,26 +1590,79 @@ fn populate_bool_predicates<'tcx>(
         {
             let root = resolve_copy_root_local(p.local, local_copy_source);
             if body.local_decls[root].ty.is_bool() {
-                *switch_counts.entry(root).or_insert(0) += 1;
+                let target_root = negated_bool_source.get(&root).copied().unwrap_or(root);
+                *switch_counts.entry(target_root).or_insert(0) += 1;
+            } else if let Some((slot, info)) = discr_source.get(&root) {
+                let entry = lazy_switch_counts
+                    .entry(*slot)
+                    .or_insert((0, info.num_variants));
+                entry.0 += 1;
+            } else if let Some(&slot) = coro_bool_source.get(&root) {
+                let entry = lazy_switch_counts.entry(slot).or_insert((0, 2));
+                entry.0 += 1;
             }
         }
     }
 
     let mut const_assigned: FxHashSet<Local> = FxHashSet::default();
+    let mut lazy_const_assigned: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
     for bb in body.basic_blocks.iter() {
         if bb.is_cleanup {
             continue;
         }
         for stmt in &bb.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (dest, rvalue) = &**assign;
-                if dest.projection.is_empty()
-                    && body.local_decls[dest.local].ty.is_bool()
-                    && let Rvalue::Use(Operand::Constant(c), _) = rvalue
-                    && c.const_.try_to_scalar_int().is_some()
-                {
-                    const_assigned.insert(dest.local);
+            match &stmt.kind {
+                StatementKind::SetDiscriminant { place, .. } => {
+                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+                        Some(CoroutinePlaceSlot::SavedLocal {
+                            saved_local, ty, ..
+                        }) if classify_enum_predicate_ty(tcx, ty).is_some() => {
+                            Some((place.local, Some(encode_saved_local(saved_local))))
+                        }
+                        _ if place.projection.is_empty() => Some((place.local, None)),
+                        _ => None,
+                    };
+                    if let Some(s) = slot {
+                        lazy_const_assigned.insert(s);
+                    }
                 }
+                StatementKind::Assign(assign) => {
+                    let (dest, rvalue) = &**assign;
+                    if dest.projection.is_empty()
+                        && body.local_decls[dest.local].ty.is_bool()
+                        && let Rvalue::Use(Operand::Constant(c), _) = rvalue
+                        && c.const_.try_to_scalar_int().is_some()
+                    {
+                        const_assigned.insert(dest.local);
+                    } else if let Some(CoroutinePlaceSlot::SavedLocal {
+                        saved_local, ty, ..
+                    }) = coro_layout.and_then(|cl| cl.resolve_place(dest))
+                    {
+                        if ty.is_bool()
+                            && matches!(rvalue, Rvalue::Use(Operand::Constant(c), _) if c.const_.try_to_scalar_int().is_some())
+                        {
+                            lazy_const_assigned
+                                .insert((dest.local, Some(encode_saved_local(saved_local))));
+                        } else if classify_enum_predicate_ty(tcx, ty).is_some()
+                            && matches!(
+                                rvalue,
+                                Rvalue::Aggregate(..) | Rvalue::Use(Operand::Constant(_), _)
+                            )
+                        {
+                            lazy_const_assigned
+                                .insert((dest.local, Some(encode_saved_local(saved_local))));
+                        }
+                    } else if dest.projection.is_empty()
+                        && enum_slot_info.contains_key(&(dest.local, None))
+                        && matches!(
+                            rvalue,
+                            Rvalue::Aggregate(..) | Rvalue::Use(Operand::Constant(_), _)
+                        )
+                    {
+                        lazy_const_assigned.insert((dest.local, None));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1516,15 +1678,37 @@ fn populate_bool_predicates<'tcx>(
         })
         .collect();
     tracked_locals.sort_by_key(|l| l.as_u32());
-    if tracked_locals.is_empty() {
-        return;
+
+    let mut tracked_lazy: Vec<((Local, Option<u32>), u8)> = lazy_switch_counts
+        .into_iter()
+        .filter_map(|(slot, (cnt, nv))| {
+            if nv >= 2 && (cnt >= 2 || (cnt >= 1 && lazy_const_assigned.contains(&slot))) {
+                Some((slot, nv))
+            } else {
+                None
+            }
+        })
+        .collect();
+    tracked_lazy.sort_by_key(|((l, f), _)| (l.as_u32(), f.unwrap_or(u32::MAX)));
+
+    if tracked_locals.is_empty() && tracked_lazy.is_empty() {
+        return decl_meta;
     }
 
-    let pred_id_by_local: FxHashMap<Local, u32> = tracked_locals
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (l, i as u32))
-        .collect();
+    let mut pred_id_by_local: FxHashMap<Local, u32> = FxHashMap::default();
+    for (i, &l) in tracked_locals.iter().enumerate() {
+        let id = i as u32;
+        pred_id_by_local.insert(l, id);
+        decl_meta.insert(id, (2, false));
+    }
+
+    let mut lazy_pred_id_by_slot: FxHashMap<(Local, Option<u32>), (u32, u8)> = FxHashMap::default();
+    let base_lazy_id = tracked_locals.len() as u32;
+    for (offset, (slot, nv)) in tracked_lazy.into_iter().enumerate() {
+        let id = base_lazy_id + offset as u32;
+        lazy_pred_id_by_slot.insert(slot, (id, nv));
+        decl_meta.insert(id, (nv, true));
+    }
 
     for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
         if bb.is_cleanup {
@@ -1532,33 +1716,106 @@ fn populate_bool_predicates<'tcx>(
         }
         let bb_id = bb_idx.index();
         for stmt in &bb.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (dest, rvalue) = &**assign;
-                if dest.projection.is_empty()
-                    && let Some(&pred_id) = pred_id_by_local.get(&dest.local)
-                {
-                    let variant = match rvalue {
-                        Rvalue::Use(Operand::Constant(c), _) => c
-                            .const_
-                            .try_to_scalar_int()
-                            .and_then(|s| (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)),
-                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
-                            if src.projection.is_empty()
-                                && resolve_copy_root_local(src.local, local_copy_source)
-                                    == dest.local =>
-                        {
-                            continue;
+            match &stmt.kind {
+                StatementKind::SetDiscriminant {
+                    place,
+                    variant_index,
+                } => {
+                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+                        Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
+                            Some((place.local, Some(encode_saved_local(saved_local))))
                         }
+                        _ if place.projection.is_empty() => Some((place.local, None)),
                         _ => None,
                     };
-                    if let Some(cir_blk) = blocks.get_mut(bb_id) {
+                    if let Some(s) = slot
+                        && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&s)
+                        && let Some(variant) = enum_slot_info
+                            .get(&s)
+                            .and_then(|info| info.variant_to_slot.get(&variant_index.as_u32()).copied())
+                        && let Some(cir_blk) = blocks.get_mut(bb_id)
+                    {
                         cir_blk.ops.push(CirStmtOp::PredicateAssign {
                             pred_id,
-                            variant,
+                            variant: Some(variant),
                             anchor: cir_blk.anchor,
                         });
                     }
                 }
+                StatementKind::Assign(assign) => {
+                    let (dest, rvalue) = &**assign;
+                    if dest.projection.is_empty()
+                        && let Some(&pred_id) = pred_id_by_local.get(&dest.local)
+                    {
+                        let variant = match rvalue {
+                            Rvalue::Use(Operand::Constant(c), _) => c
+                                .const_
+                                .try_to_scalar_int()
+                                .and_then(|s| (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)),
+                            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                                if src.projection.is_empty()
+                                    && resolve_copy_root_local(src.local, local_copy_source)
+                                        == dest.local =>
+                            {
+                                continue;
+                            }
+                            _ => None,
+                        };
+                        if let Some(cir_blk) = blocks.get_mut(bb_id) {
+                            cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                                pred_id,
+                                variant,
+                                anchor: cir_blk.anchor,
+                            });
+                        }
+                    } else {
+                        let slot = match coro_layout.and_then(|cl| cl.resolve_place(dest)) {
+                            Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
+                                Some((dest.local, Some(encode_saved_local(saved_local))))
+                            }
+                            _ if dest.projection.is_empty() => Some((dest.local, None)),
+                            _ => None,
+                        };
+                        if let Some(s) = slot
+                            && let Some(&(pred_id, nv)) = lazy_pred_id_by_slot.get(&s)
+                        {
+                            let variant = if let Some(info) = enum_slot_info.get(&s) {
+                                match rvalue {
+                                    Rvalue::Aggregate(kind, _) => match &**kind {
+                                        AggregateKind::Adt(_, vidx, _, _, _) => {
+                                            info.variant_to_slot.get(&vidx.as_u32()).copied()
+                                        }
+                                        _ => None,
+                                    },
+                                    Rvalue::Use(Operand::Constant(c), _) => c
+                                        .const_
+                                        .try_to_scalar_int()
+                                        .and_then(|si| info.discr_to_slot.get(&si.to_bits(si.size())).copied()),
+                                    _ => None,
+                                }
+                            } else {
+                                match rvalue {
+                                    Rvalue::Use(Operand::Constant(c), _) => c
+                                        .const_
+                                        .try_to_scalar_int()
+                                        .and_then(|si| {
+                                            let b = si.to_bits(si.size());
+                                            (b < nv as u128).then_some(b as u8)
+                                        }),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(cir_blk) = blocks.get_mut(bb_id) {
+                                cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                                    pred_id,
+                                    variant,
+                                    anchor: cir_blk.anchor,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1567,18 +1824,40 @@ fn populate_bool_predicates<'tcx>(
             target: Some(tgt),
             ..
         } = &bb.terminator.kind
-            && destination.projection.is_empty()
-            && let Some(&pred_id) = pred_id_by_local.get(&destination.local)
             && let Some(tgt_blk) = blocks.get_mut(tgt.index())
         {
-            tgt_blk.ops.insert(
-                0,
-                CirStmtOp::PredicateAssign {
-                    pred_id,
-                    variant: None,
-                    anchor: tgt_blk.anchor,
-                },
-            );
+            if destination.projection.is_empty()
+                && let Some(&pred_id) = pred_id_by_local.get(&destination.local)
+            {
+                tgt_blk.ops.insert(
+                    0,
+                    CirStmtOp::PredicateAssign {
+                        pred_id,
+                        variant: None,
+                        anchor: tgt_blk.anchor,
+                    },
+                );
+            } else {
+                let slot = match coro_layout.and_then(|cl| cl.resolve_place(destination)) {
+                    Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
+                        Some((destination.local, Some(encode_saved_local(saved_local))))
+                    }
+                    _ if destination.projection.is_empty() => Some((destination.local, None)),
+                    _ => None,
+                };
+                if let Some(s) = slot
+                    && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&s)
+                {
+                    tgt_blk.ops.insert(
+                        0,
+                        CirStmtOp::PredicateAssign {
+                            pred_id,
+                            variant: None,
+                            anchor: tgt_blk.anchor,
+                        },
+                    );
+                }
+            }
         }
 
         if let TerminatorKind::SwitchInt { discr, targets } = &bb.terminator.kind
@@ -1587,13 +1866,105 @@ fn populate_bool_predicates<'tcx>(
             && p.projection.is_empty()
         {
             let root = resolve_copy_root_local(p.local, local_copy_source);
-            if let Some(&pred_id) = pred_id_by_local.get(&root)
+            let is_neg = negated_bool_source.contains_key(&root);
+            let bool_root = negated_bool_source.get(&root).copied().unwrap_or(root);
+            if let Some(&pred_id) = pred_id_by_local.get(&bool_root)
                 && let Some(cir_blk) = blocks.get_mut(bb_id)
                 && let CirTerminator::Switch {
                     targets: cir_targets,
                     predicate_guard,
                     ..
                 } = &mut cir_blk.term
+            {
+                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
+                let mut explicit_vals = Vec::new();
+                for (val, b) in targets.iter() {
+                    let v = (val <= 1).then_some(if is_neg { 1 - val as u8 } else { val as u8 });
+                    explicit_vals.push(val);
+                    bb_variant
+                        .entry(b.as_u32())
+                        .and_modify(|e| {
+                            if *e != v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if explicit_vals.len() == 1 && explicit_vals[0] <= 1 {
+                    let raw_other = 1 - explicit_vals[0] as u8;
+                    let other_v = Some(if is_neg { 1 - raw_other } else { raw_other });
+                    let other_bb = targets.otherwise().as_u32();
+                    bb_variant
+                        .entry(other_bb)
+                        .and_modify(|e| {
+                            if *e != other_v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(other_v);
+                }
+                let guards: Vec<Option<u8>> = cir_targets
+                    .iter()
+                    .map(|t| bb_variant.get(t).copied().flatten())
+                    .collect();
+                if guards.iter().any(Option::is_some) {
+                    *predicate_guard = Some((pred_id, guards));
+                }
+            } else if let Some((slot, info)) = discr_source.get(&root)
+                && let Some(&(pred_id, nv)) = lazy_pred_id_by_slot.get(slot)
+                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                && let CirTerminator::Switch {
+                    targets: cir_targets,
+                    predicate_guard,
+                    ..
+                } = &mut cir_blk.term
+                && predicate_guard.is_none()
+            {
+                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
+                let mut seen_slots = FxHashSet::default();
+                for (val, b) in targets.iter() {
+                    let v = info.discr_to_slot.get(&val).copied();
+                    if let Some(sv) = v {
+                        seen_slots.insert(sv);
+                    }
+                    bb_variant
+                        .entry(b.as_u32())
+                        .and_modify(|e| {
+                            if *e != v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                let missing: Vec<u8> = (0..nv).filter(|sv| !seen_slots.contains(sv)).collect();
+                if missing.len() == 1 {
+                    let other_v = Some(missing[0]);
+                    let other_bb = targets.otherwise().as_u32();
+                    bb_variant
+                        .entry(other_bb)
+                        .and_modify(|e| {
+                            if *e != other_v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(other_v);
+                }
+                let guards: Vec<Option<u8>> = cir_targets
+                    .iter()
+                    .map(|t| bb_variant.get(t).copied().flatten())
+                    .collect();
+                if guards.iter().any(Option::is_some) {
+                    *predicate_guard = Some((pred_id, guards));
+                }
+            } else if let Some(&slot) = coro_bool_source.get(&root)
+                && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&slot)
+                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                && let CirTerminator::Switch {
+                    targets: cir_targets,
+                    predicate_guard,
+                    ..
+                } = &mut cir_blk.term
+                && predicate_guard.is_none()
             {
                 let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
                 let mut explicit_vals = Vec::new();
@@ -1631,6 +2002,7 @@ fn populate_bool_predicates<'tcx>(
             }
         }
     }
+    decl_meta
 }
 
 fn populate_channel_recv_eof_targets<'tcx>(
@@ -1756,6 +2128,7 @@ fn collect_predicate_decls<'tcx>(
     _tcx: TyCtxt<'tcx>,
     _body: &'tcx Body<'tcx>,
     blocks: &[CirBlock],
+    pred_meta: &FxHashMap<u32, (u8, bool)>,
 ) -> Vec<pn_ir::CirPredicateDecl> {
     let mut ids: Vec<u32> = Vec::new();
     for blk in blocks {
@@ -1777,10 +2150,14 @@ fn collect_predicate_decls<'tcx>(
     }
     ids.sort_unstable();
     ids.into_iter()
-        .map(|id| pn_ir::CirPredicateDecl {
-            id,
-            num_variants: 2,
-            initial_variant: None,
+        .map(|id| {
+            let &(num_variants, lazy) = pred_meta.get(&id).unwrap_or(&(2, false));
+            pn_ir::CirPredicateDecl {
+                id,
+                num_variants,
+                initial_variant: None,
+                lazy,
+            }
         })
         .collect()
 }

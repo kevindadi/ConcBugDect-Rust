@@ -1,5 +1,6 @@
 pub mod algebraic;
 pub mod ast;
+pub mod cegar;
 pub mod ctl;
 pub mod detectors;
 pub mod dsl;
@@ -13,6 +14,7 @@ pub use ast::{
     AtomPred, CmpOp, CtlFormula, FairnessConstraint, LtlFormula, PlaceRef, ResRef, SpecFormula,
     TraceKind, TraceStep, TransFilter, UnitRef, WitnessTrace,
 };
+pub use cegar::find_spurious_predicates;
 pub use ctl::{CtlCheckResult, check_ctl};
 pub use detectors::{
     BlockedUnitSnapshot, CheckConfig, CheckFinding, CheckMode, CheckReport, CheckStats,

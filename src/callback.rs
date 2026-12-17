@@ -311,154 +311,214 @@ impl PTACallbacks {
             pn_engine::PorMode::Liveness
         };
 
-        // Lower CIR -> CompiledNet via pn-model plugins
-        let lower_opts = LowerOptions {
-            conservative_unknown_alias: matches!(
-                self.options.config.alias_unknown_policy,
-                AliasUnknownPolicy::Conservative
-            ),
-            model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
-            emit_atomic_ordering_segments: true,
-            emit_shared_mem: needs_shared_mem,
-            timer_ordering: self.options.config.timer_ordering,
-            ..LowerOptions::default()
-        };
-
-        let net_construct_start = Instant::now();
+        let db_ckpt = db.checkpoint();
         let registry = pn_model::ModelRegistry::with_builtins();
-        let raw_net = compile_cir_to_net(&cir, &mut db, &registry, &lower_opts);
-        let net_construct_time = net_construct_start.elapsed();
-        log::info!("Compiled Petri net in {:?}", net_construct_time);
-
-        for (idx, res) in db
-            .resources()
-            .iter()
-            .filter(|r| r.kind.is_lock())
-            .enumerate()
-        {
-            log::info!(
-                "[lockgroup-detail] group #{}: {} ({:?})",
-                idx,
-                res.display_name,
-                res.kind
-            );
-        }
-
-        if self.options.dump_options.dump_petri_net {
-            if let Err(err) = raw_net.write_dot(&self.output_directory.join("petrinet_raw.dot")) {
-                error!("failed to write raw Petri net dot file: {err}");
-            }
-        }
-
-        // Property-preserving reduction
-        let (spec_places, spec_trans) = pn_check::collect_spec_observables(&raw_net, &db, &specs);
-        let mut net_reduce_time = None::<Duration>;
-        let net: CompiledNet = if self.options.config.reduce_net {
-            let reduce_start = Instant::now();
-            let vis = VisibleSet::from_net(&raw_net, &spec_places, &spec_trans);
-            let res = PropertyPreservingReducer::reduce(
-                &raw_net,
-                &vis,
-                self.options.dump_options.dump_petri_net,
-            );
-            net_reduce_time = Some(reduce_start.elapsed());
-            log::info!(
-                "Petri net reduced in {:?}: -{} places, -{} transitions",
-                net_reduce_time,
-                res.removed_places,
-                res.removed_transitions
-            );
-            if self.options.dump_options.dump_petri_net
-                && let Some(stages) = &res.stages
-            {
-                let _ = stages
-                    .after_loop
-                    .write_dot(&self.output_directory.join("petrinet_reduce_1_loop.dot"));
-                let _ = stages
-                    .after_sequence
-                    .write_dot(&self.output_directory.join("petrinet_reduce_2_sequence.dot"));
-                let _ = stages
-                    .after_intermediate
-                    .write_dot(&self.output_directory.join("petrinet_reduce_3_intermediate.dot"));
-            }
-            res.net
-        } else {
-            raw_net
-        };
-
-        if self.options.dump_options.dump_petri_net {
-            if let Err(err) = net.write_dot(&self.output_directory.join("petrinet.dot")) {
-                error!("failed to write Petri net dot file: {err}");
-            }
-        }
-
-        if self.options.stop_after == StopAfter::AfterPetriNet {
-            log::info!("Stopping analysis after Petri net construction");
-            return;
-        }
-
-        // State-space exploration via pn-engine
-        let (_, spec_trans_post) = pn_check::collect_spec_observables(&net, &db, &specs);
-        let explore_cfg = ExploreConfig {
-            strategy: SearchStrategy::Bfs,
-            state_limit: self.options.config.state_limit,
-            use_por: por_mode != pn_engine::PorMode::Off,
-            por_mode,
-            threads: self.options.config.threads.max(1),
-            fail_fast_deadlock: false,
-        };
-        let sg_build_start = Instant::now();
-        let csr_graph = explore(&net, &explore_cfg, &spec_trans_post);
-        let sg_build_time = sg_build_start.elapsed();
-        log::info!(
-            "State graph built in {:?}: {} states, {} edges",
-            sg_build_time,
-            csr_graph.state_count(),
-            csr_graph.edge_count()
-        );
-
-        if csr_graph.truncated {
-            db.push_warning(pn_ir::ApproximationWarning::StateSpaceTruncated {
-                explored_states: csr_graph.state_count(),
-                limit: self.options.config.state_limit.unwrap_or(0),
-            });
-            log::warn!(
-                "State space truncated (limit={:?}); results may be incomplete",
-                self.options.config.state_limit
-            );
-        }
-
-        if self.options.dump_options.dump_state_graph {
-            if let Err(err) =
-                csr_graph.write_dot(&net, &self.output_directory.join("stategraph.dot"))
-            {
-                error!("failed to write state graph dot file: {err}");
-            }
-        }
-
-        if self.options.stop_after == StopAfter::AfterStateGraph {
-            self.write_summary(
-                &callgraph,
-                &net,
-                &db,
-                &csr_graph,
-                None,
-                net_construct_time,
-                net_reduce_time,
-                sg_build_time,
-            );
-            log::info!("Stopping analysis after state graph construction");
-            return;
-        }
-
-        // Model checking & extensible detector suite via pn-check
         let check_cfg = CheckConfig {
             modes: check_modes,
-            specs,
+            specs: specs.clone(),
             enable_state_eq_pruning: self.options.config.state_eq_prune,
             compute_p_invariants: true,
         };
-        let check_report = run_checks(&net, &db, &csr_graph, &check_cfg);
+
+        let max_iters = if self.options.stop_after == StopAfter::AfterPetriNet
+            || self.options.stop_after == StopAfter::AfterStateGraph
+        {
+            0
+        } else {
+            self.options.config.cegar_max_iters
+        };
+
+        let mut active_lazy_predicates: rustc_data_structures::fx::FxHashSet<(u32, u32)> =
+            Default::default();
+        let mut cegar_iterations = 0usize;
+
+        let mut final_bundle = None;
+        for iter in 0..=max_iters {
+            db.restore(db_ckpt);
+            let iter_db = &mut db;
+            let lower_opts = LowerOptions {
+                conservative_unknown_alias: matches!(
+                    self.options.config.alias_unknown_policy,
+                    AliasUnknownPolicy::Conservative
+                ),
+                model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
+                emit_atomic_ordering_segments: true,
+                emit_shared_mem: needs_shared_mem,
+                timer_ordering: self.options.config.timer_ordering,
+                active_lazy_predicates: active_lazy_predicates.iter().copied().collect(),
+                ..LowerOptions::default()
+            };
+
+            let net_construct_start = Instant::now();
+            let raw_net = compile_cir_to_net(&cir, iter_db, &registry, &lower_opts);
+            let net_construct_time = net_construct_start.elapsed();
+            log::info!("Compiled Petri net in {:?} (cegar iter {iter})", net_construct_time);
+
+            if iter == 0 {
+                for (idx, res) in iter_db
+                    .resources()
+                    .iter()
+                    .filter(|r| r.kind.is_lock())
+                    .enumerate()
+                {
+                    log::info!(
+                        "[lockgroup-detail] group #{}: {} ({:?})",
+                        idx,
+                        res.display_name,
+                        res.kind
+                    );
+                }
+            }
+
+            if self.options.dump_options.dump_petri_net {
+                if let Err(err) = raw_net.write_dot(&self.output_directory.join("petrinet_raw.dot")) {
+                    error!("failed to write raw Petri net dot file: {err}");
+                }
+            }
+
+            let (spec_places, spec_trans) =
+                pn_check::collect_spec_observables(&raw_net, iter_db, &specs);
+            let mut net_reduce_time = None::<Duration>;
+            let net: CompiledNet = if self.options.config.reduce_net {
+                let reduce_start = Instant::now();
+                let vis = VisibleSet::from_net(&raw_net, &spec_places, &spec_trans);
+                let res = PropertyPreservingReducer::reduce(
+                    &raw_net,
+                    &vis,
+                    self.options.dump_options.dump_petri_net,
+                );
+                net_reduce_time = Some(reduce_start.elapsed());
+                log::info!(
+                    "Petri net reduced in {:?}: -{} places, -{} transitions",
+                    net_reduce_time,
+                    res.removed_places,
+                    res.removed_transitions
+                );
+                if self.options.dump_options.dump_petri_net
+                    && let Some(stages) = &res.stages
+                {
+                    let _ = stages
+                        .after_loop
+                        .write_dot(&self.output_directory.join("petrinet_reduce_1_loop.dot"));
+                    let _ = stages
+                        .after_sequence
+                        .write_dot(&self.output_directory.join("petrinet_reduce_2_sequence.dot"));
+                    let _ = stages
+                        .after_intermediate
+                        .write_dot(&self.output_directory.join("petrinet_reduce_3_intermediate.dot"));
+                }
+                res.net
+            } else {
+                raw_net
+            };
+
+            if self.options.dump_options.dump_petri_net {
+                if let Err(err) = net.write_dot(&self.output_directory.join("petrinet.dot")) {
+                    error!("failed to write Petri net dot file: {err}");
+                }
+            }
+
+            if self.options.stop_after == StopAfter::AfterPetriNet {
+                log::info!("Stopping analysis after Petri net construction");
+                return;
+            }
+
+            let (_, spec_trans_post) =
+                pn_check::collect_spec_observables(&net, iter_db, &specs);
+            let explore_cfg = ExploreConfig {
+                strategy: SearchStrategy::Bfs,
+                state_limit: self.options.config.state_limit,
+                use_por: por_mode != pn_engine::PorMode::Off,
+                por_mode,
+                threads: self.options.config.threads.max(1),
+                fail_fast_deadlock: false,
+            };
+            let sg_build_start = Instant::now();
+            let csr_graph = explore(&net, &explore_cfg, &spec_trans_post);
+            let sg_build_time = sg_build_start.elapsed();
+            log::info!(
+                "State graph built in {:?}: {} states, {} edges",
+                sg_build_time,
+                csr_graph.state_count(),
+                csr_graph.edge_count()
+            );
+
+            if csr_graph.truncated {
+                iter_db.push_warning(pn_ir::ApproximationWarning::StateSpaceTruncated {
+                    explored_states: csr_graph.state_count(),
+                    limit: self.options.config.state_limit.unwrap_or(0),
+                });
+                log::warn!(
+                    "State space truncated (limit={:?}); results may be incomplete",
+                    self.options.config.state_limit
+                );
+            }
+
+            if self.options.dump_options.dump_state_graph {
+                if let Err(err) =
+                    csr_graph.write_dot(&net, &self.output_directory.join("stategraph.dot"))
+                {
+                    error!("failed to write state graph dot file: {err}");
+                }
+            }
+
+            if self.options.stop_after == StopAfter::AfterStateGraph {
+                self.write_summary(
+                    &callgraph,
+                    &net,
+                    iter_db,
+                    &csr_graph,
+                    None,
+                    net_construct_time,
+                    net_reduce_time,
+                    sg_build_time,
+                    0,
+                    0,
+                );
+                log::info!("Stopping analysis after state graph construction");
+                return;
+            }
+
+            let check_report = run_checks(&net, iter_db, &csr_graph, &check_cfg);
+            if iter < max_iters {
+                let spurious = pn_check::find_spurious_predicates(&net, &check_report);
+                let new_preds: Vec<(u32, u32)> = spurious
+                    .into_iter()
+                    .filter(|p| !active_lazy_predicates.contains(p))
+                    .collect();
+                if !new_preds.is_empty() {
+                    cegar_iterations = iter + 1;
+                    active_lazy_predicates.extend(new_preds);
+                    log::info!(
+                        "CEGAR iter {}: refining {} lazy predicate(s)",
+                        cegar_iterations,
+                        active_lazy_predicates.len()
+                    );
+                    continue;
+                }
+            }
+
+            final_bundle = Some((
+                net,
+                net_construct_time,
+                net_reduce_time,
+                sg_build_time,
+                csr_graph,
+                spec_trans_post,
+                check_report,
+            ));
+            break;
+        }
+
+        let (
+            net,
+            net_construct_time,
+            net_reduce_time,
+            sg_build_time,
+            csr_graph,
+            spec_trans_post,
+            check_report,
+        ) = final_bundle.expect("CEGAR loop produces final analysis state");
 
         self.write_summary(
             &callgraph,
@@ -469,6 +529,8 @@ impl PTACallbacks {
             net_construct_time,
             net_reduce_time,
             sg_build_time,
+            cegar_iterations,
+            active_lazy_predicates.len(),
         );
 
         let por = StaticPor::build(&net, &spec_trans_post);
@@ -535,6 +597,8 @@ impl PTACallbacks {
         net_construct_time: Duration,
         net_reduce_time: Option<Duration>,
         sg_build_time: Duration,
+        cegar_iterations: usize,
+        cegar_refined_predicates: usize,
     ) {
         #[derive(Serialize)]
         struct SummaryMetrics {
@@ -551,6 +615,8 @@ impl PTACallbacks {
             p_invariants: usize,
             lp_pruned: usize,
             findings_count: usize,
+            cegar_iterations: usize,
+            cegar_refined_predicates: usize,
             confidence: String,
         }
 
@@ -598,6 +664,8 @@ impl PTACallbacks {
                 p_invariants: check_report.map(|r| r.stats.p_invariants_found).unwrap_or(0),
                 lp_pruned: check_report.map(|r| r.stats.lp_pruned_targets).unwrap_or(0),
                 findings_count: check_report.map(|r| r.findings.len()).unwrap_or(0),
+                cegar_iterations,
+                cegar_refined_predicates,
                 confidence: format!("{:?}", db.confidence()),
             },
             artifacts: SummaryArtifacts {

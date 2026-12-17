@@ -17,7 +17,7 @@ pub use db::{
     ResourceId, ResourceKind, SourceAnchor, SourceAnchorId, SourceFileEntry,
 };
 pub use net::{
-    CompiledNet, NetArc, NetArcKind, NetBuilder, PlaceId, PlaceMeta, PlaceRoleKind,
+    CirTraceTag, CompiledNet, NetArc, NetArcKind, NetBuilder, PlaceId, PlaceMeta, PlaceRoleKind,
     SemanticAction, SharedAccessEvent, TransId, TransMeta,
 };
 pub use warning::{ApproximationWarning, ConfidenceLevel};

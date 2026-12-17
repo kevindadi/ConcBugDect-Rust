@@ -249,6 +249,19 @@ fn make_options_parser() -> clap::Command {
                 .long("timer-order")
                 .help("Enable explicit timer-epoch deadline ordering for tokio::time::sleep and interval")
                 .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("cegar_iters")
+                .long("cegar-iters")
+                .value_name("N")
+                .help("Maximum CEGAR lazy predicate refinement iterations (default: 4)")
+                .value_parser(clap::value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("no_cegar")
+                .long("no-cegar")
+                .help("Disable counterexample-guided lazy predicate refinement (CEGAR)")
+                .action(clap::ArgAction::SetTrue),
         );
     parser
 }
@@ -489,6 +502,11 @@ impl Options {
         }
         if matches.get_flag("timer_order") {
             self.config.timer_ordering = true;
+        }
+        if matches.get_flag("no_cegar") {
+            self.config.cegar_max_iters = 0;
+        } else if let Some(&iters) = matches.get_one::<usize>("cegar_iters") {
+            self.config.cegar_max_iters = iters;
         }
 
         rustc_args.to_vec()

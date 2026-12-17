@@ -306,6 +306,21 @@ impl SemanticAction {
     }
 }
 
+/// Compact provenance tags attached to Petri net transitions for CEGAR feasibility checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CirTraceTag {
+    PredAssign {
+        func_id: u32,
+        pred_id: u32,
+        variant: Option<u8>,
+    },
+    PredGuard {
+        func_id: u32,
+        pred_id: u32,
+        variant: u8,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransMeta {
     pub id: TransId,
@@ -313,6 +328,8 @@ pub struct TransMeta {
     pub unit: Option<ExecUnitId>,
     pub action: SemanticAction,
     pub anchor: SourceAnchorId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cir_trace_tags: Vec<CirTraceTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -588,8 +605,15 @@ impl NetBuilder {
             unit,
             action,
             anchor,
+            cir_trace_tags: Vec::new(),
         });
         id
+    }
+
+    pub fn add_transition_tag(&mut self, id: TransId, tag: CirTraceTag) {
+        if let Some(t) = self.transitions.get_mut(id.index()) {
+            t.cir_trace_tags.push(tag);
+        }
     }
 
     pub fn transition_mut(&mut self, id: TransId) -> Option<&mut TransMeta> {

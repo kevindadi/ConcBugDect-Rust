@@ -23,6 +23,7 @@ pub struct LowerOptions {
     pub emit_shared_mem: bool,
     pub timer_ordering: bool,
     pub model_weak_memory_store_buffer: bool,
+    pub active_lazy_predicates: FxHashSet<(u32, u32)>,
 }
 
 impl Default for LowerOptions {
@@ -36,6 +37,7 @@ impl Default for LowerOptions {
             emit_shared_mem: true,
             timer_ordering: false,
             model_weak_memory_store_buffer: true,
+            active_lazy_predicates: FxHashSet::default(),
         }
     }
 }
@@ -449,6 +451,9 @@ pub fn compile_cir_to_net(
         };
 
         for decl in &func.predicates {
+            if decl.lazy && !opts.active_lazy_predicates.contains(&(func.id, decl.id)) {
+                continue;
+            }
             let k = decl.num_variants.max(1);
             ctx.predicate_variants.insert(decl.id, k);
             let init_v = decl.initial_variant.filter(|&v| v < k).unwrap_or(0);
@@ -539,7 +544,11 @@ pub fn compile_cir_to_net(
             let unknown_preds: Vec<_> = func
                 .predicates
                 .iter()
-                .filter(|d| d.initial_variant.is_none() && d.num_variants > 1)
+                .filter(|d| {
+                    d.initial_variant.is_none()
+                        && d.num_variants > 1
+                        && (!d.lazy || opts.active_lazy_predicates.contains(&(func.id, d.id)))
+                })
                 .collect();
             if unknown_preds.is_empty() {
                 ctx.net.add_output(start_t, bb0, 1);
@@ -1442,9 +1451,18 @@ fn lower_default_terminator(
                     ctx.net.add_input(bb_last, t, 1);
                     if let Some((pred_id, variants)) = predicate_guard
                         && let Some(Some(v)) = variants.get(idx).copied()
-                        && let Some(&pred_p) = ctx.predicate_places.get(&(*pred_id, v))
                     {
-                        ctx.net.add_arc(pred_p, t, NetArcKind::Read(1));
+                        ctx.net.add_transition_tag(
+                            t,
+                            pn_ir::CirTraceTag::PredGuard {
+                                func_id: ctx.func.id,
+                                pred_id: *pred_id,
+                                variant: v,
+                            },
+                        );
+                        if let Some(&pred_p) = ctx.predicate_places.get(&(*pred_id, v)) {
+                            ctx.net.add_arc(pred_p, t, NetArcKind::Read(1));
+                        }
                     }
                     ctx.net.add_output(t, dst, 1);
                 }
@@ -1692,6 +1710,30 @@ fn lower_predicate_stmt(
         return false;
     };
     let Some(&k) = ctx.predicate_variants.get(pred_id) else {
+        // Inactive lazy predicate: emit a tagged NoopControl transition so CEGAR can
+        // track feasibility conflicts along witness traces.
+        let cur_pc = ctx.bb_last[&bb];
+        let next_pc = ctx.add_control_place(
+            format!("{fn_name}_bb{bb}_lazy_pred{pred_id}_op{op_idx}"),
+            *anchor,
+        );
+        let t = ctx.net.add_transition(
+            format!("{fn_name}_bb{bb}_lazy_pred{pred_id}_{op_idx}"),
+            Some(ctx.unit),
+            SemanticAction::NoopControl,
+            *anchor,
+        );
+        ctx.net.add_transition_tag(
+            t,
+            pn_ir::CirTraceTag::PredAssign {
+                func_id: ctx.func.id,
+                pred_id: *pred_id,
+                variant: *variant,
+            },
+        );
+        ctx.net.add_input(cur_pc, t, 1);
+        ctx.net.add_output(t, next_pc, 1);
+        ctx.bb_last.insert(bb, next_pc);
         return true;
     };
     let cur_pc = ctx.bb_last[&bb];

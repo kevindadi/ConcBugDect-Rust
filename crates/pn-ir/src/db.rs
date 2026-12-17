@@ -356,6 +356,16 @@ impl DiagnosticDb {
         &self.exec_units
     }
 
+    pub fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.resources.len(), self.exec_units.len(), self.warnings.len())
+    }
+
+    pub fn restore(&mut self, ckpt: (usize, usize, usize)) {
+        self.resources.truncate(ckpt.0);
+        self.exec_units.truncate(ckpt.1);
+        self.warnings.truncate(ckpt.2);
+    }
+
     pub fn push_warning(&mut self, warning: ApproximationWarning) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);

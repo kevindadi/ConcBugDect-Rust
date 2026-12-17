@@ -82,6 +82,9 @@ pub struct PnConfig {
     /// Named temporal logic specifications (`INV:` / `CTL:` / `LTL:`) from `pn.toml`.
     #[serde(default)]
     pub specs: BTreeMap<String, String>,
+    /// Maximum CEGAR counterexample-guided lazy predicate refinement iterations (0 disables CEGAR).
+    #[serde(default = "default_cegar_max_iters")]
+    pub cegar_max_iters: usize,
 }
 
 /// CFG back-edge retention policy for MIR -> CIR translation.
@@ -139,8 +142,13 @@ impl Default for PnConfig {
             state_eq_prune: true,
             timer_ordering: false,
             specs: BTreeMap::new(),
+            cegar_max_iters: default_cegar_max_iters(),
         }
     }
+}
+
+fn default_cegar_max_iters() -> usize {
+    4
 }
 
 fn default_threads() -> usize {

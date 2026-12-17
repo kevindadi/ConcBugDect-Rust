@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use pn_ir::{CompiledNet, NetArc, NetArcKind, PlaceId, PlaceMeta, PlaceRoleKind, TransId, TransMeta};
+use pn_ir::{
+    CirTraceTag, CompiledNet, NetArc, NetArcKind, PlaceId, PlaceMeta, PlaceRoleKind, TransId,
+    TransMeta,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Places and transitions that must NOT be eliminated during Petri-net reduction
@@ -116,7 +119,10 @@ impl PropertyPreservingReducer {
     fn remove_pure_self_loops(net: &CompiledNet, vis: &VisibleSet) -> (CompiledNet, VisibleSet) {
         let mut drop_trans = FxHashSet::default();
         for t in &net.transitions {
-            if vis.protected_transitions.contains(&t.id) || t.action.is_observable() {
+            if vis.protected_transitions.contains(&t.id)
+                || t.action.is_observable()
+                || !t.cir_trace_tags.is_empty()
+            {
                 continue;
             }
             let arcs: Vec<&NetArc> = net.arcs_of_trans(t.id).collect();
@@ -155,7 +161,14 @@ impl PropertyPreservingReducer {
                 }
             }
         }
-        Self::compact_net(net, vis, &FxHashSet::default(), &drop_trans, &[])
+        Self::compact_net(
+            net,
+            vis,
+            &FxHashSet::default(),
+            &drop_trans,
+            &[],
+            &FxHashMap::default(),
+        )
     }
 
     fn fuse_linear_sequences(net: &CompiledNet, vis: &VisibleSet) -> (CompiledNet, VisibleSet) {
@@ -166,6 +179,7 @@ impl PropertyPreservingReducer {
             let mut drop_places = FxHashSet::default();
             let mut drop_trans = FxHashSet::default();
             let mut extra_arcs: Vec<NetArc> = Vec::new();
+            let mut extra_trans_tags: FxHashMap<TransId, Vec<CirTraceTag>> = FxHashMap::default();
             let mut touched_trans = FxHashSet::default();
 
             for p in &cur_net.places {
@@ -233,6 +247,13 @@ impl PropertyPreservingReducer {
                 touched_trans.insert(t_out);
                 drop_places.insert(p.id);
                 drop_trans.insert(t_out);
+                let out_tags = &cur_net.transitions[t_out.index()].cir_trace_tags;
+                if !out_tags.is_empty() {
+                    extra_trans_tags
+                        .entry(t_in)
+                        .or_default()
+                        .extend_from_slice(out_tags);
+                }
                 for (dst_p, w) in t_out_outputs {
                     extra_arcs.push(NetArc {
                         place: dst_p,
@@ -245,8 +266,14 @@ impl PropertyPreservingReducer {
             if drop_places.is_empty() {
                 break;
             }
-            let (next_net, next_vis) =
-                Self::compact_net(&cur_net, &cur_vis, &drop_places, &drop_trans, &extra_arcs);
+            let (next_net, next_vis) = Self::compact_net(
+                &cur_net,
+                &cur_vis,
+                &drop_places,
+                &drop_trans,
+                &extra_arcs,
+                &extra_trans_tags,
+            );
             cur_net = next_net;
             cur_vis = next_vis;
         }
@@ -262,7 +289,10 @@ impl PropertyPreservingReducer {
             HashSet::new();
         let mut drop_trans = FxHashSet::default();
         for t in &net.transitions {
-            if vis.protected_transitions.contains(&t.id) || t.action.is_observable() {
+            if vis.protected_transitions.contains(&t.id)
+                || t.action.is_observable()
+                || !t.cir_trace_tags.is_empty()
+            {
                 continue;
             }
             let mut sig = Vec::new();
@@ -290,7 +320,14 @@ impl PropertyPreservingReducer {
         if drop_trans.is_empty() {
             return (net.clone(), vis.clone());
         }
-        Self::compact_net(net, vis, &FxHashSet::default(), &drop_trans, &[])
+        Self::compact_net(
+            net,
+            vis,
+            &FxHashSet::default(),
+            &drop_trans,
+            &[],
+            &FxHashMap::default(),
+        )
     }
 
     fn compact_net(
@@ -299,6 +336,7 @@ impl PropertyPreservingReducer {
         drop_places: &FxHashSet<PlaceId>,
         drop_trans: &FxHashSet<TransId>,
         extra_arcs: &[NetArc],
+        extra_trans_tags: &FxHashMap<TransId, Vec<CirTraceTag>>,
     ) -> (CompiledNet, VisibleSet) {
         let mut p_map: FxHashMap<PlaceId, PlaceId> = FxHashMap::default();
         let mut new_places = Vec::with_capacity(net.places.len());
@@ -323,6 +361,9 @@ impl PropertyPreservingReducer {
             t_map.insert(t.id, new_id);
             let mut tm: TransMeta = t.clone();
             tm.id = new_id;
+            if let Some(tags) = extra_trans_tags.get(&t.id) {
+                tm.cir_trace_tags.extend_from_slice(tags);
+            }
             new_trans.push(tm);
         }
 

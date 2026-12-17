@@ -632,6 +632,24 @@ fn end_to_end_regression_suite() {
         "expected deadlock bugs > 0 for `tokio-loop-bounded-mpsc-deadlock`, got 0"
     );
 
+    let res_enum_cegar = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/correlated-enum-cegar-ok",
+        "correlated-enum-cegar-ok",
+        "correlated-enum-cegar-ok",
+        "deadlock",
+        "",
+    );
+    assert_eq!(
+        res_enum_cegar.bug_count, 0,
+        "expected 0 deadlock bugs after CEGAR refinement on `correlated-enum-cegar-ok`, got {}",
+        res_enum_cegar.bug_count
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

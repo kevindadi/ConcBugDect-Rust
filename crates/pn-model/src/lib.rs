@@ -1597,6 +1597,7 @@ use pn_ir::{
                         id: 0,
                         num_variants: 2,
                         initial_variant: None,
+                        lazy: false,
                     }],
                     locals: vec![
                         CirLocal {
