@@ -268,6 +268,12 @@ fn make_options_parser() -> clap::Command {
                 .long("no-summaries")
                 .help("Disable modular Pure/InlineLeaf function summaries")
                 .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("symbolic_check")
+                .long("symbolic-check")
+                .help("Run structural Siphon/Trap deadlock verification alongside state exploration")
+                .action(clap::ArgAction::SetTrue),
         );
     parser
 }
@@ -516,6 +522,9 @@ impl Options {
         }
         if matches.get_flag("no_summaries") {
             self.config.enable_modular_summaries = false;
+        }
+        if matches.get_flag("symbolic_check") {
+            self.config.enable_symbolic_check = true;
         }
 
         rustc_args.to_vec()

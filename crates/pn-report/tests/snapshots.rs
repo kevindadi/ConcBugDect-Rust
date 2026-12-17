@@ -259,6 +259,7 @@ fn demo() {
             detectors_run: vec!["deadlock".to_string()],
             spec_vacuous_warnings: Vec::new(),
             elapsed: std::time::Duration::from_millis(1),
+            ..Default::default()
         },
     };
     (net, db, graph, por, report)

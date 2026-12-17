@@ -88,6 +88,9 @@ pub struct PnConfig {
     /// Enable modular Pure/InlineLeaf function summaries during Petri net lowering.
     #[serde(default = "default_true")]
     pub enable_modular_summaries: bool,
+    /// Force running structural Siphon/Trap deadlock verification alongside explicit search.
+    #[serde(default)]
+    pub enable_symbolic_check: bool,
 }
 
 /// CFG back-edge retention policy for MIR -> CIR translation.
@@ -147,6 +150,7 @@ impl Default for PnConfig {
             specs: BTreeMap::new(),
             cegar_max_iters: default_cegar_max_iters(),
             enable_modular_summaries: true,
+            enable_symbolic_check: false,
         }
     }
 }

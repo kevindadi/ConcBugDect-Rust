@@ -20,6 +20,7 @@ use crate::ctl::check_ctl;
 use crate::eval_ctx::EvalContext;
 use crate::ltl::check_ltl;
 use crate::ptltl;
+use crate::symbolic::{SymbolicDeadlockVerdict, analyze_deadlock_structurally};
 use crate::trace_automata::find_atomicity_violations;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub struct CheckConfig {
     pub specs: Vec<SpecFormula>,
     pub enable_state_eq_pruning: bool,
     pub compute_p_invariants: bool,
+    pub enable_symbolic_check: bool,
 }
 
 impl Default for CheckConfig {
@@ -55,6 +57,7 @@ impl Default for CheckConfig {
             specs: Vec::new(),
             enable_state_eq_pruning: true,
             compute_p_invariants: true,
+            enable_symbolic_check: false,
         }
     }
 }
@@ -190,6 +193,7 @@ pub struct CheckStats {
     pub lp_pruned_targets: usize,
     pub detectors_run: Vec<String>,
     pub spec_vacuous_warnings: Vec<String>,
+    pub symbolic_deadlock: Option<SymbolicDeadlockVerdict>,
     pub elapsed: Duration,
 }
 
@@ -326,11 +330,23 @@ pub fn run_checks(
         spec_vacuous_warnings.extend(vacs);
     }
 
+    let symbolic_deadlock =
+        if wants_deadlock
+            && (cfg.enable_symbolic_check
+                || (graph.truncated && graph.deadlock_states.is_empty()))
+        {
+            detector_names.push("symbolic_deadlock");
+            Some(analyze_deadlock_structurally(net, db))
+        } else {
+            None
+        };
+
     let stats = CheckStats {
         p_invariants_found: semiflows.len(),
         lp_pruned_targets,
         detectors_run: detector_names.into_iter().map(ToString::to_string).collect(),
         spec_vacuous_warnings,
+        symbolic_deadlock,
         elapsed: start.elapsed(),
     };
 
@@ -1581,6 +1597,7 @@ mod tests {
             specs: vec![spec],
             enable_state_eq_pruning: true,
             compute_p_invariants: true,
+            ..Default::default()
         };
         let report = run_checks(&net, &db, &graph, &cfg);
         assert!(report.findings.iter().any(|f| matches!(f.kind, FindingKind::SyncLockAcrossAwait { .. })));

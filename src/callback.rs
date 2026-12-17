@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use log::{debug, error, info};
-use pn_check::{CheckConfig, CheckMode, CheckReport, run_checks};
+use pn_check::{CheckConfig, CheckMode, CheckReport, SymbolicDeadlockVerdict, run_checks};
 use pn_engine::{
     CsrStateGraph, ExploreConfig, PropertyPreservingReducer, SearchStrategy, StaticPor,
     VisibleSet, explore,
@@ -318,6 +318,7 @@ impl PTACallbacks {
             specs: specs.clone(),
             enable_state_eq_pruning: self.options.config.state_eq_prune,
             compute_p_invariants: true,
+            enable_symbolic_check: self.options.config.enable_symbolic_check,
         };
 
         let max_iters = if self.options.stop_after == StopAfter::AfterPetriNet
@@ -521,6 +522,10 @@ impl PTACallbacks {
             check_report,
         ) = final_bundle.expect("CEGAR loop produces final analysis state");
 
+        if let Some(ref sym) = check_report.stats.symbolic_deadlock {
+            log::info!("Structural siphon/trap deadlock analysis: {:?}", sym);
+        }
+
         self.write_summary(
             &callgraph,
             &net,
@@ -618,6 +623,7 @@ impl PTACallbacks {
             findings_count: usize,
             cegar_iterations: usize,
             cegar_refined_predicates: usize,
+            symbolic_deadlock: Option<String>,
             confidence: String,
         }
 
@@ -667,6 +673,9 @@ impl PTACallbacks {
                 findings_count: check_report.map(|r| r.findings.len()).unwrap_or(0),
                 cegar_iterations,
                 cegar_refined_predicates,
+                symbolic_deadlock: check_report
+                    .and_then(|r| r.stats.symbolic_deadlock.as_ref())
+                    .map(SymbolicDeadlockVerdict::short_label),
                 confidence: format!("{:?}", db.confidence()),
             },
             artifacts: SummaryArtifacts {
