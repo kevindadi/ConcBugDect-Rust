@@ -70,5 +70,6 @@ cargo test --test regression -- --nocapture
 
 - **Design & Analysis Docs**: [docs/README.md](docs/README.md) ([简体中文文档](docs/zh-CN/README.md)) — [Architecture](docs/architecture.md), [MIR & PTA Frontend](docs/mir-frontend-and-pta.md), [Petri Net Modeling](docs/petri-net-modeling.md), [Verification & Reporting](docs/verification-and-reporting.md), [False Positives & Negatives](docs/false-positives-and-negatives.md), and `docs/diagrams/*.mmd`.
 - **LLM Context Guides**: [AGENTS.md](AGENTS.md), [src/AGENTS.md](src/AGENTS.md), [crates/AGENTS.md](crates/AGENTS.md).
+- **Real-World Bug Suite**: [real-bugs/README.md](real-bugs/README.md) — 20 LockBud & RustSec concurrency bug benchmarks with baseline results and gap analysis.
 
 License: [MIT](LICENSE)

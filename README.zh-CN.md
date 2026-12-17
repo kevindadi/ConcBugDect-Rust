@@ -70,5 +70,6 @@ cargo test --test regression -- --nocapture
 
 - **架构与设计文档**：[docs/README.md](docs/zh-CN/README.md)（包含 [总体架构](docs/zh-CN/architecture.md)、[MIR 与 PTA 前端](docs/zh-CN/mir-frontend-and-pta.md)、[Petri 网建模](docs/zh-CN/petri-net-modeling.md)、[验证引擎与报告](docs/zh-CN/verification-and-reporting.md)、[误报与漏报分析](docs/zh-CN/false-positives-and-negatives.md) 及 `docs/diagrams/*.mmd`）。
 - **LLM 协同指南**：[AGENTS.md](AGENTS.md)、[src/AGENTS.md](src/AGENTS.md)、[crates/AGENTS.md](crates/AGENTS.md)。
+- **真实世界缺陷基准**：[real-bugs/README.md](real-bugs/README.md) — 基于 LockBud 与 RustSec 的 20 个真实并发缺陷分类库、基线评测结果与工具短板分析。
 
 License: [MIT](LICENSE)
