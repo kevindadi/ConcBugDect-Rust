@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crossbeam_deque::{Injector, Steal, Worker};
@@ -353,6 +353,7 @@ fn explore_sequential(
     let mut edges: Vec<(u32, u32, TransId)> = Vec::new();
     let mut bfs_parent: Vec<Option<(u32, TransId)>> = Vec::new();
     let mut blocked_states: Vec<u32> = Vec::new();
+    let mut truncated_states: Vec<u32> = Vec::new();
     let mut seen: HashMap<CompactMarking, u32, FixedState> =
         HashMap::with_hasher(FixedState::default());
 
@@ -401,6 +402,7 @@ fn explore_sequential(
                 } else {
                     if config.state_limit.is_some_and(|lim| states.len() >= lim) {
                         truncated = true;
+                        truncated_states.push(src_idx);
                         continue;
                     }
                     let id = states.len() as u32;
@@ -459,6 +461,7 @@ fn explore_sequential(
                 } else {
                     if config.state_limit.is_some_and(|lim| states.len() >= lim) {
                         truncated = true;
+                        truncated_states.push(src_idx);
                         continue;
                     }
                     let id = states.len() as u32;
@@ -482,6 +485,7 @@ fn explore_sequential(
         edges,
         bfs_parent,
         blocked_states,
+        truncated_states,
         truncated,
         start.elapsed(),
     )
@@ -500,6 +504,7 @@ fn explore_parallel(
     let seen: papaya::HashMap<CompactMarking, u32, FixedState> =
         papaya::HashMap::with_hasher(FixedState::default());
     let next_id = AtomicU32::new(1);
+    let inserted_count = AtomicUsize::new(1);
     let active_tasks = AtomicU32::new(1);
     let truncated = AtomicBool::new(false);
     let limit = config.state_limit.unwrap_or(usize::MAX);
@@ -522,6 +527,7 @@ fn explore_parallel(
         local_edges: Vec<(u32, u32, TransId)>,
         local_parents: Vec<(u32, (u32, TransId))>,
         local_blocked: Vec<u32>,
+        local_truncated: Vec<u32>,
     }
 
     let thread_outs: Vec<ThreadOut> = std::thread::scope(|scope| {
@@ -532,6 +538,7 @@ fn explore_parallel(
             let seen = &seen;
             let engine = &engine;
             let next_id = &next_id;
+            let inserted_count = &inserted_count;
             let active_tasks = &active_tasks;
             let truncated = &truncated;
 
@@ -541,6 +548,7 @@ fn explore_parallel(
                     local_edges: Vec::new(),
                     local_parents: Vec::new(),
                     local_blocked: Vec::new(),
+                    local_truncated: Vec::new(),
                 };
                 loop {
                     let task = worker.pop().or_else(|| {
@@ -578,15 +586,31 @@ fn explore_parallel(
                                 out.local_edges.push((src_idx, dst_idx, tr));
                                 continue;
                             }
-                            if next_id.load(Ordering::Relaxed) as usize >= limit {
+                            let mut reserved = false;
+                            loop {
+                                let cur = inserted_count.load(Ordering::Acquire);
+                                if cur >= limit {
+                                    break;
+                                }
+                                if inserted_count
+                                    .compare_exchange_weak(
+                                        cur,
+                                        cur + 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    reserved = true;
+                                    break;
+                                }
+                            }
+                            if !reserved {
                                 truncated.store(true, Ordering::Relaxed);
+                                out.local_truncated.push(src_idx);
                                 continue;
                             }
                             let candidate_id = next_id.fetch_add(1, Ordering::AcqRel);
-                            if candidate_id as usize >= limit {
-                                truncated.store(true, Ordering::Relaxed);
-                                continue;
-                            }
                             match guard.try_insert(next_m.clone(), candidate_id) {
                                 Ok(_) => {
                                     out.local_states.push((candidate_id, next_m.clone()));
@@ -596,6 +620,7 @@ fn explore_parallel(
                                     worker.push((candidate_id, next_m));
                                 }
                                 Err(err) => {
+                                    inserted_count.fetch_sub(1, Ordering::AcqRel);
                                     out.local_edges.push((src_idx, *err.current, tr));
                                 }
                             }
@@ -615,11 +640,13 @@ fn explore_parallel(
     let mut raw_edges = Vec::new();
     let mut sparse_parents = Vec::new();
     let mut raw_blocked = Vec::new();
+    let mut raw_truncated = Vec::new();
     for t_out in thread_outs {
         sparse_pairs.extend(t_out.local_states);
         raw_edges.extend(t_out.local_edges);
         sparse_parents.extend(t_out.local_parents);
         raw_blocked.extend(t_out.local_blocked);
+        raw_truncated.extend(t_out.local_truncated);
     }
     sparse_pairs.sort_unstable_by_key(|(id, _)| *id);
 
@@ -653,6 +680,10 @@ fn explore_parallel(
         .into_iter()
         .filter_map(|s| remap.get(s as usize).copied().filter(|&x| x != u32::MAX))
         .collect();
+    let truncated_states = raw_truncated
+        .into_iter()
+        .filter_map(|s| remap.get(s as usize).copied().filter(|&x| x != u32::MAX))
+        .collect();
 
     CsrStateGraph::from_raw(
         net,
@@ -661,6 +692,7 @@ fn explore_parallel(
         edges,
         bfs_parent,
         blocked_states,
+        truncated_states,
         truncated.load(Ordering::Relaxed),
         start.elapsed(),
     )

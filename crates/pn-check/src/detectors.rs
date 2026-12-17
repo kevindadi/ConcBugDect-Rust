@@ -567,9 +567,11 @@ fn detect_partial_deadlocks(
         )));
         let res_ctl = check_ctl(ctx, &prop, &[]);
         if !res_ctl.holds {
-            // Check whether failing state is simply a global deadlock already reported.
+            // Check whether failing state is simply a global deadlock already reported or truncated frontier.
             let fail_s = res_ctl.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
-            if ctx.graph.deadlock_states.contains(&fail_s) {
+            if ctx.graph.deadlock_states.contains(&fail_s)
+                || ctx.graph.can_reach_truncated_frontier(fail_s)
+            {
                 continue;
             }
             let uname = unit_label(ctx.db, unit);
@@ -635,6 +637,10 @@ fn detect_lost_wakeups(
         )));
         let r = check_ctl(ctx, &prop, &[]);
         if !r.holds {
+            let fail_s = r.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
+            if ctx.graph.can_reach_truncated_frontier(fail_s) {
+                continue;
+            }
             let uname = unit_label(ctx.db, unit);
             let rname = res_label(ctx.db, res);
             out.push(CheckFinding {
@@ -1744,6 +1750,124 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.kind, FindingKind::BlockingInAsync { .. })),
             "OsThread calling std::thread::sleep must not report BlockingInAsync"
+        );
+    }
+
+    #[test]
+    fn truncated_frontier_does_not_false_positive_pn001_pn003_or_pn005() {
+        let mut db = DiagnosticDb::new();
+        let fn_main = db.intern("main");
+        let u0 = db.add_exec_unit(
+            pn_ir::ExecUnitKind::MainThread,
+            "main".into(),
+            fn_main,
+            SourceAnchorId::NONE,
+        );
+        let mtx = db.add_resource(
+            "mtx".into(),
+            None,
+            pn_ir::ResourceKind::SyncMutex,
+            SourceAnchorId::NONE,
+            1,
+            1,
+        );
+        let cv = db.add_resource(
+            "cv".into(),
+            None,
+            pn_ir::ResourceKind::Condvar,
+            SourceAnchorId::NONE,
+            0,
+            1,
+        );
+
+        let mut b = NetBuilder::new();
+        let p_wait_mtx = b.add_place(
+            "u0_contend".into(),
+            PlaceRoleKind::ContendWait { unit: u0, res: mtx },
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_park_cv = b.add_place(
+            "u0_park".into(),
+            PlaceRoleKind::ParkWait { unit: u0, res: cv },
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_mtx = b.add_place(
+            "mtx_pool".into(),
+            PlaceRoleKind::ResourcePool(mtx),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_cv_sig = b.add_place(
+            "cv_sig".into(),
+            PlaceRoleKind::ResourcePool(cv),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_done = b.add_place(
+            "u0_end".into(),
+            PlaceRoleKind::FuncEnd(u0),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+
+        // Two enabled transitions from initial state S0, truncated at state_limit=1.
+        let t_acq = b.add_transition(
+            "acq_mtx".into(),
+            Some(u0),
+            SemanticAction::AcquireEnter {
+                unit: u0,
+                res: mtx,
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_wait_mtx, t_acq, 1);
+        b.add_input(p_mtx, t_acq, 1);
+        b.add_output(t_acq, p_done, 1);
+
+        let t_wake = b.add_transition(
+            "wake_cv".into(),
+            Some(u0),
+            SemanticAction::WaitWake { unit: u0, res: cv },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_park_cv, t_wake, 1);
+        b.add_input(p_cv_sig, t_wake, 1);
+        b.add_output(t_wake, p_done, 1);
+
+        let net = b.build();
+        let graph = explore(
+            &net,
+            &ExploreConfig {
+                state_limit: Some(1),
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert!(graph.truncated);
+        assert_eq!(graph.truncated_states, vec![0]);
+
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(
+            !report.findings.iter().any(|f| matches!(
+                f.kind,
+                FindingKind::GlobalDeadlock
+                    | FindingKind::PartialDeadlock { .. }
+                    | FindingKind::LostWakeup { .. }
+            )),
+            "truncated frontier must suppress PN001/PN003/PN005, got {:?}",
+            report.findings
         );
     }
 }

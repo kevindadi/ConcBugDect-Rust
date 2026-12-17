@@ -143,7 +143,7 @@ impl<'a> EvalContext<'a> {
         for s in 0..num_states {
             let su = s as u32;
             graph.states[s].unpack_into(&graph.layout, &mut buf);
-            if graph.out_degree(su) == 0 {
+            if graph.is_blocked(su) {
                 if net.is_deadlock_marking(&buf) {
                     deadlocked.insert(s);
                 }

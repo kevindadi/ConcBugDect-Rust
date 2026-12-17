@@ -285,8 +285,8 @@ fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> 
                 true
             } else {
                 let s = scc[0];
-                // Sink state stutters (`out_degree == 0`), OR explicit self-loop exists.
-                ctx.graph.out_degree(s as u32) == 0
+                // Sink state stutters (`out_degree == 0` when not truncated), OR explicit self-loop exists.
+                (ctx.graph.out_degree(s as u32) == 0 && !ctx.graph.is_truncated_frontier(s as u32))
                     || ctx
                         .graph
                         .out_edges(s as u32)

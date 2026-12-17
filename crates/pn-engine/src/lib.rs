@@ -167,4 +167,62 @@ mod tests {
         );
         assert_eq!(full.deadlock_states.len(), por.deadlock_states.len());
     }
+
+    #[test]
+    fn truncated_state_limit_records_frontier_without_false_deadlock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            f_main,
+            SourceAnchorId::NONE,
+        );
+        let mut nb = NetBuilder::new();
+        let p0 = nb.add_place("bb0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("bb1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = nb.add_place("bb2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pend = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t0 = nb.add_transition("s0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t1 = nb.add_transition("s1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t2 = nb.add_transition("s2".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+        nb.add_input(p0, t0, 1);
+        nb.add_output(t0, p1, 1);
+        nb.add_input(p1, t1, 1);
+        nb.add_output(t1, p2, 1);
+        nb.add_input(p2, t2, 1);
+        nb.add_output(t2, pend, 1);
+        let net = nb.build();
+
+        let seq_trunc = explore(
+            &net,
+            &ExploreConfig {
+                state_limit: Some(2),
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert!(seq_trunc.truncated);
+        assert_eq!(seq_trunc.state_count(), 2);
+        assert!(seq_trunc.blocked_states.is_empty());
+        assert!(seq_trunc.deadlock_states.is_empty());
+        assert_eq!(seq_trunc.truncated_states, vec![1]);
+
+        let net_diamond = build_ab_ba_net();
+        let par_trunc = explore(
+            &net_diamond,
+            &ExploreConfig {
+                state_limit: Some(3),
+                threads: 4,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert!(par_trunc.truncated);
+        assert_eq!(par_trunc.state_count(), 3);
+        assert!(!par_trunc.truncated_states.is_empty());
+        for &ts in &par_trunc.truncated_states {
+            assert!(!par_trunc.is_blocked(ts));
+        }
+    }
 }

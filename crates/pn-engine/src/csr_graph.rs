@@ -21,6 +21,7 @@ pub struct CsrStateGraph {
     pub in_trans: Vec<TransId>,
     pub bfs_parent: Vec<Option<(u32, TransId)>>,
     pub blocked_states: Vec<u32>,
+    pub truncated_states: Vec<u32>,
     pub deadlock_states: Vec<u32>,
     pub truncated: bool,
     pub build_time: Duration,
@@ -35,6 +36,7 @@ impl CsrStateGraph {
         raw_edges: Vec<(u32, u32, TransId)>,
         bfs_parent: Vec<Option<(u32, TransId)>>,
         mut blocked_states: Vec<u32>,
+        mut truncated_states: Vec<u32>,
         truncated: bool,
         build_time: Duration,
     ) -> Self {
@@ -76,6 +78,8 @@ impl CsrStateGraph {
 
         blocked_states.sort_unstable();
         blocked_states.dedup();
+        truncated_states.sort_unstable();
+        truncated_states.dedup();
 
         let mut buf = vec![0u16; layout.num_places];
         let mut deadlock_states = Vec::new();
@@ -98,10 +102,48 @@ impl CsrStateGraph {
             in_trans,
             bfs_parent,
             blocked_states,
+            truncated_states,
             deadlock_states,
             truncated,
             build_time,
         }
+    }
+
+    #[inline]
+    pub fn is_blocked(&self, s: u32) -> bool {
+        self.blocked_states.binary_search(&s).is_ok()
+    }
+
+    #[inline]
+    pub fn is_truncated_frontier(&self, s: u32) -> bool {
+        self.truncated_states.binary_search(&s).is_ok()
+    }
+
+    pub fn can_reach_truncated_frontier(&self, start: u32) -> bool {
+        if !self.truncated || self.truncated_states.is_empty() {
+            return false;
+        }
+        if self.is_truncated_frontier(start) {
+            return true;
+        }
+        let mut seen = vec![false; self.states.len()];
+        let mut q = std::collections::VecDeque::new();
+        if (start as usize) < seen.len() {
+            seen[start as usize] = true;
+            q.push_back(start);
+        }
+        while let Some(cur) = q.pop_front() {
+            for (d, _) in self.out_edges(cur) {
+                if self.is_truncated_frontier(d) {
+                    return true;
+                }
+                if (d as usize) < seen.len() && !seen[d as usize] {
+                    seen[d as usize] = true;
+                    q.push_back(d);
+                }
+            }
+        }
+        false
     }
 
     #[inline]
