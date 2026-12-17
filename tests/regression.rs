@@ -226,6 +226,24 @@ fn end_to_end_regression_suite() {
         );
     }
 
+    let res_rr = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/data-race/unsafe-read-read-ok",
+        "unsafe-read-read-ok",
+        "unsafe-read-read-ok",
+        "datarace",
+        "",
+    );
+    assert_eq!(
+        res_rr.bug_count, 0,
+        "expected 0 data-race bugs for concurrent read-only `unsafe-read-read-ok`, got {}",
+        res_rr.bug_count
+    );
+
     // 4. Atomicity violations (-m atomic, expect bugs > 0)
     for pkg in [
         "av1-load-store-store",

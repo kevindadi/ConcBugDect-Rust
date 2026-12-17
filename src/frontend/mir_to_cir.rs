@@ -1198,8 +1198,7 @@ fn extract_single_func<'tcx>(
         let bb_anchor = intern_span(tcx, db, def_id, bb_span, None);
 
         let mut ops = Vec::new();
-        let skip_stmts = matches!(bb.terminator.kind, TerminatorKind::Assert { .. });
-        if !bb.is_cleanup && !skip_stmts {
+        if !bb.is_cleanup {
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
@@ -1230,7 +1229,12 @@ fn extract_single_func<'tcx>(
                             });
                         }
                     }
-                    if raw_ptr_locals.contains(&dest.local) {
+                    if raw_ptr_locals.contains(&dest.local)
+                        && dest
+                            .projection
+                            .iter()
+                            .any(|e| matches!(e, ProjectionElem::Deref))
+                    {
                         let ty_name = db.intern(&format!("{:?}", dest.ty(body, tcx).ty));
                         let ak = AliasKey::new(func_id, dest.local.as_u32());
                         all_alias_keys.push(ak);

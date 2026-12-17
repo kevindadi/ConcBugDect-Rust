@@ -24,7 +24,7 @@ fn main() {
     let reader_shared = shared;
     let reader = thread::spawn(move || unsafe {
         let ptr = reader_shared.as_ptr();
-        let _ = *ptr;
+        let _ = *ptr + 1;
     });
 
     writer.join().unwrap();
