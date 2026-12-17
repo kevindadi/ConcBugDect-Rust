@@ -1,0 +1,331 @@
+schema_version = 1
+
+# ==============================================================================
+# Double-Lock (6 cases)
+# ==============================================================================
+
+[[cases]]
+id = "openethereum-pr289"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/openethereum/openethereum/pull/289"
+crate_name = "openethereum"
+vulnerable_version = "base commit efb80e103249 (crates/ethcore/src/snapshot/service.rs)"
+patched_version = "PR #289 merged fix"
+path = "real-bugs/double-lock/openethereum-pr289"
+driver_crate = "realbug-openethereum-pr289"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "parking_lot::Mutex double-lock in Service::feed_chunk error arm"
+
+[[cases]]
+id = "winit-pr1579"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/rust-windowing/winit/pull/1579"
+crate_name = "winit"
+vulnerable_version = "base commit 03335cef8514 (src/platform_impl/linux/x11/window.rs)"
+patched_version = "PR #1579 merged fix"
+path = "real-bugs/double-lock/winit-pr1579"
+driver_crate = "realbug-winit-pr1579"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "Interprocedural parking_lot::Mutex double-lock from set_fullscreen_inner into set_position_inner"
+
+[[cases]]
+id = "qdrant-issue724"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/qdrant/qdrant/issues/724"
+crate_name = "qdrant"
+vulnerable_version = "commit a56f49135d02 (lib/collection/src/collection_manager/holders/proxy_segment.rs)"
+patched_version = "fixed post issue #724"
+path = "real-bugs/double-lock/qdrant-issue724"
+driver_crate = "realbug-qdrant-issue724"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "Interprocedural parking_lot::RwLock double read-lock between search and add_deleted_points_condition_to_filter"
+
+[[cases]]
+id = "grin-pr3337"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/mimblewimble/grin/pull/3337"
+crate_name = "grin"
+vulnerable_version = "base commit e7d2c71ca6c9 (servers/src/mining/stratumserver.rs)"
+patched_version = "PR #3337 merged fix"
+path = "real-bugs/double-lock/grin-pr3337"
+driver_crate = "realbug-grin-pr3337"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "parking_lot::RwLock double read-lock inside JobTemplate struct literal"
+
+[[cases]]
+id = "teaclave-pr269"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/apache/teaclave-sgx-sdk/pull/269"
+crate_name = "teaclave-sgx-sdk"
+vulnerable_version = "base commit 4fdac94b9f00 (samplecode/db-proxy/db-server/src/server/mod.rs)"
+patched_version = "PR #269 merged fix"
+path = "real-bugs/double-lock/teaclave-pr269"
+driver_crate = "realbug-teaclave-pr269"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "std::sync::RwLock double read-lock in Server::db_get interleaved with writer"
+
+[[cases]]
+id = "lighthouse-pr1241"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/sigp/lighthouse/pull/1241"
+crate_name = "lighthouse"
+vulnerable_version = "base commit ce10db15da0d (beacon_node/operation_pool/src/lib.rs)"
+patched_version = "PR #1241 merged fix"
+path = "real-bugs/double-lock/lighthouse-pr1241"
+driver_crate = "realbug-lighthouse-pr1241"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "PartialEq::eq double read-lock when comparing OperationPool with self"
+
+# ==============================================================================
+# Conflict-Lock (3 cases)
+# ==============================================================================
+
+[[cases]]
+id = "parity-ethereum-pr11764"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/openethereum/parity-ethereum/pull/11764"
+crate_name = "parity-ethereum"
+vulnerable_version = "base commit 1b0bbd50a4b7 (ethcore/private-tx/src/state_store.rs)"
+patched_version = "PR #11764 merged fix"
+path = "real-bugs/conflict-lock/parity-ethereum-pr11764"
+driver_crate = "realbug-parity-ethereum-pr11764"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002"]
+summary = "Conflicting lock order between requests and syncing_hashes in PrivateStateStorage"
+
+[[cases]]
+id = "grin-pr3340"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/mimblewimble/grin/pull/3340"
+crate_name = "grin"
+vulnerable_version = "base commit c7c9a32b9b85 (servers/src/mining/stratumserver.rs)"
+patched_version = "PR #3340 merged fix"
+path = "real-bugs/conflict-lock/grin-pr3340"
+driver_crate = "realbug-grin-pr3340"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002"]
+summary = "Conflicting lock order between workers_list and stratum_stats in WorkersList"
+
+[[cases]]
+id = "solana-pr10466"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/solana-labs/solana/pull/10466"
+crate_name = "solana"
+vulnerable_version = "base commit 0a638a8f17a3 (runtime/src/bank.rs)"
+patched_version = "PR #10466 merged fix"
+path = "real-bugs/conflict-lock/solana-pr10466"
+driver_crate = "realbug-solana-pr10466"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002"]
+summary = "std::sync::RwLock conflicting lock order between Bank::compare_bank and Bank::freeze"
+
+# ==============================================================================
+# Atomicity Violation (5 cases)
+# ==============================================================================
+
+[[cases]]
+id = "crossbeam-channel-451"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "lockbud"
+reference = "https://github.com/crossbeam-rs/crossbeam/issues/451"
+crate_name = "crossbeam-channel"
+vulnerable_version = "0.4.2"
+patched_version = "0.4.3 / PR #452"
+path = "real-bugs/atomicity-violation/crossbeam-channel-451"
+driver_crate = "realbug-crossbeam-channel-451"
+upstream_crate = "crossbeam-channel"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "Atomicity violation in SyncWaker::notify AtomicBool load-then-store in crossbeam-channel 0.4.2"
+
+[[cases]]
+id = "rand-911"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "lockbud"
+reference = "https://github.com/rust-random/rand/issues/911"
+crate_name = "rand"
+vulnerable_version = "0.7.2"
+patched_version = "0.7.3"
+path = "real-bugs/atomicity-violation/rand-911"
+driver_crate = "realbug-rand-911"
+upstream_crate = "rand"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "Atomicity violation on ReseedingRng FORK_HANDLER_REGISTERED AtomicBool in rand 0.7.2"
+
+[[cases]]
+id = "heapless-rustsec-2026-0575"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0575.html"
+crate_name = "heapless"
+vulnerable_version = "0.9.3"
+patched_version = ">= 0.9.4"
+path = "real-bugs/atomicity-violation/heapless-rustsec-2026-0575"
+driver_crate = "realbug-heapless-rustsec-2026-0575"
+upstream_crate = "heapless"
+mode = "atomic"
+expected_rules = ["PN020", "PN010"]
+summary = "Spsc::peek uses Ordering::Relaxed instead of Ordering::Acquire in heapless 0.9.3 (RUSTSEC-2026-0575)"
+
+[[cases]]
+id = "spin-rustsec-2019-0013"
+category = "atomicity-violation"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2019-0013.html"
+crate_name = "spin"
+vulnerable_version = "0.5.0"
+patched_version = ">= 0.5.2"
+path = "real-bugs/atomicity-violation/spin-rustsec-2019-0013"
+driver_crate = "realbug-spin-rustsec-2019-0013"
+upstream_crate = "spin"
+mode = "atomic"
+expected_rules = ["PN020", "PN010"]
+summary = "spin::RwLock write guard Drop used Ordering::Relaxed in spin 0.5.0 (RUSTSEC-2019-0013 / CVE-2019-16137)"
+
+[[cases]]
+id = "firecracker-issue2486"
+category = "atomicity-violation"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/firecracker-microvm/firecracker/issues/2486"
+crate_name = "firecracker"
+vulnerable_version = "commit 9e94be71f4a0 (src/logger/src/metrics.rs)"
+patched_version = "post issue #2486"
+path = "real-bugs/atomicity-violation/firecracker-issue2486"
+driver_crate = "realbug-firecracker-issue2486"
+mode = "atomic"
+expected_rules = ["PN020"]
+summary = "AtomicBool load-check-store atomicity violation in logger metrics initialization"
+
+# ==============================================================================
+# Data-Race (3 cases)
+# ==============================================================================
+
+[[cases]]
+id = "crossbeam-deque-rustsec-2021-0093"
+category = "data-race"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2021-0093.html"
+crate_name = "crossbeam-deque"
+vulnerable_version = "rev 25f569c064141f312c47710d79dc44a18574087d (pre-fix 0.8.0)"
+patched_version = ">= 0.7.4, < 0.8.0 || >= 0.8.1"
+path = "real-bugs/data-race/crossbeam-deque-rustsec-2021-0093"
+driver_crate = "realbug-crossbeam-deque-rustsec-2021-0093"
+upstream_crate = "crossbeam-deque"
+mode = "all"
+expected_rules = ["PN010", "PN020"]
+summary = "Task double-pop / data race in Stealer::steal_batch_and_pop (RUSTSEC-2021-0093 / CVE-2021-32810)"
+
+[[cases]]
+id = "heapless-rustsec-2026-0580"
+category = "data-race"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0580.html"
+crate_name = "heapless"
+vulnerable_version = "0.9.3"
+patched_version = ">= 0.9.4"
+path = "real-bugs/data-race/heapless-rustsec-2026-0580"
+driver_crate = "realbug-heapless-rustsec-2026-0580"
+upstream_crate = "heapless"
+mode = "all"
+expected_rules = ["PN010", "PN020"]
+summary = "Treiber stack pool race condition in heapless::box_pool 0.9.3 (RUSTSEC-2026-0580)"
+
+[[cases]]
+id = "lock-api-rustsec-2020-0070"
+category = "data-race"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2020-0070.html"
+crate_name = "lock_api"
+vulnerable_version = "0.4.1"
+patched_version = ">= 0.4.2"
+path = "real-bugs/data-race/lock-api-rustsec-2020-0070"
+driver_crate = "realbug-lock-api-rustsec-2020-0070"
+upstream_crate = "lock_api"
+mode = "datarace"
+expected_rules = ["PN010"]
+summary = "Unsound Send impl on MappedMutexGuard allows concurrent Rc/Cell data race in lock_api 0.4.1 (RUSTSEC-2020-0070)"
+
+# ==============================================================================
+# Async-Hazard (3 cases)
+# ==============================================================================
+
+[[cases]]
+id = "tokio-rustsec-2021-0124"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2021-0124.html"
+crate_name = "tokio"
+vulnerable_version = "1.13.0"
+patched_version = ">= 1.8.4, < 1.9.0 || >= 1.13.1"
+path = "real-bugs/async-hazard/tokio-rustsec-2021-0124"
+driver_crate = "realbug-tokio-rustsec-2021-0124"
+upstream_crate = "tokio"
+mode = "all"
+expected_rules = ["PN041", "PN010", "PN020"]
+summary = "Data race when sending and receiving after closing tokio::sync::oneshot in tokio 1.13.0 (RUSTSEC-2021-0124)"
+
+[[cases]]
+id = "oneshot-rustsec-2026-0005"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2026-0005.html"
+crate_name = "oneshot"
+vulnerable_version = "0.1.11"
+patched_version = ">= 0.1.12"
+path = "real-bugs/async-hazard/oneshot-rustsec-2026-0005"
+driver_crate = "realbug-oneshot-rustsec-2026-0005"
+upstream_crate = "oneshot"
+mode = "all"
+expected_rules = ["PN042", "PN010", "PN020"]
+summary = "Race condition / UAF on async oneshot::Receiver cancellation drop in oneshot 0.1.11 (RUSTSEC-2026-0005)"
+
+[[cases]]
+id = "futures-intrusive-rustsec-2020-0072"
+category = "async-hazard"
+kind = "crate-dep"
+source = "rustsec"
+reference = "https://rustsec.org/advisories/RUSTSEC-2020-0072.html"
+crate_name = "futures-intrusive"
+vulnerable_version = "0.3.1"
+patched_version = ">= 0.4.0"
+path = "real-bugs/async-hazard/futures-intrusive-rustsec-2020-0072"
+driver_crate = "realbug-futures-intrusive-rustsec-2020-0072"
+upstream_crate = "futures-intrusive"
+mode = "all"
+expected_rules = ["PN010"]
+summary = "GenericMutexGuard implements Sync without T: Sync in futures-intrusive 0.3.1 (RUSTSEC-2020-0072 / CVE-2020-35915)"
