@@ -1829,6 +1829,7 @@ use pn_ir::{
                                 term: CirTerminator::ChannelClose {
                                     chan_key: tx_key,
                                     pair_key: Some(pair_key),
+                                    is_receiver: false,
                                     target: Some(3),
                                     anchor: SourceAnchorId::NONE,
                                 },
@@ -1901,6 +1902,7 @@ use pn_ir::{
                                 term: CirTerminator::ChannelClose {
                                     chan_key: tx_w_key,
                                     pair_key: Some(pair_key),
+                                    is_receiver: false,
                                     target: Some(2),
                                     anchor: SourceAnchorId::NONE,
                                 },
@@ -3562,5 +3564,103 @@ use pn_ir::{
             can_all_finish,
             "Condvar::notify_all must broadcast to wake both parked waiters"
         );
+    }
+
+    #[test]
+    fn receiver_channel_close_sets_closed_flag_idempotently() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let ty_rx = db.intern("tokio::sync::mpsc::Receiver<i32>");
+        let pair_key = db.intern("mpsc_pair_rx_close");
+
+        let rx_key = AliasKey::new(0, 1);
+        let prog = CirProgram {
+            crate_name: "rx_close_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: true,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                locals: vec![CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(db.intern("rx")),
+                    ty_str: ty_rx,
+                    tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                        channel_kind: pn_ir::ChannelKind::TokioMpsc { bound: Some(4) },
+                        endpoint: pn_ir::ChannelEndpoint::Receiver,
+                        pair_key,
+                    }),
+                    anchor: SourceAnchorId::NONE,
+                }],
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::ChannelClose {
+                            chan_key: rx_key,
+                            pair_key: Some(pair_key),
+                            is_receiver: true,
+                            target: Some(1),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::ChannelClose {
+                            chan_key: rx_key,
+                            pair_key: Some(pair_key),
+                            is_receiver: true,
+                            target: Some(2),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let closed_place = net
+            .places
+            .iter()
+            .find(|p| matches!(p.role, pn_ir::PlaceRoleKind::ChannelClosed(_)))
+            .expect("ChannelClosed place must exist");
+        let has_set_arc = net.transitions.iter().any(|t| {
+            matches!(t.action, pn_ir::SemanticAction::ChannelClose { .. })
+                && net.arcs_of_trans(t.id).any(|a| {
+                    a.place == closed_place.id && matches!(a.kind, NetArcKind::Output(1))
+                })
+        });
+        assert!(has_set_arc, "receiver ChannelClose must set ChannelClosed(res)");
+        let (state_count, has_dl, can_finish) = simulate_net_reachable_full(&net, 1000);
+        assert!(!has_dl && can_finish && state_count >= 3, "double receiver close/drop must reach ChannelClosed=1 and terminate cleanly");
     }
 }

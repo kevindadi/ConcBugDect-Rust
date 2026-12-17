@@ -386,6 +386,8 @@ pub enum CirTerminator {
     ChannelClose {
         chan_key: AliasKey,
         pair_key: Option<Spur>,
+        #[serde(default)]
+        is_receiver: bool,
         target: Option<u32>,
         anchor: SourceAnchorId,
     },

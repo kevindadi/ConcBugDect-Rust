@@ -2237,7 +2237,7 @@ fn lower_mir_terminator<'tcx>(
             }
             if !body.basic_blocks[bb_idx].is_cleanup
                 && let Some(PrimitiveLocalTag::ChannelEndpoint {
-                    endpoint: ChannelEndpoint::Sender,
+                    endpoint,
                     pair_key,
                     ..
                 }) = classify_channel_local(tcx, db, drop_ty, None)
@@ -2246,6 +2246,7 @@ fn lower_mir_terminator<'tcx>(
                 return CirTerminator::ChannelClose {
                     chan_key: AliasKey::with_field(func_id, place.local.as_u32(), field),
                     pair_key: Some(pair_key),
+                    is_receiver: matches!(endpoint, ChannelEndpoint::Receiver),
                     target: Some(target.as_u32()),
                     anchor,
                 };
@@ -2255,10 +2256,12 @@ fn lower_mir_terminator<'tcx>(
                 && let Some(&pair_key) = channel_pair_by_local.get(&place.local)
             {
                 let ty_s = format!("{:?}", place.ty(body, tcx).ty);
-                if ty_s.contains("Sender") {
+                if ty_s.contains("Sender") || ty_s.contains("Receiver") {
+                    *any_concurrent = true;
                     return CirTerminator::ChannelClose {
                         chan_key: AliasKey::new(func_id, place.local.as_u32()),
                         pair_key: Some(pair_key),
+                        is_receiver: !ty_s.contains("Sender") && ty_s.contains("Receiver"),
                         target: Some(target.as_u32()),
                         anchor,
                     };
@@ -2444,7 +2447,7 @@ fn lower_mir_terminator<'tcx>(
                         };
                     }
                     if let Some(PrimitiveLocalTag::ChannelEndpoint {
-                        endpoint: ChannelEndpoint::Sender,
+                        endpoint,
                         pair_key,
                         ..
                     }) = classify_channel_local(tcx, db, arg_ty, None)
@@ -2453,6 +2456,38 @@ fn lower_mir_terminator<'tcx>(
                         return CirTerminator::ChannelClose {
                             chan_key: AliasKey::with_field(func_id, arg0.local.as_u32(), f),
                             pair_key: Some(pair_key),
+                            is_receiver: matches!(endpoint, ChannelEndpoint::Receiver),
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
+                }
+            }
+
+            // 2b. Channel Receiver::close (`PN041` closed-channel detection)
+            if callee_def_path.ends_with("::close") || callee_fmt.contains("::close") {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                        Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
+                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
+                        ),
+                    };
+                    if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                        endpoint: ChannelEndpoint::Receiver,
+                        pair_key,
+                        ..
+                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), None)
+                    {
+                        let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        all_alias_keys.push(ck);
+                        *any_concurrent = true;
+                        return CirTerminator::ChannelClose {
+                            chan_key: ck,
+                            pair_key: Some(pair_key),
+                            is_receiver: true,
                             target: target_bb,
                             anchor,
                         };

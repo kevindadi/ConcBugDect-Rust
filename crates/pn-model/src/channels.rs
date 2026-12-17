@@ -226,34 +226,61 @@ impl PrimitiveModel for ChannelModel {
             CirTerminator::ChannelClose {
                 chan_key,
                 pair_key,
+                is_receiver,
                 target,
                 anchor,
             } => {
                 let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
                     return false;
                 };
-                let t_dec = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_chan_close"),
-                    Some(ctx.unit),
-                    SemanticAction::ChannelClose {
-                        unit: ctx.unit,
-                        res: ch.resource,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t_dec, 1);
-                ctx.net.add_input(ch.live_senders, t_dec, 1);
-                ctx.connect_to_target(t_dec, *target);
+                if *is_receiver {
+                    let t_set = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_chan_rx_close"),
+                        Some(ctx.unit),
+                        SemanticAction::ChannelClose {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_set, 1);
+                    ctx.net.add_arc(ch.closed_flag, t_set, NetArcKind::Inhibitor(1));
+                    ctx.net.add_output(t_set, ch.closed_flag, 1);
+                    ctx.connect_to_target(t_set, *target);
 
-                let t_zero = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_chan_close_noop"),
-                    Some(ctx.unit),
-                    SemanticAction::NoopControl,
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t_zero, 1);
-                ctx.net.add_arc(ch.live_senders, t_zero, NetArcKind::Inhibitor(1));
-                ctx.connect_to_target(t_zero, *target);
+                    let t_already = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_chan_rx_close_noop"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_already, 1);
+                    ctx.net.add_arc(ch.closed_flag, t_already, NetArcKind::Read(1));
+                    ctx.connect_to_target(t_already, *target);
+                } else {
+                    let t_dec = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_chan_close"),
+                        Some(ctx.unit),
+                        SemanticAction::ChannelClose {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_dec, 1);
+                    ctx.net.add_input(ch.live_senders, t_dec, 1);
+                    ctx.connect_to_target(t_dec, *target);
+
+                    let t_zero = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_chan_close_noop"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t_zero, 1);
+                    ctx.net.add_arc(ch.live_senders, t_zero, NetArcKind::Inhibitor(1));
+                    ctx.connect_to_target(t_zero, *target);
+                }
                 true
             }
             CirTerminator::ChannelClone {

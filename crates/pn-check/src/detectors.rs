@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::algebraic::{PSemiflow, PruneVerdict, StateEquationPruner, p_semiflows};
 use crate::ast::{
-    AtomPred, CtlFormula, LtlFormula, ResRef, SpecFormula, TransFilter, UnitRef, WitnessTrace,
+    AtomPred, CtlFormula, FairnessConstraint, LtlFormula, ResRef, SpecFormula, TransFilter,
+    UnitRef, WitnessTrace,
 };
 use crate::ctl::check_ctl;
 use crate::eval_ctx::EvalContext;
@@ -424,16 +425,41 @@ fn detect_global_and_cycle_deadlocks(ctx: &EvalContext<'_>) -> Vec<CheckFinding>
         if contend_bs.count_ones(..) == 0 {
             continue;
         }
-        // Check if there is a nontrivial cycle entirely inside `contend_bs` from which unit NEVER exits!
-        let mut active_cycle = false;
-        let mut witness_state = None;
+        // Check if there is a nontrivial cycle entirely inside `trapped_bs = contend_bs \ can_escape`.
+        let mut can_escape = FixedBitSet::with_capacity(ctx.num_states);
+        let mut esc_q = VecDeque::new();
         for s in contend_bs.ones() {
             let su = s as u32;
-            // Quick cycle probe inside `contend_bs`: does BFS from successors return to `s`?
+            if ctx
+                .graph
+                .out_edges(su)
+                .any(|(d, _)| !contend_bs.contains(d as usize))
+            {
+                can_escape.insert(s);
+                esc_q.push_back(su);
+            }
+        }
+        while let Some(cur) = esc_q.pop_front() {
+            for (pred, _) in ctx.graph.in_edges(cur) {
+                let pu = pred as usize;
+                if contend_bs.contains(pu) && !can_escape.contains(pu) {
+                    can_escape.insert(pu);
+                    esc_q.push_back(pred);
+                }
+            }
+        }
+        let mut trapped_bs = contend_bs.clone();
+        trapped_bs.difference_with(&can_escape);
+
+        let mut active_cycle = false;
+        let mut witness_state = None;
+        for s in trapped_bs.ones() {
+            let su = s as u32;
+            // Cycle probe inside `trapped_bs`: does BFS from successors return to `s`?
             let mut seen = FxHashSet::default();
             let mut q = VecDeque::new();
             for (d, _) in ctx.graph.out_edges(su) {
-                if contend_bs.contains(d as usize) && seen.insert(d) {
+                if trapped_bs.contains(d as usize) && seen.insert(d) {
                     q.push_back(d);
                 }
             }
@@ -444,7 +470,7 @@ fn detect_global_and_cycle_deadlocks(ctx: &EvalContext<'_>) -> Vec<CheckFinding>
                     break;
                 }
                 for (d, _) in ctx.graph.out_edges(cur) {
-                    if contend_bs.contains(d as usize) && seen.insert(d) {
+                    if trapped_bs.contains(d as usize) && seen.insert(d) {
                         q.push_back(d);
                     }
                 }
@@ -707,15 +733,32 @@ fn detect_starvation(
         if !check_ctl(ctx, &ef_escape, &[]).holds {
             continue;
         }
-        // Now check `AG(contends -> AF(!contends))` WITHOUT fairness: if FALSE, there is an
-        // infinite scheduling cycle starving `unit` while other units keep running!
+        // Check `AG(contends -> AF(!contends))` WITH weak fairness (Justice):
+        // if `unit` stays continuously enabled on `res` along a sibling loop that never touches
+        // `res`, weak fairness rules out that spurious schedule. Only cycles where `res` becomes
+        // unavailable (contended/monopolized by sibling lock-reacquire loops) witness Starvation!
+        let acq_filter = TransFilter::And(
+            Box::new(TransFilter::Unit(UnitRef::Id(unit.0))),
+            Box::new(TransFilter::Resource(ResRef::Id(res.0))),
+        );
+        let weak_fair = vec![FairnessConstraint::Justice(LtlFormula::Or(
+            Box::new(LtlFormula::Not(Box::new(LtlFormula::Atom(
+                AtomPred::Enabled(acq_filter),
+            )))),
+            Box::new(LtlFormula::Not(Box::new(LtlFormula::Atom(
+                AtomPred::Contends {
+                    unit: UnitRef::Id(unit.0),
+                    res: ResRef::Id(res.0),
+                },
+            )))),
+        ))];
         let af_escape = CtlFormula::AG(Box::new(CtlFormula::Implies(
             Box::new(contend_atom.clone()),
             Box::new(CtlFormula::AF(Box::new(CtlFormula::Not(Box::new(
                 contend_atom,
             ))))),
         )));
-        let r = check_ctl(ctx, &af_escape, &[]);
+        let r = check_ctl(ctx, &af_escape, &weak_fair);
         if !r.holds {
             let uname = unit_label(ctx.db, unit);
             let rname = res_label(ctx.db, res);
@@ -1032,10 +1075,14 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
 
     let mut live_senders_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
     let mut items_ready_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
+    let mut closed_flag_place: FxHashMap<ResourceId, pn_ir::PlaceId> = FxHashMap::default();
     for p in &ctx.net.places {
         match p.role {
             PlaceRoleKind::ChannelLiveSenders(res) => {
                 live_senders_place.insert(res, p.id);
+            }
+            PlaceRoleKind::ChannelClosed(res) => {
+                closed_flag_place.insert(res, p.id);
             }
             PlaceRoleKind::ResourcePool(res) => {
                 if let Some(r) = ctx.db.resource(res)
@@ -1050,6 +1097,109 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
                 }
             }
             _ => {}
+        }
+    }
+
+    if !closed_flag_place.is_empty() {
+        let mut seen_closed: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
+        for s in 0..ctx.num_states {
+            let su = s as u32;
+            let toks = ctx.graph.state_tokens(su);
+            for (d, tid) in ctx.graph.out_edges(su) {
+                if let SemanticAction::ChannelSend { unit, res } = &ctx.net.transitions[tid.index()].action
+                    && let Some(&cf_p) = closed_flag_place.get(res)
+                    && toks.get(cf_p.index()).copied().unwrap_or(0) > 0
+                    && seen_closed.insert((*unit, *res))
+                {
+                    let mut raw = ctx.graph.shortest_trace_to(su);
+                    raw.push((su, tid, d));
+                    let steps: Vec<crate::ast::TraceStep> = raw
+                        .into_iter()
+                        .map(|(f, t, to)| crate::ast::TraceStep {
+                            from_state: f,
+                            trans: t,
+                            to_state: to,
+                        })
+                        .collect();
+                    let uname = unit_label(ctx.db, *unit);
+                    let rname = res_label(ctx.db, *res);
+                    let anchor = ctx.net.transitions[tid.index()].anchor;
+                    out.push(CheckFinding {
+                        kind: FindingKind::ChannelClosedSendOrDeadlock {
+                            unit: *unit,
+                            res: *res,
+                        },
+                        severity: Severity::Warning,
+                        title: format!("Send on closed channel `{rname}` in {uname}"),
+                        summary: format!(
+                            "{uname} executes `send` on `{rname}` after the receiver has already dropped or closed."
+                        ),
+                        hint: "Handle `SendError` gracefully or coordinate receiver shutdown before sending remaining messages.".to_string(),
+                        spans: if anchor.is_valid() {
+                            vec![SpanLabel {
+                                anchor,
+                                label: format!("{uname} sends into closed `{rname}`"),
+                                primary: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        blocked_units: Vec::new(),
+                        trace: Some(WitnessTrace::finite(
+                            steps,
+                            d,
+                            format!("Send on closed channel `{rname}` at S{su} -> S{d}"),
+                        )),
+                    });
+                }
+            }
+        }
+        for &s in &ctx.graph.deadlock_states {
+            let toks = ctx.graph.state_tokens(s);
+            for p in &ctx.net.places {
+                if let PlaceRoleKind::ContendWait { unit, res } = p.role
+                    && toks.get(p.id.index()).copied().unwrap_or(0) > 0
+                    && let Some(&cf_p) = closed_flag_place.get(&res)
+                    && toks.get(cf_p.index()).copied().unwrap_or(0) > 0
+                    && seen_closed.insert((unit, res))
+                {
+                    let raw = ctx.graph.shortest_trace_to(s);
+                    let steps: Vec<crate::ast::TraceStep> = raw
+                        .into_iter()
+                        .map(|(f, t, to)| crate::ast::TraceStep {
+                            from_state: f,
+                            trans: t,
+                            to_state: to,
+                        })
+                        .collect();
+                    let uname = unit_label(ctx.db, unit);
+                    let rname = res_label(ctx.db, res);
+                    out.push(CheckFinding {
+                        kind: FindingKind::ChannelClosedSendOrDeadlock { unit, res },
+                        severity: Severity::Error,
+                        title: format!("Blocked send on closed channel `{rname}` in {uname}"),
+                        summary: format!(
+                            "{uname} stalls trying to reserve capacity on closed channel `{rname}`."
+                        ),
+                        hint: "Close or drop senders when receiver shuts down, or avoid blocking sends on closed bounded channels.".to_string(),
+                        spans: if p.anchor.is_valid() {
+                            vec![SpanLabel {
+                                anchor: p.anchor,
+                                label: format!("{uname} stalled sending on closed `{rname}`"),
+                                primary: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        blocked_units: collect_blocked_snapshot(ctx, s),
+                        trace: Some(WitnessTrace::finite(
+                            steps,
+                            s,
+                            format!("Blocked send on closed channel `{rname}` at S{s}"),
+                        )),
+                    });
+                }
+            }
         }
     }
 
@@ -1868,6 +2018,187 @@ mod tests {
             )),
             "truncated frontier must suppress PN001/PN003/PN005, got {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn pn002_cycle_deadlock_requires_trapped_cycle_without_escape() {
+        let build_case = |allow_escape: bool| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let f0 = db.intern("waiter");
+            let f1 = db.intern("spinner");
+            let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "waiter".into(), f0, SourceAnchorId::NONE);
+            let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "spinner".into(), f1, SourceAnchorId::NONE);
+            let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+            let mut b = NetBuilder::new();
+            let p_wait = b.add_place("u0_wait".into(), PlaceRoleKind::ContendWait { unit: u0, res: mtx }, 1, Some(1), SourceAnchorId::NONE);
+            let p_u0_end = b.add_place("u0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p_mtx = b.add_place("mtx_pool".into(), PlaceRoleKind::ResourcePool(mtx), if allow_escape { 1 } else { 0 }, Some(1), SourceAnchorId::NONE);
+
+            let p_spin = b.add_place("u1_spin".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+            let t_spin = b.add_transition("spin".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            b.add_input(p_spin, t_spin, 1);
+            b.add_output(t_spin, p_spin, 1);
+
+            let t_acq = b.add_transition(
+                "u0_acq".into(),
+                Some(u0),
+                SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true },
+                SourceAnchorId::NONE,
+            );
+            b.add_input(p_wait, t_acq, 1);
+            b.add_input(p_mtx, t_acq, 1);
+            b.add_output(t_acq, p_u0_end, 1);
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Deadlock],
+                enable_state_eq_pruning: false,
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        assert!(
+            !build_case(true)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::CycleDeadlock)),
+            "transient contend cycle with an escape path must not fire PN002"
+        );
+        assert!(
+            build_case(false)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::CycleDeadlock)),
+            "trapped contend cycle with zero escape path must fire PN002"
+        );
+    }
+
+    #[test]
+    fn pn006_starvation_ignores_unrelated_sibling_loop_under_weak_fairness() {
+        let build_case = |sibling_touches_lock: bool| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let f0 = db.intern("waiter");
+            let f1 = db.intern("worker");
+            let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "waiter".into(), f0, SourceAnchorId::NONE);
+            let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "worker".into(), f1, SourceAnchorId::NONE);
+            let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+            let mut b = NetBuilder::new();
+            let p_u0_0 = b.add_place("u0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+            let p_u0_wait = b.add_place("u0_wait".into(), PlaceRoleKind::ContendWait { unit: u0, res: mtx }, 0, Some(1), SourceAnchorId::NONE);
+            let p_u0_end = b.add_place("u0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p_mtx = b.add_place("mtx_pool".into(), PlaceRoleKind::ResourcePool(mtx), 1, Some(1), SourceAnchorId::NONE);
+
+            let t0_try = b.add_transition("u0_try".into(), Some(u0), SemanticAction::AcquireTry { unit: u0, res: mtx, is_write: true }, SourceAnchorId::NONE);
+            b.add_input(p_u0_0, t0_try, 1);
+            b.add_output(t0_try, p_u0_wait, 1);
+
+            let t0_enter = b.add_transition("u0_enter".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true }, SourceAnchorId::NONE);
+            b.add_input(p_u0_wait, t0_enter, 1);
+            b.add_input(p_mtx, t0_enter, 1);
+            b.add_output(t0_enter, p_mtx, 1);
+            b.add_output(t0_enter, p_u0_end, 1);
+
+            let p_u1_idle = b.add_place("u1_idle".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+            if sibling_touches_lock {
+                let p_u1_hold = b.add_place("u1_hold".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+                let t1_lock = b.add_transition("u1_lock".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: mtx, is_write: true }, SourceAnchorId::NONE);
+                b.add_input(p_u1_idle, t1_lock, 1);
+                b.add_input(p_mtx, t1_lock, 1);
+                b.add_output(t1_lock, p_u1_hold, 1);
+
+                let t1_unlock = b.add_transition("u1_unlock".into(), Some(u1), SemanticAction::Release { unit: u1, res: mtx, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+                b.add_input(p_u1_hold, t1_unlock, 1);
+                b.add_output(t1_unlock, p_u1_idle, 1);
+                b.add_output(t1_unlock, p_mtx, 1);
+            } else {
+                let t1_loop = b.add_transition("u1_noop".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+                b.add_input(p_u1_idle, t1_loop, 1);
+                b.add_output(t1_loop, p_u1_idle, 1);
+            }
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Starvation],
+                enable_state_eq_pruning: false,
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        assert!(
+            !build_case(false)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::Starvation { .. })),
+            "unrelated sibling loop must not cause false PN006 under weak fairness"
+        );
+        assert!(
+            build_case(true)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::Starvation { .. })),
+            "competing lock-reacquire loop must still trigger PN006"
+        );
+    }
+
+    #[test]
+    fn pn041_detects_channel_send_after_receiver_close() {
+        let run_case = |close_before_send: bool| -> Vec<CheckFinding> {
+            let mut db = DiagnosticDb::new();
+            let f_tx = db.intern("sender");
+            let u_tx = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "sender".into(), f_tx, SourceAnchorId::NONE);
+            let ch = db.add_resource("mpsc_ch".into(), None, pn_ir::ResourceKind::ChannelUnbounded, SourceAnchorId::NONE, 0, 16);
+
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("tx_0".into(), PlaceRoleKind::Control(u_tx), 1, Some(1), SourceAnchorId::NONE);
+            let p1 = b.add_place("tx_1".into(), PlaceRoleKind::Control(u_tx), 0, Some(1), SourceAnchorId::NONE);
+            let pend = b.add_place("tx_end".into(), PlaceRoleKind::FuncEnd(u_tx), 0, Some(1), SourceAnchorId::NONE);
+            let p_closed = b.add_place("ch_closed".into(), PlaceRoleKind::ChannelClosed(ch), 0, Some(1), SourceAnchorId::NONE);
+            let p_items = b.add_place("ch_items".into(), PlaceRoleKind::ResourcePool(ch), 0, Some(16), SourceAnchorId::NONE);
+
+            let t_close = b.add_transition("rx_close".into(), Some(u_tx), SemanticAction::ChannelClose { unit: u_tx, res: ch }, SourceAnchorId::NONE);
+            let t_send = b.add_transition("tx_send".into(), Some(u_tx), SemanticAction::ChannelSend { unit: u_tx, res: ch }, SourceAnchorId::NONE);
+
+            if close_before_send {
+                b.add_input(p0, t_close, 1);
+                b.add_output(t_close, p_closed, 1);
+                b.add_output(t_close, p1, 1);
+
+                b.add_input(p1, t_send, 1);
+                b.add_output(t_send, p_items, 1);
+                b.add_output(t_send, pend, 1);
+            } else {
+                b.add_input(p0, t_send, 1);
+                b.add_output(t_send, p_items, 1);
+                b.add_output(t_send, p1, 1);
+
+                b.add_input(p1, t_close, 1);
+                b.add_output(t_close, p_closed, 1);
+                b.add_output(t_close, pend, 1);
+            }
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let cfg = CheckConfig {
+                modes: vec![CheckMode::Async],
+                ..CheckConfig::default()
+            };
+            run_checks(&net, &db, &graph, &cfg).findings
+        };
+
+        assert!(
+            run_case(true)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::ChannelClosedSendOrDeadlock { .. })),
+            "ChannelSend while ChannelClosed==1 must fire PN041"
+        );
+        assert!(
+            !run_case(false)
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::ChannelClosedSendOrDeadlock { .. })),
+            "ChannelSend strictly before receiver close must not fire PN041"
         );
     }
 }

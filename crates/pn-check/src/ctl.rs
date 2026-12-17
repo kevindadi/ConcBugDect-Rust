@@ -338,7 +338,7 @@ fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> 
         }
 
         if !removed_for_compassion {
-            return eval_eu(ctx, &active, &fair_sccs_seeds);
+            return eval_eu(ctx, phi, &fair_sccs_seeds);
         }
     }
 }
@@ -674,5 +674,65 @@ mod tests {
             ))],
         );
         assert!(r_fair.holds);
+    }
+
+    #[test]
+    fn eg_fair_compassion_keeps_prefix_through_pruned_trigger_state() {
+        let mut db = DiagnosticDb::new();
+        let f_sym = db.intern("t0");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f_sym, SourceAnchorId::NONE);
+
+        let mut b = NetBuilder::new();
+        let s0 = b.add_place("s0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let s1 = b.add_place("s1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let s2 = b.add_place("s2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let s3 = b.add_place("s3".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let s4 = b.add_place("s4".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        let t01 = b.add_transition("t01".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s0, t01, 1);
+        b.add_output(t01, s1, 1);
+
+        // Unfair bad cycle S1 <-> S2 hitting trigger `s1 >= 1` without response `s4 >= 1`.
+        let t12 = b.add_transition("t12".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s1, t12, 1);
+        b.add_output(t12, s2, 1);
+        let t21 = b.add_transition("t21".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s2, t21, 1);
+        b.add_output(t21, s1, 1);
+
+        // Escape from S1 to fair SCC S3 <-> S4 where neither hits trigger or S4 satisfies response.
+        let t13 = b.add_transition("t13".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s1, t13, 1);
+        b.add_output(t13, s3, 1);
+        let t34 = b.add_transition("t34".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s3, t34, 1);
+        b.add_output(t34, s4, 1);
+        let t43 = b.add_transition("t43".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(s4, t43, 1);
+        b.add_output(t43, s3, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let fair = [FairnessConstraint::Compassion {
+            trigger: crate::ast::LtlFormula::Atom(AtomPred::PlaceCard {
+                place: crate::ast::PlaceRef::Name("s1".into()),
+                op: crate::ast::CmpOp::Ge,
+                value: 1,
+            }),
+            response: crate::ast::LtlFormula::Atom(AtomPred::PlaceCard {
+                place: crate::ast::PlaceRef::Name("s4".into()),
+                op: crate::ast::CmpOp::Ge,
+                value: 1,
+            }),
+        }];
+        let eg_true = CtlFormula::EG(Box::new(CtlFormula::Atom(AtomPred::True)));
+        let res = check_ctl(&ctx, &eg_true, &fair);
+        assert!(
+            res.holds,
+            "S0 reaches fair SCC S3<->S4 via trigger state S1; Compassion must not drop S1 from prefix"
+        );
     }
 }
