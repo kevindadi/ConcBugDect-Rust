@@ -75,6 +75,7 @@ cargo test --test regression -- --nocapture
 4. **Root `pn.toml` Auto-Loading Caveat**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. The checked-in [`pn.toml`](pn.toml) has `'r...'` literal prefixes on 11 regexes (lines 32–60) which fail to match standard library paths when loaded from repo root; `tests/regression.rs` passes or avoid loading it when analyzing external directories unless `--config` is set.
 5. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
 6. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
+7. **Repository Language Convention**: All repository files (source code, comments, canonical `README.md` and `docs/*.md`, `AGENTS.md`, commit messages) MUST be written in English. Optional Simplified Chinese translations live exclusively under `README.zh-CN.md` and `docs/zh-CN/`.
 
 ---
 
