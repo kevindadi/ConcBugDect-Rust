@@ -285,3 +285,24 @@ fn default_blocking_syscall() -> Vec<String> {
         r"std::process::Command::(?:output|status)".to_string(),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn root_pn_toml_regexes_match_std_paths() {
+        let toml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pn.toml");
+        let cfg = PnConfig::load_from_file(&toml_path).expect("root pn.toml should parse");
+        let regex = crate::frontend::KeyApiRegex::new(&cfg);
+        assert!(regex.thread_spawn.is_match("std::thread::spawn"));
+        assert!(regex.thread_join.is_match("std::thread::JoinHandle::join"));
+        assert!(regex.condvar_wait.is_match("std::sync::Condvar::wait"));
+        assert!(regex.condvar_notify.is_match("std::sync::Condvar::notify_one"));
+        assert!(regex.channel_send.is_match("std::sync::mpsc::Sender::send"));
+        assert!(regex.channel_recv.is_match("std::sync::mpsc::Receiver::recv"));
+        assert!(regex.atomic_load.is_match("core::sync::atomic::AtomicUsize::load"));
+        assert!(regex.atomic_store.is_match("core::sync::atomic::AtomicUsize::store"));
+    }
+}
