@@ -119,5 +119,5 @@ flowchart TD
 ### 3.4 循环回边、布尔谓词与 Unwind 清理
 
 - **自然循环策略（`apply_cfg_cycle_policy`）**：构建 CIR CFG 并识别 DFS 回边；在默认 `CycleRetentionPolicy::ResourceTouching` 下，若自然循环体内任意基本块涉及 `SharedMemAccess`、并发/定时器/阻塞/`DropGlueCall`、`Poll::Pending` 挂起或已知 `Call`，则保留该回边，否则切断纯计算循环。
-- **需求驱动布尔谓词（`populate_bool_predicates`）**：仅对并发函数内**未投影的 `bool` 局部变量**（在 body 中被 `SwitchInt` 分支至少 2 次，或分支至少 1 次且有常量 `bool` 赋值）生成 `CirPredicateDecl`、`PredicateAssign` 与 `Switch.predicate_guard`。
+- **需求驱动与惰性 CEGAR 谓词（`populate_bool_predicates`, `collect_predicate_decls`）**：对并发函数内直接条件切换的**未投影 `bool` 局部变量**急切生成 `CirPredicateDecl`、`PredicateAssign` 与 `Switch.predicate_guard`；并对取反布尔、`2..=8` 变体 `enum` 判别式以及跨 `.await` 保存在协程状态字段中的 `bool` 发射 `CirPredicateDecl { lazy: true }`，按需由轻量级 CEGAR（`--cegar-iters`）激活。
 - **Unwind 与 Cleanup**：前端虽保留 `is_cleanup` 基本块并记录 `LockAcquire`/`Call`/`DropGlueCall` 的 `unwind` 字段，但 `Assert`、`Panic`、`Drop` 等终止符的 unwind 目标会被丢弃，且 `src/callback.rs` 当前将 `model_unwind_cleanup` 固定为 `false`。

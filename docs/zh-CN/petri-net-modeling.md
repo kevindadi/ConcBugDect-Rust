@@ -58,7 +58,7 @@ flowchart LR
 ### 1.1 `CirProgram` 中间表示（`crates/pn-ir/src/cir.rs`）
 
 - **`CirProgram`**：顶层程序容器，包含 `crate_name`、`entry_func`、`funcs: Vec<CirFunc>`、`pts: PointsToIndex` 与 `embedded_specs`（`#[pn::spec]`）。
-- **`CirFunc` / `CirBlock` / `CirStmtOp`**：每个函数对应一条并发或常规控制流图，基本块内包含 `CirStmtOp::{SharedMemAccess, PredicateAssign}`（2 个变体）以及 34 种 `CirTerminator`：
+- **`CirFunc` / `CirBlock` / `CirStmtOp`**：每个函数维护 `predicates: Vec<CirPredicateDecl>`（含急切谓词与 `lazy: bool` 惰性谓词）、基本块内的 `CirStmtOp::{SharedMemAccess, PredicateAssign}`（2 个变体）以及 34 种 `CirTerminator`：
   - 控制流：`Goto`、`Switch`、`Return`、`Unwind`、`Panic`、`Call`、`Drop`、`DropGlueCall`、`Fallthrough`、`Terminal`
   - 锁与同步：`LockAcquire`、`LockRelease`、`SemaphoreAcquire`、`SemaphoreRelease`、`CondvarWait`、`CondvarNotify`、`BarrierWait`、`OnceCall`
   - 通道与原子：`ChannelSend`、`ChannelRecv`、`ChannelClose`、`ChannelClone`、`AtomicAccess`
@@ -72,7 +72,7 @@ flowchart LR
   - **活跃控制/等待库所**（非资源、非终态；若在不可迁移状态仍持有 token 则构成死锁）：`FuncStart(u)`、`Control(u)`、`ContendWait { unit, res }`、`ParkWait { unit, res }`。
   - **终态库所（`is_terminal() == true`）**：`FuncEnd(u)`、`UnwindSink`。
   - **资源/辅助状态库所（`is_resource() == true`）**：`ResourcePool(r)`、`ChannelSlotsFree(r)`、`ChannelClosed(r)`、`ChannelLiveSenders(r)`、`BarrierPhase(r)`、`OrderingSeg { unit, seg }`、`HeldGuard { unit, res }`、`ParkedWaiter { unit, res }`、`WriterWaiting(r)`、`StoreBuffer { unit, res }`、`TimerEpoch(u)`、`PredicateFlag { id, variant }`、`UncommittedEffect { unit, site }`、`SeqCstGlobal`。
-- **`NetArcKind`（6 种弧类型）**：`Input(w)`、`Output(w)`、`Read(w)`（非消耗测试 `M[p] >= w`）、`Inhibitor(w)`（抑制测试 `M[p] < w`）、`Reset`（清零库所）、`BroadcastTo(dst)`（原子搬移并钳位全部 token，已接入 `Condvar::notify_all` 与 `TokioNotify::notify_waiters`）。
+- **`NetArcKind`（6 种弧类型）**：`Input(w)`、`Output(w)`、`Read(w)`（非消耗测试 `M[p] >= w`）、`Inhibitor(w)`（抑制测试 `M[p] < w`）、`Reset`（清零库所）、`BroadcastTo(dst)`（原子搬移并钳位全部 token，已接入 `Condvar::notify_all` 与 `TokioNotify::notify_waiters`）。`TransMeta` 同时携带 `cir_trace_tags: Vec<CirTraceTag>`（`PredAssign`/`PredGuard`）并在序列融合后保留，用于 CEGAR 反例冲突识别。
 - **`SemanticAction`（29 种变体）**：除 `NoopControl` 外，其余 28 种（`FuncStart`/`FuncReturn`/`Spawn`/`Join`/`AcquireTry`/`AcquireEnter`/`Release`/`WaitPark`/`WaitWake`/`Notify`/`Channel*`/`BarrierArrive`/`OnceRun`/`SuspendAwait`/`ResumeAwait`/`TimerWait`/`TimerWake`/`SelectWinCancel`/`Atomic*`/`BlockingSyscall`/`SharedMem`/`UnwindPanic`）均满足 `is_observable() == true`，在 Net 约简与 POR 中受保护。
 - **`ResourceDecl` 与 `ExecUnitKind`（`db.rs`）**：支持 14 种 `ResourceKind`（含 `is_summary_resource: bool` 标记）与 6 种 `ExecUnitKind`（`pn-model` 实际发射 `MainThread`、`OsThread`、`AsyncTask`）。
 
@@ -100,14 +100,14 @@ flowchart LR
 6. `SharedMemModel`（`shared_mem.rs`）
 7. `TaskControlModel`（`tasks.rs`）
 
-`compile_cir_to_net` 分 5 遍执行：
-- **Pass 0–1**：创建全局 `unwind_sink` 与各 `CirFunc` 的 `ExecUnit`、`FuncStart`（入口函数初始 token=1）与 `FuncEnd`。
-- **Pass 2**：调用各插件 `register_resources`，创建资源库所并登记并查集映射。
+`compile_cir_to_net` 在构建前先通过 `FuncSummaryTable::compute`（除非指定 `--no-summaries`）完成自底向上的模块化摘要判定，将符合条件的纯函数或无环叶子锁/原子/共享内存辅助函数分类为 `FuncSummary::Pure` 与 `FuncSummary::InlineLeaf` 以便在调用点直接展开，避免共享 `FuncStart(1)` 造成的虚假争用，随后分 5 遍编译：
+- **Pass 0–1**：创建全局 `unwind_sink` 与各未摘要 `CirFunc` 的 `ExecUnit`、`FuncStart`（入口函数初始 token=1）与 `FuncEnd`。
+- **Pass 2**：对全部 `prog.funcs` 调用各插件 `register_resources`，创建资源库所并登记并查集映射。
 - **Pass 2.5**：
   - `prepare_select_cancellable_resources`：沿 `Call`/`DropGlueCall`/`AsyncTimeout`/`AsyncCombinator` 构建调用图，找出所有可被 `tokio::select!` 取消的传递子图（`cancellable_funcs`），预分配 `HeldGuard` 与 `ParkedWaiter` 库所。
   - `prepare_timer_epoch_places`：在 `--timer-order` 下为 `AsyncTimerWait` 与 `select!` 定时器分支分配 `TimerEpoch(unit)`，并识别从 `bb0` 出发的线性前置定时器。
   - 若存在 `AtomicAccess` 且启用排序段，则创建全局 `SeqCst_Global`（`init=1, cap=1`）。
-- **Pass 3**：逐函数降维。生成 1-safe `PredicateFlag`（无固定初值时在 `bb0` 前插入 entry havoc 链）；判定 `include_cleanup`（`model_unwind_cleanup` 或 cleanup 块内含 `DropGlueCall`/`LockAcquire`/`LockRelease`）；依次降维块内 `PredicateAssign`、`SharedMemAccess`（合并为单条 `SemanticAction::SharedMem` 变迁，写优先于读）与终止符（回退至 `lower_default_terminator`，支持 `Call` 多间接目标非确定扇出与 `DropGlueCall` 同步子网）；最后对 `cancellable_funcs` 中同时含挂起点与不可逆副作用（`AtomicStore`/`AtomicRmw`/`ChannelSend`/`ChannelRecv`/`SharedMem(write)`）的单元绑定 `UncommittedEffect`。
+- **Pass 3**：逐一降维非摘要函数。为急切及已激活惰性 CEGAR 谓词生成 1-safe `PredicateFlag`（未激活惰性谓词则打标 `CirTraceTag`）；判定 `include_cleanup`（`model_unwind_cleanup` 或 cleanup 块内含 `DropGlueCall`/`LockAcquire`/`LockRelease`）；依次降维块内 `PredicateAssign`、`SharedMemAccess`（合并为单条 `SemanticAction::SharedMem` 变迁，写优先于读）与终止符（对命中 `Pure`/`InlineLeaf` 的单目标调用经 `lower_inline_summary` 直接内联，其余回退至 `lower_default_terminator`，支持 `Call` 多间接目标非确定扇出与 `DropGlueCall` 同步子网）；最后对 `cancellable_funcs` 中同时含挂起点与不可逆副作用（`AtomicStore`/`AtomicRmw`/`ChannelSend`/`ChannelRecv`/`SharedMem(write)`）的单元绑定 `UncommittedEffect`。
 - **Pass 4 / 4b / 4c**：
   - `finalize_select_cancellations`：在 `SelectWinCancel` 上为失败分支添加 `Reset` 弧清理控制/等待/未提交副作用库所，并追加串行确定性清理链释放 `HeldGuard` 与 `ParkedWaiter`。
   - `finalize_timer_ordering`（`--timer-order`）：在 `TimerWake` 上对严格更小持续时间的其他活动 `TimerEpoch` 添加 `Inhibitor(1)` 抑制弧；为 `LockAcquire` / `SemaphoreAcquire` 注入 `PendingContendYield`（竞争失败时重置自身 `TimerEpoch` 并让出调度）；并在函数返回、阻塞、`Join` 与 `select!` 获胜时重置 `TimerEpoch`。

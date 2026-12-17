@@ -2,7 +2,7 @@
 
 > Language: **English** | [简体中文](README.zh-CN.md)
 
-ConcBugDect-Rust is a Petri-net-based static concurrency bug detector and temporal model checker for Rust. Running as a `rustc_private` compiler wrapper (`pn` / `cargo pn`), it extracts a Concurrency IR (`CirProgram`) and whole-program k-CFA points-to index (`PointsToIndex`) from MIR, compiles primitives into a bounded Place/Transition (P/T) Petri net, applies property-preserving reduction, partial-order reduction, and LP pruning, explores the reachable state graph, and detects deadlocks, data races, atomicity violations, async hazards, and custom temporal-logic violations.
+ConcBugDect-Rust is a Petri-net-based static concurrency bug detector and temporal model checker for Rust. Running as a `rustc_private` compiler wrapper (`pn` / `cargo pn`), it extracts a Concurrency IR (`CirProgram`) and whole-program k-CFA points-to index (`PointsToIndex`) from MIR, applies modular function summaries and compiles primitives into a bounded Place/Transition (P/T) Petri net, runs property-preserving reduction, property-tailored partial-order reduction, LP pruning, structural Siphon/Trap analysis, and lightweight CEGAR refinement over lazy predicates, and detects deadlocks, data races, atomicity violations, async hazards, and custom temporal-logic violations.
 
 ## Architecture Overview
 
@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **Driver & MIR Frontend (`src/`)**: `pn` (`RUSTC_WRAPPER`), `cargo-pn`, `PTACallbacks`, `frontend/` (`CallGraph`, coroutine state layout, Tokio Future tracking, `BlockingCollector`), and `memory/` (k-CFA Andersen PTA).
-- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier & modeling plugins), `pn-engine` (bit-packed markings, net reduction, static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
+- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier, modular `Pure`/`InlineLeaf` summaries & modeling plugins), `pn-engine` (bit-packed markings, net reduction, `PorMode` C0–C4/C3-cycle static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, k-step symbolic BMC, Siphon/Trap deadlock prover, lazy CEGAR, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
 
 ## Supported Primitives & Detectors
 
@@ -53,7 +53,7 @@ cargo pn -p my_crate -m check --spec "INV: !deadlocked"
 .\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio
 ```
 
-Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-reduce`, `--no-state-eq-prune`, `--full`, `--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`, and `--stop-after <STAGE>`. Outputs land in `<pn-analysis-dir>/<crate_name>/` (`report.txt`, offline `report.html`, `report.sarif`, `incident_<k>_slice.dot`, `summary.json`).
+Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-reduce`, `--no-state-eq-prune`, `--no-summaries`, `--cegar-iters <N>` / `--no-cegar`, `--symbolic-check`, `--full`, `--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`, and `--stop-after <STAGE>`. Outputs land in `<pn-analysis-dir>/<crate_name>/` (`report.txt`, offline `report.html`, `report.sarif`, `incident_<k>_slice.dot`, `summary.json`).
 
 ## Tests
 

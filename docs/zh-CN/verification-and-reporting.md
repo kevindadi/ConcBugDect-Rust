@@ -66,24 +66,26 @@ flowchart TD
 
 ### 1.2 保性质净网约简（`reduce.rs`）
 
-`VisibleSet::from_net` 保护初值非零库所、`is_resource()`、`is_terminal()`、`FuncStart`、`ContendWait`、`ParkWait`、特殊弧（`Read`/`Inhibitor`/`Reset`/`BroadcastTo`）邻接库所/变迁以及所有可观测变迁（`!NoopControl`）。`PropertyPreservingReducer::reduce` 依次运行 3 趟：
-1. `remove_pure_self_loops`：移除无弧或输入输出多重集完全相等的无保护 `NoopControl` 变迁。
-2. `fuse_linear_sequences`（最多 8 轮）：对入度/出度均为 1 且 `initial == 0, capacity == Some(1)` 的无保护中间库所，将后继无保护 `NoopControl` 变迁融合进前驱变迁。
-3. `eliminate_intermediate_and_dups`：合并相同 `(unit, arc_signature)` 的重复无保护 `NoopControl` 变迁。
+`VisibleSet::from_net` 保护初值非零库所、`is_resource()`、`is_terminal()`、`FuncStart`、`ContendWait`、`ParkWait`、特殊弧（`Read`/`Inhibitor`/`Reset`/`BroadcastTo`）邻接库所/变迁、所有可观测变迁（`!NoopControl`），以及 `collect_spec_observables` 提取的 CLI/TOML `--spec` 目标（`spec_places` 与 `spec_trans`）。`PropertyPreservingReducer::reduce` 依次运行 3 趟：
+1. `remove_pure_self_loops`：移除无弧或输入输出多重集完全相等的无保护 `NoopControl` 变迁（对非空自环，仅当所有输入库所均另有非删除出边时才移除，防止忙等循环沦为假死锁）。
+2. `fuse_linear_sequences`（最多 8 轮）：对入度/出度均为 1 且 `initial == 0, capacity == Some(1)` 的无保护中间库所，将后继无保护 `NoopControl` 变迁融合进前驱变迁（禁止跨越含 `Reset`/`BroadcastTo` 的 `t_in`，并向融合变迁传递 `cir_trace_tags`）。
+3. `eliminate_intermediate_and_dups`：合并相同 `(unit, arc_signature)` 且不带 `cir_trace_tags` 的重复无保护 `NoopControl` 变迁。
 
-### 1.3 静态偏序约简（`por.rs`）与状态探索
+### 1.3 性质定制静态偏序约简（`por.rs`）与状态探索
 
-- **静态独立性与 Ample/Sleep 集合**：`StaticPor::build` 将共享同一库所且至少一方含非 `Read` 弧的变迁对标为依赖（`Read`-`Read` 保持独立）。`explore_sequential` 启用 `--por` 时：选定不含可见变迁且所有静态依赖变迁均已使能的最小 Ample 子集，辅以弱 BFS 环条件（`all_hit_existing`）与 Sleep-set 传播（遇到已访问状态且 Sleep 集合缩小时重入队）。CLI 层对包含 `DataRace`/`All`/`Check` 或 `--spec` 的运行自动关闭 POR。
+- **静态独立性与 `PorMode` Ample/Sleep 集合**：`StaticPor::build` 将共享同一库所且至少一方含非 `Read` 弧的变迁对标为依赖（`Read`-`Read` 保持独立），并将 `--spec` 引用的变迁标记为可见。`explore_sequential` 支持 `PorMode::{Off, Safety, Liveness, Branching, Auto}`，通过单元私有路径 A 与通用路径 B 计算 Ample 子集（C0–C2、在 `Branching` 下强制单元素 C4、在 `Branching`/`Liveness` 下实施栈/已关闭强 C3 环路条件，并将弱 BFS 环判断与 Sleep-set 限定在 `Safety` 模式）。CLI（`callback.rs`）在涉及共享内存竞争检查（`needs_shared_mem`）时关闭 POR，其余模式则在 `PorMode::Branching`（饥饿/CTL/`--spec`）与 `PorMode::Safety` 之间自动选取。
 - **串行 vs 并行探索与 `CsrStateGraph`**：当 `threads > 1 && !use_por && !fail_fast_deadlock` 时分发至 `explore_parallel`（基于 `papaya::HashMap` 无锁表与 `crossbeam_deque` 工作窃取，通过 `inserted_count` CAS 预留名额以避免竞争碰撞浪费 `state_limit`）。结果收敛为紧凑双向压缩稀疏行图 `CsrStateGraph`（含正/反向邻接表、`bfs_parent` 最短路径树、`blocked_states`、`truncated_states`（将因截断停滞的前沿状态与真实死锁严格隔离）与 `deadlock_states`）。默认 `state_limit = 50_000` 触发时设 `truncated = true`。
 
 ---
 
 ## 2. 代数分析、时序检验与检测器（`crates/pn-check`）
 
-### 2.1 Farkas P-半流与 LP 状态方程剪枝（`algebraic.rs`）
+### 2.1 结构化 Siphon/Trap 死锁证明、P-半流、LP 与 k 步符号 BMC（`algebraic.rs`, `symbolic.rs`, `cegar.rs`）
 
 - **`p_semiflows`**：基于检查溢出的 `i128` Farkas/Fourier-Motzkin 消元计算非负最小支撑 $y^T C = 0$（上限 `MAX_PLACES_FARKAS = 256`、`MAX_ROWS = 2048`，跳过 `Reset`/`BroadcastTo` 非线性部分），统计结果记入 `summary.json` 的 `p_invariants`。
-- **`StateEquationPruner`**：调用 `microlp` 求解连续松弛 $M = M_0 + C^T x - s \ge \text{req}$。为有界库所引入容量排空松弛变量 `drain >= 0` 以保证有界饱和语义下的可靠性；当全网存在任意 `Reset`/`BroadcastTo` 弧时返回 `SkippedNonConservative`。目前 `PN003`、`PN005`、`PN006` 在运行 CTL 前调用该剪枝器（`--no-state-eq-prune` 可关闭）。
+- **`StateEquationPruner` 与 `SymbolicBmc`**：`StateEquationPruner` 调用 `microlp` 求解连续松弛 $M = M_0 + C^T x - s \ge \text{req}$（含容量排空松弛变量 `drain >= 0`；含 `Reset`/`BroadcastTo` 时全局返回 `SkippedNonConservative`）。`SymbolicBmc::check_reachable_within_k` 则通过 `microlp` 展开 $k$ 步使能与迁移约束 `m[s+1] = m[s] + C x[s]`，剪除单步借用环引入的虚假可达解。
+- **结构化 Siphon/Trap 死锁证明器（`analyze_deadlock_structurally`）**：面向不含 `Reset`/`Inhibitor`/`BroadcastTo` 且不超过 256 个库所的普通 P/T 网，在循环补全闭包 `N*`（将 `entry_end` 与未 join 的 `FuncEnd` 闭环接回 `entry_start`）上枚举至多 512 个极小 Siphon，结合初始标记极大 Trap 与 `microlp` 排空不可行性检验给出 `ProvenDeadlockFree` / `PotentialDeadlockSiphon` / `Inconclusive`。可通过 `--symbolic-check` 主动开启，或在显式探索截断且未发现死锁时自动触发，并将简明结果写入 `summary.json`（`symbolic_deadlock`）。
+- **轻量级惰性 CEGAR（`cegar.rs`）**：`find_spurious_predicates` 沿反例轨迹扫描 `CirTraceTag::PredAssign` 与 `PredGuard` 冲突并回传待细化的惰性谓词给 `PTACallbacks`（默认上限 `--cegar-iters 4`，`--no-cegar` 可关闭）。
 
 ### 2.2 时序逻辑与跟踪自动机引擎
 

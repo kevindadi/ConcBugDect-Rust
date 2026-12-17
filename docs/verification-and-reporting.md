@@ -66,24 +66,26 @@ flowchart TD
 
 ### 1.2 Property-Preserving Net Reduction (`reduce.rs`)
 
-`VisibleSet::from_net` protects places with `initial > 0`, `is_resource()`, `is_terminal()`, `FuncStart`, `ContendWait`, `ParkWait`, places incident to `Read`/`Inhibitor`/`Reset`/`BroadcastTo` arcs, and all observable (`!NoopControl`) transitions. `PropertyPreservingReducer::reduce` runs 3 passes:
-1. `remove_pure_self_loops`: drops unprotected `NoopControl` transitions with empty arcs or identical input/output multisets.
-2. `fuse_linear_sequences` (up to 8 iterations): merges post-transitions (`t_out`) of unprotected `initial=0, capacity=Some(1)` degree-2 places into their predecessor `t_in`.
-3. `eliminate_intermediate_and_dups`: deduplicates unprotected `NoopControl` transitions sharing `(unit, arc_signature)`.
+`VisibleSet::from_net` protects places with `initial > 0`, `is_resource()`, `is_terminal()`, `FuncStart`, `ContendWait`, `ParkWait`, places incident to `Read`/`Inhibitor`/`Reset`/`BroadcastTo` arcs, all observable (`!NoopControl`) transitions, and CLI/TOML `--spec` targets collected by `collect_spec_observables` (`spec_places` and `spec_trans`). `PropertyPreservingReducer::reduce` runs 3 passes:
+1. `remove_pure_self_loops`: drops unprotected `NoopControl` transitions with empty arcs or identical input/output multisets (retaining non-empty self-loops unless every input place has another non-dropped outgoing transition so busy-wait loops never turn into false deadlocks).
+2. `fuse_linear_sequences` (up to 8 iterations): merges post-transitions (`t_out`) of unprotected `initial=0, capacity=Some(1)` degree-2 places into their predecessor `t_in` (skipping when `t_in` carries `Reset`/`BroadcastTo` and propagating `cir_trace_tags`).
+3. `eliminate_intermediate_and_dups`: deduplicates unprotected `NoopControl` transitions sharing `(unit, arc_signature)` without `cir_trace_tags`.
 
-### 1.3 Static POR (`por.rs`) & State Exploration
+### 1.3 Property-Tailored Static POR (`por.rs`) & State Exploration
 
-- **Static Independence & Ample/Sleep Sets**: `StaticPor::build` marks two transitions dependent if they share a place and at least one uses a non-`Read` arc (`Read`-`Read` remains independent). Under `--por`, `explore_sequential` selects minimal invisible ample sets (all statically dependent transitions enabled) with a weak BFS cycle proviso (`all_hit_existing`) and sleep-set propagation (re-queueing `seen` states when sleep sets shrink). CLI disables POR whenever `DataRace`, `All`, `Check`, or `--spec` is active.
+- **Static Independence & `PorMode` Ample/Sleep Sets**: `StaticPor::build` marks two transitions dependent if they share a place and at least one uses a non-`Read` arc (`Read`-`Read` remains independent) and marks `--spec`-referenced transitions visible. `explore_sequential` supports `PorMode::{Off, Safety, Liveness, Branching, Auto}` using unit-private Path A + general Path B ample selection (C0–C2, C4 singleton check for `Branching`, strong C3 cycle proviso on stack/closed cycles for `Branching`/`Liveness`, weak BFS cycle check + sleep sets restricted to `Safety`). CLI (`callback.rs`) disables POR whenever `DataRace`, `All`, `Check`, or `--spec` needs shared-memory races (`needs_shared_mem`), selecting `PorMode::Branching` when starvation/CTL/`--spec` run without shared-memory checks and `PorMode::Safety` otherwise.
 - **Sequential vs Parallel & `CsrStateGraph`**: Dispatches to `explore_parallel` (`papaya::HashMap` + `crossbeam_deque` work-stealing, using CAS `inserted_count` budget reservation so contended insertions never burn `state_limit`) when `threads > 1 && !use_por && !fail_fast_deadlock`. Produces dual forward/reverse CSR adjacency (`CsrStateGraph`) with `bfs_parent`, `blocked_states`, `truncated_states` (separating `state_limit` frontier states from true blocked/deadlock states), and `deadlock_states`, setting `truncated = true` upon hitting `state_limit` (default `50_000`).
 
 ---
 
 ## 2. Algebraic, Temporal & Detector Engine (`crates/pn-check`)
 
-### 2.1 Farkas P-Semiflows & LP State-Equation Pruning (`algebraic.rs`)
+### 2.1 Structural Siphon/Trap Prover, P-Semiflows, LP & K-Step Symbolic BMC (`algebraic.rs`, `symbolic.rs`, `cegar.rs`)
 
 - **`p_semiflows`**: Computes minimal-support nonnegative invariants $y^T C = 0$ via checked `i128` Farkas/Fourier-Motzkin elimination (`MAX_PLACES_FARKAS = 256`, `MAX_ROWS = 2048`, skipping `Reset`/`BroadcastTo`), reported in `summary.json` as `p_invariants`.
-- **`StateEquationPruner`**: Solves the continuous LP relaxation $M = M_0 + C^T x - s \ge \text{req}$ via `microlp`, adding nonnegative drain slack for bounded-capacity saturation soundness and returning `SkippedNonConservative` globally if any `Reset`/`BroadcastTo` arc exists. Invoked by `PN003`, `PN005`, and `PN006` unless `--no-state-eq-prune` is passed.
+- **`StateEquationPruner` & `SymbolicBmc`**: `StateEquationPruner` solves the continuous LP relaxation $M = M_0 + C^T x - s \ge \text{req}$ via `microlp`, adding nonnegative drain slack for bounded-capacity saturation soundness and returning `SkippedNonConservative` globally if any `Reset`/`BroadcastTo` arc exists (invoked by `PN003`, `PN005`, `PN006` unless `--no-state-eq-prune`). `SymbolicBmc::check_reachable_within_k` further unfolds k-step firing constraints `m[s+1] = m[s] + C x[s]` via `microlp` to refute spurious borrowing-cycle solutions across $k$ sequential steps.
+- **Structural Siphon/Trap Deadlock Prover (`analyze_deadlock_structurally`)**: On ordinary non-`Reset`/`Inhibitor`/`BroadcastTo` nets (`<= 256` places), builds the cyclic completion closure `N*` (wiring `entry_end` and unjoined `FuncEnd`s back to `entry_start`), enumerates up to `512` minimal siphons, and verifies each via marked maximal trap or `microlp` emptying infeasibility (`ProvenDeadlockFree`, `PotentialDeadlockSiphon`, or `Inconclusive`). Triggered explicitly by `--symbolic-check` or automatically when explicit search truncates with zero deadlock states; recorded in `summary.json` (`symbolic_deadlock`).
+- **Lightweight Lazy CEGAR (`cegar.rs`)**: `find_spurious_predicates` scans finding witness traces for conflicting `CirTraceTag::PredAssign` vs `PredGuard` events and feeds newly discovered lazy predicates back to `PTACallbacks` (`--cegar-iters`, default `4`; `--no-cegar` disables).
 
 ### 2.2 Temporal Logic & Trace Automata Engines
 

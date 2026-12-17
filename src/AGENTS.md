@@ -10,8 +10,8 @@ This directory contains everything that links against `rustc_private` (pinned to
 | --- | --- | --- |
 | `src/bin/pn.rs`, `src/lib.rs` | `run()` | `RUSTC_WRAPPER` binary; injects `--sysroot` and `-Zalways-encode-mir`, parses `PN_FLAGS`, enters `rustc_driver` |
 | `src/bin/cargo-pn.rs` | `in_cargo_pta()` | `cargo pn` subcommand; configures sysroot shared-lib env (`PATH`/`LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH`) and normalizes `--pn-analysis-dir` |
-| `src/callback.rs` | `PTACallbacks` | Compiler callbacks: forces `OptLevel::No` + `DebugInfo::None`; drives `CallGraph` -> `AliasEngine` -> 1-round indirect expansion -> `extract_mir_cir` -> `pn-model` -> `pn-engine` -> `pn-check` -> `pn-report` |
-| `src/options.rs`, `src/config.rs` | `Options`, `PnConfig` | CLI flag parsing (`clap`) and `pn.toml` deserialization (`CycleRetentionPolicy`, `AliasUnknownPolicy`, `KeyApiRegex` patterns) |
+| `src/callback.rs` | `PTACallbacks` | Compiler callbacks: forces `OptLevel::No` + `DebugInfo::None`; drives `CallGraph` -> `AliasEngine` -> `extract_mir_cir` -> iterative lazy-predicate CEGAR (`pn-model` -> `pn-engine` -> `pn-check`) -> `pn-report` |
+| `src/options.rs`, `src/config.rs` | `Options`, `PnConfig` | CLI flag parsing (`--cegar-iters`, `--no-cegar`, `--no-summaries`, `--symbolic-check`, `--por`, `--spec`, etc.) and `pn.toml` deserialization |
 | `src/frontend/callgraph.rs` | `CallGraph` | Monomorphized CGU `MonoItem::Fn` BFS, spawn/join classification (`classify_async_join_by_ty` on `JoinHandle::poll`), nested callable discovery, local custom `Drop` glue discovery, 1-round PTA indirect callee expansion |
 | `src/frontend/coroutine_layout.rs` | `CoroutineLayoutResolver` | Maps coroutine `Downcast(variant).field` via `tcx.coroutine_layout` into `COROUTINE_SAVED_FIELD_TAG` (`0x8000_0000`) canonical slots and inspects `body.coroutine_drop()` |
 | `src/frontend/blocking.rs` | `BlockingCollector` | Detects sync `MutexGuard` / `RwLock*Guard` / `Condvar` (excluding async/tokio/loom paths) and traces receiver lock objects |
@@ -29,8 +29,9 @@ This directory contains everything that links against `rustc_private` (pinned to
 2. **Indirect Call Expansion Ordering**: `callback.rs:222-231` runs `AliasEngine::new`, discovers `FnPtr` / `Fn*` targets once, drops `AliasEngine`, updates `CallGraph`, and rebuilds `AliasEngine`. Any change to `CallGraph` reachability must happen before `extract_mir_cir`.
 3. **Coroutine Environment vs Closure Environment**: In `src/memory/pta/analysis.rs`, closures bind `_1.field_i ⊇ clo_heap.field_i`, whereas coroutines (`tcx.is_coroutine(def_id)`) bind `_1.0` (`Pin<&mut State>`) to `clo_heap` so `(*_1.0 as variant#N).k` resolves correctly.
 4. **Coroutine Guard Encoding**: `CoroutineLayoutResolver` encodes saved locals with `COROUTINE_SAVED_FIELD_TAG = 0x8000_0000` so they never collide with upvar indices (`0, 1, 2, ...`).
-5. **POR Gating**: `callback.rs:384` disables POR (`use_por = false`) whenever `DataRace`, `All`, `Check`, or `--spec` is active (`needs_shared_mem`), while leaving `--por` enabled for `Deadlock`, `Starvation`, `Atomic`, `Async`, `Order`.
-6. **Known Frontend/PTA Limitations**: Before diagnosing unexpected analysis results or modifying `mir_to_cir.rs` / `pta/`, check Sections 2.1 and 3.1 of [`../docs/false-positives-and-negatives.md`](../docs/false-positives-and-negatives.md) (e.g., `seen_defs` monomorphization dedup, `Mutex<Vec<T>>` field-insensitive element collapse, and remaining external-FFI approximations).
+5. **POR Gating**: `callback.rs` selects `PorMode` (`PorMode::Branching` when starvation/CTL or `--spec` are active without shared-memory race checking; `PorMode::Safety` otherwise) and disables POR (`use_por = false`) whenever `needs_shared_mem` (`DataRace` / `All` / `Check`) is active.
+6. **CEGAR & Specs Replay**: `PTACallbacks` takes a `DiagnosticDb::checkpoint()` before the `0..=cegar_max_iters` loop, activates `CirPredicateDecl { lazy: true }` predicates flagged by `find_spurious_predicates`, and protects custom `--spec` observables via `collect_spec_observables` before reduction and POR exploration.
+7. **Known Frontend/PTA Limitations**: Before diagnosing unexpected analysis results or modifying `mir_to_cir.rs` / `pta/`, check Sections 2.1 and 3.1 of [`../docs/false-positives-and-negatives.md`](../docs/false-positives-and-negatives.md) (e.g., `seen_defs` monomorphization dedup, `Mutex<Vec<T>>` field-insensitive element collapse, and remaining external-FFI approximations).
 
 ---
 

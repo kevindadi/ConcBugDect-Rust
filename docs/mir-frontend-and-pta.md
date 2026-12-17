@@ -112,5 +112,5 @@ flowchart TD
 ### 3.4 Loops, Boolean Predicates & Unwind Cleanup
 
 - **`CycleRetentionPolicy` (`apply_cfg_cycle_policy`)**: Under default `ResourceTouching`, reverse-BFS identifies natural loops over CIR blocks and retains back-edges iff any block in the loop touches shared memory, concurrency/timer/blocking/`DropGlueCall` terminators, `Poll::Pending` suspends, or resolved `Call`s.
-- **Boolean `PredicateFlag` (`populate_bool_predicates`)**: Tracks unprojected `bool` locals in concurrent functions that are switched on `>= 2` times (or `>= 1` time with a constant `bool` assignment), emitting `PredicateAssign` and `Switch.predicate_guard`.
+- **Demand-Driven & Lazy Predicates (`populate_bool_predicates`, `collect_predicate_decls`)**: Eagerly tracks unprojected `bool` locals switched on `>= 2` times (or `>= 1` time with a constant `bool` assignment), and emits `CirPredicateDecl { lazy: true }` for negated `bool`s, 2..=8-variant `enum` discriminants, and coroutine-saved `bool`s across `.await` so lightweight CEGAR (`--cegar-iters`) only materializes `PredicateFlag`s needed to refute spurious traces.
 - **Unwind / Cleanup**: Frontend retains `is_cleanup` blocks and records `unwind` targets on `LockAcquire`, `Call`, and `DropGlueCall` (dropping `unwind` on `Assert`/`Panic`/`Drop`), while `src/callback.rs` currently hardcodes `model_unwind_cleanup = false`.

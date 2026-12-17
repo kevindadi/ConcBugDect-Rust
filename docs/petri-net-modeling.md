@@ -58,7 +58,7 @@ flowchart LR
 ### 1.1 `CirProgram` Intermediate Representation (`crates/pn-ir/src/cir.rs`)
 
 - **`CirProgram`**: Top-level container holding `crate_name`, `entry_func`, `funcs: Vec<CirFunc>`, `pts: PointsToIndex`, and `embedded_specs` (`#[pn::spec]`).
-- **`CirFunc` / `CirBlock` / `CirStmtOp`**: Each function holds `CirStmtOp::{SharedMemAccess, PredicateAssign}` (2 variants) and 34 `CirTerminator` variants:
+- **`CirFunc` / `CirBlock` / `CirStmtOp`**: Each function holds `predicates: Vec<CirPredicateDecl>` (supporting eager and `lazy: bool` CEGAR refinement), `CirStmtOp::{SharedMemAccess, PredicateAssign}` (2 variants), and 34 `CirTerminator` variants:
   - Control flow: `Goto`, `Switch`, `Return`, `Unwind`, `Panic`, `Call`, `Drop`, `DropGlueCall`, `Fallthrough`, `Terminal`
   - Locks & sync: `LockAcquire`, `LockRelease`, `SemaphoreAcquire`, `SemaphoreRelease`, `CondvarWait`, `CondvarNotify`, `BarrierWait`, `OnceCall`
   - Channels & atomics: `ChannelSend`, `ChannelRecv`, `ChannelClose`, `ChannelClone`, `AtomicAccess`
@@ -72,7 +72,7 @@ flowchart LR
   - **Active Control / Wait** (non-resource, non-terminal; marked with no enabled transitions ⇒ deadlock): `FuncStart(u)`, `Control(u)`, `ContendWait { unit, res }`, `ParkWait { unit, res }`.
   - **Terminal (`is_terminal() == true`)**: `FuncEnd(u)`, `UnwindSink`.
   - **Resource / Auxiliary State (`is_resource() == true`)**: `ResourcePool(r)`, `ChannelSlotsFree(r)`, `ChannelClosed(r)`, `ChannelLiveSenders(r)`, `BarrierPhase(r)`, `OrderingSeg { unit, seg }`, `HeldGuard { unit, res }`, `ParkedWaiter { unit, res }`, `WriterWaiting(r)`, `StoreBuffer { unit, res }`, `TimerEpoch(u)`, `PredicateFlag { id, variant }`, `UncommittedEffect { unit, site }`, `SeqCstGlobal`.
-- **`NetArcKind` (6 variants)**: `Input(w)`, `Output(w)`, `Read(w)` (non-consuming test `M[p] >= w`), `Inhibitor(w)` (test `M[p] < w`), `Reset` (zeroes place), `BroadcastTo(dst)` (atomic clamped token move, wired for `Condvar::notify_all` and `TokioNotify::notify_waiters`).
+- **`NetArcKind` (6 variants)**: `Input(w)`, `Output(w)`, `Read(w)` (non-consuming test `M[p] >= w`), `Inhibitor(w)` (test `M[p] < w`), `Reset` (zeroes place), `BroadcastTo(dst)` (atomic clamped token move, wired for `Condvar::notify_all` and `TokioNotify::notify_waiters`). `TransMeta` also records `cir_trace_tags: Vec<CirTraceTag>` (`PredAssign` / `PredGuard`) propagated through linear fusion so lazy CEGAR detects predicate conflicts along counterexample traces.
 - **`SemanticAction` (29 variants)**: Every variant except `NoopControl` has `is_observable() == true`, protecting it from net reduction and POR invisibility.
 - **`ResourceDecl` & `ExecUnitKind` (`db.rs`)**: 14 `ResourceKind` variants (carrying `is_summary_resource: bool`) and 6 `ExecUnitKind` variants (`pn-model` currently emits `MainThread`, `OsThread`, and `AsyncTask`).
 
@@ -100,14 +100,14 @@ flowchart LR
 6. `SharedMemModel` (`shared_mem.rs`)
 7. `TaskControlModel` (`tasks.rs`)
 
-`compile_cir_to_net` executes in 5 passes:
-- **Pass 0–1**: Creates global `unwind_sink` plus `ExecUnit`, `FuncStart` (`init = 1` for entry), and `FuncEnd` per `CirFunc`.
-- **Pass 2**: Invokes `register_resources` on each plugin to create resource places and union-find lookups.
+`compile_cir_to_net` executes in 5 passes (preceded by modular function summarization via `FuncSummaryTable::compute` unless `--no-summaries` is set, classifying eligible non-coroutine leaf/pure helpers into `FuncSummary::Pure` and `FuncSummary::InlineLeaf` so concurrent call sites inline steps without contending on a shared `FuncStart(1)`):
+- **Pass 0–1**: Creates global `unwind_sink` plus `ExecUnit`, `FuncStart` (`init = 1` for entry), and `FuncEnd` per non-summarized `CirFunc`.
+- **Pass 2**: Invokes `register_resources` on each plugin (over all `prog.funcs`) to create resource places and union-find lookups.
 - **Pass 2.5**:
   - `prepare_select_cancellable_resources`: traces transitive callees of `tokio::select!` branches (`cancellable_funcs`) and pre-allocates `HeldGuard` and `ParkedWaiter` places.
   - `prepare_timer_epoch_places`: under `--timer-order`, allocates `TimerEpoch(unit)` places and detects leading timers from `bb0`.
   - Allocates global `SeqCst_Global` (`init=1, cap=1`) when atomics and ordering segments are enabled.
-- **Pass 3**: Lowers each function: creates 1-safe `PredicateFlag` places (with entry havoc chain when `initial_variant == None`), determines `include_cleanup` (`model_unwind_cleanup` or cleanup blocks containing `DropGlueCall`/`LockAcquire`/`LockRelease`), lowers `PredicateAssign` and coalesced per-block `SharedMem` events (write beats read), lowers terminators (falling back to `lower_default_terminator`, including multi-target `Call` indirect fanout and `DropGlueCall` subnets), and attaches `UncommittedEffect` places for `cancellable_funcs` units having both suspends and irreversible side effects.
+- **Pass 3**: Lowers each non-summarized function: creates 1-safe `PredicateFlag` places for eager and active lazy CEGAR predicates (while tagging inactive lazy assignments/guards with `CirTraceTag`), determines `include_cleanup` (`model_unwind_cleanup` or cleanup blocks containing `DropGlueCall`/`LockAcquire`/`LockRelease`), lowers `PredicateAssign` and coalesced per-block `SharedMem` events (write beats read), lowers terminators (replacing summarized `Pure`/`InlineLeaf` calls inline via `lower_inline_summary`, otherwise falling back to `lower_default_terminator`, multi-target `Call` indirect fanout, and `DropGlueCall` subnets), and attaches `UncommittedEffect` places for `cancellable_funcs` units having both suspends and irreversible side effects.
 - **Pass 4 / 4b / 4c**:
   - `finalize_select_cancellations`: attaches `Reset` arcs on `SelectWinCancel` for cancelled units' control/wait/uncommitted-effect places and appends deterministic cleanup chains releasing `HeldGuard` and `ParkedWaiter`.
   - `finalize_timer_ordering` (`--timer-order`): adds `Inhibitor(1)` on `TimerWake` against strictly smaller active `TimerEpoch`s, inserts `PendingContendYield` on contended `LockAcquire`/`SemaphoreAcquire`, and resets `TimerEpoch` on return, park, join, and `select!` win.

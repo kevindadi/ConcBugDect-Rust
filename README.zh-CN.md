@@ -2,7 +2,7 @@
 
 > Language: [English](README.md) | **简体中文**
 
-ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检验工具。工具以 `rustc_private` 驱动提取 MIR 控制流与全程序 k-CFA 指针指向信息（`CirProgram` + `PointsToIndex`），将其编译为有界 Place/Transition（P/T）Petri 网，经保性质约简、偏序约简与线性规划剪枝后探索可达状态图，支持死锁、数据竞争、原子性违例、异步隐患及自定义时序规约验证，并提供 `pn` 驱动与 `cargo pn` 子命令。
+ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检验工具。工具以 `rustc_private` 驱动提取 MIR 控制流与全程序 k-CFA 指针指向信息（`CirProgram` + `PointsToIndex`），应用模块化函数摘要并将并发原语编译为有界 Place/Transition（P/T）Petri 网，经保性质约简、性质敏感偏序约简、线性规划与 k 步符号有界模型检验、结构化 Siphon/Trap 死锁证明与轻量级惰性谓词 CEGAR 精化后探索可达状态图，支持死锁、数据竞争、原子性违例、异步隐患及自定义时序规约验证，并提供 `pn` 驱动与 `cargo pn` 子命令。
 
 ## 核心架构
 
@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **编译器前端（`src/`）**：`pn`（`RUSTC_WRAPPER`）、`cargo-pn`、`PTACallbacks`、`frontend/`（`CallGraph`、协程状态布局、Tokio Future 溯源、`BlockingCollector`）与 `memory/`（k-CFA Andersen PTA）。
-- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集与建模插件）、`pn-engine`（位压缩标记、净网约简、静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
+- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集、模块化 `Pure`/`InlineLeaf` 摘要与建模插件）、`pn-engine`（位压缩标记、净网约简、`PorMode` C0–C4/C3 环路条件静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、k 步符号 BMC、Siphon/Trap 死锁证明、惰性 CEGAR、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
 
 ## 支持原语与检测规则
 
@@ -53,7 +53,7 @@ cargo pn -p my_crate -m check --spec "INV: !deadlocked"
 .\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio
 ```
 
-常用调试选项：`--state-limit <N>`（`0` 不限）、`--threads <N>`、`--no-reduce`、`--no-state-eq-prune`、`--full`、`--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`、`--stop-after <STAGE>`。产物默认输出至 `<pn-analysis-dir>/<crate_name>/`（`report.txt`、纯离线 `report.html`、`report.sarif`、`incident_<k>_slice.dot`、`summary.json`）。
+常用调试选项：`--state-limit <N>`（`0` 不限）、`--threads <N>`、`--no-reduce`、`--no-state-eq-prune`、`--no-summaries`、`--cegar-iters <N>` / `--no-cegar`、`--symbolic-check`、`--full`、`--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`、`--stop-after <STAGE>`。产物默认输出至 `<pn-analysis-dir>/<crate_name>/`（`report.txt`、纯离线 `report.html`、`report.sarif`、`incident_<k>_slice.dot`、`summary.json`）。
 
 ## 测试验证
 
