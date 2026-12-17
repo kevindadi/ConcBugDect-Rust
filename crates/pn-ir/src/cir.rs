@@ -215,6 +215,9 @@ pub enum PrimitiveLocalTag {
         receiver: Option<AliasKey>,
         field: Option<u32>,
     },
+    Semaphore {
+        initial_permits: Option<u16>,
+    },
     SemaphorePermit {
         permits: u16,
         receiver: Option<AliasKey>,

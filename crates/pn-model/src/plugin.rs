@@ -69,6 +69,7 @@ pub struct ParkedWaiterMeta {
     pub unit: ExecUnitId,
     pub res: ResourceId,
     pub waiters_pool: PlaceId,
+    pub alt_waiters_pool: Option<PlaceId>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,10 +121,10 @@ pub struct ResourceTable {
     pub lock_guard_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, LockKind)>,
     pub lock_receiver_lookup: InvertedAliasLookup<(ResourceId, PlaceId, LockKind)>,
     pub rwlock_writer_waiting: FxHashMap<ResourceId, PlaceId>,
-    pub condvar_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId)>,
-    pub condvar_lookup: InvertedAliasLookup<(ResourceId, PlaceId)>,
-    pub notify_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, PlaceId)>,
-    pub notify_lookup: InvertedAliasLookup<(ResourceId, PlaceId, PlaceId)>,
+    pub condvar_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, PlaceId, PlaceId)>,
+    pub condvar_lookup: InvertedAliasLookup<(ResourceId, PlaceId, PlaceId, PlaceId)>,
+    pub notify_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, PlaceId, PlaceId)>,
+    pub notify_lookup: InvertedAliasLookup<(ResourceId, PlaceId, PlaceId, PlaceId)>,
     pub semaphore_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId)>,
     pub semaphore_lookup: InvertedAliasLookup<(ResourceId, PlaceId)>,
     pub semaphore_permit_to_resource: FxHashMap<AliasKey, (ResourceId, PlaceId, u16)>,
@@ -833,6 +834,7 @@ fn prepare_select_cancellable_resources(
                                         unit,
                                         res: res_id,
                                         waiters_pool: ww_p,
+                                        alt_waiters_pool: None,
                                     }
                                 });
                         }
@@ -889,7 +891,7 @@ fn prepare_select_cancellable_resources(
                     anchor,
                     ..
                 } => {
-                    if let Some((res_id, waiters_p, _)) = res
+                    if let Some((res_id, waiters_p, _, woke_all_p)) = res
                         .notify_to_resource
                         .get(notify_key)
                         .copied()
@@ -922,6 +924,7 @@ fn prepare_select_cancellable_resources(
                                     unit,
                                     res: res_id,
                                     waiters_pool: waiters_p,
+                                    alt_waiters_pool: Some(woke_all_p),
                                 }
                             });
                     }
@@ -1078,6 +1081,21 @@ fn finalize_select_cancellations(
             net.add_input(pw.waiters_pool, unpark_t, 1);
             if let Some(np) = next_p {
                 net.add_output(unpark_t, np, 1);
+            }
+
+            if let Some(alt_pool) = pw.alt_waiters_pool {
+                let unpark_alt_t = net.add_transition(
+                    format!("{}_cancel_unpark_alt_{}", item.label, step_idx),
+                    Some(item.parent_unit),
+                    SemanticAction::NoopControl,
+                    item.anchor,
+                );
+                net.add_input(cur_p, unpark_alt_t, 1);
+                net.add_input(pw.place, unpark_alt_t, 1);
+                net.add_input(alt_pool, unpark_alt_t, 1);
+                if let Some(np) = next_p {
+                    net.add_output(unpark_alt_t, np, 1);
+                }
             }
 
             let skip_t = net.add_transition(

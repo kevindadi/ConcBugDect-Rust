@@ -438,6 +438,7 @@ fn extract_single_func<'tcx>(
     let mut select_out_discr_locals: FxHashSet<Local> = FxHashSet::default();
     let mut future_origins: FxHashMap<PlaceSlot, FutureState> = FxHashMap::default();
     let mut local_u64_const: FxHashMap<Local, u64> = FxHashMap::default();
+    let mut semaphore_init_permits: FxHashMap<Local, u16> = FxHashMap::default();
     let mut local_duration_ns: FxHashMap<Local, u64> = FxHashMap::default();
     let mut interval_period_ns: FxHashMap<PlaceSlot, u64> = FxHashMap::default();
     let mut interval_ticks_seen: FxHashMap<PlaceSlot, u32> = FxHashMap::default();
@@ -510,6 +511,11 @@ fn extract_single_func<'tcx>(
         } else if is_tokio_notify_ty(tcx, peel_refs(ty)) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::TokioNotify);
+        } else if is_tokio_semaphore_ty(tcx, peel_refs(ty)) {
+            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+            tag = Some(PrimitiveLocalTag::Semaphore {
+                initial_permits: None,
+            });
         } else if is_barrier_ty(tcx, ty) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Barrier { parties: None });
@@ -798,6 +804,9 @@ fn extract_single_func<'tcx>(
                             if let Some(&v) = local_u64_const.get(&p.local) {
                                 local_u64_const.insert(dest.local, v);
                             }
+                            if let Some(&sp) = semaphore_init_permits.get(&p.local) {
+                                semaphore_init_permits.insert(dest.local, sp);
+                            }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
@@ -870,6 +879,22 @@ fn extract_single_func<'tcx>(
                             interval_period_ns.insert(dest_slot, period_ns);
                             interval_period_ns.insert((destination.local, None, None), period_ns);
                         }
+                    }
+                    if (callee_path.contains("tokio::sync::Semaphore")
+                        || callee_path.contains("tokio::sync::semaphore::Semaphore"))
+                        && (callee_path.ends_with("::new") || callee_path.ends_with("::const_new"))
+                        && let Some(n) = args
+                            .first()
+                            .and_then(|a| extract_u64_operand(&a.node, &local_u64_const))
+                    {
+                        semaphore_init_permits
+                            .insert(destination.local, n.clamp(1, u16::MAX as u64) as u16);
+                    }
+                    if (callee_path.ends_with("::new") || callee_path.ends_with("::clone"))
+                        && let Some(arg0) = args.first().and_then(|a| a.node.place())
+                        && let Some(&sp) = semaphore_init_permits.get(&arg0.local)
+                    {
+                        semaphore_init_permits.insert(destination.local, sp);
                     }
                     if callee_path.contains("::push") {
                         if let (Some(vec_ref), Some(handle_arg)) = (
@@ -1008,6 +1033,23 @@ fn extract_single_func<'tcx>(
                                 );
                             }
                             _ => {
+                                let resolved_kind = if matches!(
+                                    kind,
+                                    FutureAcquireKind::TokioSemaphoreAcquire { .. }
+                                ) && (callee_path.ends_with("::acquire_many")
+                                    || callee_path.ends_with("::acquire_many_owned"))
+                                {
+                                    let permits = args
+                                        .get(1)
+                                        .and_then(|a| {
+                                            extract_u64_operand(&a.node, &local_u64_const)
+                                        })
+                                        .map(|n| n.clamp(1, u16::MAX as u64) as u16)
+                                        .unwrap_or(1);
+                                    FutureAcquireKind::TokioSemaphoreAcquire { permits }
+                                } else {
+                                    kind
+                                };
                                 if let Some(recv_p) =
                                     args.get(recv_arg_idx).and_then(|a| a.node.place())
                                 {
@@ -1044,7 +1086,7 @@ fn extract_single_func<'tcx>(
                                     future_origins.insert(
                                         dest_slot,
                                         FutureState {
-                                            kind,
+                                            kind: resolved_kind,
                                             receiver: recv_key,
                                             pair_key,
                                             duration_ns: None,
@@ -1067,6 +1109,14 @@ fn extract_single_func<'tcx>(
                     }
                 }
             }
+        }
+    }
+
+    for cl in &mut cir_locals {
+        if let Some(PrimitiveLocalTag::Semaphore { initial_permits }) = &mut cl.tag
+            && let Some(&n) = semaphore_init_permits.get(&Local::from_usize(cl.idx as usize))
+        {
+            *initial_permits = Some(n);
         }
     }
 
@@ -3109,7 +3159,8 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
         || callee_path.contains("tokio::sync::semaphore::Semaphore"))
         && (callee_path.ends_with("::acquire")
             || callee_path.ends_with("::acquire_owned")
-            || callee_path.ends_with("::acquire_many"))
+            || callee_path.ends_with("::acquire_many")
+            || callee_path.ends_with("::acquire_many_owned"))
     {
         return Some((FutureAcquireKind::TokioSemaphoreAcquire { permits: 1 }, 0));
     }
@@ -3179,6 +3230,14 @@ fn is_tokio_guard_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
             && (p.contains("MutexGuard")
                 || p.contains("RwLockReadGuard")
                 || p.contains("RwLockWriteGuard"));
+    }
+    false
+}
+
+fn is_tokio_semaphore_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p == "tokio::sync::Semaphore" || p == "tokio::sync::semaphore::Semaphore";
     }
     false
 }

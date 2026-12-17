@@ -52,6 +52,7 @@ struct MultiArcOp {
 struct BroadcastOp {
     src: PlaceId,
     dst: PlaceId,
+    dst_cap: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,7 +201,11 @@ impl CompiledEngineNet {
                         touched_places[t.id.index()].push(p);
                         touched_places[t.id.index()].push(dst);
                         place_to_watchers[dst.index()].push(t.id);
-                        ft.broadcasts.push(BroadcastOp { src: p, dst });
+                        ft.broadcasts.push(BroadcastOp {
+                            src: p,
+                            dst,
+                            dst_cap: net.places[dst.index()].capacity,
+                        });
                     }
                 }
             }
@@ -312,7 +317,11 @@ impl CompiledEngineNet {
             if moved > 0 {
                 next.set_tokens(&self.layout, b.src, 0);
                 let cur_dst = next.tokens(&self.layout, b.dst);
-                next.set_tokens(&self.layout, b.dst, cur_dst.saturating_add(moved));
+                let mut next_val = cur_dst.saturating_add(moved);
+                if let Some(cap) = b.dst_cap {
+                    next_val = next_val.min(cap);
+                }
+                next.set_tokens(&self.layout, b.dst, next_val);
             }
         }
         next

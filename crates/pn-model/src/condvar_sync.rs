@@ -67,30 +67,41 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     Some(sym) => format!("Condvar({}#{ci})", db.resolve(sym)),
                     None => format!("Condvar_{ci}"),
                 };
-                // Initial token = 1 (matches original ConcBugDect Condvar baseline where
-                // `Condvar` starts with 1 token and `wait` consumes 1 token while `notify` produces 1;
-                // Wait: in original blocking.rs/calls.rs, Condvar had initial=1 OR 0?
-                // Check original petri_net.rs:706 -> initial=1, cap=1! Keeping initial=1 preserves
-                // condvar-closure=6 exact baseline while LostWakeup/Notify handles un-notified waits.)
                 let res_id = db.add_resource(
                     name.clone(),
                     var_sym,
                     ResourceKind::Condvar,
                     first_anchor,
-                    1,
+                    0,
                     1,
                 );
-                let pool = net.add_place(
-                    name,
+                let waiters_p = net.add_place(
+                    format!("{name}_waiters"),
                     PlaceRoleKind::ResourcePool(res_id),
-                    1,
+                    0,
+                    Some(16),
+                    first_anchor,
+                );
+                let signal_p = net.add_place(
+                    format!("{name}_signal"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
                     Some(1),
+                    first_anchor,
+                );
+                let woke_all_p = net.add_place(
+                    format!("{name}_woke_all"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
+                    Some(16),
                     first_anchor,
                 );
                 for idx in group {
                     let ck = condvars[idx].0;
-                    res.condvar_to_resource.insert(ck, (res_id, pool));
-                    res.condvar_lookup.insert(ck, (res_id, pool), &prog.pts);
+                    res.condvar_to_resource
+                        .insert(ck, (res_id, waiters_p, signal_p, woke_all_p));
+                    res.condvar_lookup
+                        .insert(ck, (res_id, waiters_p, signal_p, woke_all_p), &prog.pts);
                 }
             }
         }
@@ -181,7 +192,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, cv_place)) = ctx
+                let Some((res_id, waiters_p, signal_p, woke_all_p)) = ctx
                     .res
                     .condvar_to_resource
                     .get(condvar_key)
@@ -207,7 +218,12 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
-                ctx.net.add_output(t, cv_place, 1);
+                if *notify_all {
+                    ctx.net
+                        .add_arc(waiters_p, t, NetArcKind::BroadcastTo(woke_all_p));
+                } else {
+                    ctx.net.add_output(t, signal_p, 1);
+                }
                 ctx.connect_to_target(t, *target);
                 true
             }
@@ -217,7 +233,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((cv_res_id, cv_place)) = ctx
+                let Some((cv_res_id, waiters_p, signal_p, woke_all_p)) = ctx
                     .res
                     .condvar_to_resource
                     .get(condvar_key)
@@ -242,7 +258,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 } else {
                     1
                 };
-                let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                let (enter_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_cvar_wait"),
                     bb_last,
                     SemanticAction::WaitPark {
@@ -258,9 +274,26 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     None,
                 );
                 ctx.net.add_output(enter_t, lock_place, weight);
-                ctx.net.add_input(cv_place, ret_t, 1);
-                ctx.net.add_input(lock_place, ret_t, weight);
-                ctx.connect_to_target(ret_t, *target);
+                ctx.net.add_output(enter_t, waiters_p, 1);
+
+                ctx.net.add_input(waiters_p, wake_one_t, 1);
+                ctx.net.add_input(signal_p, wake_one_t, 1);
+                ctx.net.add_input(lock_place, wake_one_t, weight);
+                ctx.connect_to_target(wake_one_t, *target);
+
+                let wake_all_t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_cvar_wait_bcast_wake"),
+                    Some(ctx.unit),
+                    SemanticAction::WaitWake {
+                        unit: ctx.unit,
+                        res: cv_res_id,
+                    },
+                    *anchor,
+                );
+                ctx.net.add_input(wait_p, wake_all_t, 1);
+                ctx.net.add_input(woke_all_p, wake_all_t, 1);
+                ctx.net.add_input(lock_place, wake_all_t, weight);
+                ctx.connect_to_target(wake_all_t, *target);
                 true
             }
             CirTerminator::BarrierWait {

@@ -47,6 +47,10 @@ impl PrimitiveModel for TokioAsyncModel {
                         let nk = AliasKey::new(func.id, local.idx);
                         notifies.push((nk, local.var_name, local.anchor));
                     }
+                    Some(PrimitiveLocalTag::Semaphore { initial_permits }) => {
+                        let sk = AliasKey::new(func.id, local.idx);
+                        sems.push((sk, local.var_name, local.anchor, *initial_permits));
+                    }
                     Some(PrimitiveLocalTag::SemaphorePermit {
                         permits: count,
                         receiver,
@@ -55,7 +59,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         let pk = AliasKey::with_field(func.id, local.idx, *field);
                         let sk = receiver.unwrap_or(pk);
                         permits.push((pk, sk, *count, local.var_name, local.anchor));
-                        sems.push((sk, local.var_name, local.anchor));
+                        sems.push((sk, local.var_name, local.anchor, None));
                     }
                     _ => {}
                 }
@@ -154,12 +158,19 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(1),
                     first_anchor,
                 );
+                let woke_all_p = net.add_place(
+                    format!("{name}_woke_all"),
+                    PlaceRoleKind::ResourcePool(res_id),
+                    0,
+                    Some(16),
+                    first_anchor,
+                );
                 for idx in group {
                     let nk = notifies[idx].0;
                     res.notify_to_resource
-                        .insert(nk, (res_id, waiters_p, permit_p));
+                        .insert(nk, (res_id, waiters_p, permit_p, woke_all_p));
                     res.notify_lookup
-                        .insert(nk, (res_id, waiters_p, permit_p), &prog.pts);
+                        .insert(nk, (res_id, waiters_p, permit_p, woke_all_p), &prog.pts);
                 }
             }
         }
@@ -170,22 +181,31 @@ impl PrimitiveModel for TokioAsyncModel {
                 .into_iter()
                 .enumerate()
             {
-                let (_, first_sym, first_anchor) = sems[group[0]];
+                let (_, first_sym, first_anchor, _) = sems[group[0]];
+                let init_permits = group
+                    .iter()
+                    .filter_map(|&i| sems[i].3)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let cap = init_permits.max(16);
+                let var_sym = group.iter().find_map(|&i| sems[i].1).or(first_sym);
                 let name = format!("TokioSemaphore_{si}");
-                // Default conservative permit bound = 1 unless static capacity known.
                 let res_id = db.add_resource(
                     name.clone(),
-                    first_sym,
-                    ResourceKind::Semaphore { permits: 1 },
+                    var_sym,
+                    ResourceKind::Semaphore {
+                        permits: init_permits,
+                    },
                     first_anchor,
-                    1,
-                    16,
+                    init_permits,
+                    cap,
                 );
                 let pool = net.add_place(
                     name,
                     PlaceRoleKind::ResourcePool(res_id),
-                    1,
-                    Some(16),
+                    init_permits,
+                    Some(cap),
                     first_anchor,
                 );
                 for idx in group {
@@ -516,7 +536,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, waiters_p, permit_p)) = ctx
+                let Some((res_id, waiters_p, permit_p, woke_all_p)) = ctx
                     .res
                     .notify_to_resource
                     .get(notify_key)
@@ -531,7 +551,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 else {
                     return false;
                 };
-                let (park_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                let (park_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_notified"),
                     bb_last,
                     SemanticAction::WaitPark {
@@ -546,27 +566,36 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(res_id),
                     None,
                 );
-                // Fast-path: consume pre-stored permit if notify_one() fired earlier,
-                // OR register in `waiters_p` and wake when a permit is produced.
-                let woke_token_p = ctx.add_control_place(
-                    format!("{fn_name}_bb{bb}_notify_woke"),
+                ctx.net.add_output(park_t, waiters_p, 1);
+                let pw_place = ctx
+                    .res
+                    .parked_waiter_places
+                    .get(&(ctx.func.id, bb))
+                    .map(|pw| pw.place);
+                if let Some(pwp) = pw_place {
+                    ctx.net.add_output(park_t, pwp, 1);
+                    ctx.net.add_input(pwp, wake_one_t, 1);
+                }
+                ctx.net.add_input(waiters_p, wake_one_t, 1);
+                ctx.net.add_input(permit_p, wake_one_t, 1);
+                ctx.connect_to_target(wake_one_t, *target);
+
+                // Broadcast wake path via `notify_waiters()` (`BroadcastTo(woke_all_p)`).
+                let wake_all_t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_notified_bcast_wake"),
+                    Some(ctx.unit),
+                    SemanticAction::WaitWake {
+                        unit: ctx.unit,
+                        res: res_id,
+                    },
                     *anchor,
                 );
-                ctx.net.add_output(park_t, waiters_p, 1);
-                // Alternative 1: wakeup via notify_waiters() broadcast into `woke_token_p`?
-                // Even cleaner: `wake_t` consumes from `permit_p` AND `waiters_p`, OR `notify_waiters`
-                // directly deposits into `permit_p`? No: if `notify_waiters()` fires when `waiters_p == 0`,
-                // it MUST NOT leave a stored permit (unlike `notify_one`)!
-                // Therefore `notify_waiters()` uses `BroadcastTo(woke_all_p)` from `waiters_p`, and `wake_t`
-                // consumes either `(waiters_p + permit_p)` OR `woke_all_p`!
-                let _ = woke_token_p;
-                if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
-                    ctx.net.add_output(park_t, pw.place, 1);
-                    ctx.net.add_input(pw.place, wake_t, 1);
+                ctx.net.add_input(wait_p, wake_all_t, 1);
+                ctx.net.add_input(woke_all_p, wake_all_t, 1);
+                if let Some(pwp) = pw_place {
+                    ctx.net.add_input(pwp, wake_all_t, 1);
                 }
-                ctx.net.add_input(waiters_p, wake_t, 1);
-                ctx.net.add_input(permit_p, wake_t, 1);
-                ctx.connect_to_target(wake_t, *target);
+                ctx.connect_to_target(wake_all_t, *target);
                 true
             }
             CirTerminator::TokioNotifySignal {
@@ -575,7 +604,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, waiters_p, permit_p)) = ctx
+                let Some((res_id, waiters_p, permit_p, woke_all_p)) = ctx
                     .res
                     .notify_to_resource
                     .get(notify_key)
@@ -591,9 +620,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     return false;
                 };
                 if *notify_all {
-                    // `notify_waiters()` only wakes currently waiting tasks; if none are parked
-                    // (`waiters_p == 0`), the signal is lost (no permit stored)!
-                    let t_wake = ctx.net.add_transition(
+                    // `notify_waiters()` atomically moves all currently parked tokens from
+                    // `waiters_p` to `woke_all_p`; if none are parked (`waiters_p == 0`), 0 tokens move.
+                    let t_bcast = ctx.net.add_transition(
                         format!("{fn_name}_bb{bb}_notify_waiters"),
                         Some(ctx.unit),
                         SemanticAction::Notify {
@@ -603,25 +632,10 @@ impl PrimitiveModel for TokioAsyncModel {
                         },
                         *anchor,
                     );
-                    ctx.net.add_input(bb_last, t_wake, 1);
-                    ctx.net.add_arc(waiters_p, t_wake, NetArcKind::Read(1));
-                    ctx.net.add_output(t_wake, permit_p, 1);
-                    ctx.connect_to_target(t_wake, *target);
-
-                    // Branch when `waiters_p == 0`: signal is dropped without producing permit.
-                    let t_lost = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_notify_waiters_empty"),
-                        Some(ctx.unit),
-                        SemanticAction::Notify {
-                            unit: ctx.unit,
-                            res: res_id,
-                            notify_all: true,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_lost, 1);
-                    ctx.net.add_arc(waiters_p, t_lost, NetArcKind::Inhibitor(1));
-                    ctx.connect_to_target(t_lost, *target);
+                    ctx.net.add_input(bb_last, t_bcast, 1);
+                    ctx.net
+                        .add_arc(waiters_p, t_bcast, NetArcKind::BroadcastTo(woke_all_p));
+                    ctx.connect_to_target(t_bcast, *target);
                 } else {
                     // `notify_one()` stores 1 permit in `permit_p` (saturating at 1).
                     let t = ctx.net.add_transition(

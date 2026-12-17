@@ -258,16 +258,28 @@ use pn_ir::{
     }
 
     fn simulate_net_reachable(net: &pn_ir::CompiledNet, max_states: usize) -> (usize, bool) {
+        let (states, found_deadlock, _) = simulate_net_reachable_full(net, max_states);
+        (states, found_deadlock)
+    }
+
+    fn simulate_net_reachable_full(
+        net: &pn_ir::CompiledNet,
+        max_states: usize,
+    ) -> (usize, bool, bool) {
         use std::collections::{HashSet, VecDeque};
 
         let init = net.initial_marking_vec();
         let mut seen: HashSet<Vec<u16>> = HashSet::new();
         let mut queue = VecDeque::new();
+        let mut any_all_finished = net.all_units_finished(&init);
         seen.insert(init.clone());
         queue.push_back(init);
         let mut found_deadlock = false;
 
         while let Some(m) = queue.pop_front() {
+            if net.all_units_finished(&m) {
+                any_all_finished = true;
+            }
             let mut any_enabled = false;
             for t in &net.transitions {
                 let mut enabled = true;
@@ -311,6 +323,17 @@ use pn_ir::{
                         next[arc.place.index()] = 0;
                     }
                 }
+                for arc in net.arcs_of_trans(t.id) {
+                    if let NetArcKind::BroadcastTo(dst) = arc.kind {
+                        let moved = next[arc.place.index()];
+                        if moved > 0 {
+                            next[arc.place.index()] = 0;
+                            let dp = &net.places[dst.index()];
+                            let sum = next[dst.index()].saturating_add(moved);
+                            next[dst.index()] = dp.capacity.map_or(sum, |c| sum.min(c));
+                        }
+                    }
+                }
                 if seen.insert(next.clone()) && seen.len() < max_states {
                     queue.push_back(next);
                 }
@@ -319,7 +342,7 @@ use pn_ir::{
                 found_deadlock = true;
             }
         }
-        (seen.len(), found_deadlock)
+        (seen.len(), found_deadlock, any_all_finished)
     }
 
     #[test]
@@ -2892,6 +2915,626 @@ use pn_ir::{
         assert!(
             !has_deadlock,
             "Release/Acquire inside branches and loops must not deadlock on OrderingSeg"
+        );
+    }
+
+    #[test]
+    fn semaphore_with_two_permits_allows_two_concurrent_acquires() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("sem_main");
+        let ty_sem = db.intern("tokio::sync::Semaphore");
+        let ty_permit = db.intern("tokio::sync::SemaphorePermit");
+        let sem_key = AliasKey::new(0, 1);
+        let p1_key = AliasKey::new(0, 2);
+        let p2_key = AliasKey::new(0, 3);
+
+        let prog = CirProgram {
+            crate_name: "sem_two_permits".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: true,
+                is_entry: true,
+                is_concurrent_root: true,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                locals: vec![
+                    CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("sem")),
+                        ty_str: ty_sem,
+                        tag: Some(PrimitiveLocalTag::Semaphore {
+                            initial_permits: Some(2),
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 2,
+                        field: None,
+                        var_name: Some(db.intern("g1")),
+                        ty_str: ty_permit,
+                        tag: Some(PrimitiveLocalTag::SemaphorePermit {
+                            permits: 1,
+                            receiver: Some(sem_key),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 3,
+                        field: None,
+                        var_name: Some(db.intern("g2")),
+                        ty_str: ty_permit,
+                        tag: Some(PrimitiveLocalTag::SemaphorePermit {
+                            permits: 1,
+                            receiver: Some(sem_key),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                ],
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::SemaphoreAcquire {
+                            sem_key,
+                            permit_key: p1_key,
+                            permits: 1,
+                            target: Some(1),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::SemaphoreAcquire {
+                            sem_key,
+                            permit_key: p2_key,
+                            permits: 1,
+                            target: Some(2),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::SemaphoreRelease {
+                            permit_key: p2_key,
+                            permits: 1,
+                            target: Some(3),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 3,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::SemaphoreRelease {
+                            permit_key: p1_key,
+                            permits: 1,
+                            target: Some(4),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 4,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+        assert!(
+            !has_deadlock,
+            "Semaphore::new(2) must allow two concurrent permit acquisitions without deadlocking"
+        );
+    }
+
+    #[test]
+    fn tokio_notify_waiters_wakes_multiple_waiters_without_deadlock() {
+        use pn_ir::SpawnKind;
+
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_w1 = db.intern("waiter1");
+        let f_w2 = db.intern("waiter2");
+        let ty_notify = db.intern("tokio::sync::Notify");
+
+        let mut pts = PointsToIndex::default();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(77);
+        let n0 = AliasKey::new(0, 1);
+        let n1 = AliasKey::new(1, 1);
+        let n2 = AliasKey::new(2, 1);
+        pts.insert_points_to(n0, bm.clone());
+        pts.insert_points_to(n1, bm.clone());
+        pts.insert_points_to(n2, bm);
+
+        let mk_waiter = |fid: u32, def_path: pn_ir::Spur, nkey: AliasKey| CirFunc {
+            id: fid,
+            def_path,
+            is_coroutine: true,
+            is_entry: false,
+            is_concurrent_root: true,
+            projected_guards: Vec::new(),
+            coroutine_drops: Vec::new(),
+            predicates: Vec::new(),
+            locals: vec![CirLocal {
+                idx: 1,
+                field: None,
+                var_name: Some(db.intern("n")),
+                ty_str: ty_notify,
+                tag: Some(PrimitiveLocalTag::TokioNotify),
+                anchor: SourceAnchorId::NONE,
+            }],
+            blocks: vec![
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::TokioNotifyWait {
+                        notify_key: nkey,
+                        target: Some(1),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+            ],
+        };
+
+        let prog = CirProgram {
+            crate_name: "notify_bcast_test".to_string(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("n")),
+                        ty_str: ty_notify,
+                        tag: Some(PrimitiveLocalTag::TokioNotify),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(1),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(2),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::TokioNotifySignal {
+                                notify_key: n0,
+                                notify_all: true,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: None,
+                                matching_callees: vec![1],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: None,
+                                matching_callees: vec![2],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(5),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 5,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                mk_waiter(1, f_w1, n1),
+                mk_waiter(2, f_w2, n2),
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, _has_dl, can_all_finish) = simulate_net_reachable_full(&net, 10_000);
+        assert!(
+            can_all_finish,
+            "notify_waiters() BroadcastTo must allow both parked waiters to wake and finish"
+        );
+    }
+
+    #[test]
+    fn condvar_unnotified_wait_deadlocks_and_notify_all_wakes_two_waiters() {
+        use pn_ir::SpawnKind;
+
+        let build_condvar_prog = |with_notify_all: bool| {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("main");
+            let f_w1 = db.intern("w1");
+            let f_w2 = db.intern("w2");
+            let ty_cv = db.intern("std::sync::Condvar");
+            let ty_g = db.intern("std::sync::MutexGuard");
+
+            let mut pts = PointsToIndex::default();
+            let mut bm_cv = RoaringBitmap::new();
+            bm_cv.insert(50);
+            let mut bm_mtx = RoaringBitmap::new();
+            bm_mtx.insert(60);
+
+            for fid in [0u32, 1, 2] {
+                pts.insert_points_to(AliasKey::new(fid, 1), bm_cv.clone());
+                pts.insert_points_to(AliasKey::new(fid, 2), bm_mtx.clone());
+            }
+
+            let mk_waiter = |fid: u32, def_path: pn_ir::Spur| CirFunc {
+                id: fid,
+                def_path,
+                is_coroutine: false,
+                is_entry: false,
+                is_concurrent_root: true,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                locals: vec![
+                    CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("cv")),
+                        ty_str: ty_cv,
+                        tag: Some(PrimitiveLocalTag::Condvar),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 3,
+                        field: None,
+                        var_name: Some(db.intern("g")),
+                        ty_str: ty_g,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(AliasKey::new(fid, 2)),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                ],
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockAcquire {
+                            kind: LockKind::StdMutex,
+                            guard_key: AliasKey::new(fid, 3),
+                            receiver_key: AliasKey::new(fid, 2),
+                            target: Some(1),
+                            unwind: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::CondvarWait {
+                            condvar_key: AliasKey::new(fid, 1),
+                            guard_key: AliasKey::new(fid, 3),
+                            target: Some(2),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockRelease {
+                            guard_key: AliasKey::new(fid, 3),
+                            kind: LockKind::StdMutex,
+                            target: Some(3),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 3,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            };
+
+            let main_blocks = if with_notify_all {
+                vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Spawn {
+                            kind: SpawnKind::OsThread,
+                            callee_func: Some(1),
+                            handle_local: None,
+                            vec_root_local: None,
+                            target: Some(1),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Spawn {
+                            kind: SpawnKind::OsThread,
+                            callee_func: Some(2),
+                            handle_local: None,
+                            vec_root_local: None,
+                            target: Some(2),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::CondvarNotify {
+                            condvar_key: AliasKey::new(0, 1),
+                            notify_all: true,
+                            target: Some(3),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 3,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Join {
+                            kind: SpawnKind::OsThread,
+                            handle_key: None,
+                            matching_callees: vec![1],
+                            ordered_fallback: true,
+                            vec_root_local: None,
+                            target: Some(4),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 4,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Join {
+                            kind: SpawnKind::OsThread,
+                            handle_key: None,
+                            matching_callees: vec![2],
+                            ordered_fallback: true,
+                            vec_root_local: None,
+                            target: Some(5),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 5,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ]
+            } else {
+                vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Spawn {
+                            kind: SpawnKind::OsThread,
+                            callee_func: Some(1),
+                            handle_local: None,
+                            vec_root_local: None,
+                            target: Some(1),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Join {
+                            kind: SpawnKind::OsThread,
+                            handle_key: None,
+                            matching_callees: vec![1],
+                            ordered_fallback: true,
+                            vec_root_local: None,
+                            target: Some(2),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ]
+            };
+
+            let prog = CirProgram {
+                crate_name: "condvar_bcast_test".to_string(),
+                entry_func: Some(0),
+                pts,
+                embedded_specs: Vec::new(),
+                funcs: vec![
+                    CirFunc {
+                        id: 0,
+                        def_path: f_main,
+                        is_coroutine: false,
+                        is_entry: true,
+                        is_concurrent_root: true,
+                        projected_guards: Vec::new(),
+                        coroutine_drops: Vec::new(),
+                        predicates: Vec::new(),
+                        locals: vec![CirLocal {
+                            idx: 1,
+                            field: None,
+                            var_name: Some(db.intern("cv")),
+                            ty_str: ty_cv,
+                            tag: Some(PrimitiveLocalTag::Condvar),
+                            anchor: SourceAnchorId::NONE,
+                        }],
+                        blocks: main_blocks,
+                    },
+                    mk_waiter(1, f_w1),
+                    mk_waiter(2, f_w2),
+                ],
+            };
+            let net = compile_cir_to_net(
+                &prog,
+                &mut db,
+                &ModelRegistry::with_builtins(),
+                &LowerOptions::default(),
+            );
+            (net, db)
+        };
+
+        let (net_unnotified, _) = build_condvar_prog(false);
+        let (_s1, has_dl_unnotified) = simulate_net_reachable(&net_unnotified, 10_000);
+        assert!(
+            has_dl_unnotified,
+            "Condvar wait with initial=0 and no notify must deadlock"
+        );
+
+        let (net_bcast, _) = build_condvar_prog(true);
+        let (_s2, _has_dl_bcast, can_all_finish) =
+            simulate_net_reachable_full(&net_bcast, 10_000);
+        assert!(
+            can_all_finish,
+            "Condvar::notify_all must broadcast to wake both parked waiters"
         );
     }
 }
