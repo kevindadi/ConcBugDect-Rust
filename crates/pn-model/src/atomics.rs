@@ -1,7 +1,6 @@
 use pn_ir::{
     AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb, NetArcKind,
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
-    SourceAnchorId,
 };
 
 use crate::alias_unifier::unify_alias_keys;
@@ -202,48 +201,14 @@ fn advance_ordering_segments(ctx: &mut LoweringCtx<'_>, ord: AtomicOrd) -> Vec<(
     let Some(cur_place) = ctx.seg_place else {
         return Vec::new();
     };
-    let mut arcs = Vec::new();
-    match ord {
-        AtomicOrd::Relaxed => {
-            arcs.push((cur_place, true));
-            arcs.push((cur_place, false));
-        }
-        AtomicOrd::Acquire | AtomicOrd::Release | AtomicOrd::AcqRel => {
-            ctx.seg_index = ctx.seg_index.saturating_add(1);
-            let next_place = ctx.net.add_place(
-                format!("seg_u{}_{}", ctx.unit.index(), ctx.seg_index),
-                PlaceRoleKind::OrderingSeg {
-                    unit: ctx.unit,
-                    seg: ctx.seg_index,
-                },
-                0,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-            ctx.seg_place = Some(next_place);
-            arcs.push((cur_place, true));
-            arcs.push((next_place, false));
-        }
-        AtomicOrd::SeqCst => {
-            ctx.seg_index = ctx.seg_index.saturating_add(1);
-            let next_place = ctx.net.add_place(
-                format!("seg_u{}_{}", ctx.unit.index(), ctx.seg_index),
-                PlaceRoleKind::OrderingSeg {
-                    unit: ctx.unit,
-                    seg: ctx.seg_index,
-                },
-                0,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-            ctx.seg_place = Some(next_place);
-            arcs.push((cur_place, true));
-            arcs.push((next_place, false));
-            if let Some(seqcst) = ctx.seqcst_place {
-                arcs.push((seqcst, true));
-                arcs.push((seqcst, false));
-            }
-        }
+    // Keep `seg_place` as a reusable self-loop rather than advancing monotonically
+    // (`seg_0 -> seg_1`) so branches and loops with Release/Acquire/SeqCst do not stall.
+    let mut arcs = vec![(cur_place, true), (cur_place, false)];
+    if matches!(ord, AtomicOrd::SeqCst)
+        && let Some(seqcst) = ctx.seqcst_place
+    {
+        arcs.push((seqcst, true));
+        arcs.push((seqcst, false));
     }
     arcs
 }

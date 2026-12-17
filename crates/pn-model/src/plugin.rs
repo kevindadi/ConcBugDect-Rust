@@ -213,6 +213,7 @@ pub struct LoweringCtx<'a> {
     pub opts: &'a LowerOptions,
     pub bb_start: FxHashMap<u32, PlaceId>,
     pub bb_last: FxHashMap<u32, PlaceId>,
+    pub return_join_place: Option<PlaceId>,
     pub return_trans: Option<TransId>,
     pub ordered_spawn_ends: VecDeque<PlaceId>,
     pub spawn_handle_end: FxHashMap<AliasKey, (PlaceId, Option<ExecUnitId>)>,
@@ -300,6 +301,26 @@ impl<'a> LoweringCtx<'a> {
 
     pub fn func_label(&self) -> &str {
         self.db.resolve(self.func.def_path)
+    }
+
+    pub fn ensure_return_exit(&mut self, anchor: SourceAnchorId) -> (PlaceId, TransId) {
+        if let (Some(join_p), Some(ret_t)) = (self.return_join_place, self.return_trans) {
+            return (join_p, ret_t);
+        }
+        let fn_name = self.func_label().to_string();
+        let func_end = self.res.func_places[&self.func.id].1;
+        let join_p = self.add_control_place(format!("{fn_name}_ret_join"), anchor);
+        let ret_t = self.net.add_transition(
+            format!("{fn_name}_return"),
+            Some(self.unit),
+            SemanticAction::FuncReturn { unit: self.unit },
+            anchor,
+        );
+        self.net.add_input(join_p, ret_t, 1);
+        self.net.add_output(ret_t, func_end, 1);
+        self.return_join_place = Some(join_p);
+        self.return_trans = Some(ret_t);
+        (join_p, ret_t)
     }
 }
 
@@ -409,6 +430,7 @@ pub fn compile_cir_to_net(
             opts,
             bb_start: FxHashMap::default(),
             bb_last: FxHashMap::default(),
+            return_join_place: None,
             return_trans: None,
             ordered_spawn_ends: VecDeque::new(),
             spawn_handle_end: FxHashMap::default(),
@@ -1340,7 +1362,7 @@ fn lower_default_terminator(
     ctx: &mut LoweringCtx<'_>,
     bb: u32,
     bb_last: PlaceId,
-    func_end: PlaceId,
+    _func_end: PlaceId,
     term: &CirTerminator,
 ) {
     let fn_name = ctx.func_label().to_string();
@@ -1420,21 +1442,15 @@ fn lower_default_terminator(
                 }
                 return;
             }
-            let ret_t = match ctx.return_trans {
-                Some(t) => t,
-                None => {
-                    let t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_return"),
-                        Some(ctx.unit),
-                        SemanticAction::FuncReturn { unit: ctx.unit },
-                        *anchor,
-                    );
-                    ctx.net.add_output(t, func_end, 1);
-                    ctx.return_trans = Some(t);
-                    t
-                }
-            };
-            ctx.net.add_input(bb_last, ret_t, 1);
+            let (join_p, _) = ctx.ensure_return_exit(*anchor);
+            let arm_t = ctx.net.add_transition(
+                format!("{fn_name}_bb{bb}_return_arm"),
+                Some(ctx.unit),
+                SemanticAction::NoopControl,
+                *anchor,
+            );
+            ctx.net.add_input(bb_last, arm_t, 1);
+            ctx.net.add_output(arm_t, join_p, 1);
         }
         CirTerminator::Call {
             callee_funcs,

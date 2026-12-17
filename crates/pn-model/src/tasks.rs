@@ -68,23 +68,8 @@ impl PrimitiveModel for TaskControlModel {
                 }
                 if *kind == SpawnKind::ScopedThread {
                     // Ensure scoped threads return before function return transition.
-                    if let Some((c_start, c_end, _)) = child_places {
-                        let _ = c_start;
-                        let ret_t = match ctx.return_trans {
-                            Some(rt) => rt,
-                            None => {
-                                let func_end = ctx.res.func_places[&ctx.func.id].1;
-                                let rt = ctx.net.add_transition(
-                                    format!("{fn_name}_bb{bb}_return"),
-                                    Some(ctx.unit),
-                                    SemanticAction::FuncReturn { unit: ctx.unit },
-                                    *anchor,
-                                );
-                                ctx.net.add_output(rt, func_end, 1);
-                                ctx.return_trans = Some(rt);
-                                rt
-                            }
-                        };
+                    if let Some((_, c_end, _)) = child_places {
+                        let (_, ret_t) = ctx.ensure_return_exit(*anchor);
                         ctx.net.add_input(c_end, ret_t, 1);
                     }
                 }

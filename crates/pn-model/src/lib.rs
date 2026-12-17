@@ -2726,4 +2726,172 @@ use pn_ir::{
             "cutting loop back-edge would miss the second-iteration capacity-1 channel deadlock"
         );
     }
+
+    #[test]
+    fn multi_return_function_does_not_false_deadlock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("early_return_fn");
+        let prog = CirProgram {
+            crate_name: "multi_ret_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: false,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                locals: Vec::new(),
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Switch {
+                            targets: vec![1, 2],
+                            is_coroutine_entry_dispatch: false,
+                            predicate_guard: None,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+        assert!(
+            !has_deadlock,
+            "function with multiple Return blocks must not deadlock waiting for all arms"
+        );
+    }
+
+    #[test]
+    fn atomic_release_acquire_in_branch_and_loop_does_not_false_deadlock() {
+        use pn_ir::{AtomicOpKind, AtomicOrd};
+
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("atomic_loop_fn");
+        let ty_atomic = db.intern("std::sync::atomic::AtomicBool");
+        let var_flag = db.intern("flag");
+        let flag_key = AliasKey::new(0, 1);
+
+        let prog = CirProgram {
+            crate_name: "atomic_loop_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: true,
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                locals: vec![CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(var_flag),
+                    ty_str: ty_atomic,
+                    tag: Some(PrimitiveLocalTag::Atomic),
+                    anchor: SourceAnchorId::NONE,
+                }],
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Switch {
+                            targets: vec![1, 2],
+                            is_coroutine_entry_dispatch: false,
+                            predicate_guard: None,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::AtomicAccess {
+                            atomic_key: flag_key,
+                            op: AtomicOpKind::Store,
+                            ord: AtomicOrd::Release,
+                            target: Some(0),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::AtomicAccess {
+                            atomic_key: flag_key,
+                            op: AtomicOpKind::Load,
+                            ord: AtomicOrd::Acquire,
+                            target: Some(3),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 3,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
+        assert!(
+            !has_deadlock,
+            "Release/Acquire inside branches and loops must not deadlock on OrderingSeg"
+        );
+    }
 }
