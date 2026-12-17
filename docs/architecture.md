@@ -1,10 +1,12 @@
-# 总体架构与执行管线
+# Architecture & Execution Pipeline
 
-ConcBugDect-Rust 采用严格的双层解耦设计：上层驱动与 MIR 前端（`src/`）封装所有依赖 `rustc_private` 内部 API 的编译器交互；下层分析工作空间（`crates/`）则是完全编译器无关的纯 Rust 库，面向并发中间表示（`CirProgram`）与编译期 Petri 网（`CompiledNet`）执行建模、状态空间探索、形式化检验与诊断输出。
+> Language: **English** | [简体中文](zh-CN/architecture.md)
 
-## 1. 系统双层架构
+ConcBugDect-Rust enforces a strict two-tier boundary: the compiler driver and MIR frontend (`src/`) encapsulate all `rustc_private` compiler internals, while the formal analysis workspace (`crates/`) consists of pure, compiler-independent Rust libraries operating solely on serialized Concurrency IR (`CirProgram` + `DiagnosticDb`) and compiled Petri nets (`CompiledNet`).
 
-独立源文件：[diagrams/architecture.mmd](diagrams/architecture.mmd)
+## 1. Two-Tier System Architecture
+
+Standalone Mermaid source: [diagrams/architecture.mmd](diagrams/architecture.mmd)
 
 ```mermaid
 flowchart LR
@@ -34,34 +36,34 @@ flowchart LR
     PTA -->|"export_points_to_index()"| IR
 ```
 
-### 1.1 编译期前端与入口（`src/`）
+### 1.1 Compiler Driver & MIR Frontend (`src/`)
 
-| 模块路径 | 核心符号 | 职责 |
+| Module Path | Key Symbols | Responsibility |
 | --- | --- | --- |
-| `src/bin/pn.rs`、`src/lib.rs` | `run()` | `RUSTC_WRAPPER` 入口；补全 `--sysroot` 与 `-Zalways-encode-mir`，解析 `PN_FLAGS` 后启动 `rustc_driver` |
-| `src/bin/cargo-pn.rs` | `in_cargo_pta()` | Cargo 子命令包装器；注入 `RUSTC_WRAPPER=pn`、配置平台 sysroot 动态库路径并规范化 `--pn-analysis-dir` |
-| `src/callback.rs` | `PTACallbacks` | 编译器回调核心：强制 `OptLevel::No` / `DebugInfo::None`，编排前端、建模、约简、探索、检验与报告全链路 |
-| `src/options.rs` | `Options`、`DetectorKind`、`StopAfter` | 解析 CLI 参数（`-m`、`--spec`、`--por`、`--timer-order`、`--viz-*`、`--stop-after` 等） |
-| `src/config.rs` | `PnConfig`、`CycleRetentionPolicy`、`AliasUnknownPolicy` | 加载 `pn.toml`，管理状态上限、循环保留策略、k-CFA 深度与并发 API 正则 |
-| `src/frontend/` | `CallGraph`、`CoroutineLayoutResolver`、`BlockingCollector`、`extract_mir_cir()` | 构建单态化调用图、解析协程状态机布局、追踪锁/通道/异步 Future 并将 MIR 降维为 `CirProgram` |
-| `src/memory/` | `AliasEngine`、`PtaAliasAnalysis`、`PointerAnalysis` | 全程序字段敏感 k-CFA Andersen 指针分析与摘要资源判定，导出 `PointsToIndex` |
-| `src/util/` | `write_mir_dot()`、`MemoryWatcher` | MIR DOT 导出与内存占用监控 |
+| `src/bin/pn.rs`, `src/lib.rs` | `run()` | `RUSTC_WRAPPER` entry point; injects `--sysroot` and `-Zalways-encode-mir`, parses `PN_FLAGS`, invokes `rustc_driver` |
+| `src/bin/cargo-pn.rs` | `in_cargo_pta()` | `cargo pn` subcommand wrapper; sets `RUSTC_WRAPPER=pn`, configures platform sysroot library paths, normalizes `--pn-analysis-dir` |
+| `src/callback.rs` | `PTACallbacks` | Compiler callback orchestrator; enforces `OptLevel::No` / `DebugInfo::None` and drives the full frontend-to-report pipeline |
+| `src/options.rs` | `Options`, `DetectorKind`, `StopAfter` | Parses CLI flags (`-m`, `--spec`, `--por`, `--timer-order`, `--viz-*`, `--stop-after`, etc.) |
+| `src/config.rs` | `PnConfig`, `CycleRetentionPolicy`, `AliasUnknownPolicy` | Deserializes `pn.toml` and manages state limits, cycle retention, k-CFA depth, and concurrency API regexes |
+| `src/frontend/` | `CallGraph`, `CoroutineLayoutResolver`, `BlockingCollector`, `extract_mir_cir()` | Builds monomorphized call graph, maps coroutine state layouts, tracks sync/async primitives, and lowers MIR to `CirProgram` |
+| `src/memory/` | `AliasEngine`, `PtaAliasAnalysis`, `PointerAnalysis` | Whole-program field-sensitive k-CFA Andersen pointer analysis & summary-resource tagging, exporting `PointsToIndex` |
+| `src/util/` | `write_mir_dot()`, `MemoryWatcher` | MIR DOT graph dumper and process RSS memory watcher |
 
-### 1.2 编译器无关分析后端（`crates/`）
+### 1.2 Compiler-Independent Analysis Workspace (`crates/`)
 
-| Crate | 核心符号 | 职责 |
+| Crate | Key Symbols | Responsibility |
 | --- | --- | --- |
-| `crates/pn-ir` | `CirProgram`、`PointsToIndex`、`DiagnosticDb`、`CompiledNet`、`NetBuilder` | 定义编译器无关 IR、源码锚点与近似警告数据库，以及支持多弧种类的 Petri 网拓扑表示 |
-| `crates/pn-model` | `unify_alias_keys()`、`PrimitiveModel`、`ModelRegistry`、`compile_cir_to_net()` | 基于 `ena` 并查集与 `RoaringBitmap` 统一资源身份，按优先级通过 7 个插件将 `CirProgram` 编译为 `CompiledNet` |
-| `crates/pn-engine` | `CompactMarking`、`PropertyPreservingReducer`、`StaticPor`、`explore()`、`CsrStateGraph` | 位压缩标记存储、3 阶段保性质净网约简、静态 Ample/Sleep-set POR、串行/无锁并行状态图构建与双向 CSR 存储 |
-| `crates/pn-check` | `p_semiflows()`、`StateEquationPruner`、`EvalContext`、`check_ctl()`、`check_ltl()`、`run_checks()` | Farkas `i128` P-半流、LP 状态方程剪枝、CTL/Fair-CTL/SE-LTL/ptLTL/跟踪自动机验证与 `PN001`–`PN050` 检测器 |
-| `crates/pn-report` | `refine_finding_trace()`、`emit_all_outputs()` | Foata 最小上下文切换迹精化、Wait-For 环提取、`ariadne` 文本、纯离线 `report.html`、SARIF 2.1.0 与 1-hop DOT 切片 |
+| `crates/pn-ir` | `CirProgram`, `PointsToIndex`, `DiagnosticDb`, `CompiledNet`, `NetBuilder` | Compiler-independent Concurrency IR, source-anchor/warning database, and multi-arc P/T Petri net representation |
+| `crates/pn-model` | `unify_alias_keys()`, `PrimitiveModel`, `ModelRegistry`, `compile_cir_to_net()` | `ena` union-find + `RoaringBitmap` resource unification and priority-ordered lowering via 7 primitive plugins |
+| `crates/pn-engine` | `CompactMarking`, `PropertyPreservingReducer`, `StaticPor`, `explore()`, `CsrStateGraph` | Bit-packed marking storage, 3-pass property-preserving net reduction, static Ample/Sleep-set POR, sequential/parallel exploration, dual CSR state graph |
+| `crates/pn-check` | `p_semiflows()`, `StateEquationPruner`, `EvalContext`, `check_ctl()`, `check_ltl()`, `run_checks()` | Farkas `i128` P-semiflows, LP state-equation pruning, CTL/Fair-CTL/SE-LTL/ptLTL/trace-automata engines, and `PN001`–`PN050` detectors |
+| `crates/pn-report` | `refine_finding_trace()`, `emit_all_outputs()` | Foata min-context-switch trace refinement, Wait-For cycles, `ariadne` text snippets, strictly offline `report.html`, SARIF 2.1.0, and 1-hop DOT slices |
 
 ---
 
-## 2. `PTACallbacks::analyze_with_pta` 全链路数据流
+## 2. End-to-End `PTACallbacks::analyze_with_pta` Dataflow
 
-独立源文件：[diagrams/pipeline-dataflow.mmd](diagrams/pipeline-dataflow.mmd)
+Standalone Mermaid source: [diagrams/pipeline-dataflow.mmd](diagrams/pipeline-dataflow.mmd)
 
 ```mermaid
 flowchart TD
@@ -114,45 +116,45 @@ flowchart TD
     STOP_SG -->|"No"| CHECKS --> SUMMARY --> REPORT
 ```
 
-关键阶段说明：
-1. **构建脚本防护**：`PTACallbacks::after_analysis` 会在输出目录路径包含 `"/build/"` 时直接返回 `Compilation::Continue`，以跳过 Cargo build script（`build.rs`），并在 `no_codegen` 或非目标 crate（`targets_current_crate`）时跳过建模。
-2. **编译器选项强制覆盖**：`PTACallbacks::config` 固定设置 `OptLevel::No` 与 `DebugInfo::None`，保证 MIR 保留完整的局部作用域、临时变量与基本块结构（同时会在基础运算/索引块中插入大量 `TerminatorKind::Assert`，见 [误报与漏报分析](false-positives-and-negatives.md)）。
-3. **间接调用一轮扩展**：先基于初始 `CallGraph` 求解一遍 PTA，收集 `FnPtr` 与闭包 trait 调用目标并扩充 `CallGraph`，若发现新目标则重建一次 `AliasEngine` 后再执行 `extract_mir_cir`。
-4. **POR 与共享内存互斥**：当检测模式包含 `DataRace`、`All`、`Check` 或存在自定义 `--spec` 时（`needs_shared_mem == true`），`callback.rs` 会强制将 `use_por` 设为 `false`，避免静态 POR 将并发共享内存读写序列化而掩盖数据竞争。
+Key pipeline details:
+1. **Build-Script & Non-Target Filtering**: `PTACallbacks::after_analysis` returns `Compilation::Continue` immediately whenever `output_directory` contains `"/build/"` (skipping Cargo `build.rs` scripts), when `no_codegen` is active, or when the current crate does not match `options.targets_current_crate`.
+2. **Forced Compiler Options**: `PTACallbacks::config` sets `OptLevel::No` and `DebugInfo::None` so MIR preserves full local scopes, temporary bindings, and basic-block structure (note that `OptLevel::No` also emits `TerminatorKind::Assert` on arithmetic and bounds checks; see [False Positives & Negatives](false-positives-and-negatives.md)).
+3. **One-Round Indirect-Call Expansion**: After solving initial PTA, `CallGraph::collect_indirect_callees_via_pta` resolves `FnPtr` and `Fn`/`FnMut`/`FnOnce` targets. If any new callees are found, `AliasEngine` is dropped, `CallGraph` is expanded once, and `AliasEngine` is rebuilt from scratch before `extract_mir_cir`.
+4. **POR vs Shared-Memory Gating**: Whenever `DataRace`, `All`, `Check`, or any custom `--spec` is active (`needs_shared_mem == true`), `src/callback.rs` forces `use_por = false` so static POR never serializes co-enabled shared-memory races.
 
 ---
 
-## 3. 配置体系与运行模式
+## 3. Configuration & Confidence Reporting
 
-### 3.1 `PnConfig` 与 `pn.toml`
+### 3.1 `PnConfig` & `pn.toml`
 
-`Options::parse_from_args` 默认自动读取工作目录下的 `pn.toml`（或通过 `--config <FILE>` 指定）。核心配置项（`src/config.rs`）包括：
-- `state_limit`：默认 `50000`（`--state-limit 0` 表示不限制）。
-- `entry_reachable`（默认 `true`，`--full` 关闭）与 `translate_concurrent_roots`（默认 `true`，`--no-concurrent-roots` 关闭）：控制函数翻译范围。
-- `cycle_retention_policy`：支持 `break_all`、`resource_touching`（默认）、`keep_all`（若显式设置 `break_cfg_cycles = false` 且策略仍为默认，则回退为 `keep_all`）。
-- `reduce_net`（默认 `true`，`--no-reduce` 关闭）、`por_enabled`（默认 `false`，`--por` 开启）、`state_eq_prune`（默认 `true`，`--no-state-eq-prune` 关闭）、`threads`（默认 `1`，`--threads <N>`）、`timer_ordering`（默认 `false`，`--timer-order` 开启）。
-- `pta_k`（默认 `1`，`--pta-k <N>`）与 `alias_unknown_policy`（默认 `conservative`，`--alias-unknown-policy`；注：当前后端尚未消费该字段，见 [误报与漏报分析](false-positives-and-negatives.md)）。
-- `specs`：`BTreeMap<String, String>`，支持在 TOML 中配置命名时序规约；与 CLI `--spec` 及代码属性 `#[pn::spec("...")]` 合并验证。
+`Options::parse_from_args` auto-loads `./pn.toml` from CWD unless `--config <FILE>` is specified. Key fields in `src/config.rs`:
+- `state_limit`: defaults to `Some(50_000)` (`--state-limit 0` sets `None`).
+- `entry_reachable` (default `true`, disabled by `--full`) and `translate_concurrent_roots` (default `true`, disabled by `--no-concurrent-roots`).
+- `cycle_retention_policy`: `break_all`, `resource_touching` (default), or `keep_all` (if `break_cfg_cycles = false` is set with the default policy, `effective_cycle_policy()` resolves to `KeepAll`).
+- `reduce_net` (default `true`, `--no-reduce`), `por_enabled` (default `false`, `--por`), `state_eq_prune` (default `true`, `--no-state-eq-prune`), `threads` (default `1`, `--threads <N>`), `timer_ordering` (default `false`, `--timer-order`).
+- `pta_k` (default `1`, `--pta-k <N>`) and `alias_unknown_policy` (default `conservative`, `--alias-unknown-policy`; currently ignored by the backend—see [False Positives & Negatives](false-positives-and-negatives.md)).
+- `specs`: `BTreeMap<String, String>` of named temporal specifications merged with CLI `--spec` and source-level `#[pn::spec("...")]` attributes.
 
-> **注意**：当前仓库根目录的 [`pn.toml`](../pn.toml) 中多条正则字符串带有误写的 `'r...'` 前缀（如 `'rstd::thread...'`）。在仓库根目录直接运行未传 `--config` 的命令时会自动加载该文件，导致对应标准库 API 正则失效；使用默认内置配置可避开此问题。
+> **Caveat**: The checked-in [`../pn.toml`](../pn.toml) has literal `'r...'` prefixes on 11 regexes (lines 32–60, e.g., `'rstd::thread...'`). Running from the repository root without `--config` auto-loads it and breaks standard-library regex matching; use an external working directory or pass a custom `--config` file.
 
-### 3.2 `DiagnosticDb` 与置信度评级
+### 3.2 `DiagnosticDb` & `ConfidenceLevel`
 
-`DiagnosticDb`（`crates/pn-ir/src/db.rs`）维护源码文件文本、`SourceAnchor`、资源声明 `ResourceDecl`、执行单元 `ExecUnitDecl` 与 `ApproximationWarning`（`crates/pn-ir/src/warning.rs` 定义了 6 种枚举变体，目前实际触发 `DegradedSelectMacro` 与 `StateSpaceTruncated`）。`DiagnosticDb::confidence()` 在存在状态截断、降级 `select!` 或超过 4 条警告时返回 `ConfidenceLevel::Medium`，其余情况返回 `ConfidenceLevel::High`。
+`DiagnosticDb` (`crates/pn-ir/src/db.rs`) interns source files, `SourceAnchor`s, `ResourceDecl`s, `ExecUnitDecl`s, and `ApproximationWarning`s (`crates/pn-ir/src/warning.rs` defines 6 variants; `DegradedSelectMacro` and `StateSpaceTruncated` are currently emitted). `DiagnosticDb::confidence()` returns `ConfidenceLevel::Medium` if `StateSpaceTruncated` or `DegradedSelectMacro` is recorded or `warnings.len() > 4`, and `ConfidenceLevel::High` otherwise.
 
 ---
 
-## 4. 输出产物清单
+## 4. Output Artifacts
 
-产物默认写入 `<pn-analysis-dir>/<crate_name>/`（默认 `./tmp/<crate_name>/`）：
+Artifacts are written under `<pn-analysis-dir>/<crate_name>/` (default `./tmp/<crate_name>/`):
 
-| 文件 | 生成条件 | 用途说明 |
+| File | Trigger | Description |
 | --- | --- | --- |
-| `report.txt` | `--format text`（默认开启） | 统一终端/文本诊断报告，含 `ariadne` 多 span 源码片段、Wait-For 死锁环、Foata 精化泳道迹、规约说明与近似警告 |
-| `report.html` | `--format html`（默认开启） | 严格离线自包含 HTML 报告（内嵌 JSON 数据、SVG Petri 网切片、步进反例与源码预览，禁止任何外部 HTTP/HTTPS 链接） |
-| `report.sarif` | `--format sarif`（默认开启） | SARIF 2.1.0 结构化报告，含 `PN001`–`PN050` 规则注册与 `codeFlows.threadFlows` 轨迹 |
-| `report.json` | `--format json` | 包含 `findings` 与 `refined_traces` 的机器可读 JSON |
-| `summary.json` | 非提前终止或 `--stop-after stategraph` | 汇总图规模、阶段耗时、P-不变量数、LP 剪枝数、置信度与产物索引 |
-| `incident_<k>_slice.dot` | 默认开启 | 每条发现的 1-hop 反例 Petri 网子图（含 `[#step]` 步序标注） |
-| `deadlock_report.txt` / `datarace_report.txt` / `async_report.txt` / `starvation_report.txt` / `order_report.txt` / `atomicity_report.txt` / `spec_report.txt` | `--format text` 下按模式名称匹配生成 | 兼容旧版的分模式文本报告（其中 `atomicity_report.txt` 仅在模式标签含 `atomic`、`spec_report.txt` 仅在含 `check` 时输出） |
-| `mir/*.dot`、`callgraph.dot`、`points_to_report.txt`、`cir.txt`、`petrinet*.dot`、`stategraph.dot` | 对应 `--viz-*` 开关 | 各阶段中间可视化与调试转储（`petrinet_reduce_{1_loop,2_sequence,3_intermediate}.dot` 在开启约简且开启 `--viz-petrinet` 时生成） |
+| `report.txt` | `--format text` (default) | Primary report with `ariadne` multi-span source snippets, Wait-For cycles, Foata swimlanes, spec notes, and approximation warnings |
+| `report.html` | `--format html` (default) | Strictly offline self-contained HTML report (embedded JSON, inline SVG net slice, step debugger, ±8-line source preview, zero `http://`/`https://` URLs) |
+| `report.sarif` | `--format sarif` (default) | SARIF 2.1.0 output registering `PN001`–`PN050` with `codeFlows.threadFlows` |
+| `report.json` | `--format json` | Machine-readable JSON containing `findings` and `refined_traces` |
+| `summary.json` | Completed run or `--stop-after stategraph` | Net sizes, graph metrics, phase timings, `p_invariants`, `lp_pruned`, `confidence`, and artifact manifest |
+| `incident_<k>_slice.dot` | Default (`emit_slice_dots`) | 1-hop counterexample Petri net DOT slice per finding with `[#step]` badges |
+| `deadlock_report.txt` / `datarace_report.txt` / `async_report.txt` / `starvation_report.txt` / `order_report.txt` / `atomicity_report.txt` / `spec_report.txt` | `--format text` matching mode label | Legacy-compatible per-mode text files (`atomicity_report.txt` emits only when mode label contains `atomic`; `spec_report.txt` only when it contains `check`) |
+| `mir/*.dot`, `callgraph.dot`, `points_to_report.txt`, `cir.txt`, `petrinet*.dot`, `stategraph.dot` | Corresponding `--viz-*` flags | Intermediate stage visualizations and debug dumps (`petrinet_reduce_{1_loop,2_sequence,3_intermediate}.dot` emitted when reduction & `--viz-petrinet` are both enabled) |
