@@ -28,7 +28,7 @@ flowchart LR
 | `PN001`–`PN004` | Global deadlock, cycle deadlock, partial deadlock, `DoubleLock` | `deadlock`, `all` |
 | `PN005` / `PN006` | `LostWakeup` (`Condvar` / `Notify`), `Starvation` | `deadlock` / `starvation`, `all` |
 | `PN010` / `PN020` / `PN030` | `DataRace` (raw pointers), `AtomicityViolation` (`AV1`–`AV3` / `.await` / `WeakMP`), `OrderViolation` | `datarace` / `atomic` / `order`, `all` |
-| `PN040` / `PN042`–`PN044` | `SyncLockAcrossAwait`, `CancelSafetyViolation` (`select!`), `BlockingInAsync`, `ChannelShutdownHang` (`PN041` reserved) | `async`, `all` |
+| `PN040`–`PN044` | `SyncLockAcrossAwait`, `ChannelClosedSendOrDeadlock`, `CancelSafetyViolation` (`select!`), `BlockingInAsync`, `ChannelShutdownHang` | `async`, `all` |
 | `PN050` | `SpecViolation` (`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`) | `check` or `--spec` |
 
 ## Build & Quick Start

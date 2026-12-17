@@ -3663,4 +3663,159 @@ use pn_ir::{
         let (state_count, has_dl, can_finish) = simulate_net_reachable_full(&net, 1000);
         assert!(!has_dl && can_finish && state_count >= 3, "double receiver close/drop must reach ChannelClosed=1 and terminate cleanly");
     }
+
+    #[test]
+    fn approximation_warnings_recorded_for_join_opaque_cleanup_and_unknown_alias() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_other = db.intern("helper");
+        let opaque_sym = db.intern("external_ffi::do_work");
+        let ty_mtx = db.intern("std::sync::Mutex<i32>");
+        let ty_guard = db.intern("MutexGuard");
+
+        let prog = CirProgram {
+            crate_name: "warn_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("g0")),
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(AliasKey::new(0, 2)),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: Vec::new(),
+                                callee_name: opaque_sym,
+                                target: Some(1),
+                                unwind: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: Some(AliasKey::new(0, 99)),
+                                matching_callees: Vec::new(),
+                                ordered_fallback: false,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: true,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_other,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("g1")),
+                        ty_str: ty_mtx,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(AliasKey::new(1, 2)),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let _net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+
+        let ws = db.warnings();
+        assert!(
+            ws.iter()
+                .any(|w| matches!(w, pn_ir::ApproximationWarning::UnresolvedJoinTarget { .. })),
+            "expected UnresolvedJoinTarget warning, got {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .any(|w| matches!(w, pn_ir::ApproximationWarning::OpaqueCalleeSkipped { .. })),
+            "expected OpaqueCalleeSkipped warning, got {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .any(|w| matches!(w, pn_ir::ApproximationWarning::CleanupPathSimplified { .. })),
+            "expected CleanupPathSimplified warning, got {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .any(|w| matches!(w, pn_ir::ApproximationWarning::UnknownAliasConservative { .. })),
+            "expected UnknownAliasConservative warning, got {ws:?}"
+        );
+    }
 }

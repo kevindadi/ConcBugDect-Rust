@@ -133,14 +133,12 @@ flowchart TD
 - `entry_reachable`（默认 `true`，`--full` 关闭）与 `translate_concurrent_roots`（默认 `true`，`--no-concurrent-roots` 关闭）：控制函数翻译范围。
 - `cycle_retention_policy`：支持 `break_all`、`resource_touching`（默认）、`keep_all`（若显式设置 `break_cfg_cycles = false` 且策略仍为默认，则回退为 `keep_all`）。
 - `reduce_net`（默认 `true`，`--no-reduce` 关闭）、`por_enabled`（默认 `false`，`--por` 开启）、`state_eq_prune`（默认 `true`，`--no-state-eq-prune` 关闭）、`threads`（默认 `1`，`--threads <N>`）、`timer_ordering`（默认 `false`，`--timer-order` 开启）。
-- `pta_k`（默认 `1`，`--pta-k <N>`）与 `alias_unknown_policy`（默认 `conservative`，`--alias-unknown-policy`；注：当前后端尚未消费该字段，见 [误报与漏报分析](false-positives-and-negatives.md)）。
+- `pta_k`（默认 `1`，`--pta-k <N>`）与 `alias_unknown_policy`（默认 `conservative`，`--alias-unknown-policy`，由 `PointsToIndex::may_alias` 与 `unify_alias_keys_tracked` 实际生效）。
 - `specs`：`BTreeMap<String, String>`，支持在 TOML 中配置命名时序规约；与 CLI `--spec` 及代码属性 `#[pn::spec("...")]` 合并验证。
-
-> **注意**：当前仓库根目录的 [`pn.toml`](../../pn.toml) 中多条正则字符串带有误写的 `'r...'` 前缀（如 `'rstd::thread...'`）。在仓库根目录直接运行未传 `--config` 的命令时会自动加载该文件，导致对应标准库 API 正则失效；使用默认内置配置可避开此问题。
 
 ### 3.2 `DiagnosticDb` 与置信度评级
 
-`DiagnosticDb`（`crates/pn-ir/src/db.rs`）维护源码文件文本、`SourceAnchor`、资源声明 `ResourceDecl`、执行单元 `ExecUnitDecl` 与 `ApproximationWarning`（`crates/pn-ir/src/warning.rs` 定义了 6 种枚举变体，目前实际触发 `DegradedSelectMacro` 与 `StateSpaceTruncated`）。`DiagnosticDb::confidence()` 在存在状态截断、降级 `select!` 或超过 4 条警告时返回 `ConfidenceLevel::Medium`，其余情况返回 `ConfidenceLevel::High`。
+`DiagnosticDb`（`crates/pn-ir/src/db.rs`）维护源码文件文本、`SourceAnchor`、资源声明 `ResourceDecl`、执行单元 `ExecUnitDecl` 与去重的 `ApproximationWarning`（`crates/pn-ir/src/warning.rs` 定义的 6 种变体 `StateSpaceTruncated`、`DegradedSelectMacro`、`UnknownAliasConservative`、`OpaqueCalleeSkipped`、`UnresolvedJoinTarget` 与 `CleanupPathSimplified` 现已全部接入发射）。`DiagnosticDb::confidence()` 在存在状态截断、降级 `select!` 或超过 4 条警告时返回 `ConfidenceLevel::Medium`，其余情况返回 `ConfidenceLevel::High`。
 
 ---
 

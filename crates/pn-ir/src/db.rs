@@ -357,7 +357,9 @@ impl DiagnosticDb {
     }
 
     pub fn push_warning(&mut self, warning: ApproximationWarning) {
-        self.warnings.push(warning);
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
     }
 
     pub fn warnings(&self) -> &[ApproximationWarning] {

@@ -3,7 +3,7 @@ use pn_ir::{
     PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 
-use crate::alias_unifier::unify_alias_keys;
+use crate::alias_unifier::unify_alias_keys_tracked;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct CondvarBarrierOnceModel;
@@ -57,10 +57,16 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
 
         if !condvars.is_empty() {
             let cks: Vec<AliasKey> = condvars.iter().map(|c| c.0).collect();
-            for (ci, group) in unify_alias_keys(&cks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&cks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "Condvar: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (ci, group) in groups.into_iter().enumerate() {
                 let (_, first_sym, first_anchor) = condvars[group[0]];
                 let var_sym = group.iter().find_map(|&i| condvars[i].1).or(first_sym);
                 let name = match var_sym {
@@ -108,10 +114,16 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
 
         if !barriers.is_empty() {
             let bks: Vec<AliasKey> = barriers.iter().map(|b| b.0).collect();
-            for (bi, group) in unify_alias_keys(&bks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&bks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "Barrier: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (bi, group) in groups.into_iter().enumerate() {
                 let (_, parties, first_sym, first_anchor) = barriers[group[0]];
                 let name = format!("Barrier_{bi}");
                 let res_id = db.add_resource(
@@ -139,10 +151,16 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
 
         if !onces.is_empty() {
             let oks: Vec<AliasKey> = onces.iter().map(|o| o.0).collect();
-            for (oi, group) in unify_alias_keys(&oks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&oks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "OnceCell: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (oi, group) in groups.into_iter().enumerate() {
                 let (_, first_sym, first_anchor) = onces[group[0]];
                 let name = format!("Once_{oi}");
                 let res_id = db.add_resource(

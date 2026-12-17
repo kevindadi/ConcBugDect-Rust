@@ -133,14 +133,12 @@ Key pipeline details:
 - `entry_reachable` (default `true`, disabled by `--full`) and `translate_concurrent_roots` (default `true`, disabled by `--no-concurrent-roots`).
 - `cycle_retention_policy`: `break_all`, `resource_touching` (default), or `keep_all` (if `break_cfg_cycles = false` is set with the default policy, `effective_cycle_policy()` resolves to `KeepAll`).
 - `reduce_net` (default `true`, `--no-reduce`), `por_enabled` (default `false`, `--por`), `state_eq_prune` (default `true`, `--no-state-eq-prune`), `threads` (default `1`, `--threads <N>`), `timer_ordering` (default `false`, `--timer-order`).
-- `pta_k` (default `1`, `--pta-k <N>`) and `alias_unknown_policy` (default `conservative`, `--alias-unknown-policy`; currently ignored by the backend—see [False Positives & Negatives](false-positives-and-negatives.md)).
+- `pta_k` (default `1`, `--pta-k <N>`) and `alias_unknown_policy` (default `conservative`, `--alias-unknown-policy`, honored by `PointsToIndex::may_alias` and `unify_alias_keys_tracked`).
 - `specs`: `BTreeMap<String, String>` of named temporal specifications merged with CLI `--spec` and source-level `#[pn::spec("...")]` attributes.
-
-> **Caveat**: The checked-in [`../pn.toml`](../pn.toml) has literal `'r...'` prefixes on 11 regexes (lines 32–60, e.g., `'rstd::thread...'`). Running from the repository root without `--config` auto-loads it and breaks standard-library regex matching; use an external working directory or pass a custom `--config` file.
 
 ### 3.2 `DiagnosticDb` & `ConfidenceLevel`
 
-`DiagnosticDb` (`crates/pn-ir/src/db.rs`) interns source files, `SourceAnchor`s, `ResourceDecl`s, `ExecUnitDecl`s, and `ApproximationWarning`s (`crates/pn-ir/src/warning.rs` defines 6 variants; `DegradedSelectMacro` and `StateSpaceTruncated` are currently emitted). `DiagnosticDb::confidence()` returns `ConfidenceLevel::Medium` if `StateSpaceTruncated` or `DegradedSelectMacro` is recorded or `warnings.len() > 4`, and `ConfidenceLevel::High` otherwise.
+`DiagnosticDb` (`crates/pn-ir/src/db.rs`) interns source files, `SourceAnchor`s, `ResourceDecl`s, `ExecUnitDecl`s, and deduplicated `ApproximationWarning`s (`crates/pn-ir/src/warning.rs` defines 6 variants: `StateSpaceTruncated`, `DegradedSelectMacro`, `UnknownAliasConservative`, `OpaqueCalleeSkipped`, `UnresolvedJoinTarget`, and `CleanupPathSimplified`, all actively emitted). `DiagnosticDb::confidence()` returns `ConfidenceLevel::Medium` if `StateSpaceTruncated` or `DegradedSelectMacro` is recorded or `warnings.len() > 4`, and `ConfidenceLevel::High` otherwise.
 
 ---
 

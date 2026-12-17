@@ -28,7 +28,7 @@ flowchart LR
 | `PN001`–`PN004` | 全局死锁、环路死锁、局部死锁、重入加锁（`DoubleLock`） | `deadlock`, `all` |
 | `PN005` / `PN006` | 条件变量 / `Notify` 丢失唤醒（`LostWakeup`）、公平性饥饿 | `deadlock` / `starvation`, `all` |
 | `PN010` / `PN020` / `PN030` | 裸指针数据竞争、`AV1`–`AV3`/跨 `.await`/弱内存原子性违例、次序违例 | `datarace` / `atomic` / `order`, `all` |
-| `PN040` / `PN042`–`PN044` | 跨 `.await` 持有同步锁、`select!` 取消安全、异步内阻塞调用、孤儿 `Sender` 关闭挂起（`PN041` 预留） | `async`, `all` |
+| `PN040`–`PN044` | 跨 `.await` 持有同步锁、已关闭通道发送/死锁、`select!` 取消安全、异步内阻塞调用、孤儿 `Sender` 关闭挂起 | `async`, `all` |
 | `PN050` | 自定义时序规约违例（`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`） | `check` 或指定 `--spec` |
 
 ## 环境构建与快速开始

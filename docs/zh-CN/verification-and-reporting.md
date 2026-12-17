@@ -62,7 +62,7 @@ flowchart TD
 
 - **`CompactMarking`**：`NetLayout` 将 `capacity == Some(1) && initial <= 1` 的库所划入 1-safe 位图（`bits: SmallVec<[u64; 4]>`，256 个库所内零堆分配），其余库所划入 `counts: SmallVec<[u16; 4]>`。
 - **增量使能更新**：`CompiledEngineNet` 为每个变迁预编译按字对齐的使能/抑制/清除/置位掩码及观察者列表 `watchers`。每次点火仅重算受影响变迁的使能位。
-- **弱饱和容量语义**：`is_enabled` 仅检查输入、读弧与抑制弧，**不检查输出容量上限**；`fire_enabled` 按“1-safe 位更新 → 多令牌输入扣减 → 多令牌输出饱和钳位（`min(cap)` 或 `u16::MAX`）→ `Reset` 清零 → `BroadcastTo` 搬移”顺序执行。
+- **弱饱和容量语义**：`is_enabled` 仅检查输入、读弧与抑制弧，**不检查输出容量上限**；`fire_enabled` 按“1-safe 位更新 → 多令牌输入扣减 → 多令牌输出饱和钳位（`min(cap)` 或 `u16::MAX`）→ `Reset` 清零 → 受目标容量钳位的 `BroadcastTo` 搬移”顺序执行。
 
 ### 1.2 保性质净网约简（`reduce.rs`）
 
@@ -74,7 +74,7 @@ flowchart TD
 ### 1.3 静态偏序约简（`por.rs`）与状态探索
 
 - **静态独立性与 Ample/Sleep 集合**：`StaticPor::build` 将共享同一库所且至少一方含非 `Read` 弧的变迁对标为依赖（`Read`-`Read` 保持独立）。`explore_sequential` 启用 `--por` 时：选定不含可见变迁且所有静态依赖变迁均已使能的最小 Ample 子集，辅以弱 BFS 环条件（`all_hit_existing`）与 Sleep-set 传播（遇到已访问状态且 Sleep 集合缩小时重入队）。CLI 层对包含 `DataRace`/`All`/`Check` 或 `--spec` 的运行自动关闭 POR。
-- **串行 vs 并行探索与 `CsrStateGraph`**：当 `threads > 1 && !use_por && !fail_fast_deadlock` 时分发至 `explore_parallel`（基于 `papaya::HashMap` 无锁表与 `crossbeam_deque` 工作窃取）。结果收敛为紧凑双向压缩稀疏行图 `CsrStateGraph`（含正/反向邻接表、`bfs_parent` 最短路径树、`blocked_states` 与 `deadlock_states`）。默认 `state_limit = 50_000` 触发时设 `truncated = true`。
+- **串行 vs 并行探索与 `CsrStateGraph`**：当 `threads > 1 && !use_por && !fail_fast_deadlock` 时分发至 `explore_parallel`（基于 `papaya::HashMap` 无锁表与 `crossbeam_deque` 工作窃取，通过 `inserted_count` CAS 预留名额以避免竞争碰撞浪费 `state_limit`）。结果收敛为紧凑双向压缩稀疏行图 `CsrStateGraph`（含正/反向邻接表、`bfs_parent` 最短路径树、`blocked_states`、`truncated_states`（将因截断停滞的前沿状态与真实死锁严格隔离）与 `deadlock_states`）。默认 `state_limit = 50_000` 触发时设 `truncated = true`。
 
 ---
 
@@ -87,7 +87,7 @@ flowchart TD
 
 ### 2.2 时序逻辑与跟踪自动机引擎
 
-- **`INV` / `CTL` / `Fair-CTL`（`ctl.rs`）**：基于 `FixedBitSet` 不动点与迭代 Tarjan SCC 实现公平性检查（`Justice` / `Compassion`，仅评估状态命题）。对无出边状态补隐式自环（stuttering）。
+- **`INV` / `CTL` / `Fair-CTL`（`ctl.rs`）**：基于 `FixedBitSet` 不动点与迭代 Tarjan SCC 实现公平性检查（`Justice` / `Compassion`，仅评估状态命题；`eval_eg_fair` 保留通往公平 SCC 的前缀路径）。对非截断无出边状态补隐式自环（stuttering）。
 - **`State-Event LTL`（`ltl.rs`）**：使用 Gerth-Peled-Vardi-Wolper（GPWV）算法构建广义 Büchi 自动机（GBA，限制 $\le 48$ 个 `U`/`F` 子公式、$\le 512$ 状态），经同步积与迭代 Tarjan SCC 检验反例套索（lasso）；纯 `G(past_only)` 公式直接快速分发至 `ptLTL`。
 - **`ptLTL`（`ptltl.rs`）**：64 位位掩码监视器（最多 64 个子节点），支持过去时态算子 `Y`（Yesterday）、`O`（Once）、`H`（Historically）、`S`（Since），在 `(target_state, incoming_trans)` 上迭代不动点验证全局安全不变量。
 - **跟踪自动机（`trace_automata.rs`）**：直接在 `CsrStateGraph` 上运行多阶段 BFS DFA，检测同资源跨线程原子破坏模式（`AV1`–`AV3`）、异步协程 `.await` 跨挂起中断（`AsyncAwaitAV`）以及弱内存 `Relaxed` 消息发布竞态（`WeakMP`）。
@@ -97,16 +97,16 @@ flowchart TD
 | 规则码 | `FindingKind` | 默认模式 | 严重性 | 触发条件与去重策略 |
 | --- | --- | --- | --- | --- |
 | `PN001` | `GlobalDeadlock` | `deadlock`, `all` | Error | `deadlock_states` 非空；按排序后的阻塞快照去重；**命中时提前返回并跳过 `PN002`** |
-| `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | 仅当 `deadlock_states` 为空时运行；检查 `M[ContendWait] > 0` 子图是否存在环，命中首个即 `break` |
-| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | 经 LP 剪枝后验证 `AG(contends -> EF(!contends))`；若证伪终态属于 `deadlock_states` 则过滤 |
+| `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | 仅当 `deadlock_states` 为空时运行；先通过反向 BFS 计算 `trapped_bs = contend_bs \ can_escape` 排除可逃逸循环，再在陷阱子图中查环 |
+| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | 经 LP 剪枝后验证 `AG(contends -> EF(!contends))`；若证伪终态属于 `deadlock_states` 或可达截断前沿则过滤 |
 | `PN004` | `DoubleLock` | `deadlock`, `all` | Error | 在 `EvalContext` 单次 BFS 中对同一非摘要（`!is_summary_resource`）锁重入加锁；按 `(unit, res, trans)` 去重 |
-| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | 经 LP 剪枝后对 `ParkWait` 验证 `AG(waiting -> EF(!waiting))` |
-| `PN006` | `Starvation` | `starvation`, `all` | Warning | 在 `EF(!contends)` 成立前提下验证非公平 `AG(contends -> AF(!contends))` 失败 |
+| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | 经 LP 剪枝后对 `ParkWait` 验证 `AG(waiting -> EF(!waiting))`（过滤可达截断前沿的路径） |
+| `PN006` | `Starvation` | `starvation`, `all` | Warning | 在 `EF(!contends)` 成立前提下，附带弱公平约束 `Justice(!Enabled(u,r) \|\| !Contends)` 验证 `AG(contends -> AF(!contends))` 失败 |
 | `PN010` | `DataRace` | `datarace`, `all` | Error | 同一状态同时使能两个不同执行单元对同一 `SharedMemLoc` 的访问且至少一方为写 |
 | `PN020` | `AtomicityViolation` | `atomic`, `all` | Error | 5 类 DFA：`AV1`(L-S-S)、`AV2`(S-S-L)、`AV3`(L-S-L)、`AsyncAwaitAV`、`WeakMP`（弱内存 MP） |
 | `PN030` | `OrderViolation` | `order`, `all` | Error | 利用 `ptLTL` 验证 `unlock_before_lock`：`fired(unlock) -> O(fired(lock \| read_lock))` |
 | `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | 在持有同步阻塞锁期间执行 `SuspendAwait` 或 `TimerWait` |
-| `PN041` | `ChannelClosedSendOrDeadlock` | *（预留未实现）* | — | 已在 `FindingKind` 与 SARIF 注册，当前检测逻辑**从未发射** |
+| `PN041` | `ChannelClosedSendOrDeadlock` | `async`, `all` | Warning / Error | `ChannelClosed > 0` 时执行 `ChannelSend`（Warning），或 `deadlock_states` 中存在 `ContendWait` 且 `ChannelClosed > 0`（Error）；按 `(unit, res)` 去重 |
 | `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` 触发时，任意被取消分支前置状态存在 `M[UncommittedEffect] > 0` |
 | `PN043` | `BlockingInAsync` | `async`, `all` | Error | `AsyncTask` / `CombinatorBranch` 单元执行 `BlockingSyscall` |
 | `PN044` | `ChannelShutdownHang` | `async`, `all` | Error | 在 `deadlock_states` 中存在 `ParkWait` 接收者且 `ChannelLiveSenders > 0` 与 `items_ready == 0` |

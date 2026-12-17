@@ -25,12 +25,12 @@ This directory contains everything that links against `rustc_private` (pinned to
 
 ## 2. Critical Contracts & Known Traps When Editing `src/`
 
-1. **Compiler Settings**: `PTACallbacks::config` sets `OptLevel::No` and `DebugInfo::None`. Because `OptLevel::No` emits `TerminatorKind::Assert` on arithmetic/bounds checks, be aware of `mir_to_cir.rs:1201-1202` (`skip_stmts` on `Assert` blocks) when touching shared-memory collection.
+1. **Compiler Settings**: `PTACallbacks::config` sets `OptLevel::No` and `DebugInfo::None`. Because `OptLevel::No` emits `TerminatorKind::Assert` on arithmetic/bounds checks, `mir_to_cir.rs` retains `SharedMemAccess` statements inside `Assert` blocks and requires `ProjectionElem::Deref` on `dest.projection` for raw-pointer writes.
 2. **Indirect Call Expansion Ordering**: `callback.rs:222-231` runs `AliasEngine::new`, discovers `FnPtr` / `Fn*` targets once, drops `AliasEngine`, updates `CallGraph`, and rebuilds `AliasEngine`. Any change to `CallGraph` reachability must happen before `extract_mir_cir`.
 3. **Coroutine Environment vs Closure Environment**: In `src/memory/pta/analysis.rs`, closures bind `_1.field_i ⊇ clo_heap.field_i`, whereas coroutines (`tcx.is_coroutine(def_id)`) bind `_1.0` (`Pin<&mut State>`) to `clo_heap` so `(*_1.0 as variant#N).k` resolves correctly.
 4. **Coroutine Guard Encoding**: `CoroutineLayoutResolver` encodes saved locals with `COROUTINE_SAVED_FIELD_TAG = 0x8000_0000` so they never collide with upvar indices (`0, 1, 2, ...`).
 5. **POR Gating**: `callback.rs:384` disables POR (`use_por = false`) whenever `DataRace`, `All`, `Check`, or `--spec` is active (`needs_shared_mem`), while leaving `--por` enabled for `Deadlock`, `Starvation`, `Atomic`, `Async`, `Order`.
-6. **Known Frontend/PTA Bugs**: Before diagnosing unexpected analysis results or modifying `mir_to_cir.rs` / `pta/`, check Section 2.1 and 3.1 of [`../docs/false-positives-and-negatives.md`](../docs/false-positives-and-negatives.md) (e.g., `seen_defs` monomorphization dedup, `RawPtr` assign write bug, `UnknownModel` missing `&mut` write-through, `leaf_field_paths` enum gap, `pn.toml` `'r...'` typo).
+6. **Known Frontend/PTA Limitations**: Before diagnosing unexpected analysis results or modifying `mir_to_cir.rs` / `pta/`, check Sections 2.1 and 3.1 of [`../docs/false-positives-and-negatives.md`](../docs/false-positives-and-negatives.md) (e.g., `seen_defs` monomorphization dedup, `Mutex<Vec<T>>` field-insensitive element collapse, and remaining external-FFI approximations).
 
 ---
 

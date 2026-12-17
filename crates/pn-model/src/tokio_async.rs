@@ -4,7 +4,7 @@ use pn_ir::{
     SemanticAction,
 };
 
-use crate::alias_unifier::unify_alias_keys;
+use crate::alias_unifier::unify_alias_keys_tracked;
 use crate::plugin::{
     LowerOptions, LoweringCtx, PendingContendYield, PendingSelectCancel, PendingTimerWait,
     PrimitiveModel, ResourceTable,
@@ -68,10 +68,16 @@ impl PrimitiveModel for TokioAsyncModel {
 
         if !guards.is_empty() {
             let rks: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-            for (gi, group) in unify_alias_keys(&rks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&rks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "TokioLock: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (gi, group) in groups.into_iter().enumerate() {
                 let (_, _, first_kind, first_sym, first_anchor) = guards[group[0]];
                 let is_rw = first_kind.is_rwlock();
                 let is_summary = group
@@ -126,10 +132,16 @@ impl PrimitiveModel for TokioAsyncModel {
 
         if !notifies.is_empty() {
             let nks: Vec<AliasKey> = notifies.iter().map(|n| n.0).collect();
-            for (ni, group) in unify_alias_keys(&nks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&nks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "TokioNotify: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (ni, group) in groups.into_iter().enumerate() {
                 let (_, first_sym, first_anchor) = notifies[group[0]];
                 let var_sym = group.iter().find_map(|&i| notifies[i].1).or(first_sym);
                 let name = match var_sym {
@@ -177,10 +189,16 @@ impl PrimitiveModel for TokioAsyncModel {
 
         if !sems.is_empty() {
             let sks: Vec<AliasKey> = sems.iter().map(|s| s.0).collect();
-            for (si, group) in unify_alias_keys(&sks, &prog.pts, opts.conservative_unknown_alias)
-                .into_iter()
-                .enumerate()
-            {
+            let (groups, conservative_merges) =
+                unify_alias_keys_tracked(&sks, &prog.pts, opts.conservative_unknown_alias);
+            if conservative_merges > 0 {
+                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                    detail: format!(
+                        "TokioSemaphore: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    ),
+                });
+            }
+            for (si, group) in groups.into_iter().enumerate() {
                 let (_, first_sym, first_anchor, _) = sems[group[0]];
                 let init_permits = group
                     .iter()

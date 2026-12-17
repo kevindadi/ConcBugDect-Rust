@@ -4,7 +4,7 @@ use pn_ir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::alias_unifier::unify_alias_keys;
+use crate::alias_unifier::unify_alias_keys_tracked;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct SharedMemModel;
@@ -42,10 +42,16 @@ impl PrimitiveModel for SharedMemModel {
             return;
         }
         let aks: Vec<AliasKey> = shared_vars.iter().map(|s| s.0).collect();
-        for (gi, group) in unify_alias_keys(&aks, &prog.pts, opts.conservative_unknown_alias)
-            .into_iter()
-            .enumerate()
-        {
+        let (groups, conservative_merges) =
+            unify_alias_keys_tracked(&aks, &prog.pts, opts.conservative_unknown_alias);
+        if conservative_merges > 0 {
+            db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                detail: format!(
+                    "SharedMem: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                ),
+            });
+        }
+        for (gi, group) in groups.into_iter().enumerate() {
             let (_, is_static_mut, first_sym, first_anchor) = shared_vars[group[0]];
             let var_sym = group.iter().find_map(|&i| shared_vars[i].2).or(first_sym);
             let name = match var_sym {

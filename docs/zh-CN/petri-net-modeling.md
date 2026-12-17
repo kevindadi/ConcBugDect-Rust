@@ -71,8 +71,8 @@ flowchart LR
 - **`PlaceRoleKind`（20 种库所角色）**：
   - **活跃控制/等待库所**（非资源、非终态；若在不可迁移状态仍持有 token 则构成死锁）：`FuncStart(u)`、`Control(u)`、`ContendWait { unit, res }`、`ParkWait { unit, res }`。
   - **终态库所（`is_terminal() == true`）**：`FuncEnd(u)`、`UnwindSink`。
-  - **资源/辅助状态库所（`is_resource() == true`）**：`ResourcePool(r)`、`ChannelSlotsFree(r)`、`ChannelClosed(r)`（当前未连线）、`ChannelLiveSenders(r)`、`BarrierPhase(r)`、`OrderingSeg { unit, seg }`、`HeldGuard { unit, res }`、`ParkedWaiter { unit, res }`、`WriterWaiting(r)`、`StoreBuffer { unit, res }`、`TimerEpoch(u)`、`PredicateFlag { id, variant }`、`UncommittedEffect { unit, site }`、`SeqCstGlobal`。
-- **`NetArcKind`（6 种弧类型）**：`Input(w)`、`Output(w)`、`Read(w)`（非消耗测试 `M[p] >= w`）、`Inhibitor(w)`（抑制测试 `M[p] < w`）、`Reset`（清零库所）、`BroadcastTo(dst)`（原子搬移全部 token；当前 `pn-model` 未使用）。
+  - **资源/辅助状态库所（`is_resource() == true`）**：`ResourcePool(r)`、`ChannelSlotsFree(r)`、`ChannelClosed(r)`、`ChannelLiveSenders(r)`、`BarrierPhase(r)`、`OrderingSeg { unit, seg }`、`HeldGuard { unit, res }`、`ParkedWaiter { unit, res }`、`WriterWaiting(r)`、`StoreBuffer { unit, res }`、`TimerEpoch(u)`、`PredicateFlag { id, variant }`、`UncommittedEffect { unit, site }`、`SeqCstGlobal`。
+- **`NetArcKind`（6 种弧类型）**：`Input(w)`、`Output(w)`、`Read(w)`（非消耗测试 `M[p] >= w`）、`Inhibitor(w)`（抑制测试 `M[p] < w`）、`Reset`（清零库所）、`BroadcastTo(dst)`（原子搬移并钳位全部 token，已接入 `Condvar::notify_all` 与 `TokioNotify::notify_waiters`）。
 - **`SemanticAction`（29 种变体）**：除 `NoopControl` 外，其余 28 种（`FuncStart`/`FuncReturn`/`Spawn`/`Join`/`AcquireTry`/`AcquireEnter`/`Release`/`WaitPark`/`WaitWake`/`Notify`/`Channel*`/`BarrierArrive`/`OnceRun`/`SuspendAwait`/`ResumeAwait`/`TimerWait`/`TimerWake`/`SelectWinCancel`/`Atomic*`/`BlockingSyscall`/`SharedMem`/`UnwindPanic`）均满足 `is_observable() == true`，在 Net 约简与 POR 中受保护。
 - **`ResourceDecl` 与 `ExecUnitKind`（`db.rs`）**：支持 14 种 `ResourceKind`（含 `is_summary_resource: bool` 标记）与 6 种 `ExecUnitKind`（`pn-model` 实际发射 `MainThread`、`OsThread`、`AsyncTask`）。
 
@@ -82,10 +82,11 @@ flowchart LR
 
 ### 2.1 `AliasUnifier` 与 `InvertedAliasLookup`（`crates/pn-model/src/alias_unifier.rs`）
 
-- `unify_alias_keys` 使用 `ena::unify::InPlaceUnificationTable` 和 3 个倒排索引将候选 `AliasKey` 合并为统一资源分组：
+- `unify_alias_keys` / `unify_alias_keys_tracked` 使用 `ena::unify::InPlaceUnificationTable` 和倒排索引将候选 `AliasKey` 合并为统一资源分组：
   1. `by_alloc`：共享任意 PTA `AllocId`（`RoaringBitmap`）的键直接合并（不校验 `field` / `array_idx`）。
   2. `by_local`：同一 `(func_id, local)` 在无 `field` / `array_idx` 冲突时合并。
   3. `by_tparam`：同一 `type_param_groups` 分组在无 `field` 冲突时合并。
+  4. `conservative_on_empty`：开启时（`--alias-unknown-policy conservative`），在无 `field` / `array_idx` 冲突的前提下，保守合并跨函数且既无 `points_to` 又无 `type_param_groups` 信息的未知键，并记录 `ApproximationWarning::UnknownAliasConservative`。
 - `InvertedAliasLookup<V>` 为下层插件提供精确键优先、`by_alloc` / `by_local` / `by_tparam` 联合兜底的多目标查询 `find_matches`。
 
 ### 2.2 `PrimitiveModel` 插件与 5 阶段编译（`crates/pn-model/src/plugin.rs`）
@@ -122,12 +123,12 @@ flowchart LR
 | --- | --- | --- |
 | **Mutex**（Sync / Tokio） | `ResourcePool`（单例 `init=1, cap=1`；摘要 `init=2, cap=2`）；`select!` 分支附加 `HeldGuard` | `AcquireTry -> ContendWait -> AcquireEnter`（消耗 1 token）；`Release` 归还 1 token |
 | **写者优先 RwLock** | `ResourcePool`（`init=cap=10`）、`WriterWaiting`（`init=0, cap=16`）；`select!` 写附加 `ParkedWaiter` | 写者 `AcquireTry` 向 `WriterWaiting` 输出 `+1`，`AcquireEnter` 消耗 `-1` `WriterWaiting` 与 `-10` `ResourcePool`；读者 `AcquireEnter` 带 `Inhibitor(1)` 检测 `WriterWaiting` 为 0 并消耗 `-1` `ResourcePool` |
-| **Condvar** | `ResourcePool`（**`init=1, cap=1`**） | `CondvarNotify` 输出 `+1`；`CondvarWait` 先释放绑定互斥锁入 `ParkWait`，唤醒时需同时消耗 `Condvar` 与互斥锁 |
-| **Tokio `Notify`** | `waiters_p`（`init=0, cap=16`）、`permit_p`（`init=0, cap=1`） | `notified().await` 入 `ParkWait` 并 `+1 waiters_p`；`notify_one` 输出 `+1 permit_p`；`notify_waiters` 依 `waiters_p` 是否非空走唤醒或空转分支 |
-| **Barrier / Once / Semaphore** | `BarrierPhase`（`init=0, cap=parties`）；`Once` 双库所 `idle(1)+done(0)`；`Semaphore`（**`init=1, cap=16`**） | `BarrierWait` 到达 `+1` 后通过 `Read(parties)` 放行；`OnceCall` 竞争 `idle` 初始化至 `done` 或 `Read(1)` 快速旁路；`Semaphore` 按 `permits` 消耗与释放 |
-| **Channel**（`mpsc`/`oneshot`/`crossbeam`） | `items_ready`（`init=0, cap=bound` 或 `16`）；有界含 `ChannelSlotsFree`（`init=cap`）；`ChannelLiveSenders`（`init=1, cap=32`）；`ChannelClosed`（未连线） | `ChannelSend`（有界先消耗 `ChannelSlotsFree`）向 `items_ready` `+1`；`ChannelRecv` 消耗 `items_ready`（有界归还 `ChannelSlotsFree`）；`ChannelClone` `+1` / `ChannelClose` `-1` `ChannelLiveSenders`；`eof_target` 由 `items_ready` 与 `ChannelLiveSenders` 双 `Inhibitor(1)` 守卫 |
-| **Atomics & 弱内存** | `ResourcePool(1,1)`、`OrderingSeg(1,1)`、`SeqCstGlobal(1,1)`、按需创建 `StoreBuffer(0,1)` | `Relaxed` 写放入 `StoreBuffer`（由自由变迁 `AtomicFlush` 异步刷出）；`Release`/`AcqRel`/`SeqCst` 推进 `OrderingSeg` 并受 `StoreBuffer` 抑制弧约束 |
-| **Thread / `join!` / `select!` / `CoroutineDrop` / `timeout`** | `FuncStart(1)`、`FuncEnd(1)`、`Control(1)` | `Spawn`/`RayonJoin`/`tokio::join!` 分叉子单元开始库所并在 `Join` 处汇合结束库所；`select!` 在获胜分支重置失败分支并清理 `HeldGuard`/`ParkedWaiter`；`CoroutineDrop` 释放协程携带的锁与许可；`AsyncTimeout` 非确定选择执行完毕或直接超时返回 |
+| **Condvar** | `waiters_p`（`init=0, cap=16`）、`signal_p`（`init=0, cap=1`）、`woke_all_p`（`init=0, cap=16`） | `CondvarWait` 先释放绑定互斥锁、`+1 waiters_p` 并入 `ParkWait`；`notify_one` 设置 `signal_p`；`notify_all` 清空 `signal_p` 并经 `BroadcastTo` 将 `waiters_p` 广播搬移至 `woke_all_p`，唤醒消耗 `signal_p` 或 `woke_all_p` 与互斥锁 |
+| **Tokio `Notify`** | `waiters_p`（`init=0, cap=16`）、`permit_p`（`init=0, cap=1`）、`woke_all_p`（`init=0, cap=16`） | `notified().await` 入 `ParkWait` 并 `+1 waiters_p`；`notify_one` 输出 `+1 permit_p`；`notify_waiters` 经 `BroadcastTo` 将 `waiters_p` 全部搬移至 `woke_all_p` |
+| **Barrier / Once / Semaphore** | `BarrierPhase`（`init=0, cap=parties`）；`Once` 双库所 `idle(1)+done(0)`；`Semaphore`（`init = max(N, 1), cap = max(N, 16)`） | `BarrierWait` 到达 `+1` 后通过 `Read(parties)` 放行；`OnceCall` 竞争 `idle` 初始化至 `done` 或 `Read(1)` 快速旁路；`Semaphore` 按提取的 `permits`（含 `acquire_many`）消耗与释放 |
+| **Channel**（`mpsc`/`oneshot`/`crossbeam`） | `items_ready`（`init=0, cap=bound` 或 `16`）；有界含 `ChannelSlotsFree`（`init=cap`）；`ChannelLiveSenders`（`init=1, cap=32`）；`ChannelClosed`（`init=0, cap=1`） | `ChannelSend`（有界先消耗 `ChannelSlotsFree`）向 `items_ready` `+1`；`ChannelRecv` 消耗 `items_ready`（有界归还 `ChannelSlotsFree`）；`ChannelClone` `+1` / 发送端 `ChannelClose` `-1` `ChannelLiveSenders`；接收端 `ChannelClose` 置位 `ChannelClosed`；`eof_target` 由 `items_ready` 与 `ChannelLiveSenders` 双 `Inhibitor(1)` 守卫 |
+| **Atomics & 弱内存** | `ResourcePool(1,1)`、`OrderingSeg(1,1)`、`SeqCstGlobal(1,1)`、按需创建 `StoreBuffer(0,1)` | `Relaxed` 写放入 `StoreBuffer`（由自由变迁 `AtomicFlush` 异步刷出）；`Release`/`AcqRel`/`SeqCst` 以自环形式读写保留 `OrderingSeg` 并受 `StoreBuffer` 抑制弧约束 |
+| **Thread / `join!` / `select!` / `CoroutineDrop` / `timeout`** | `FuncStart(1)`、`FuncEnd(1)`、`Control(1)`、共享 `return_join` | 多返回分支函数通过共享 `return_join` 变迁汇聚至 `FuncEnd`；`Spawn`/`RayonJoin`/`tokio::join!` 分叉子单元开始库所并在 `Join` 处汇合结束库所；`select!` 在获胜分支重置失败分支并清理 `HeldGuard`/`ParkedWaiter`；`CoroutineDrop` 释放协程携带的锁与许可；`AsyncTimeout` 非确定选择执行完毕或直接超时返回 |
 
 ### 3.2 硬编码常量与容量上限一览
 
@@ -138,6 +139,6 @@ flowchart LR
 | 摘要 `Mutex` 容量（`sync_locks.rs`、`tokio_async.rs`） | `2` | 区分不同集合元素锁，避免 2 线程假自死锁 |
 | 有界通道最小容量（`channels.rs`） | `bound.max(1)` | `sync_channel(0)` 交会通道被钳位为 1 |
 | `WriterWaiting` / `Notify::waiters_p` 容量 | `16` | 最多同时容纳 16 个排队写者或通知等待者 |
-| `TokioSemaphore` 初值与上限（`tokio_async.rs`） | `init = 1, cap = 16` | 忽略 `Semaphore::new(N)` 参数 |
+| `TokioSemaphore` 容量下限（`tokio_async.rs`） | `init = max(permits, 1), cap = max(init, 16)` | 复用提取的 `Semaphore::new(N)` 许可数（动态/未知时默认 `1`） |
 | `ChannelLiveSenders` 容量（`channels.rs`） | `32` | 超过 32 个活跃 `Sender` 克隆会饱和 |
 | `Barrier` 默认参与方（`condvar_sync.rs`） | `unwrap_or(2)` | 未知/动态 `Barrier::new(n)` 默认为 2 |

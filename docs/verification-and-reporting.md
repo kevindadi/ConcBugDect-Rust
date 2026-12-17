@@ -62,7 +62,7 @@ flowchart TD
 
 - **`CompactMarking`**: `NetLayout` places `capacity == Some(1) && initial <= 1` places into a 1-safe bitset (`bits: SmallVec<[u64; 4]>`, inline up to 256 places) and all remaining places into `counts: SmallVec<[u16; 4]>`.
 - **Incremental Enabling**: `CompiledEngineNet` precompiles word-parallel bitmasks and `watchers` per transition so each firing re-evaluates only affected transitions.
-- **Weak / Saturating Capacity**: `is_enabled` checks inputs, read arcs, and inhibitor arcs without checking output capacity; `fire_enabled` executes in order: 1-safe bit update → multi-token inputs → saturating multi-token outputs (`min(cap)` or `u16::MAX`) → `Reset` → `BroadcastTo`.
+- **Weak / Saturating Capacity**: `is_enabled` checks inputs, read arcs, and inhibitor arcs without checking output capacity; `fire_enabled` executes in order: 1-safe bit update → multi-token inputs → saturating multi-token outputs (`min(cap)` or `u16::MAX`) → `Reset` → clamped `BroadcastTo`.
 
 ### 1.2 Property-Preserving Net Reduction (`reduce.rs`)
 
@@ -74,7 +74,7 @@ flowchart TD
 ### 1.3 Static POR (`por.rs`) & State Exploration
 
 - **Static Independence & Ample/Sleep Sets**: `StaticPor::build` marks two transitions dependent if they share a place and at least one uses a non-`Read` arc (`Read`-`Read` remains independent). Under `--por`, `explore_sequential` selects minimal invisible ample sets (all statically dependent transitions enabled) with a weak BFS cycle proviso (`all_hit_existing`) and sleep-set propagation (re-queueing `seen` states when sleep sets shrink). CLI disables POR whenever `DataRace`, `All`, `Check`, or `--spec` is active.
-- **Sequential vs Parallel & `CsrStateGraph`**: Dispatches to `explore_parallel` (`papaya::HashMap` + `crossbeam_deque` work-stealing) when `threads > 1 && !use_por && !fail_fast_deadlock`. Produces dual forward/reverse CSR adjacency (`CsrStateGraph`) with `bfs_parent`, `blocked_states`, and `deadlock_states`, setting `truncated = true` upon hitting `state_limit` (default `50_000`).
+- **Sequential vs Parallel & `CsrStateGraph`**: Dispatches to `explore_parallel` (`papaya::HashMap` + `crossbeam_deque` work-stealing, using CAS `inserted_count` budget reservation so contended insertions never burn `state_limit`) when `threads > 1 && !use_por && !fail_fast_deadlock`. Produces dual forward/reverse CSR adjacency (`CsrStateGraph`) with `bfs_parent`, `blocked_states`, `truncated_states` (separating `state_limit` frontier states from true blocked/deadlock states), and `deadlock_states`, setting `truncated = true` upon hitting `state_limit` (default `50_000`).
 
 ---
 
@@ -87,7 +87,7 @@ flowchart TD
 
 ### 2.2 Temporal Logic & Trace Automata Engines
 
-- **`INV` / `CTL` / `Fair-CTL` (`ctl.rs`)**: `FixedBitSet` fixpoints with iterative Tarjan SCC fairness (`Justice` and `Compassion` over propositional state atoms) and implicit stuttering self-loops on `out_degree == 0` states.
+- **`INV` / `CTL` / `Fair-CTL` (`ctl.rs`)**: `FixedBitSet` fixpoints with iterative Tarjan SCC fairness (`Justice` and `Compassion` over propositional state atoms, preserving prefixes leading to fair SCCs in `eval_eg_fair`) and implicit stuttering self-loops on non-truncated `out_degree == 0` states.
 - **`State-Event LTL` (`ltl.rs`)**: Gerth-Peled-Vardi-Wolper (GPWV) tableau GBA construction (caps: `<= 48` `U`/`F` ops, `<= 512` GBA states), synchronous product, iterative Tarjan SCC acceptance, and lasso synthesis; `G(past_only)` formulas fast-path to `ptLTL`.
 - **`ptLTL` (`ptltl.rs`)**: 64-bit `PtLtlMonitor` (`<= 64` AST nodes) supporting `Y` (Yesterday), `O` (Once), `H` (Historically), and `S` (Since) over `(target_state, incoming_trans)`.
 - **Trace Automata (`trace_automata.rs`)**: Multi-stage BFS DFAs over `CsrStateGraph` for `AV1`–`AV3`, `AsyncAwaitAV`, and `WeakMP`.
@@ -97,16 +97,16 @@ flowchart TD
 | Code | `FindingKind` | Default Mode(s) | Severity | Trigger & Deduplication |
 | --- | --- | --- | --- | --- |
 | `PN001` | `GlobalDeadlock` | `deadlock`, `all` | Error | `!graph.deadlock_states.is_empty()`; dedup by sorted blocked-unit snapshot; **early-returns and skips `PN002`** |
-| `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | Runs only if `deadlock_states` is empty; checks cycles within `M[ContendWait] > 0`, stops at first hit |
-| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | LP-pruned `AG(contends -> EF(!contends))`; skips witness if `terminal_state ∈ deadlock_states` |
+| `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | Runs only if `deadlock_states` is empty; computes `trapped_bs = contend_bs \ can_escape` via reverse BFS and checks trapped cycles within `M[ContendWait] > 0`, stopping at first hit |
+| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | LP-pruned `AG(contends -> EF(!contends))`; skips witness if `terminal_state ∈ deadlock_states` or reaches `truncated_states` |
 | `PN004` | `DoubleLock` | `deadlock`, `all` | Error | Single-visit `EvalContext` BFS re-acquisition on non-summary (`!is_summary_resource`) locks; dedup by `(unit, res, trans)` |
-| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | LP-pruned `AG(waiting -> EF(!waiting))` on `ParkWait` places |
-| `PN006` | `Starvation` | `starvation`, `all` | Warning | `EF(!contends)` holds while unfair `AG(contends -> AF(!contends))` fails |
+| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | LP-pruned `AG(waiting -> EF(!waiting))` on `ParkWait` places (skips truncated frontier paths) |
+| `PN006` | `Starvation` | `starvation`, `all` | Warning | `EF(!contends)` holds while weak-fair (`Justice(!Enabled(u,r) \|\| !Contends)`) `AG(contends -> AF(!contends))` fails |
 | `PN010` | `DataRace` | `datarace`, `all` | Error | Two co-enabled `SharedMem` edges from distinct units on the same `SharedMemLoc` where at least one writes |
 | `PN020` | `AtomicityViolation` | `atomic`, `all` | Error | 5 BFS DFAs: `AV1` (L-S-S), `AV2` (S-S-L), `AV3` (L-S-L), `AsyncAwaitAV`, and `WeakMP` |
 | `PN030` | `OrderViolation` | `order`, `all` | Error | `ptLTL` rule `unlock_before_lock`: `fired(unlock) -> O(fired(lock \| read_lock))` |
 | `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | `SuspendAwait` or `TimerWait` while holding a synchronous blocking lock |
-| `PN041` | `ChannelClosedSendOrDeadlock` | *(reserved / unemitted)* | — | Defined in `FindingKind` & `sarif.rs`, **never emitted** anywhere in the codebase |
+| `PN041` | `ChannelClosedSendOrDeadlock` | `async`, `all` | Warning / Error | `ChannelSend` executed while `M[ChannelClosed] > 0` (Warning) or stalled `ContendWait` in `deadlock_states` while `M[ChannelClosed] > 0` (Error); dedup by `(unit, res)` |
 | `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` when any cancelled unit has `M[UncommittedEffect] > 0` in the pre-state |
 | `PN043` | `BlockingInAsync` | `async`, `all` | Error | `BlockingSyscall` executed by `AsyncTask` or `CombinatorBranch` |
 | `PN044` | `ChannelShutdownHang` | `async`, `all` | Error | `deadlock_states` containing `ParkWait` receiver with `ChannelLiveSenders > 0` and `items_ready == 0` |

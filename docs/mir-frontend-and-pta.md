@@ -72,7 +72,7 @@ flowchart TD
 ### 2.2 Context Sensitivity, Field Sensitivity & Coroutine Layouts
 
 - **k-CFA Contexts**: `KCallSite` retains the last `pta_k` (default `1`, `--pta-k`) `CallSite { func, bb }` entries. Note that **heap allocations (`LocArena::heap`) use `Context::empty()` (context-insensitive)**, `PtaAliasAnalysis::build` seeds every call-graph node under `Context::empty()`, and `collapsed_receiver_points_to` collapses context-qualified points-to sets into `CiKey`s at query time.
-- **Field Sensitivity**: `PlaceWalk` converts `Field(f)` projections into `Constraint::Offset` (resolved dynamically in `Solver::solve` up to `FIELD_DEPTH_CAP = 8`) and collapses `Index`/`ConstantIndex`/`Subslice`/`Downcast` to `ProjKind::Index`. `typeutil::leaf_field_paths` flattens structs, tuples, closures, and arrays/slices up to `FLATTEN_DEPTH = 6` (enums, unions, and coroutines fall through unflattened).
+- **Field Sensitivity**: `PlaceWalk` converts `Field(f)` projections into `Constraint::Offset` (resolved dynamically in `Solver::solve` up to `FIELD_DEPTH_CAP = 8`) and collapses `Index`/`ConstantIndex`/`Subslice`/`Downcast` to `ProjKind::Index`. `typeutil::leaf_field_paths` flattens structs, tuples, closures, enums (merging variant fields and deduplicating leaf paths), and arrays/slices up to `FLATTEN_DEPTH = 6` (`expand_aggregate_copy` skips dereferenced sources cleanly and composes `src_prefix · leaf_path`).
 - **Closure vs Coroutine Environment Binding (`builder.rs` & `analysis.rs`)**:
   - `process_closure_aggregate` binds up to `MAX_UPVAR_FIELDS = 32` captured fields onto `clo_heap`.
   - Phase-2 environment binding branches on `tcx.is_coroutine(def_id)`: closures bind `_1.field_i ⊇ clo_heap.field_i`, whereas **coroutines** bind `_1.0` (`Pin<&mut State>`) to `clo_heap`, enabling `(*_1.0 as variant#N).k` projections inside async tasks to alias outer `Arc<Mutex<T>>` allocations.
@@ -80,7 +80,7 @@ flowchart TD
 
 ### 2.3 Library Call Models, Summary Resources & Export
 
-- **Built-in Models (`pta/builder.rs` & `pta/model/`)**: `Box`/`Arc`/`Rc::new` (fresh heap + field copy), `Box::into_raw`, `CloneModel` (`Arc/Rc::clone`, `ptr::read`), `ArcRcDerefModel`, `IndexModel` (`::index`), `AtomicPtrStoreModel`, and `UnknownModel` (copies all arguments into the return value without `&mut` write-through).
+- **Built-in Models (`pta/builder.rs` & `pta/model/`)**: `Box`/`Arc`/`Rc::new` (fresh heap + field copy), `Box::into_raw`, `CloneModel` (`Arc/Rc::clone`, `ptr::read`), `ArcRcDerefModel`, `IndexModel` (`::index`), `AtomicPtrStoreModel` + `AtomicPtrLoadModel` (`store`/`load`/`swap` emitting `Store`/`Load` + `Copy`), and `UnknownModel` (seeds fresh heap, copies pointer arguments into `dest`, and conservatively writes sibling pointer arguments / `fresh_heap` through `&mut` / `*mut` parameters tracked via `mut_ref_args`).
 - **Must-Singleton vs Summary Classification**: `compute_mir_loop_bbs` detects intraprocedural MIR loop blocks and inserts loop-local `Call` heap allocations into `summary_nodes`; `IndexModel` adds both `dest` and container `arg0` to `summary_nodes`. `export_points_to_index` materializes `summary_allocs` alongside `RoaringBitmap` points-to sets and `type_param_groups`.
 
 ---
@@ -106,8 +106,8 @@ flowchart TD
 ### 3.3 Sync Locks, Channels, Raw Pointers & Atomics
 
 - **Sync Guards & Condvars (`src/frontend/blocking.rs`)**: `BlockingCollector` detects `MutexGuard`/`RwLock*Guard` and `Condvar` (for `std`, `parking_lot`/`lock_api`, `spin`, and `#[pn::pn_*]`, excluding `async`/`tokio`/`future`/`loom` paths) and traces backward to `lock_objects` (registering coroutine-stored guards via `register_projected_guard`).
-- **Channels (`mir_to_cir.rs`)**: `classify_channel_local` computes `pair_key` from `(ChannelKind, elem_ty)`; `detect_mpsc_bound` applies the first constant bound found in the crate globally per bounded kind. `Sender::clone` and non-cleanup `Drop`/`::drop` emit `ChannelClone`/`ChannelClose`, and `populate_channel_recv_eof_targets` walks up to 8 hops past `Poll::Ready` to locate `Option::None` as `eof_target`.
-- **Raw Pointers & Atomics**: `TyKind::RawPtr` locals emit `SharedMemAccess { is_write: false }` on `Deref` reads and `is_write: true` on assignments targeting a raw-pointer local (skipped in cleanup and `Assert`-terminated blocks). Atomics match `::sync::atomic::` locals and terminal segment names (`atomic_api_from_name`).
+- **Channels (`mir_to_cir.rs`)**: `classify_channel_local` computes `pair_key` from `(ChannelKind, elem_ty)`; `detect_mpsc_bound` applies the first constant bound found in the crate globally per bounded kind. `Sender::clone` emits `ChannelClone`; non-cleanup `Drop`/`::drop` of `Sender`/`Receiver` and `Receiver::close` emit `ChannelClose { is_receiver, .. }`; `populate_channel_recv_eof_targets` walks up to 8 hops past `Poll::Ready` to locate `Option::None` as `eof_target`.
+- **Raw Pointers & Atomics**: `TyKind::RawPtr` locals emit `SharedMemAccess { is_write: false }` on `Deref` reads and `is_write: true` on assignments whose destination projection contains `ProjectionElem::Deref` (retained in `Assert`-terminated blocks under `OptLevel::No`, skipped in cleanup blocks). Atomics match `::sync::atomic::` locals and terminal segment names (`atomic_api_from_name`), and `tokio::sync::Semaphore` extracts `new`/`const_new` initial permits and `acquire_many` permit counts.
 
 ### 3.4 Loops, Boolean Predicates & Unwind Cleanup
 

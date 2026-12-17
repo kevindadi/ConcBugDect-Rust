@@ -4,7 +4,7 @@ use pn_ir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::alias_unifier::unify_alias_keys;
+use crate::alias_unifier::unify_alias_keys_tracked;
 use crate::plugin::{LowerOptions, LoweringCtx, PendingContendYield, PrimitiveModel, ResourceTable};
 
 pub struct SyncLockModel;
@@ -52,7 +52,15 @@ impl PrimitiveModel for SyncLockModel {
         }
 
         let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-        let groups = unify_alias_keys(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+        let (groups, conservative_merges) =
+            unify_alias_keys_tracked(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+        if conservative_merges > 0 {
+            db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                detail: format!(
+                    "SyncLock: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                ),
+            });
+        }
 
         for (group_idx, group) in groups.into_iter().enumerate() {
             let (_, first_recv, first_kind, first_sym, first_anchor) = guards[group[0]];

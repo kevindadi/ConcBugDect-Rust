@@ -112,6 +112,12 @@ impl PrimitiveModel for TaskControlModel {
                         end_places.push((end_p, None));
                     }
                 }
+                if end_places.is_empty() {
+                    ctx.db
+                        .push_warning(pn_ir::ApproximationWarning::UnresolvedJoinTarget {
+                            func_name: fn_name.clone(),
+                        });
+                }
 
                 if end_places.len() <= 1 {
                     let target_u = end_places.first().and_then(|x| x.1);

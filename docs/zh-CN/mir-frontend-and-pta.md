@@ -72,7 +72,7 @@ flowchart TD
 ### 2.2 上下文敏感、域敏感与协程布局处理
 
 - **k-CFA 上下文**：`KCallSite` 保留最近 `pta_k`（默认 `1`，`--pta-k`）个 `CallSite { func, bb }`。但需注意：**堆分配点（`LocArena::heap`）使用 `Context::empty()`（上下文不敏感）**，且 `PtaAliasAnalysis::build` 会将调用图全部节点同时作为 `Context::empty()` 根注入求解器；查询阶段 `collapsed_receiver_points_to` 会将所有上下文下的指向集合并折叠为上下文无关的 `CiKey`。
-- **域敏感**：`PlaceWalk` 将 `Field(f)` 转为 `Constraint::Offset` 交由求解器在 `LocArena::project` 上动态投影（上限 `FIELD_DEPTH_CAP = 8`）；`Index`、`ConstantIndex`、`Subslice`、`Downcast` 等均折叠为 `ProjKind::Index`。`typeutil::leaf_field_paths` 在 `FLATTEN_DEPTH = 6` 内展开结构体、元组、闭包与数组/切片的叶子路径（枚举、联合体与协程直接按整块处理）。
+- **域敏感**：`PlaceWalk` 将 `Field(f)` 转为 `Constraint::Offset` 交由求解器在 `LocArena::project` 上动态投影（上限 `FIELD_DEPTH_CAP = 8`）；`Index`、`ConstantIndex`、`Subslice`、`Downcast` 等均折叠为 `ProjKind::Index`。`typeutil::leaf_field_paths` 在 `FLATTEN_DEPTH = 6` 内展开结构体、元组、闭包、枚举（合并各变体字段并去重叶子路径）与数组/切片；`expand_aggregate_copy` 跳过解引用源并按 `src_prefix · leaf_path` 顺序拼接字段路径。
 - **闭包与协程环境绑定（`builder.rs` + `analysis.rs`）**：
   - 构造闭包/协程聚合体时，将最多 `MAX_UPVAR_FIELDS = 32` 个捕获字段绑定到 `clo_heap`。
   - 阶段 2 环境绑定对 `tcx.is_coroutine(def_id)` 区分处理：普通闭包绑定 `_1.field_i ⊇ clo_heap.field_i`；**协程**绑定状态指针 `_1.0`（`Pin<&mut State>`）指向 `clo_heap`，从而使协程体内 `(*_1.0 as variant#N).k` 的投影访问能够正确命中外部 `Arc<Mutex<T>>` 等并发对象。
@@ -82,7 +82,7 @@ flowchart TD
 
 - **内建库调用模型（`pta/builder.rs` & `pta/model/`）**：
   - `Box::new` / `Arc::new` / `Rc::new`：分配堆对象并将入参叶子字段拷贝到堆字段。
-  - `Box::into_raw`、`CloneModel`（`Arc/Rc::clone`、`ptr::read`）、`ArcRcDerefModel`、`IndexModel`（`::index`）、`AtomicPtrStoreModel`、`UnknownModel`（保守将参数拷贝到返回值，但不做 `&mut` 回写）。
+  - `Box::into_raw`、`CloneModel`（`Arc/Rc::clone`、`ptr::read`）、`ArcRcDerefModel`、`IndexModel`（`::index`）、`AtomicPtrStoreModel` + `AtomicPtrLoadModel`（对 `store`/`load`/`swap` 同时发射 `Store`/`Load` 与 `Copy`）以及 `UnknownModel`（通过 `mut_ref_args` 追踪 `&mut` / `*mut` 形参，除拷贝入参至返回值外还会把其他指针入参与 `fresh_heap` 保守 `Store` 写回可变引用目标）。
 - **Must-Singleton vs Summary 资源分类**：
   - `compute_mir_loop_bbs` 检测单函数内 MIR 回边所在循环体，循环内部生成的堆分配节点加入 `summary_nodes`。
   - `IndexModel`（容器索引访问）将目标结果与容器节点一并加入 `summary_nodes`。
@@ -113,8 +113,8 @@ flowchart TD
 - **同步锁与条件变量（`src/frontend/blocking.rs`）**：`BlockingCollector` 根据类型路径（`std`、`parking_lot`/`lock_api`、`spin`、`#[pn::pn_*]` 属性，排除含 `async`/`tokio`/`future`/`loom` 的路径）收集卫兵与 `Condvar`，并沿赋值/借用链逆向追溯接收器锁对象（`lock_objects`）；若卫兵存储在协程保存字段中，则调用 `register_projected_guard`。
 - **通道识别与 EOF 发现（`mir_to_cir.rs`）**：
   - `classify_channel_local` 基于 `(ChannelKind, elem_ty)` 合成 `pair_key`（如 `"tokio_mpsc:i32"`）；`detect_mpsc_bound` 提取 crate 内发现的首个有界容量常量并应用于同类有界通道。
-  - 追踪 `Sender::clone`（`ChannelClone`）与非 cleanup `Drop` / `::drop`（`ChannelClose`）；`populate_channel_recv_eof_targets` 沿 `ChannelRecv` 向下最多 8 跳查找 `Poll::Ready` 后的 `Option::None` 分支并记录为 `eof_target`。
-- **裸指针与原子操作**：局部 `TyKind::RawPtr` 变量标为 `RawPtrOrShared`；在非 cleanup 且非 `Assert` 结尾的基本块中，带 `Deref` 的右值读取记为 `SharedMemAccess { is_write: false }`，而对裸指针局部变量的赋值目标记为 `is_write: true`。原子类型按 `::sync::atomic::` 识别，操作按函数末段名匹配。
+  - 追踪 `Sender::clone`（`ChannelClone`），并对非 cleanup 的 `Sender`/`Receiver` `Drop`/`::drop` 与 `Receiver::close` 生成 `ChannelClose { is_receiver, .. }`；`populate_channel_recv_eof_targets` 沿 `ChannelRecv` 向下最多 8 跳查找 `Poll::Ready` 后的 `Option::None` 分支并记录为 `eof_target`。
+- **裸指针、原子操作与信号量**：局部 `TyKind::RawPtr` 变量标为 `RawPtrOrShared`；在非 cleanup 基本块中（含 `OptLevel::No` 生成的 `Assert` 块），带 `Deref` 的右值读取记为 `SharedMemAccess { is_write: false }`，而仅当目标投影包含 `ProjectionElem::Deref` 时记为 `is_write: true`。原子类型按 `::sync::atomic::` 识别，操作按函数末段名匹配；`tokio::sync::Semaphore` 会提取 `new`/`const_new` 初始许可数及 `acquire_many` 许可参数。
 
 ### 3.4 循环回边、布尔谓词与 Unwind 清理
 

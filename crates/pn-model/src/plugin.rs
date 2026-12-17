@@ -509,6 +509,23 @@ pub fn compile_cir_to_net(
             ctx.bb_last.insert(block.id, p);
         }
 
+        if !opts.model_unwind_cleanup
+            && (!ctx.excluded_bbs.is_empty()
+                || func.blocks.iter().any(|b| {
+                    matches!(
+                        b.term,
+                        CirTerminator::LockAcquire { unwind: Some(_), .. }
+                            | CirTerminator::Call { unwind: Some(_), .. }
+                            | CirTerminator::DropGlueCall { unwind: Some(_), .. }
+                    )
+                }))
+        {
+            ctx.db
+                .push_warning(pn_ir::ApproximationWarning::CleanupPathSimplified {
+                    func_name: fn_name.clone(),
+                });
+        }
+
         // Entry start -> (optional unknown-predicate havoc chain) -> bb0
         if let Some(bb0) = ctx.bb_start_of(0) {
             let start_t = ctx.net.add_transition(
@@ -1472,6 +1489,7 @@ fn lower_default_terminator(
         }
         CirTerminator::Call {
             callee_funcs,
+            callee_name,
             target,
             anchor,
             ..
@@ -1496,6 +1514,22 @@ fn lower_default_terminator(
                     ctx.connect_to_target(ret_t, *target);
                 }
                 return;
+            }
+            let cname = ctx.db.resolve(*callee_name).to_string();
+            if !callee_funcs.is_empty()
+                || (!cname.is_empty()
+                    && !cname.starts_with("core::")
+                    && !cname.starts_with("alloc::")
+                    && !cname.starts_with("std::"))
+            {
+                ctx.db
+                    .push_warning(pn_ir::ApproximationWarning::OpaqueCalleeSkipped {
+                        callee: if cname.is_empty() {
+                            format!("{fn_name}@bb{bb}")
+                        } else {
+                            cname
+                        },
+                    });
             }
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_opaque_call"),
@@ -1537,6 +1571,13 @@ fn lower_default_terminator(
                 ctx.connect_to_target(ret_t, *target);
                 return;
             }
+            let callee = ctx
+                .prog
+                .func(*callee_func)
+                .map(|f| ctx.db.resolve(f.def_path).to_string())
+                .unwrap_or_else(|| format!("func#{callee_func}"));
+            ctx.db
+                .push_warning(pn_ir::ApproximationWarning::OpaqueCalleeSkipped { callee });
             let t = ctx.net.add_transition(
                 format!("{fn_name}_bb{bb}_drop_glue_opaque"),
                 Some(ctx.unit),

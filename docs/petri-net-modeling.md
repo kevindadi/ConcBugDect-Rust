@@ -71,8 +71,8 @@ flowchart LR
 - **`PlaceRoleKind` (20 variants)**:
   - **Active Control / Wait** (non-resource, non-terminal; marked with no enabled transitions ⇒ deadlock): `FuncStart(u)`, `Control(u)`, `ContendWait { unit, res }`, `ParkWait { unit, res }`.
   - **Terminal (`is_terminal() == true`)**: `FuncEnd(u)`, `UnwindSink`.
-  - **Resource / Auxiliary State (`is_resource() == true`)**: `ResourcePool(r)`, `ChannelSlotsFree(r)`, `ChannelClosed(r)` (currently unwired), `ChannelLiveSenders(r)`, `BarrierPhase(r)`, `OrderingSeg { unit, seg }`, `HeldGuard { unit, res }`, `ParkedWaiter { unit, res }`, `WriterWaiting(r)`, `StoreBuffer { unit, res }`, `TimerEpoch(u)`, `PredicateFlag { id, variant }`, `UncommittedEffect { unit, site }`, `SeqCstGlobal`.
-- **`NetArcKind` (6 variants)**: `Input(w)`, `Output(w)`, `Read(w)` (non-consuming test `M[p] >= w`), `Inhibitor(w)` (test `M[p] < w`), `Reset` (zeroes place), `BroadcastTo(dst)` (atomic token move; currently unused by `pn-model`).
+  - **Resource / Auxiliary State (`is_resource() == true`)**: `ResourcePool(r)`, `ChannelSlotsFree(r)`, `ChannelClosed(r)`, `ChannelLiveSenders(r)`, `BarrierPhase(r)`, `OrderingSeg { unit, seg }`, `HeldGuard { unit, res }`, `ParkedWaiter { unit, res }`, `WriterWaiting(r)`, `StoreBuffer { unit, res }`, `TimerEpoch(u)`, `PredicateFlag { id, variant }`, `UncommittedEffect { unit, site }`, `SeqCstGlobal`.
+- **`NetArcKind` (6 variants)**: `Input(w)`, `Output(w)`, `Read(w)` (non-consuming test `M[p] >= w`), `Inhibitor(w)` (test `M[p] < w`), `Reset` (zeroes place), `BroadcastTo(dst)` (atomic clamped token move, wired for `Condvar::notify_all` and `TokioNotify::notify_waiters`).
 - **`SemanticAction` (29 variants)**: Every variant except `NoopControl` has `is_observable() == true`, protecting it from net reduction and POR invisibility.
 - **`ResourceDecl` & `ExecUnitKind` (`db.rs`)**: 14 `ResourceKind` variants (carrying `is_summary_resource: bool`) and 6 `ExecUnitKind` variants (`pn-model` currently emits `MainThread`, `OsThread`, and `AsyncTask`).
 
@@ -82,10 +82,11 @@ flowchart LR
 
 ### 2.1 `AliasUnifier` & `InvertedAliasLookup` (`crates/pn-model/src/alias_unifier.rs`)
 
-- `unify_alias_keys` uses `ena::unify::InPlaceUnificationTable` and three inverted indices to group candidate `AliasKey`s:
+- `unify_alias_keys` / `unify_alias_keys_tracked` use `ena::unify::InPlaceUnificationTable` and inverted indices to group candidate `AliasKey`s:
   1. `by_alloc`: merges keys sharing any PTA `AllocId` (`RoaringBitmap`) without filtering by `field`/`array_idx`.
   2. `by_local`: merges keys sharing `(func_id, local)` unless `field` or `array_idx` conflicts.
   3. `by_tparam`: merges keys sharing `type_param_groups` unless `field` conflicts.
+  4. `conservative_on_empty`: when enabled (`--alias-unknown-policy conservative`), conservatively unions cross-function keys lacking both `points_to` and `type_param_groups` entries (unless `field`/`array_idx` conflicts) and records `ApproximationWarning::UnknownAliasConservative`.
 - `InvertedAliasLookup<V>` supports exact-key fast-path lookup followed by multi-target union across `by_alloc`, `by_local`, and `by_tparam`.
 
 ### 2.2 `PrimitiveModel` Plugins & 5-Pass Compilation (`crates/pn-model/src/plugin.rs`)
@@ -122,12 +123,12 @@ flowchart LR
 | --- | --- | --- |
 | **Mutex** (Sync / Tokio) | `ResourcePool` (singleton `init=1, cap=1`; summary `init=2, cap=2`); optional `HeldGuard` in `select!` | `AcquireTry -> ContendWait -> AcquireEnter` (`-1` token); `Release` (`+1` token) |
 | **Write-Preferring RwLock** | `ResourcePool` (`init=cap=10`), `WriterWaiting` (`init=0, cap=16`); optional `ParkedWaiter` for Tokio write in `select!` | Writer `AcquireTry` outputs `+1` to `WriterWaiting`; `AcquireEnter` consumes `-1 WriterWaiting` & `-10 ResourcePool`. Reader `AcquireEnter` has `Inhibitor(1)` on `WriterWaiting` and consumes `-1 ResourcePool` |
-| **Condvar** | `ResourcePool` (**`init=1, cap=1`**) | `CondvarNotify` outputs `+1`; `CondvarWait` releases bound mutex into `ParkWait`, then wake consumes both `Condvar` and mutex |
-| **Tokio `Notify`** | `waiters_p` (`init=0, cap=16`), `permit_p` (`init=0, cap=1`) | `notified().await` enters `ParkWait` & `+1 waiters_p`; `notify_one` outputs `+1 permit_p`; `notify_waiters` branches on `waiters_p` non-empty vs empty |
-| **Barrier / Once / Semaphore** | `BarrierPhase` (`init=0, cap=parties`); `Once` `idle(1)+done(0)`; `Semaphore` (**`init=1, cap=16`**) | `BarrierWait` outputs `+1` and tests `Read(parties)`; `OnceCall` consumes `idle` -> `done` or fast-paths via `Read(1)` on `done`; `Semaphore` consumes/releases `permits` |
-| **Channels** (`mpsc`/`oneshot`/`crossbeam`) | `items_ready` (`init=0, cap=bound` or `16`); `ChannelSlotsFree` (bounded `init=cap`); `ChannelLiveSenders` (`init=1, cap=32`); `ChannelClosed` (unwired) | `ChannelSend` (bounded consumes `ChannelSlotsFree`) outputs `+1 items_ready`; `ChannelRecv` consumes `items_ready` (bounded restores `ChannelSlotsFree`); `ChannelClone` `+1` / `ChannelClose` `-1` `ChannelLiveSenders`; `eof_target` guarded by `Inhibitor(1)` on both `items_ready` and `ChannelLiveSenders` |
-| **Atomics & Weak Memory** | `ResourcePool(1,1)`, `OrderingSeg(1,1)`, `SeqCstGlobal(1,1)`, lazy `StoreBuffer(0,1)` | `Relaxed` store populates `StoreBuffer` (flushed autonomously by `AtomicFlush`); `Release`/`AcqRel`/`SeqCst` advance `OrderingSeg` and are inhibited by `StoreBuffer` |
-| **Thread / `join!` / `select!` / `CoroutineDrop` / `timeout`** | `FuncStart(1)`, `FuncEnd(1)`, `Control(1)` | `Spawn`/`RayonJoin`/`tokio::join!` fork `c_start` and join `c_end`; `select!` resets losing arms and cleans `HeldGuard`/`ParkedWaiter`; `CoroutineDrop` releases held guards/permits; `AsyncTimeout` non-deterministically runs `inner_func` or times out |
+| **Condvar** | `waiters_p` (`init=0, cap=16`), `signal_p` (`init=0, cap=1`), `woke_all_p` (`init=0, cap=16`) | `CondvarWait` releases bound mutex, `+1 waiters_p`, parks on `ParkWait`; `notify_one` sets `signal_p`; `notify_all` clears `signal_p`, broadcasts `waiters_p -> woke_all_p`, and waits consume either `signal_p` or `woke_all_p` plus mutex |
+| **Tokio `Notify`** | `waiters_p` (`init=0, cap=16`), `permit_p` (`init=0, cap=1`), `woke_all_p` (`init=0, cap=16`) | `notified().await` enters `ParkWait` & `+1 waiters_p`; `notify_one` outputs `+1 permit_p`; `notify_waiters` broadcasts `waiters_p -> woke_all_p` via `BroadcastTo` |
+| **Barrier / Once / Semaphore** | `BarrierPhase` (`init=0, cap=parties`); `Once` `idle(1)+done(0)`; `Semaphore` (`init = max(N, 1), cap = max(N, 16)`) | `BarrierWait` outputs `+1` and tests `Read(parties)`; `OnceCall` consumes `idle` -> `done` or fast-paths via `Read(1)` on `done`; `Semaphore` consumes/releases `permits` (including `acquire_many`) |
+| **Channels** (`mpsc`/`oneshot`/`crossbeam`) | `items_ready` (`init=0, cap=bound` or `16`); `ChannelSlotsFree` (bounded `init=cap`); `ChannelLiveSenders` (`init=1, cap=32`); `ChannelClosed` (`init=0, cap=1`) | `ChannelSend` (bounded consumes `ChannelSlotsFree`) outputs `+1 items_ready`; `ChannelRecv` consumes `items_ready` (bounded restores `ChannelSlotsFree`); `ChannelClone` `+1` / sender `ChannelClose` `-1` `ChannelLiveSenders`; receiver `ChannelClose` sets `ChannelClosed`; `eof_target` guarded by `Inhibitor(1)` on both `items_ready` and `ChannelLiveSenders` |
+| **Atomics & Weak Memory** | `ResourcePool(1,1)`, `OrderingSeg(1,1)`, `SeqCstGlobal(1,1)`, lazy `StoreBuffer(0,1)` | `Relaxed` store populates `StoreBuffer` (flushed autonomously by `AtomicFlush`); `Release`/`AcqRel`/`SeqCst` read-modify-preserve `OrderingSeg` as a reusable self-loop inhibited by `StoreBuffer` |
+| **Thread / `join!` / `select!` / `CoroutineDrop` / `timeout`** | `FuncStart(1)`, `FuncEnd(1)`, `Control(1)`, shared `return_join` | Multi-return functions funnel normal `Return` arms into a shared `return_join` transition -> `FuncEnd`; `Spawn`/`RayonJoin`/`tokio::join!` fork `c_start` and join `c_end`; `select!` resets losing arms and cleans `HeldGuard`/`ParkedWaiter`; `CoroutineDrop` releases held guards/permits; `AsyncTimeout` non-deterministically runs `inner_func` or times out |
 
 ### 3.2 Hardcoded Constants & Capacities
 
@@ -138,6 +139,6 @@ flowchart LR
 | Summary `Mutex` capacity (`sync_locks.rs`, `tokio_async.rs`) | `2` | Allows 2 concurrent summary locks to avoid false self-deadlock |
 | Bounded channel min cap (`channels.rs`) | `bound.max(1)` | Clamps `sync_channel(0)` rendezvous channels to `1` |
 | `WriterWaiting` / `Notify::waiters_p` cap | `16` | Max queued writers / waiters before token saturation |
-| `TokioSemaphore` init / cap (`tokio_async.rs`) | `init = 1, cap = 16` | Ignores `Semaphore::new(N)` permit count |
+| `TokioSemaphore` cap floor (`tokio_async.rs`) | `init = max(permits, 1), cap = max(init, 16)` | Uses extracted `Semaphore::new(N)` permits (defaults to `1` when dynamic/unknown) |
 | `ChannelLiveSenders` cap (`channels.rs`) | `32` | Saturates above 32 live `Sender` clones |
 | `Barrier` default parties (`condvar_sync.rs`) | `unwrap_or(2)` | Defaults dynamic `Barrier::new(n)` to 2 parties |

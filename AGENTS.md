@@ -26,12 +26,12 @@ Do not assume names from older notes or comments (`src/frontend/mod.rs` still me
 | Concurrency IR program | `pn_ir::CirProgram` (`crates/pn-ir/src/cir.rs`) | Not `MirCir` |
 | IR function / stmt / resource | `CirFunc`, `CirStmtOp`, `ResourceDecl` (`crates/pn-ir/src/`) | Not `CirFunction`, `CirStatement`, `ResourceMeta` |
 | Modeling plugin trait | `PrimitiveModel` (`crates/pn-model/src/plugin.rs`) | Not `ModelPlugin` |
-| `PN041` rule | `FindingKind::ChannelClosedSendOrDeadlock` | Defined in `detectors.rs` & `sarif.rs`, **never emitted** anywhere |
+| `PN041` rule | `FindingKind::ChannelClosedSendOrDeadlock` | **Implemented & tested** in `channels.rs`, `detectors.rs`, & `sarif.rs` |
 | `PN042` / `PN043` / `PN044` | `CancelSafetyViolation`, `BlockingInAsync`, `ChannelShutdownHang` | **Implemented and tested** in `crates/pn-check` & `tests/regression.rs` |
 | `RuntimeWorkerPool` | *(Does not exist)* | Referenced in roadmap prose, **not** implemented in `pn-ir` or `pn-model` |
-| `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | Defined in `pn-ir`, **not wired** by `pn-model` yet |
-| `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | Parameter `_conservative_on_empty` is currently **ignored** in `alias_unifier.rs`; `PointsToIndex::may_alias` also returns `false` |
-| Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Currently hardcoded to `false`; `pn-model` ignores `unwind` arcs on calls/locks |
+| `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | **Wired** in `condvar_sync.rs`, `tokio_async.rs`, `channels.rs`, & `explore.rs` |
+| `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `unify_alias_keys_tracked` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
+| Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Currently defaults to `false`; emits `CleanupPathSimplified` warnings when cleanup blocks/unwind edges are skipped |
 
 ---
 
@@ -72,7 +72,7 @@ cargo test --test regression -- --nocapture
 1. **Roadmap Probe Automation**: [`docs/roadmap-pt-soundness.md`](docs/roadmap-pt-soundness.md) and [`docs/roadmap-sound-refinement-and-detectors.md`](docs/roadmap-sound-refinement-and-detectors.md) contain `<!-- probe: ... -->` comments evaluated by [`scripts/sync_roadmap_checklist.py`](scripts/sync_roadmap_checklist.py) and `.github/workflows/roadmap-auto-check.yml`. Never rename probed symbols/tests or alter probe comments without running `python scripts/sync_roadmap_checklist.py`.
 2. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
 3. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-report/src/html.rs` 100% self-contained.
-4. **Root `pn.toml` Auto-Loading Caveat**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. The checked-in [`pn.toml`](pn.toml) has `'r...'` literal prefixes on 11 regexes (lines 32–60) which fail to match standard library paths when loaded from repo root; `tests/regression.rs` passes or avoid loading it when analyzing external directories unless `--config` is set.
+4. **Root `pn.toml` Auto-Loading Behavior**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. Keep `pn.toml` regexes free of raw-string `'r...'` prefixes so repository-root runs match standard-library and user concurrency paths cleanly.
 5. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
 6. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
 7. **Repository Language Convention**: All repository files (source code, comments, canonical `README.md` and `docs/*.md`, `AGENTS.md`, commit messages) MUST be written in English. Optional Simplified Chinese translations live exclusively under `README.zh-CN.md` and `docs/zh-CN/`.

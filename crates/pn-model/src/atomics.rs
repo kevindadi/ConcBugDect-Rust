@@ -3,7 +3,7 @@ use pn_ir::{
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 
-use crate::alias_unifier::unify_alias_keys;
+use crate::alias_unifier::unify_alias_keys_tracked;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct AtomicModel;
@@ -38,10 +38,16 @@ impl PrimitiveModel for AtomicModel {
         }
 
         let aks: Vec<AliasKey> = atomics.iter().map(|a| a.0).collect();
-        for (ai, group) in unify_alias_keys(&aks, &prog.pts, opts.conservative_unknown_alias)
-            .into_iter()
-            .enumerate()
-        {
+        let (groups, conservative_merges) =
+            unify_alias_keys_tracked(&aks, &prog.pts, opts.conservative_unknown_alias);
+        if conservative_merges > 0 {
+            db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+                detail: format!(
+                    "AtomicCell: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                ),
+            });
+        }
+        for (ai, group) in groups.into_iter().enumerate() {
             let (_, first_sym, first_anchor) = atomics[group[0]];
             let var_sym = group.iter().find_map(|&i| atomics[i].1).or(first_sym);
             let name = match var_sym {
