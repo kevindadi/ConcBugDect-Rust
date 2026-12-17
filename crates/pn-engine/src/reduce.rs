@@ -140,7 +140,17 @@ impl PropertyPreservingReducer {
             if !has_special && !ins.is_empty() {
                 ins.sort_by_key(|x| x.0 .0);
                 outs.sort_by_key(|x| x.0 .0);
-                if ins == outs {
+                let has_alt_out = ins.iter().all(|&(p, _)| {
+                    net.arcs_of_place(p).any(|a| {
+                        a.trans != t.id
+                            && !drop_trans.contains(&a.trans)
+                            && matches!(
+                                a.kind,
+                                NetArcKind::Input(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_)
+                            )
+                    })
+                });
+                if ins == outs && has_alt_out {
                     drop_trans.insert(t.id);
                 }
             }
@@ -191,6 +201,12 @@ impl PropertyPreservingReducer {
                 }
                 if cur_vis.protected_transitions.contains(&t_out)
                     || cur_net.transitions[t_out.index()].action.is_observable()
+                {
+                    continue;
+                }
+                if cur_net
+                    .arcs_of_trans(t_in)
+                    .any(|a| matches!(a.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_)))
                 {
                     continue;
                 }

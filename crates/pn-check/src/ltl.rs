@@ -450,6 +450,7 @@ fn build_gba(nnf: &Nnf) -> Result<Gba, String> {
                     return Ok(());
                 }
                 Nnf::X(x) => {
+                    old.insert(Nnf::X(x.clone()));
                     next.insert(*x);
                 }
                 Nnf::U(a, b) => {
@@ -940,5 +941,46 @@ mod tests {
         }];
         let r_fair = check_ltl(&ctx, &prop, &fairness).unwrap();
         assert!(r_fair.holds);
+    }
+
+    #[test]
+    fn ltl_handles_until_next_formula() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("t0");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "t0".into(), s0, SourceAnchorId::NONE);
+
+        let mut b = NetBuilder::new();
+        let pa = b.add_place("pa".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let pb = b.add_place("pb".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t01 = b.add_transition("t01".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t11 = b.add_transition("t11".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(pa, t01, 1);
+        b.add_output(t01, pb, 1);
+        b.add_input(pb, t11, 1);
+        b.add_output(t11, pb, 1);
+        let net = b.build();
+
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let a = LtlFormula::Atom(AtomPred::PlaceCard {
+            place: crate::ast::PlaceRef::Name("pa".into()),
+            op: crate::ast::CmpOp::Eq,
+            value: 1,
+        });
+        let b_atom = LtlFormula::Atom(AtomPred::PlaceCard {
+            place: crate::ast::PlaceRef::Name("pb".into()),
+            op: crate::ast::CmpOp::Eq,
+            value: 1,
+        });
+        let prop = LtlFormula::G(Box::new(LtlFormula::Or(
+            Box::new(b_atom.clone()),
+            Box::new(LtlFormula::U(
+                Box::new(a),
+                Box::new(LtlFormula::X(Box::new(b_atom))),
+            )),
+        )));
+        let res = check_ltl(&ctx, &prop, &[]).unwrap();
+        assert!(res.holds, "G(pb || (pa U X(pb))) must hold on S0->S1->S1");
     }
 }

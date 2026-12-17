@@ -10,7 +10,7 @@ pub mod reduce;
 pub use csr_graph::CsrStateGraph;
 pub use explore::{CompiledEngineNet, ExploreConfig, SearchStrategy, explore};
 pub use marking::{CompactMarking, LayoutPos, NetLayout};
-pub use por::StaticPor;
+pub use por::{PorMode, StaticPor};
 pub use reduce::{PropertyPreservingReducer, ReductionResult, ReductionStages, VisibleSet};
 
 #[cfg(test)]
@@ -224,5 +224,95 @@ mod tests {
         for &ts in &par_trunc.truncated_states {
             assert!(!par_trunc.is_blocked(ts));
         }
+    }
+
+    #[test]
+    fn reducer_keeps_sole_spin_self_loop_and_skips_reset_sequence_fusion() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("spin");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "spin".into(), f0, SourceAnchorId::NONE);
+
+        let mut nb = NetBuilder::new();
+        let p_spin = nb.add_place("spin_p".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let t_spin = nb.add_transition("spin_t".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_spin, t_spin, 1);
+        nb.add_output(t_spin, p_spin, 1);
+
+        let p_reset_src = nb.add_place("rst_src".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_mid = nb.add_place("mid".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_in = nb.add_transition("t_in".into(), Some(u0), SemanticAction::FuncStart { unit: u0 }, SourceAnchorId::NONE);
+        let t_out = nb.add_transition("t_out".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_reset_src, t_in, 1);
+        nb.add_arc(p_mid, t_in, pn_ir::NetArcKind::Reset);
+        nb.add_output(t_in, p_mid, 1);
+        nb.add_input(p_mid, t_out, 1);
+        nb.add_output(t_out, p_end, 1);
+
+        let net = nb.build();
+        let vis = VisibleSet::from_net(&net, &[], &[]);
+        let red = PropertyPreservingReducer::reduce(&net, &vis, false);
+
+        assert!(
+            red.net.transitions.iter().any(|t| t.name == "spin_t"),
+            "sole spin self-loop must NOT be eliminated into a fake deadlock"
+        );
+        assert!(
+            red.net.transitions.iter().any(|t| t.name == "t_out"),
+            "linear fusion must skip t_in carrying a Reset arc"
+        );
+    }
+
+    #[test]
+    fn por_c3_c4_reduces_private_steps_while_preserving_ctl_and_cycles() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("t0");
+        let f1 = db.intern("t1");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "t1".into(), f1, SourceAnchorId::NONE);
+
+        let mut nb = NetBuilder::new();
+        let mut prev0 = nb.add_place("u0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        for i in 1..=4 {
+            let next = if i == 4 {
+                nb.add_place("u0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE)
+            } else {
+                nb.add_place(format!("u0_{i}"), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE)
+            };
+            let tr = nb.add_transition(format!("u0_step{i}"), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            nb.add_input(prev0, tr, 1);
+            nb.add_output(tr, next, 1);
+            prev0 = next;
+        }
+        let mut prev1 = nb.add_place("u1_0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        for i in 1..=4 {
+            let next = if i == 4 {
+                nb.add_place("u1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE)
+            } else {
+                nb.add_place(format!("u1_{i}"), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE)
+            };
+            let tr = nb.add_transition(format!("u1_step{i}"), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            nb.add_input(prev1, tr, 1);
+            nb.add_output(tr, next, 1);
+            prev1 = next;
+        }
+        let net = nb.build();
+        let full = explore(&net, &ExploreConfig::default(), &[]);
+        let branching = explore(
+            &net,
+            &ExploreConfig {
+                por_mode: PorMode::Branching,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(full.state_count(), 25);
+        assert!(
+            branching.state_count() < full.state_count(),
+            "unit-private C4 ample POR must reduce 5x5 diamond ({} < {})",
+            branching.state_count(),
+            full.state_count()
+        );
+        assert!(branching.deadlock_states.is_empty());
     }
 }

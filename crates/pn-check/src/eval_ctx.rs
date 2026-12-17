@@ -9,7 +9,10 @@ use pn_ir::{
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::ast::{AtomPred, PlaceRef, ResRef, TransFilter, UnitRef};
+use crate::ast::{
+    AtomPred, CtlFormula, FairnessConstraint, LtlFormula, PlaceRef, ResRef, SpecFormula, TransFilter,
+    UnitRef,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeldLockEntry {
@@ -344,94 +347,19 @@ impl<'a> EvalContext<'a> {
     }
 
     pub fn resolve_unit(&self, uref: &UnitRef) -> Vec<ExecUnitId> {
-        match uref {
-            UnitRef::Id(id) => {
-                let uid = ExecUnitId(*id);
-                if self.db.exec_unit(uid).is_some() {
-                    vec![uid]
-                } else {
-                    Vec::new()
-                }
-            }
-            UnitRef::Name(pat) => self
-                .db
-                .exec_units()
-                .iter()
-                .filter(|u| u.name == *pat || u.name.contains(pat.as_str()))
-                .map(|u| u.id)
-                .collect(),
-        }
+        resolve_unit_on_db(self.db, uref)
     }
 
     pub fn resolve_res(&self, rref: &ResRef) -> Vec<ResourceId> {
-        match rref {
-            ResRef::Id(id) => {
-                let rid = ResourceId(*id);
-                if self.db.resource(rid).is_some() {
-                    vec![rid]
-                } else {
-                    Vec::new()
-                }
-            }
-            ResRef::Name(pat) => self
-                .db
-                .resources()
-                .iter()
-                .filter(|r| r.display_name == *pat || r.display_name.contains(pat.as_str()))
-                .map(|r| r.id)
-                .collect(),
-        }
+        resolve_res_on_db(self.db, rref)
     }
 
     pub fn resolve_places(&self, pref: &PlaceRef) -> Vec<PlaceId> {
-        match pref {
-            PlaceRef::Id(id) => {
-                if (*id as usize) < self.net.places.len() {
-                    vec![PlaceId(*id)]
-                } else {
-                    Vec::new()
-                }
-            }
-            PlaceRef::Name(pat) => self
-                .net
-                .places
-                .iter()
-                .filter(|p| p.name == *pat || p.name.contains(pat.as_str()))
-                .map(|p| p.id)
-                .collect(),
-        }
+        resolve_places_on_net(self.net, pref)
     }
 
     pub fn matches_trans(&self, tid: TransId, filter: &TransFilter) -> bool {
-        let tm = &self.net.transitions[tid.index()];
-        match filter {
-            TransFilter::Any => true,
-            TransFilter::Unit(uref) => {
-                let Some(tu) = tm.unit else {
-                    return false;
-                };
-                self.resolve_unit(uref).contains(&tu)
-            }
-            TransFilter::Resource(rref) => {
-                let candidates = self.resolve_res(rref);
-                if let Some(r) = tm.action.resource() {
-                    candidates.contains(&r)
-                } else if let SemanticAction::SharedMem(evs) = &tm.action {
-                    evs.iter().any(|e| candidates.contains(&e.res))
-                } else {
-                    false
-                }
-            }
-            TransFilter::Verb(v) => tm.action.short_verb() == v || tm.name == *v,
-            TransFilter::TransId(id) => tid.0 == *id,
-            TransFilter::And(a, b) => {
-                self.matches_trans(tid, a) && self.matches_trans(tid, b)
-            }
-            TransFilter::Or(a, b) => {
-                self.matches_trans(tid, a) || self.matches_trans(tid, b)
-            }
-            TransFilter::Not(a) => !self.matches_trans(tid, a),
-        }
+        matches_trans_on_net(self.net, self.db, tid, filter)
     }
 
     /// Evaluates a state-only `AtomPred` over all states in the CSR graph into a `FixedBitSet`.
@@ -694,4 +622,319 @@ fn apply_lock_action(
         _ => {}
     }
     next
+}
+
+pub fn resolve_unit_on_db(db: &DiagnosticDb, uref: &UnitRef) -> Vec<ExecUnitId> {
+    match uref {
+        UnitRef::Id(id) => {
+            let uid = ExecUnitId(*id);
+            if db.exec_unit(uid).is_some() {
+                vec![uid]
+            } else {
+                Vec::new()
+            }
+        }
+        UnitRef::Name(pat) => db
+            .exec_units()
+            .iter()
+            .filter(|u| u.name == *pat || u.name.contains(pat.as_str()))
+            .map(|u| u.id)
+            .collect(),
+    }
+}
+
+pub fn resolve_res_on_db(db: &DiagnosticDb, rref: &ResRef) -> Vec<ResourceId> {
+    match rref {
+        ResRef::Id(id) => {
+            let rid = ResourceId(*id);
+            if db.resource(rid).is_some() {
+                vec![rid]
+            } else {
+                Vec::new()
+            }
+        }
+        ResRef::Name(pat) => db
+            .resources()
+            .iter()
+            .filter(|r| r.display_name == *pat || r.display_name.contains(pat.as_str()))
+            .map(|r| r.id)
+            .collect(),
+    }
+}
+
+pub fn resolve_places_on_net(net: &CompiledNet, pref: &PlaceRef) -> Vec<PlaceId> {
+    match pref {
+        PlaceRef::Id(id) => {
+            if (*id as usize) < net.places.len() {
+                vec![PlaceId(*id)]
+            } else {
+                Vec::new()
+            }
+        }
+        PlaceRef::Name(pat) => net
+            .places
+            .iter()
+            .filter(|p| p.name == *pat || p.name.contains(pat.as_str()))
+            .map(|p| p.id)
+            .collect(),
+    }
+}
+
+pub fn matches_trans_on_net(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    tid: TransId,
+    filter: &TransFilter,
+) -> bool {
+    let tm = &net.transitions[tid.index()];
+    match filter {
+        TransFilter::Any => true,
+        TransFilter::Unit(uref) => {
+            let Some(tu) = tm.unit else {
+                return false;
+            };
+            resolve_unit_on_db(db, uref).contains(&tu)
+        }
+        TransFilter::Resource(rref) => {
+            let candidates = resolve_res_on_db(db, rref);
+            if let Some(r) = tm.action.resource() {
+                candidates.contains(&r)
+            } else if let SemanticAction::SharedMem(evs) = &tm.action {
+                evs.iter().any(|e| candidates.contains(&e.res))
+            } else {
+                false
+            }
+        }
+        TransFilter::Verb(v) => tm.action.short_verb() == v || tm.name == *v,
+        TransFilter::TransId(id) => tid.0 == *id,
+        TransFilter::And(a, b) => {
+            matches_trans_on_net(net, db, tid, a) && matches_trans_on_net(net, db, tid, b)
+        }
+        TransFilter::Or(a, b) => {
+            matches_trans_on_net(net, db, tid, a) || matches_trans_on_net(net, db, tid, b)
+        }
+        TransFilter::Not(a) => !matches_trans_on_net(net, db, tid, a),
+    }
+}
+
+fn collect_atom_observables(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    atom: &AtomPred,
+    places: &mut Vec<PlaceId>,
+    trans: &mut Vec<TransId>,
+) {
+    match atom {
+        AtomPred::PlaceCard { place, .. } => {
+            for p in resolve_places_on_net(net, place) {
+                places.push(p);
+                for a in net.arcs_of_place(p) {
+                    trans.push(a.trans);
+                }
+            }
+        }
+        AtomPred::UnitActive(uref) | AtomPred::UnitFinished(uref) => {
+            let units = resolve_unit_on_db(db, uref);
+            for p in &net.places {
+                if p.role.exec_unit().is_some_and(|u| units.contains(&u)) {
+                    places.push(p.id);
+                    for a in net.arcs_of_place(p.id) {
+                        trans.push(a.trans);
+                    }
+                }
+            }
+        }
+        AtomPred::Holds { unit, res }
+        | AtomPred::Contends { unit, res }
+        | AtomPred::Waiting { unit, res } => {
+            let units = resolve_unit_on_db(db, unit);
+            let ress = resolve_res_on_db(db, res);
+            for p in &net.places {
+                if matches!(p.role, PlaceRoleKind::ContendWait { unit: u, res: r } | PlaceRoleKind::ParkWait { unit: u, res: r } if units.contains(&u) && ress.contains(&r))
+                {
+                    places.push(p.id);
+                    for a in net.arcs_of_place(p.id) {
+                        trans.push(a.trans);
+                    }
+                }
+            }
+            for t in &net.transitions {
+                if t.unit.is_some_and(|u| units.contains(&u))
+                    && t.action.resource().is_some_and(|r| ress.contains(&r))
+                {
+                    trans.push(t.id);
+                }
+            }
+        }
+        AtomPred::Enabled(filter) | AtomPred::Fired(filter) | AtomPred::Stepped(filter) => {
+            for t in &net.transitions {
+                if matches_trans_on_net(net, db, t.id, filter) {
+                    trans.push(t.id);
+                    for a in net.arcs_of_trans(t.id) {
+                        places.push(a.place);
+                    }
+                }
+            }
+        }
+        AtomPred::True
+        | AtomPred::False
+        | AtomPred::Deadlocked
+        | AtomPred::AllFinished
+        | AtomPred::CoEnabledRace
+        | AtomPred::SyncLockAtAwait
+        | AtomPred::DoubleLock => {}
+    }
+}
+
+fn collect_ctl_observables(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    f: &CtlFormula,
+    places: &mut Vec<PlaceId>,
+    trans: &mut Vec<TransId>,
+) {
+    match f {
+        CtlFormula::Atom(a) => collect_atom_observables(net, db, a, places, trans),
+        CtlFormula::Not(x)
+        | CtlFormula::EX(x)
+        | CtlFormula::AX(x)
+        | CtlFormula::EF(x)
+        | CtlFormula::AF(x)
+        | CtlFormula::EG(x)
+        | CtlFormula::AG(x) => collect_ctl_observables(net, db, x, places, trans),
+        CtlFormula::And(a, b)
+        | CtlFormula::Or(a, b)
+        | CtlFormula::Implies(a, b)
+        | CtlFormula::EU(a, b)
+        | CtlFormula::AU(a, b) => {
+            collect_ctl_observables(net, db, a, places, trans);
+            collect_ctl_observables(net, db, b, places, trans);
+        }
+    }
+}
+
+fn collect_ltl_observables(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    f: &LtlFormula,
+    places: &mut Vec<PlaceId>,
+    trans: &mut Vec<TransId>,
+) {
+    match f {
+        LtlFormula::Atom(a) => collect_atom_observables(net, db, a, places, trans),
+        LtlFormula::Not(x)
+        | LtlFormula::X(x)
+        | LtlFormula::F(x)
+        | LtlFormula::G(x)
+        | LtlFormula::Y(x)
+        | LtlFormula::O(x)
+        | LtlFormula::H(x) => collect_ltl_observables(net, db, x, places, trans),
+        LtlFormula::And(a, b)
+        | LtlFormula::Or(a, b)
+        | LtlFormula::Implies(a, b)
+        | LtlFormula::U(a, b)
+        | LtlFormula::R(a, b)
+        | LtlFormula::W(a, b)
+        | LtlFormula::S(a, b) => {
+            collect_ltl_observables(net, db, a, places, trans);
+            collect_ltl_observables(net, db, b, places, trans);
+        }
+    }
+}
+
+/// Collects all places and transitions referenced by custom `specs` so neither
+/// property-preserving reduction nor POR eliminates spec-observable behavior.
+pub fn collect_spec_observables(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    specs: &[SpecFormula],
+) -> (Vec<PlaceId>, Vec<TransId>) {
+    let mut places = Vec::new();
+    let mut trans = Vec::new();
+    for sp in specs {
+        match sp {
+            SpecFormula::Invariant { pred, .. } => {
+                collect_ctl_observables(net, db, pred, &mut places, &mut trans);
+            }
+            SpecFormula::Ctl {
+                fairness, formula, ..
+            } => {
+                collect_ctl_observables(net, db, formula, &mut places, &mut trans);
+                for fc in fairness {
+                    match fc {
+                        FairnessConstraint::Justice(j) => {
+                            collect_ltl_observables(net, db, j, &mut places, &mut trans);
+                        }
+                        FairnessConstraint::Compassion { trigger, response } => {
+                            collect_ltl_observables(net, db, trigger, &mut places, &mut trans);
+                            collect_ltl_observables(net, db, response, &mut places, &mut trans);
+                        }
+                    }
+                }
+            }
+            SpecFormula::Ltl {
+                fairness, formula, ..
+            } => {
+                collect_ltl_observables(net, db, formula, &mut places, &mut trans);
+                for fc in fairness {
+                    match fc {
+                        FairnessConstraint::Justice(j) => {
+                            collect_ltl_observables(net, db, j, &mut places, &mut trans);
+                        }
+                        FairnessConstraint::Compassion { trigger, response } => {
+                            collect_ltl_observables(net, db, trigger, &mut places, &mut trans);
+                            collect_ltl_observables(net, db, response, &mut places, &mut trans);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    places.sort_unstable_by_key(|p| p.0);
+    places.dedup();
+    trans.sort_unstable_by_key(|t| t.0);
+    trans.dedup();
+    (places, trans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_engine::{PropertyPreservingReducer, VisibleSet};
+    use pn_ir::{ExecUnitKind, NetBuilder, SourceAnchorId};
+
+    #[test]
+    fn collect_spec_observables_protects_spec_places_through_reduction() {
+        let mut db = DiagnosticDb::new();
+        let fn_main = db.intern("main");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            fn_main,
+            SourceAnchorId::NONE,
+        );
+
+        let mut nb = NetBuilder::new();
+        let p0 = nb.add_place("bb0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("mid_obs".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pend = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t0 = nb.add_transition("step0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t1 = nb.add_transition("step1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t0, 1);
+        nb.add_output(t0, p1, 1);
+        nb.add_input(p1, t1, 1);
+        nb.add_output(t1, pend, 1);
+        let net = nb.build();
+
+        let spec = crate::dsl::parse_spec_named("keep_mid", "CTL: EF(place(mid_obs) == 1)").unwrap();
+        let (obs_p, obs_t) = collect_spec_observables(&net, &db, &[spec]);
+        assert!(obs_p.contains(&p1));
+
+        let vis = VisibleSet::from_net(&net, &obs_p, &obs_t);
+        let red = PropertyPreservingReducer::reduce(&net, &vis, false);
+        assert!(
+            red.net.places.iter().any(|p| p.name == "mid_obs"),
+            "spec-referenced Control place must survive PropertyPreservingReducer"
+        );
+    }
 }

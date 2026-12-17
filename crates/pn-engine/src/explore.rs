@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 use crate::csr_graph::CsrStateGraph;
 use crate::marking::{CompactMarking, LayoutPos, NetLayout};
-use crate::por::StaticPor;
+use crate::por::{PorMode, StaticPor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchStrategy {
@@ -25,6 +25,7 @@ pub struct ExploreConfig {
     pub strategy: SearchStrategy,
     pub state_limit: Option<usize>,
     pub use_por: bool,
+    pub por_mode: PorMode,
     pub threads: usize,
     pub fail_fast_deadlock: bool,
 }
@@ -35,8 +36,25 @@ impl Default for ExploreConfig {
             strategy: SearchStrategy::Bfs,
             state_limit: Some(50_000),
             use_por: false,
+            por_mode: PorMode::Auto,
             threads: 1,
             fail_fast_deadlock: false,
+        }
+    }
+}
+
+impl ExploreConfig {
+    #[inline]
+    pub fn effective_por_mode(&self) -> PorMode {
+        match self.por_mode {
+            PorMode::Auto => {
+                if self.use_por {
+                    PorMode::Branching
+                } else {
+                    PorMode::Off
+                }
+            }
+            explicit => explicit,
         }
     }
 }
@@ -333,7 +351,10 @@ pub fn explore(
     config: &ExploreConfig,
     extra_visible: &[TransId],
 ) -> CsrStateGraph {
-    if config.threads > 1 && !config.use_por && !config.fail_fast_deadlock {
+    if config.threads > 1
+        && config.effective_por_mode() == PorMode::Off
+        && !config.fail_fast_deadlock
+    {
         explore_parallel(net, config, extra_visible)
     } else {
         explore_sequential(net, config, extra_visible)
@@ -348,6 +369,8 @@ fn explore_sequential(
     let start = Instant::now();
     let engine = CompiledEngineNet::compile(net, extra_visible);
     let initial = CompactMarking::initial(net, &engine.layout);
+    let por_mode = config.effective_por_mode();
+    let use_sleep_sets = por_mode == PorMode::Safety;
 
     let mut states: Vec<CompactMarking> = Vec::new();
     let mut edges: Vec<(u32, u32, TransId)> = Vec::new();
@@ -370,7 +393,7 @@ fn explore_sequential(
     let mut queue: VecDeque<(u32, FixedBitSet)> = VecDeque::from([(0u32, init_bs)]);
     let mut sleep_sets: HashMap<u32, HashSet<TransId>, FixedState> =
         HashMap::with_hasher(FixedState::default());
-    if config.use_por {
+    if use_sleep_sets {
         sleep_sets.insert(0, HashSet::new());
     }
     let mut truncated = false;
@@ -394,7 +417,7 @@ fn explore_sequential(
 
         let current_marking = states[src_idx as usize].clone();
 
-        if !config.use_por {
+        if por_mode == PorMode::Off {
             for tid in enabled {
                 let next_m = engine.fire_enabled(&current_marking, tid);
                 let target_idx = if let Some(&id) = seen.get(&next_m) {
@@ -416,46 +439,67 @@ fn explore_sequential(
                 edges.push((src_idx, target_idx, tid));
             }
         } else {
-            // Stubborn/Ample + Sleep-set with Cycle Proviso:
-            // If ample subset yields only previously seen states, expand full `enabled` instead.
-            let mut ample = engine.por.select_ample(&enabled, net);
-            let mut sleep = sleep_sets.get(&src_idx).cloned().unwrap_or_default();
+            // Ample-set selection tailored to `por_mode`, plus strong C3 cycle proviso for
+            // `Branching`/`Liveness` (any cycle-closing hit triggers full expansion) and
+            // optional sleep sets for `Safety` only.
+            let mut ample = engine.por.select_ample_for_mode(&enabled, net, por_mode);
+            let mut sleep = if use_sleep_sets {
+                sleep_sets.get(&src_idx).cloned().unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
 
-            let all_hit_existing = ample.len() < enabled.len()
-                && ample.iter().all(|&tid| {
-                    let next_m = engine.fire_enabled(&current_marking, tid);
-                    seen.contains_key(&next_m)
-                });
-            if all_hit_existing {
+            let cycle_hit = if matches!(por_mode, PorMode::Branching | PorMode::Liveness) {
+                ample.len() < enabled.len()
+                    && ample.iter().any(|&tid| {
+                        let next_m = engine.fire_enabled(&current_marking, tid);
+                        seen.contains_key(&next_m)
+                    })
+            } else {
+                ample.len() < enabled.len()
+                    && ample.iter().all(|&tid| {
+                        let next_m = engine.fire_enabled(&current_marking, tid);
+                        seen.contains_key(&next_m)
+                    })
+            };
+            if cycle_hit {
                 ample = enabled.clone();
             }
 
-            let to_fire: Vec<TransId> = ample
-                .into_iter()
-                .filter(|t| !sleep.contains(t))
-                .collect();
+            let to_fire: Vec<TransId> = if use_sleep_sets {
+                ample
+                    .into_iter()
+                    .filter(|t| !sleep.contains(t))
+                    .collect()
+            } else {
+                ample
+            };
 
             for tid in to_fire {
                 let next_m = engine.fire_enabled(&current_marking, tid);
                 let next_bs = engine.update_enabled_bitset(&enabled_bs, tid, &next_m);
 
                 let mut next_sleep = HashSet::new();
-                for &s in &sleep {
-                    if s != tid
-                        && next_bs.contains(s.index())
-                        && engine.por.are_independent(tid, s)
-                    {
-                        next_sleep.insert(s);
+                if use_sleep_sets {
+                    for &s in &sleep {
+                        if s != tid
+                            && next_bs.contains(s.index())
+                            && engine.por.are_independent(tid, s)
+                        {
+                            next_sleep.insert(s);
+                        }
                     }
                 }
 
                 let target_idx = if let Some(&old_id) = seen.get(&next_m) {
-                    let old_sleep = sleep_sets.get(&old_id).cloned().unwrap_or_default();
-                    let merged: HashSet<TransId> =
-                        old_sleep.intersection(&next_sleep).copied().collect();
-                    if merged != old_sleep {
-                        sleep_sets.insert(old_id, merged);
-                        queue.push_back((old_id, next_bs));
+                    if use_sleep_sets {
+                        let old_sleep = sleep_sets.get(&old_id).cloned().unwrap_or_default();
+                        let merged: HashSet<TransId> =
+                            old_sleep.intersection(&next_sleep).copied().collect();
+                        if merged != old_sleep {
+                            sleep_sets.insert(old_id, merged);
+                            queue.push_back((old_id, next_bs));
+                        }
                     }
                     old_id
                 } else {
@@ -468,12 +512,16 @@ fn explore_sequential(
                     seen.insert(next_m.clone(), id);
                     states.push(next_m);
                     bfs_parent.push(Some((src_idx, tid)));
-                    sleep_sets.insert(id, next_sleep);
+                    if use_sleep_sets {
+                        sleep_sets.insert(id, next_sleep);
+                    }
                     queue.push_back((id, next_bs));
                     id
                 };
                 edges.push((src_idx, target_idx, tid));
-                sleep.insert(tid);
+                if use_sleep_sets {
+                    sleep.insert(tid);
+                }
             }
         }
     }

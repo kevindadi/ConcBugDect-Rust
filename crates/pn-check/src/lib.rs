@@ -19,7 +19,7 @@ pub use detectors::{
     FindingKind, Severity, SpanLabel, run_checks,
 };
 pub use dsl::{DslParseError, parse_spec, parse_spec_named};
-pub use eval_ctx::EvalContext;
+pub use eval_ctx::{EvalContext, collect_spec_observables};
 pub use ltl::{LtlCheckResult, check_ltl};
 pub use ptltl::{PtLtlMonitor, check_globally_past};
 pub use trace_automata::{AtomicityPattern, AtomicityWitness, find_atomicity_violations};

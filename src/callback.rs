@@ -291,6 +291,25 @@ impl PTACallbacks {
             || check_modes
                 .iter()
                 .any(|m| matches!(m, CheckMode::DataRace | CheckMode::All | CheckMode::Check));
+        let needs_shared_mem_for_race = check_modes
+            .iter()
+            .any(|m| matches!(m, CheckMode::DataRace | CheckMode::All));
+        let por_mode = if !self.options.config.por_enabled || needs_shared_mem_for_race {
+            pn_engine::PorMode::Off
+        } else if specs
+            .iter()
+            .any(|s| matches!(s, pn_check::SpecFormula::Ctl { .. }))
+            || check_modes.iter().any(|m| {
+                matches!(
+                    m,
+                    CheckMode::Deadlock | CheckMode::Starvation | CheckMode::Async | CheckMode::Check
+                )
+            })
+        {
+            pn_engine::PorMode::Branching
+        } else {
+            pn_engine::PorMode::Liveness
+        };
 
         // Lower CIR -> CompiledNet via pn-model plugins
         let lower_opts = LowerOptions {
@@ -332,10 +351,11 @@ impl PTACallbacks {
         }
 
         // Property-preserving reduction
+        let (spec_places, spec_trans) = pn_check::collect_spec_observables(&raw_net, &db, &specs);
         let mut net_reduce_time = None::<Duration>;
         let net: CompiledNet = if self.options.config.reduce_net {
             let reduce_start = Instant::now();
-            let vis = VisibleSet::from_net(&raw_net, &[], &[]);
+            let vis = VisibleSet::from_net(&raw_net, &spec_places, &spec_trans);
             let res = PropertyPreservingReducer::reduce(
                 &raw_net,
                 &vis,
@@ -378,15 +398,17 @@ impl PTACallbacks {
         }
 
         // State-space exploration via pn-engine
+        let (_, spec_trans_post) = pn_check::collect_spec_observables(&net, &db, &specs);
         let explore_cfg = ExploreConfig {
             strategy: SearchStrategy::Bfs,
             state_limit: self.options.config.state_limit,
-            use_por: self.options.config.por_enabled && !needs_shared_mem,
+            use_por: por_mode != pn_engine::PorMode::Off,
+            por_mode,
             threads: self.options.config.threads.max(1),
             fail_fast_deadlock: false,
         };
         let sg_build_start = Instant::now();
-        let csr_graph = explore(&net, &explore_cfg, &[]);
+        let csr_graph = explore(&net, &explore_cfg, &spec_trans_post);
         let sg_build_time = sg_build_start.elapsed();
         log::info!(
             "State graph built in {:?}: {} states, {} edges",
@@ -449,7 +471,7 @@ impl PTACallbacks {
             sg_build_time,
         );
 
-        let por = StaticPor::build(&net, &[]);
+        let por = StaticPor::build(&net, &spec_trans_post);
         let emit_cfg = ReportEmitConfig {
             output_dir: self.output_directory.clone(),
             crate_name: self.options.crate_name.clone(),
