@@ -1,8 +1,10 @@
 # ConcBugDect-Rust
 
-ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检验工具。工具以 `rustc_private` 驱动提取 MIR 控制流与全程序 k-CFA 指针指向信息（`CirProgram` + `PointsToIndex`），将其编译为有界 Place/Transition（P/T）Petri 网，经保性质约简、偏序约简与线性规划剪枝后探索可达状态图，支持死锁、数据竞争、原子性违例、异步隐患及自定义时序规约验证，并提供 `pn` 驱动与 `cargo pn` 子命令。
+> Language: **English** | [简体中文](README.zh-CN.md)
 
-## 核心架构
+ConcBugDect-Rust is a Petri-net-based static concurrency bug detector and temporal model checker for Rust. Running as a `rustc_private` compiler wrapper (`pn` / `cargo pn`), it extracts a Concurrency IR (`CirProgram`) and whole-program k-CFA points-to index (`PointsToIndex`) from MIR, compiles primitives into a bounded Place/Transition (P/T) Petri net, applies property-preserving reduction, partial-order reduction, and LP pruning, explores the reachable state graph, and detects deadlocks, data races, atomicity violations, async hazards, and custom temporal-logic violations.
+
+## Architecture Overview
 
 ```mermaid
 flowchart LR
@@ -13,60 +15,60 @@ flowchart LR
     FIND -->|"pn-report (Foata / ariadne)"| OUT["text / html / sarif / json / slice.dot"]
 ```
 
-- **编译器前端（`src/`）**：`pn`（`RUSTC_WRAPPER`）、`cargo-pn`、`PTACallbacks`、`frontend/`（`CallGraph`、协程状态布局、Tokio Future 溯源、`BlockingCollector`）与 `memory/`（k-CFA Andersen PTA）。
-- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集与建模插件）、`pn-engine`（位压缩标记、净网约简、静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
+- **Driver & MIR Frontend (`src/`)**: `pn` (`RUSTC_WRAPPER`), `cargo-pn`, `PTACallbacks`, `frontend/` (`CallGraph`, coroutine state layout, Tokio Future tracking, `BlockingCollector`), and `memory/` (k-CFA Andersen PTA).
+- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier & modeling plugins), `pn-engine` (bit-packed markings, net reduction, static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
 
-## 支持原语与检测规则
+## Supported Primitives & Detectors
 
-- **同步并发**：`std::sync::{Mutex, RwLock, Condvar, Barrier, Once, OnceLock}`、`parking_lot`、`spin`、`std::thread::{spawn, scope}`、`rayon`、`mpsc` 通道、`std::sync::atomic::Atomic*` 及裸指针。
-- **Tokio 异步**：`tokio::spawn`、`JoinHandle`、`tokio::join!`、`tokio::select!`（含中段取消与 `CoroutineDrop`）、`tokio::time::{sleep, interval, timeout}`（可选 `--timer-order`）及 `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}`。
+- **Synchronous**: `std::sync::{Mutex, RwLock, Condvar, Barrier, Once, OnceLock}`, `parking_lot`, `spin`, `std::thread::{spawn, scope}`, `rayon`, `mpsc`, `std::sync::atomic::Atomic*`, and raw pointers.
+- **Tokio Async**: `tokio::spawn`, `JoinHandle`, `tokio::join!`, `tokio::select!` (mid-suspend cancellation & `CoroutineDrop`), `tokio::time::{sleep, interval, timeout}` (opt-in `--timer-order`), and `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}`.
 
-| 规则码 | 缺陷类别 | 默认模式 |
+| Rule | Bug Pattern | Default Mode(s) |
 | --- | --- | --- |
-| `PN001`–`PN004` | 全局死锁、环路死锁、局部死锁、重入加锁（`DoubleLock`） | `deadlock`, `all` |
-| `PN005` / `PN006` | 条件变量 / `Notify` 丢失唤醒（`LostWakeup`）、公平性饥饿 | `deadlock` / `starvation`, `all` |
-| `PN010` / `PN020` / `PN030` | 裸指针数据竞争、`AV1`–`AV3`/跨 `.await`/弱内存原子性违例、次序违例 | `datarace` / `atomic` / `order`, `all` |
-| `PN040` / `PN042`–`PN044` | 跨 `.await` 持有同步锁、`select!` 取消安全、异步内阻塞调用、孤儿 `Sender` 关闭挂起（`PN041` 预留） | `async`, `all` |
-| `PN050` | 自定义时序规约违例（`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`） | `check` 或指定 `--spec` |
+| `PN001`–`PN004` | Global deadlock, cycle deadlock, partial deadlock, `DoubleLock` | `deadlock`, `all` |
+| `PN005` / `PN006` | `LostWakeup` (`Condvar` / `Notify`), `Starvation` | `deadlock` / `starvation`, `all` |
+| `PN010` / `PN020` / `PN030` | `DataRace` (raw pointers), `AtomicityViolation` (`AV1`–`AV3` / `.await` / `WeakMP`), `OrderViolation` | `datarace` / `atomic` / `order`, `all` |
+| `PN040` / `PN042`–`PN044` | `SyncLockAcrossAwait`, `CancelSafetyViolation` (`select!`), `BlockingInAsync`, `ChannelShutdownHang` (`PN041` reserved) | `async`, `all` |
+| `PN050` | `SpecViolation` (`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`) | `check` or `--spec` |
 
-## 环境构建与快速开始
+## Build & Quick Start
 
-工具链已固定在 [`rust-toolchain.toml`](rust-toolchain.toml)（`nightly-2026-11-30`，需 `rustc-dev` 与 `rust-src` 组件）：
+Toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-2026-11-30` with `rustc-dev` and `rust-src`):
 
 ```bash
 cargo build --bin pn --bin cargo-pn
-# 或安装到 PATH
+# or install both binaries
 cargo install --path .
 ```
 
-> 运行依赖 `rustc_private` 动态库：Linux 设置 `LD_LIBRARY_PATH="$(rustc --print sysroot)/lib"`，macOS 设置 `DYLD_LIBRARY_PATH`，Windows PowerShell 将 `$(rustc --print sysroot)\bin` 加入 `PATH`（`cargo pn` 及批量脚本会自动处理）。
+> Running `pn` directly requires the `rustc_private` sysroot libraries on the dynamic library path (`LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on macOS, or `PATH` with `<sysroot>\bin` on Windows; `cargo pn` and batch scripts configure this automatically).
 
 ```bash
-# 分析指定 Cargo crate（支持多格式输出与 --por / --timer-order / --spec）
+# Analyze a Cargo crate
 cargo pn -p my_crate -m all --por --timer-order --format text,html,sarif
 cargo pn -p my_crate -m check --spec "INV: !deadlocked"
 
-# 批量检测 bench 目录（Linux/macOS 使用 detect.sh，Windows 使用 detect.ps1）
+# Batch-analyze benchmark crates (Linux/macOS: detect.sh, Windows: detect.ps1)
 ./detect.sh bench/tokio-async -m all --pn-analysis-dir=tmp/tokio
 .\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio
 ```
 
-常用调试选项：`--state-limit <N>`（`0` 不限）、`--threads <N>`、`--no-reduce`、`--no-state-eq-prune`、`--full`、`--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`、`--stop-after <STAGE>`。产物默认输出至 `<pn-analysis-dir>/<crate_name>/`（`report.txt`、纯离线 `report.html`、`report.sarif`、`incident_<k>_slice.dot`、`summary.json`）。
+Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-reduce`, `--no-state-eq-prune`, `--full`, `--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`, and `--stop-after <STAGE>`. Outputs land in `<pn-analysis-dir>/<crate_name>/` (`report.txt`, offline `report.html`, `report.sarif`, `incident_<k>_slice.dot`, `summary.json`).
 
-## 测试验证
+## Tests
 
 ```bash
-# 后端 5 个纯 Rust crate 单元测试（无需 rustc_private 运行时库）
+# Fast backend unit tests (no rustc_private runtime library needed)
 cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report
 
-# 前端库单测与端到端回归测试（需配置 sysroot 动态库路径）
+# Frontend library tests & end-to-end regression suite (requires sysroot lib/bin on path)
 cargo test --lib
 cargo test --test regression -- --nocapture
 ```
 
-## 文档与 AI Agent 指南
+## Documentation & Agent Guides
 
-- **架构与设计文档**：[docs/README.md](docs/README.md)（包含 [总体架构](docs/architecture.md)、[MIR 与 PTA 前端](docs/mir-frontend-and-pta.md)、[Petri 网建模](docs/petri-net-modeling.md)、[验证引擎与报告](docs/verification-and-reporting.md)、[误报与漏报分析](docs/false-positives-and-negatives.md) 及 `docs/diagrams/*.mmd`）。
-- **LLM 协同指南**：[AGENTS.md](AGENTS.md)、[src/AGENTS.md](src/AGENTS.md)、[crates/AGENTS.md](crates/AGENTS.md)。
+- **Design & Analysis Docs**: [docs/README.md](docs/README.md) ([简体中文文档](docs/zh-CN/README.md)) — [Architecture](docs/architecture.md), [MIR & PTA Frontend](docs/mir-frontend-and-pta.md), [Petri Net Modeling](docs/petri-net-modeling.md), [Verification & Reporting](docs/verification-and-reporting.md), [False Positives & Negatives](docs/false-positives-and-negatives.md), and `docs/diagrams/*.mmd`.
+- **LLM Context Guides**: [AGENTS.md](AGENTS.md), [src/AGENTS.md](src/AGENTS.md), [crates/AGENTS.md](crates/AGENTS.md).
 
 License: [MIT](LICENSE)
