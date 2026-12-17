@@ -1,0 +1,12 @@
+id = "lighthouse-pr1241"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/sigp/lighthouse/pull/1241"
+crate_name = "lighthouse"
+vulnerable_version = "base commit ce10db15da0d (beacon_node/operation_pool/src/lib.rs)"
+patched_version = "PR #1241 merged fix"
+driver_crate = "realbug-lighthouse-pr1241"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "PartialEq::eq double read-lock when comparing OperationPool with self"

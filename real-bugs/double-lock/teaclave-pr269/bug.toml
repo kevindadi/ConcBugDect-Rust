@@ -1,0 +1,12 @@
+id = "teaclave-pr269"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/apache/teaclave-sgx-sdk/pull/269"
+crate_name = "teaclave-sgx-sdk"
+vulnerable_version = "base commit 4fdac94b9f00 (samplecode/db-proxy/db-server/src/server/mod.rs)"
+patched_version = "PR #269 merged fix"
+driver_crate = "realbug-teaclave-pr269"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "std::sync::RwLock double read-lock in Server::db_get interleaved with writer"

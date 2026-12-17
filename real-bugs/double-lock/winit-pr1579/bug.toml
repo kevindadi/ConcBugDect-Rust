@@ -1,0 +1,12 @@
+id = "winit-pr1579"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/rust-windowing/winit/pull/1579"
+crate_name = "winit"
+vulnerable_version = "base commit 03335cef8514 (src/platform_impl/linux/x11/window.rs)"
+patched_version = "PR #1579 merged fix"
+driver_crate = "realbug-winit-pr1579"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "Interprocedural parking_lot::Mutex double-lock from set_fullscreen_inner into set_position_inner"

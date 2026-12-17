@@ -1,0 +1,12 @@
+id = "parity-ethereum-pr11764"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/openethereum/parity-ethereum/pull/11764"
+crate_name = "parity-ethereum"
+vulnerable_version = "base commit 1b0bbd50a4b7 (ethcore/private-tx/src/state_store.rs)"
+patched_version = "PR #11764 merged fix"
+driver_crate = "realbug-parity-ethereum-pr11764"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002"]
+summary = "Conflicting lock order between requests and syncing_hashes in PrivateStateStorage"

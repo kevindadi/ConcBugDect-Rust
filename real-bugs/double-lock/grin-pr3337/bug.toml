@@ -1,0 +1,12 @@
+id = "grin-pr3337"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/mimblewimble/grin/pull/3337"
+crate_name = "grin"
+vulnerable_version = "base commit e7d2c71ca6c9 (servers/src/mining/stratumserver.rs)"
+patched_version = "PR #3337 merged fix"
+driver_crate = "realbug-grin-pr3337"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "parking_lot::RwLock double read-lock inside JobTemplate struct literal"

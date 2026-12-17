@@ -1,0 +1,12 @@
+id = "qdrant-issue724"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/qdrant/qdrant/issues/724"
+crate_name = "qdrant"
+vulnerable_version = "commit a56f49135d02 (lib/collection/src/collection_manager/holders/proxy_segment.rs)"
+patched_version = "fixed post issue #724"
+driver_crate = "realbug-qdrant-issue724"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "Interprocedural parking_lot::RwLock double read-lock between search and add_deleted_points_condition_to_filter"

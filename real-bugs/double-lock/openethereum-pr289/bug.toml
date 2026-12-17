@@ -1,0 +1,12 @@
+id = "openethereum-pr289"
+category = "double-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/openethereum/openethereum/pull/289"
+crate_name = "openethereum"
+vulnerable_version = "base commit efb80e103249 (crates/ethcore/src/snapshot/service.rs)"
+patched_version = "PR #289 merged fix"
+driver_crate = "realbug-openethereum-pr289"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+summary = "parking_lot::Mutex double-lock in Service::feed_chunk error arm"

@@ -1,0 +1,12 @@
+id = "grin-pr3340"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "lockbud"
+reference = "https://github.com/mimblewimble/grin/pull/3340"
+crate_name = "grin"
+vulnerable_version = "base commit c7c9a32b9b85 (servers/src/mining/stratumserver.rs)"
+patched_version = "PR #3340 merged fix"
+driver_crate = "realbug-grin-pr3340"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002"]
+summary = "Conflicting lock order between workers_list and stratum_stats in WorkersList"
