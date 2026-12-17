@@ -345,6 +345,7 @@ impl PTACallbacks {
                 emit_atomic_ordering_segments: true,
                 emit_shared_mem: needs_shared_mem,
                 timer_ordering: self.options.config.timer_ordering,
+                enable_modular_summaries: self.options.config.enable_modular_summaries,
                 active_lazy_predicates: active_lazy_predicates.iter().copied().collect(),
                 ..LowerOptions::default()
             };

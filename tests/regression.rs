@@ -650,6 +650,24 @@ fn end_to_end_regression_suite() {
         res_enum_cegar.bug_count
     );
 
+    let res_shared_helper = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/shared-helper-summary-ok",
+        "shared-helper-summary-ok",
+        "shared-helper-summary-ok",
+        "deadlock",
+        "",
+    );
+    assert_eq!(
+        res_shared_helper.bug_count, 0,
+        "expected 0 deadlock bugs for `shared-helper-summary-ok`, got {}",
+        res_shared_helper.bug_count
+    );
+
     // 6. Custom temporal formula DSL & rich output artifact verification
     let spec_intra = run_bench_case(
         &repo_root,

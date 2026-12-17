@@ -262,6 +262,12 @@ fn make_options_parser() -> clap::Command {
                 .long("no-cegar")
                 .help("Disable counterexample-guided lazy predicate refinement (CEGAR)")
                 .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("no_summaries")
+                .long("no-summaries")
+                .help("Disable modular Pure/InlineLeaf function summaries")
+                .action(clap::ArgAction::SetTrue),
         );
     parser
 }
@@ -507,6 +513,9 @@ impl Options {
             self.config.cegar_max_iters = 0;
         } else if let Some(&iters) = matches.get_one::<usize>("cegar_iters") {
             self.config.cegar_max_iters = iters;
+        }
+        if matches.get_flag("no_summaries") {
+            self.config.enable_modular_summaries = false;
         }
 
         rustc_args.to_vec()

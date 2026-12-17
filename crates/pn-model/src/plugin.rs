@@ -8,6 +8,7 @@ use pn_ir::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alias_unifier::InvertedAliasLookup;
+use crate::summary::{FuncSummary, FuncSummaryTable, SummaryStep};
 use crate::{atomics, channels, condvar_sync, shared_mem, sync_locks, tasks, tokio_async};
 
 pub const DEFAULT_RWLOCK_CAPACITY: u16 = 10;
@@ -23,6 +24,7 @@ pub struct LowerOptions {
     pub emit_shared_mem: bool,
     pub timer_ordering: bool,
     pub model_weak_memory_store_buffer: bool,
+    pub enable_modular_summaries: bool,
     pub active_lazy_predicates: FxHashSet<(u32, u32)>,
 }
 
@@ -37,6 +39,7 @@ impl Default for LowerOptions {
             emit_shared_mem: true,
             timer_ordering: false,
             model_weak_memory_store_buffer: true,
+            enable_modular_summaries: true,
             active_lazy_predicates: FxHashSet::default(),
         }
     }
@@ -140,6 +143,7 @@ pub struct ResourceTable {
     pub shared_mem_lookup: InvertedAliasLookup<ResourceId>,
     pub func_places: FxHashMap<u32, (PlaceId, PlaceId, ExecUnitId)>,
     pub func_callees: FxHashMap<u32, Vec<u32>>,
+    pub func_summaries: FxHashMap<u32, FuncSummary>,
     pub cancellable_funcs: FxHashSet<u32>,
     pub held_guard_places: FxHashMap<(u32, AliasKey), HeldGuardMeta>,
     pub parked_waiter_places: FxHashMap<(u32, u32), ParkedWaiterMeta>,
@@ -346,8 +350,15 @@ pub fn compile_cir_to_net(
     net.unwind_sink = Some(unwind_sink);
     res.unwind_sink = Some(unwind_sink);
 
+    if opts.enable_modular_summaries {
+        res.func_summaries = FuncSummaryTable::compute(prog, db);
+    }
+
     // 1. Register ExecUnit + Function Start/End places.
     for func in &prog.funcs {
+        if res.func_summaries.contains_key(&func.id) {
+            continue;
+        }
         let fn_name = db.resolve(func.def_path).to_string();
         let unit_kind = if func.is_entry {
             ExecUnitKind::MainThread
@@ -1512,6 +1523,27 @@ fn lower_default_terminator(
             anchor,
             ..
         } => {
+            if callee_funcs.len() == 1
+                && let Some(summary) = ctx.res.func_summaries.get(&callee_funcs[0]).cloned()
+            {
+                match summary {
+                    FuncSummary::Pure => {
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_pure_call"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.connect_to_target(t, *target);
+                        return;
+                    }
+                    FuncSummary::InlineLeaf { steps } => {
+                        lower_inline_summary(ctx, bb, bb_last, &steps, *target, *anchor);
+                        return;
+                    }
+                }
+            }
             let resolved: Vec<(PlaceId, PlaceId)> = callee_funcs
                 .iter()
                 .filter_map(|fid| ctx.res.func_places.get(fid).map(|&(cs, ce, _)| (cs, ce)))
@@ -1767,6 +1799,159 @@ fn lower_predicate_stmt(
     }
     ctx.bb_last.insert(bb, next_pc);
     true
+}
+
+fn lower_inline_summary(
+    ctx: &mut LoweringCtx<'_>,
+    bb: u32,
+    bb_last: PlaceId,
+    steps: &[SummaryStep],
+    target: Option<u32>,
+    call_anchor: SourceAnchorId,
+) {
+    let mut cur_pc = bb_last;
+    let fn_name = ctx.func_label().to_string();
+
+    for (si, step) in steps.iter().enumerate() {
+        let is_last = si + 1 == steps.len();
+        match step {
+            SummaryStep::SharedMem { events, anchor } => {
+                let old_last = ctx.bb_last.insert(bb, cur_pc);
+                let model = shared_mem::SharedMemModel;
+                for &(alias, is_write, ty_name, ev_bb, ev_anchor) in events {
+                    let op = CirStmtOp::SharedMemAccess {
+                        alias,
+                        is_write,
+                        ty_name,
+                        bb: ev_bb,
+                        anchor: ev_anchor,
+                    };
+                    model.lower_stmt(ctx, bb, &op);
+                }
+                shared_mem::flush_block_shared_ops(ctx, bb, *anchor);
+                cur_pc = ctx.bb_last[&bb];
+                if let Some(prev) = old_last {
+                    ctx.bb_last.insert(bb, prev);
+                } else {
+                    ctx.bb_last.remove(&bb);
+                }
+                if is_last {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_inline_done{si}"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        call_anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, target);
+                }
+            }
+            SummaryStep::LockAcquire { anchor, .. } | SummaryStep::LockRelease { anchor, .. } => {
+                let (next_pc, synth_id, step_target) = if is_last {
+                    (None, None, target)
+                } else {
+                    let np = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_inline{si}"),
+                        *anchor,
+                    );
+                    let sid = u32::MAX - 1 - (si as u32);
+                    ctx.bb_start.insert(sid, np);
+                    (Some(np), Some(sid), Some(sid))
+                };
+
+                let term = match step {
+                    SummaryStep::LockAcquire {
+                        kind,
+                        guard_key,
+                        receiver_key,
+                        anchor,
+                    } => CirTerminator::LockAcquire {
+                        kind: *kind,
+                        guard_key: *guard_key,
+                        receiver_key: *receiver_key,
+                        target: step_target,
+                        unwind: None,
+                        anchor: *anchor,
+                    },
+                    SummaryStep::LockRelease {
+                        kind,
+                        guard_key,
+                        anchor,
+                    } => CirTerminator::LockRelease {
+                        guard_key: *guard_key,
+                        kind: *kind,
+                        target: step_target,
+                        is_cleanup: false,
+                        anchor: *anchor,
+                    },
+                    _ => unreachable!(),
+                };
+
+                let model = sync_locks::SyncLockModel;
+                if !model.lower_term(ctx, bb, cur_pc, &term) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_inline_noop{si}"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, step_target);
+                }
+
+                if let Some(sid) = synth_id {
+                    ctx.bb_start.remove(&sid);
+                }
+                if let Some(np) = next_pc {
+                    cur_pc = np;
+                }
+            }
+            SummaryStep::AtomicAccess {
+                atomic_key,
+                op,
+                ord,
+                anchor,
+            } => {
+                let (next_pc, synth_id, step_target) = if is_last {
+                    (None, None, target)
+                } else {
+                    let np = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_inline{si}"),
+                        *anchor,
+                    );
+                    let sid = u32::MAX - 1 - (si as u32);
+                    ctx.bb_start.insert(sid, np);
+                    (Some(np), Some(sid), Some(sid))
+                };
+
+                let term = CirTerminator::AtomicAccess {
+                    atomic_key: *atomic_key,
+                    op: *op,
+                    ord: *ord,
+                    target: step_target,
+                    anchor: *anchor,
+                };
+                let model = atomics::AtomicModel;
+                if !model.lower_term(ctx, bb, cur_pc, &term) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_inline_noop{si}"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, step_target);
+                }
+
+                if let Some(sid) = synth_id {
+                    ctx.bb_start.remove(&sid);
+                }
+                if let Some(np) = next_pc {
+                    cur_pc = np;
+                }
+            }
+        }
+    }
 }
 
 fn attach_uncommitted_effects_for_unit(

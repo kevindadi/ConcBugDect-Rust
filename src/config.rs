@@ -85,6 +85,9 @@ pub struct PnConfig {
     /// Maximum CEGAR counterexample-guided lazy predicate refinement iterations (0 disables CEGAR).
     #[serde(default = "default_cegar_max_iters")]
     pub cegar_max_iters: usize,
+    /// Enable modular Pure/InlineLeaf function summaries during Petri net lowering.
+    #[serde(default = "default_true")]
+    pub enable_modular_summaries: bool,
 }
 
 /// CFG back-edge retention policy for MIR -> CIR translation.
@@ -143,6 +146,7 @@ impl Default for PnConfig {
             timer_ordering: false,
             specs: BTreeMap::new(),
             cegar_max_iters: default_cegar_max_iters(),
+            enable_modular_summaries: true,
         }
     }
 }
