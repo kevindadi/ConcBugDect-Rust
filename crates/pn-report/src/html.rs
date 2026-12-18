@@ -10,6 +10,17 @@ use serde_json::{Value, json};
 
 use crate::model::{RefinedTrace, ReportEmitConfig};
 
+/// Aggregated net and state-graph metrics displayed when findings originate from
+/// multiple independent library-audit slices.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SliceAggregateStats {
+    pub places: usize,
+    pub transitions: usize,
+    pub states: usize,
+    pub edges: usize,
+    pub truncated: bool,
+}
+
 /// Generates a completely self-contained single-file interactive `report.html`
 /// (zero external stylesheets, scripts, fonts, or CDN URLs).
 pub fn render_html_report(
@@ -18,6 +29,21 @@ pub fn render_html_report(
     graph: &CsrStateGraph,
     report: &CheckReport,
     refined_traces: &[Option<RefinedTrace>],
+    cfg: &ReportEmitConfig,
+) -> String {
+    render_html_report_with_slices(net, db, graph, report, refined_traces, &[], None, cfg)
+}
+
+/// Like [`render_html_report`], but uses per-finding `slice_nets[idx]` (when provided)
+/// so multi-slice audits render accurate Petri-net fragments per incident.
+pub fn render_html_report_with_slices(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    graph: &CsrStateGraph,
+    report: &CheckReport,
+    refined_traces: &[Option<RefinedTrace>],
+    slice_nets: &[CompiledNet],
+    override_stats: Option<SliceAggregateStats>,
     cfg: &ReportEmitConfig,
 ) -> String {
     let mut files_payload = FxHashMap::default();
@@ -91,7 +117,8 @@ pub fn render_html_report(
             })
             .unwrap_or_default();
 
-        let net_slice = build_net_slice_json(net, trace);
+        let finding_net = slice_nets.get(idx).unwrap_or(net);
+        let net_slice = build_net_slice_json(finding_net, trace);
 
         incidents_json.push(json!({
             "index": idx + 1,
@@ -110,17 +137,28 @@ pub fn render_html_report(
         }));
     }
 
+    let (st_places, st_trans, st_states, st_edges, st_trunc) = match override_stats {
+        Some(agg) => (agg.places, agg.transitions, agg.states, agg.edges, agg.truncated),
+        None => (
+            net.places.len(),
+            net.transitions.len(),
+            graph.state_count(),
+            graph.edge_count(),
+            graph.truncated,
+        ),
+    };
+
     let payload = json!({
         "crateName": cfg.crate_name,
         "modes": cfg.modes_label,
         "bugCount": report.findings.len(),
         "confidence": format!("{:?}", db.confidence()),
         "stats": {
-            "places": net.places.len(),
-            "transitions": net.transitions.len(),
-            "states": graph.state_count(),
-            "edges": graph.edge_count(),
-            "truncated": graph.truncated,
+            "places": st_places,
+            "transitions": st_trans,
+            "states": st_states,
+            "edges": st_edges,
+            "truncated": st_trunc,
             "pInvariants": report.stats.p_invariants_found,
             "lpPruned": report.stats.lp_pruned_targets,
             "checkMs": (report.stats.elapsed.as_secs_f64() * 1000.0)
@@ -462,13 +500,28 @@ pub fn write_default_html_if_needed(
     refined_traces: &[Option<RefinedTrace>],
     cfg: &ReportEmitConfig,
 ) -> io::Result<()> {
-    write_html_file(
+    write_default_html_with_slices(net, db, graph, report, refined_traces, &[], None, cfg)
+}
+
+pub fn write_default_html_with_slices(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    graph: &CsrStateGraph,
+    report: &CheckReport,
+    refined_traces: &[Option<RefinedTrace>],
+    slice_nets: &[CompiledNet],
+    override_stats: Option<SliceAggregateStats>,
+    cfg: &ReportEmitConfig,
+) -> io::Result<()> {
+    let html = render_html_report_with_slices(
         net,
         db,
         graph,
         report,
         refined_traces,
+        slice_nets,
+        override_stats,
         cfg,
-        &cfg.output_dir.join("report.html"),
-    )
+    );
+    fs::write(cfg.output_dir.join("report.html"), html)
 }

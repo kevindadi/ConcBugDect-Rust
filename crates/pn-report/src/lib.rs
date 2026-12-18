@@ -12,6 +12,7 @@ use pn_check::CheckReport;
 use pn_engine::{CsrStateGraph, StaticPor};
 use pn_ir::{CompiledNet, DiagnosticDb};
 
+pub use html::{SliceAggregateStats, render_html_report, render_html_report_with_slices};
 pub use model::{RefinedStep, RefinedTrace, ReportEmitConfig, ReportFormat, WaitForEdge};
 pub use refiner::refine_finding_trace;
 
@@ -25,13 +26,36 @@ pub fn emit_all_outputs(
     report: &CheckReport,
     cfg: &ReportEmitConfig,
 ) -> io::Result<()> {
-    fs::create_dir_all(&cfg.output_dir)?;
-
     let refined_traces: Vec<Option<RefinedTrace>> = report
         .findings
         .iter()
         .map(|f| refine_finding_trace(net, db, graph, por, f))
         .collect();
+    emit_all_outputs_pre_refined(
+        net,
+        db,
+        graph,
+        report,
+        &refined_traces,
+        &[],
+        None,
+        cfg,
+    )
+}
+
+/// Emit all configured report formats using pre-refined traces and optional per-finding
+/// slice Petri nets (used by Two-Stage Library Audit where each finding comes from a distinct slice).
+pub fn emit_all_outputs_pre_refined(
+    net: &CompiledNet,
+    db: &DiagnosticDb,
+    graph: &CsrStateGraph,
+    report: &CheckReport,
+    refined_traces: &[Option<RefinedTrace>],
+    slice_nets: &[CompiledNet],
+    override_stats: Option<SliceAggregateStats>,
+    cfg: &ReportEmitConfig,
+) -> io::Result<()> {
+    fs::create_dir_all(&cfg.output_dir)?;
 
     if cfg.formats.contains(&ReportFormat::Text) {
         // Legacy-compatible mode-specific plain text files + unified report.txt
@@ -41,7 +65,7 @@ pub fn emit_all_outputs(
                 net,
                 db,
                 report,
-                &refined_traces,
+                refined_traces,
                 cfg,
                 cat,
                 mode_hdr,
@@ -78,7 +102,7 @@ pub fn emit_all_outputs(
                 net,
                 db,
                 report,
-                &refined_traces,
+                refined_traces,
                 cfg,
                 None,
                 &cfg.modes_label,
@@ -90,26 +114,36 @@ pub fn emit_all_outputs(
 
     if cfg.emit_slice_dots {
         for (idx, f) in report.findings.iter().enumerate() {
+            let finding_net = slice_nets.get(idx).unwrap_or(net);
             let dot_path = cfg.output_dir.join(format!("incident_{}_slice.dot", idx + 1));
             slice_dot::write_counterexample_slice_dot(
-                net,
+                finding_net,
                 db,
                 f,
-                refined_traces[idx].as_ref(),
+                refined_traces.get(idx).and_then(|o| o.as_ref()),
                 &dot_path,
             )?;
         }
     }
 
     if cfg.formats.contains(&ReportFormat::Html) {
-        html::write_default_html_if_needed(net, db, graph, report, &refined_traces, cfg)?;
+        html::write_default_html_with_slices(
+            net,
+            db,
+            graph,
+            report,
+            refined_traces,
+            slice_nets,
+            override_stats,
+            cfg,
+        )?;
     }
 
     if cfg.formats.contains(&ReportFormat::Sarif) {
         sarif::write_sarif_file(
             db,
             report,
-            &refined_traces,
+            refined_traces,
             cfg,
             &cfg.output_dir.join("report.sarif"),
         )?;

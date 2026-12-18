@@ -514,6 +514,20 @@ pub struct CirBlock {
     pub anchor: SourceAnchorId,
 }
 
+/// Borrow / ownership kind of a function's first parameter when it acts as a method receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ReceiverMutability {
+    /// Free function or associated constructor without a `self` receiver.
+    #[default]
+    None,
+    /// Shared reference receiver (`&self` / `Pin<&Self>`).
+    SharedRef,
+    /// Exclusive mutable reference receiver (`&mut self` / `Pin<&mut Self>`).
+    MutRef,
+    /// By-value consuming receiver (`self`, including `Box<Self>` / `Arc<Self>` / `Rc<Self>`).
+    Owned,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CirFunc {
     pub id: u32,
@@ -521,6 +535,18 @@ pub struct CirFunc {
     pub is_coroutine: bool,
     pub is_entry: bool,
     pub is_concurrent_root: bool,
+    /// Whether this function/method is part of the crate's public API surface.
+    #[serde(default)]
+    pub is_public: bool,
+    /// Receiver mutability when this function is an inherent/trait method (or async method).
+    #[serde(default)]
+    pub receiver_mutability: ReceiverMutability,
+    /// Canonical interned receiver type key when `receiver_mutability != None`.
+    #[serde(default)]
+    pub receiver_type: Option<Spur>,
+    /// Whether this function is a `Drop::drop` implementation or compiler drop glue.
+    #[serde(default)]
+    pub is_drop_impl: bool,
     pub locals: Vec<CirLocal>,
     pub projected_guards: Vec<CirLocal>,
     #[serde(default)]
