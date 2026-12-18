@@ -2,7 +2,7 @@ extern crate rustc_driver;
 extern crate rustc_hir;
 
 use std::fmt::{Debug, Formatter, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use log::{debug, error, info};
@@ -22,7 +22,7 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use serde::Serialize;
 
 use crate::config::AliasUnknownPolicy;
-use crate::frontend::{CallGraph, KeyApiRegex};
+use crate::frontend::{CallGraph, CrateExpansionPolicy, KeyApiRegex};
 use crate::memory::alias_engine::AliasEngine;
 use crate::options::{DetectorKind, Options, StopAfter};
 use crate::util::mem_watcher::MemoryWatcher;
@@ -197,9 +197,23 @@ impl PTACallbacks {
             })
             .collect();
 
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                self.options
+                    .input_file
+                    .as_ref()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            });
+        let expansion_policy = CrateExpansionPolicy::from_options(
+            &current_crate_name,
+            &self.options,
+            manifest_dir.as_deref(),
+        );
+
         let mut callgraph = CallGraph::new();
         let key_api_regex = KeyApiRegex::new(&self.options.config);
-        callgraph.analyze(instances.clone(), tcx, &key_api_regex);
+        callgraph.analyze(instances.clone(), tcx, &key_api_regex, &expansion_policy);
 
         if self.options.dump_options.dump_mir {
             self.dump_mir_dots(tcx, &instances);
@@ -220,14 +234,19 @@ impl PTACallbacks {
 
         // Single-pass MIR -> Compiler-Independent CIR + DiagnosticDb extraction + Points-to analysis
         let (discovered_indirect, mut alias_engine) = {
-            let engine = AliasEngine::new(tcx, &callgraph, &self.options.config);
+            let engine = AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
             let d = callgraph.collect_indirect_callees_via_pta(tcx, &engine);
             (d, engine)
         };
         if !discovered_indirect.is_empty() {
             drop(alias_engine);
-            callgraph.resolve_indirect_callees_via_pta(tcx, discovered_indirect, &key_api_regex);
-            alias_engine = AliasEngine::new(tcx, &callgraph, &self.options.config);
+            callgraph.resolve_indirect_callees_via_pta(
+                tcx,
+                discovered_indirect,
+                &key_api_regex,
+                &expansion_policy,
+            );
+            alias_engine = AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
         }
         let (cir, mut db) = crate::frontend::extract_mir_cir(
             tcx,
@@ -235,6 +254,7 @@ impl PTACallbacks {
             &mut alias_engine,
             &self.options,
             &key_api_regex,
+            &expansion_policy,
         );
 
         if self.options.dump_options.dump_cir {

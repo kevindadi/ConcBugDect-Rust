@@ -91,6 +91,23 @@ pub struct PnConfig {
     /// Force running structural Siphon/Trap deadlock verification alongside explicit search.
     #[serde(default)]
     pub enable_symbolic_check: bool,
+    /// Cross-crate MIR expansion scope: `workspace` (default) or `local`.
+    #[serde(default)]
+    pub expand_scope: CrateExpandScope,
+    /// Explicit extra crate names whose MIR may be expanded across crate boundaries.
+    #[serde(default)]
+    pub expand_crates: Vec<String>,
+}
+
+/// Default scope for cross-crate MIR expansion in call-graph and CIR construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CrateExpandScope {
+    /// Expand only the target crate currently being analyzed (`LOCAL_CRATE`).
+    Local,
+    /// Automatically expand sibling Cargo workspace members, stopping at modeled primitive boundaries.
+    #[default]
+    Workspace,
 }
 
 /// CFG back-edge retention policy for MIR -> CIR translation.
@@ -151,6 +168,8 @@ impl Default for PnConfig {
             cegar_max_iters: default_cegar_max_iters(),
             enable_modular_summaries: true,
             enable_symbolic_check: false,
+            expand_scope: CrateExpandScope::default(),
+            expand_crates: Vec::new(),
         }
     }
 }

@@ -9,8 +9,9 @@ use std::collections::{VecDeque, hash_map::RandomState};
 use std::fs;
 use std::path::Path;
 
-use crate::memory::pointsto::AliasId;
 use crate::frontend::api_regex::KeyApiRegex;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
+use crate::memory::pointsto::AliasId;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::visit::Visitor;
@@ -18,7 +19,7 @@ use rustc_middle::mir::{
     BasicBlock, Body, Local, LocalDecl, LocalKind, Location, Operand, Place, Terminator,
     TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TyKind, TypeVisitableExt, TypingEnv};
 use rustc_span::Spanned;
 
 pub type InstanceId = NodeIndex;
@@ -177,6 +178,7 @@ impl<'tcx> CallGraph<'tcx> {
         tcx: TyCtxt<'tcx>,
         discovered: Vec<(InstanceId, DefId, BasicBlock, Location, Vec<Instance<'tcx>>)>,
         key_api_regex: &KeyApiRegex,
+        expansion_policy: &CrateExpansionPolicy,
     ) -> bool {
         let mut new_instances: Vec<Instance<'tcx>> = Vec::new();
         for (caller_idx, caller_def, bb_idx, loc, targets) in discovered {
@@ -194,7 +196,9 @@ impl<'tcx> CallGraph<'tcx> {
             }
             for target_inst in targets {
                 let tdef = target_inst.def_id();
-                let expand = tdef.is_local() && tcx.is_mir_available(tdef);
+                let expand = matches!(target_inst.def, ty::InstanceKind::Item(_))
+                    && !target_inst.args.has_non_region_param()
+                    && expansion_policy.should_expand_def(tcx, tdef, key_api_regex);
                 let was_new = !self.instance_index.contains_key(&target_inst);
                 let target_idx = self.insert_instance(if expand {
                     CallGraphNode::WithBody(target_inst)
@@ -218,7 +222,7 @@ impl<'tcx> CallGraph<'tcx> {
         if new_instances.is_empty() {
             return false;
         }
-        self.analyze(new_instances, tcx, key_api_regex);
+        self.analyze(new_instances, tcx, key_api_regex, expansion_policy);
         true
     }
 
@@ -287,6 +291,7 @@ impl<'tcx> CallGraph<'tcx> {
         instances: Vec<Instance<'tcx>>,
         tcx: TyCtxt<'tcx>,
         key_api_regex: &KeyApiRegex,
+        expansion_policy: &CrateExpansionPolicy,
     ) {
         let mut scheduled = FxHashSet::default();
         let mut pending = instances
@@ -303,11 +308,19 @@ impl<'tcx> CallGraph<'tcx> {
             if body.source.promoted.is_some() {
                 continue;
             }
-            let mut collector =
-                CallSiteCollector::new(caller, caller_idx, body, tcx, key_api_regex);
+            let mut collector = CallSiteCollector::new(
+                caller,
+                caller_idx,
+                body,
+                tcx,
+                key_api_regex,
+                expansion_policy,
+            );
             collector.visit_body(body);
             for (callee, location) in collector.finish() {
-                let expand_callee = callee.def_id().is_local() && tcx.is_mir_available(callee.def_id());
+                let expand_callee = matches!(callee.def, ty::InstanceKind::Item(_))
+                    && !callee.args.has_non_region_param()
+                    && expansion_policy.should_expand_def(tcx, callee.def_id(), key_api_regex);
                 let callee_idx = self.insert_instance(if expand_callee {
                     CallGraphNode::WithBody(callee)
                 } else {
@@ -403,6 +416,7 @@ struct CallSiteCollector<'a, 'tcx> {
     callsites: Vec<(Instance<'tcx>, CallSiteLocation)>,
     typing_env: TypingEnv<'tcx>,
     key_api_regex: &'a KeyApiRegex,
+    expansion_policy: &'a CrateExpansionPolicy,
 }
 
 impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
@@ -412,6 +426,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         body: &'a Body<'tcx>,
         tcx: TyCtxt<'tcx>,
         key_api_regex: &'a KeyApiRegex,
+        expansion_policy: &'a CrateExpansionPolicy,
     ) -> Self {
         let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
         Self {
@@ -422,6 +437,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
             callsites: Vec::new(),
             typing_env,
             key_api_regex,
+            expansion_policy,
         }
     }
 
@@ -565,6 +581,19 @@ pub fn collect_local_custom_drop_defs<'tcx>(
     ty: ty::Ty<'tcx>,
     depth: usize,
 ) -> Vec<(DefId, GenericArgs<'tcx>)> {
+    collect_custom_drop_defs_matching(tcx, typing_env, ty, depth, &|did| did.is_local())
+}
+
+pub fn collect_custom_drop_defs_matching<'tcx, F>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: ty::Ty<'tcx>,
+    depth: usize,
+    allow_dtor: &F,
+) -> Vec<(DefId, GenericArgs<'tcx>)>
+where
+    F: Fn(DefId) -> bool,
+{
     let mut out = Vec::new();
     if depth > 3 || !ty.needs_drop(tcx, typing_env) {
         return out;
@@ -572,38 +601,41 @@ pub fn collect_local_custom_drop_defs<'tcx>(
     match *ty.kind() {
         TyKind::Adt(adt, args) => {
             if let Some(dtor) = adt.destructor(tcx)
-                && dtor.did.is_local()
+                && allow_dtor(dtor.did)
             {
                 out.push((dtor.did, args));
             }
             for variant in adt.variants() {
                 for field in &variant.fields {
                     let fty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, args));
-                    out.extend(collect_local_custom_drop_defs(
+                    out.extend(collect_custom_drop_defs_matching(
                         tcx,
                         typing_env,
                         fty,
                         depth + 1,
+                        allow_dtor,
                     ));
                 }
             }
         }
         TyKind::Tuple(elems) => {
             for elem in elems {
-                out.extend(collect_local_custom_drop_defs(
+                out.extend(collect_custom_drop_defs_matching(
                     tcx,
                     typing_env,
                     elem,
                     depth + 1,
+                    allow_dtor,
                 ));
             }
         }
         TyKind::Array(elem, _) => {
-            out.extend(collect_local_custom_drop_defs(
+            out.extend(collect_custom_drop_defs_matching(
                 tcx,
                 typing_env,
                 elem,
                 depth + 1,
+                allow_dtor,
             ));
         }
         _ => {}
@@ -692,9 +724,13 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                 self.typing_env,
                 ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
             );
-            for (dtor_did, dtor_substs) in
-                collect_local_custom_drop_defs(self.tcx, self.typing_env, drop_ty, 0)
-            {
+            for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
+                self.tcx,
+                self.typing_env,
+                drop_ty,
+                0,
+                &|did| self.expansion_policy.should_expand_def(self.tcx, did, self.key_api_regex),
+            ) {
                 if let Some(callee) = self.resolve_instance(dtor_did, dtor_substs) {
                     self.callsites
                         .push((callee, CallSiteLocation::Direct(location)));

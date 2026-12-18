@@ -17,8 +17,9 @@ use rustc_middle::ty::TypingEnv;
 
 use super::analysis::PointerAnalysis;
 use super::result::PointsToResult;
-use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 use crate::frontend::callgraph::CallGraph;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
+use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 
 pub struct PtaAliasAnalysis<'a, 'tcx> {
     pta: PointerAnalysis<'tcx>,
@@ -38,8 +39,18 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         callgraph: &'a CallGraph<'tcx>,
         k: usize,
     ) -> Self {
+        Self::with_policy(tcx, callgraph, k, CrateExpansionPolicy::local_only(""))
+    }
+
+    /// Shim using call-site sensitivity depth `k` and a layered crate expansion policy.
+    pub fn with_policy(
+        tcx: rustc_middle::ty::TyCtxt<'tcx>,
+        callgraph: &'a CallGraph<'tcx>,
+        k: usize,
+        expansion_policy: CrateExpansionPolicy,
+    ) -> Self {
         Self {
-            pta: PointerAnalysis::with_k(tcx, k),
+            pta: PointerAnalysis::with_k_and_policy(tcx, k, expansion_policy),
             callgraph,
             result: None,
         }

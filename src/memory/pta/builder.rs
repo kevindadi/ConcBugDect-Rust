@@ -29,6 +29,7 @@ use super::context::Context;
 use super::loc::{AllocSite, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
 use super::typeutil::leaf_field_paths;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::ownership;
 
 /// A call site recorded during constraint building, to be resolved by the
@@ -243,6 +244,7 @@ pub fn build_body<'a, 'tcx>(
     ctx: Context,
     caller: Instance<'tcx>,
     registry: &ModelRegistry,
+    expansion_policy: &'a CrateExpansionPolicy,
     arena: &mut LocArena,
     constraints: &mut ConstraintSet,
     closure_envs: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
@@ -260,6 +262,7 @@ pub fn build_body<'a, 'tcx>(
         ctx,
         caller,
         typing_env,
+        expansion_policy,
         arena,
         constraints,
         closure_envs,
@@ -369,6 +372,7 @@ struct ConstraintBuilder<'a, 'tcx> {
     ctx: Context,
     caller: Instance<'tcx>,
     typing_env: TypingEnv<'tcx>,
+    expansion_policy: &'a CrateExpansionPolicy,
     arena: &'a mut LocArena,
     constraints: &'a mut ConstraintSet,
     /// Closure DefId → def-site environment heaps, threaded up to the driver so
@@ -501,7 +505,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         );
         let inst = match *ty.kind() {
             ty::TyKind::FnDef(did, substs) => {
-                if !did.is_local() || substs.has_non_region_param() {
+                if !self.expansion_policy.allows_closure_or_fn_target(self.tcx, did)
+                    || substs.has_non_region_param()
+                {
                     return None;
                 }
                 Instance::try_resolve(self.tcx, self.typing_env, did, substs.skip_binder())
@@ -509,7 +515,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     .flatten()?
             }
             ty::TyKind::Closure(did, substs) => {
-                if !did.is_local() || substs.has_non_region_param() {
+                if !self.expansion_policy.allows_closure_or_fn_target(self.tcx, did)
+                    || substs.has_non_region_param()
+                {
                     return None;
                 }
                 Instance::try_resolve(self.tcx, self.typing_env, did, substs)
@@ -518,7 +526,11 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             }
             _ => return None,
         };
-        if !inst.def_id().is_local() || inst.args.has_non_region_param() {
+        if !self
+            .expansion_policy
+            .allows_closure_or_fn_target(self.tcx, inst.def_id())
+            || inst.args.has_non_region_param()
+        {
             return None;
         }
         let empty = self.arena.empty_path();
@@ -813,10 +825,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             empty,
         );
         if let Some(substs) = closure_substs
-            && def_id.is_local()
+            && self
+                .expansion_policy
+                .allows_closure_or_fn_target(self.tcx, def_id)
             && !substs.has_non_region_param()
             && let Ok(Some(inst)) = Instance::try_resolve(self.tcx, self.typing_env, def_id, substs)
-            && inst.def_id().is_local()
+            && self
+                .expansion_policy
+                .allows_closure_or_fn_target(self.tcx, inst.def_id())
             && !inst.args.has_non_region_param()
         {
             let ck = self.arena.ci_key(clo_heap);
@@ -945,11 +961,15 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             self.typing_env,
             ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
         );
-        let dtor_defs = crate::frontend::callgraph::collect_local_custom_drop_defs(
+        let dtor_defs = crate::frontend::callgraph::collect_custom_drop_defs_matching(
             self.tcx,
             self.typing_env,
             drop_ty,
             0,
+            &|did| {
+                self.expansion_policy
+                    .allows_closure_or_fn_target(self.tcx, did)
+            },
         );
         if dtor_defs.is_empty() {
             return;

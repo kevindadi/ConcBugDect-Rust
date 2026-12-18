@@ -25,6 +25,10 @@ OPTIONS:
     --no-state-eq-prune            Disable LP state-equation reachability pruning
     --full                         Translate all functions (disables entry-reachable filtering)
     --no-concurrent-roots          Disable translating extra concurrent root functions
+    --expand-scope <SCOPE>         Cross-crate MIR expansion scope: workspace (default) or local
+    --expand-crates <CRATES>       Comma-separated extra crates to expand across crate boundaries
+    -l, --crate-whitelist <CRATES> Analyze only local crate + listed crates (disables auto workspace)
+    -b, --crate-blacklist <CRATES> Exclude listed crates from cross-crate expansion
 
 VISUALIZATION OPTIONS:
         --viz-callgraph            Emit callgraph.dot

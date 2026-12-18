@@ -20,7 +20,7 @@ use rustc_middle::mir::{
     AggregateKind, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, ProjectionElem,
     RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, UnOp, VarDebugInfoContents,
 };
-use rustc_middle::ty::{self, EarlyBinder, Instance, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, EarlyBinder, Instance, InstanceKind, TyCtxt, TyKind, TypeVisitableExt, TypingEnv};
 use rustc_span::{BytePos, Span};
 
 use crate::config::CycleRetentionPolicy;
@@ -28,15 +28,16 @@ use crate::frontend::api_regex::KeyApiRegex;
 use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
 use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
-    classify_thread_control, collect_local_custom_drop_defs,
+    classify_thread_control, collect_custom_drop_defs_matching,
 };
 use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
 };
+use crate::frontend::crate_scope::{CrateExpansionPolicy, should_ignore_function};
 use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, rvalue_read_places};
 use crate::memory::alias_engine::AliasEngine;
 use crate::memory::pointsto::AliasId;
-use crate::options::{CrateNameList, Options};
+use crate::options::Options;
 use crate::util::{format_name, has_pn_attribute};
 
 /// Extract compiler-independent `CirProgram` + `DiagnosticDb` from the monomorphized CallGraph.
@@ -46,6 +47,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
     alias_engine: &mut AliasEngine<'analysis, 'tcx>,
     options: &Options,
     key_api_regex: &KeyApiRegex,
+    expansion_policy: &CrateExpansionPolicy,
 ) -> (CirProgram, DiagnosticDb) {
     let mut db = DiagnosticDb::new();
 
@@ -56,7 +58,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
     }
 
     let reachable = compute_reachable_instances(tcx, callgraph, options);
-    let detected_mpsc_bound = detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), options);
+    let detected_mpsc_bound = detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), expansion_policy);
 
     // Collect only functions that actually produce translated MIR bodies so external/WithoutBody
     // callees (e.g. `std::thread::scope`) do not mask higher-order closure arguments.
@@ -71,11 +73,16 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
         }
         let instance = *node.instance();
         let def_id = instance.def_id();
-        if !tcx.is_mir_available(def_id) {
+        if !matches!(instance.def, InstanceKind::Item(_))
+            || instance.args.has_non_region_param()
+            || !tcx.is_mir_available(def_id)
+        {
             continue;
         }
         let fn_name_fmt = format_name(def_id);
-        if !crate_filter_match(options, &fn_name_fmt) || should_ignore_function(&fn_name_fmt) {
+        if !expansion_policy.allows_def_for_cir(tcx, def_id)
+            || should_ignore_function(&fn_name_fmt)
+        {
             continue;
         }
         if !seen_defs.insert(def_id) {
@@ -224,7 +231,7 @@ fn detect_mpsc_bound<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     reachable: Option<&FxHashSet<InstanceId>>,
-    options: &Options,
+    expansion_policy: &CrateExpansionPolicy,
 ) -> Option<u16> {
     for (node_idx, node) in callgraph.node_references_manual() {
         if let Some(set) = reachable
@@ -234,7 +241,11 @@ fn detect_mpsc_bound<'tcx>(
         }
         let inst = *node.instance();
         let def_id = inst.def_id();
-        if !tcx.is_mir_available(def_id) || !crate_filter_match(options, &format_name(def_id)) {
+        if !matches!(inst.def, InstanceKind::Item(_))
+            || inst.args.has_non_region_param()
+            || !tcx.is_mir_available(def_id)
+            || !expansion_policy.allows_def_for_cir(tcx, def_id)
+        {
             continue;
         }
         let body = tcx.instance_mir(inst.def);
@@ -258,53 +269,6 @@ fn detect_mpsc_bound<'tcx>(
         }
     }
     None
-}
-
-fn crate_filter_match(options: &Options, func_name: &str) -> bool {
-    let norm_fn = func_name.replace('-', "_");
-    let norm_crate = options.crate_name.replace('-', "_");
-    let include = match &options.crate_filter {
-        CrateNameList::White(list) if !list.is_empty() => list
-            .iter()
-            .any(|c| norm_fn.starts_with(&c.replace('-', "_"))),
-        _ => norm_fn.starts_with(&norm_crate),
-    };
-    let exclude = match &options.crate_filter {
-        CrateNameList::Black(list) if !list.is_empty() => list
-            .iter()
-            .any(|c| norm_fn.starts_with(&c.replace('-', "_"))),
-        _ => false,
-    };
-    include && !exclude
-}
-
-fn should_ignore_function(func_name: &str) -> bool {
-    const IGNORED: &[&str] = &[
-        "::serialize",
-        "::serialize_",
-        "::deserialize",
-        "::deserialize_",
-        "::serde",
-        "::serde_json",
-        "::serde_yaml",
-        "::serde_with",
-        "::__serde",
-        "::__private",
-        "::Serializer::",
-        "::Deserializer::",
-        "::Serialize::",
-        "::Deserialize::",
-        "::visit_",
-        "::Visitor::visit",
-        "::fmt::",
-        "::Debug::fmt",
-        "::core::fmt",
-        "::alloc::fmt",
-        "::tests::",
-        "::test::",
-        "::bench",
-    ];
-    IGNORED.iter().any(|pat| func_name.contains(pat))
 }
 
 fn intern_span<'tcx>(
@@ -2669,9 +2633,13 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
             let drop_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
-            for (dtor_did, dtor_substs) in
-                collect_local_custom_drop_defs(tcx, drop_typing_env, drop_ty, 0)
-            {
+            for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
+                tcx,
+                drop_typing_env,
+                drop_ty,
+                0,
+                &|did| func_id_by_def.contains_key(&did),
+            ) {
                 if let Ok(Some(inst)) =
                     Instance::try_resolve(tcx, drop_typing_env, dtor_did, dtor_substs)
                     && let Some(&fid) = func_id_by_def.get(&inst.def_id())

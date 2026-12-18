@@ -12,9 +12,10 @@ extern crate rustc_middle;
 use rustc_middle::ty::{Instance, TyCtxt};
 
 use crate::config::PnConfig;
+use crate::frontend::callgraph::CallGraph;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 use crate::memory::pta::PtaAliasAnalysis;
-use crate::frontend::callgraph::CallGraph;
 
 pub struct AliasEngine<'a, 'tcx> {
     /// Whole-program field-sensitive / k-CFA engine (already solved).
@@ -22,11 +23,21 @@ pub struct AliasEngine<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> AliasEngine<'a, 'tcx> {
-    /// Construct the engine with the configured call-site sensitivity (`k`).
-    /// The PTA is built (constraints solved) eagerly here so subsequent queries
-    /// are cheap.
-    pub fn new(tcx: TyCtxt<'tcx>, callgraph: &'a CallGraph<'tcx>, config: &PnConfig) -> Self {
-        let mut pta = PtaAliasAnalysis::with_k(tcx, callgraph, config.pta_k);
+    /// Construct the engine with the configured call-site sensitivity (`k`) and
+    /// cross-crate expansion policy. The PTA is built (constraints solved)
+    /// eagerly here so subsequent queries are cheap.
+    pub fn new(
+        tcx: TyCtxt<'tcx>,
+        callgraph: &'a CallGraph<'tcx>,
+        config: &PnConfig,
+        expansion_policy: &CrateExpansionPolicy,
+    ) -> Self {
+        let mut pta = PtaAliasAnalysis::with_policy(
+            tcx,
+            callgraph,
+            config.pta_k,
+            expansion_policy.clone(),
+        );
         pta.build();
         Self { pta }
     }

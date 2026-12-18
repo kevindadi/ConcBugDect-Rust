@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 
-use crate::config::{AliasUnknownPolicy, PnConfig, ReportLevel};
+use crate::config::{AliasUnknownPolicy, CrateExpandScope, PnConfig, ReportLevel};
 use clap::{Arg, ArgGroup, Command};
 use rustc_session::EarlyDiagCtxt;
 
@@ -164,17 +164,36 @@ fn make_options_parser() -> clap::Command {
         )
         .arg(
             Arg::new("crate_whitelist")
+                .short('l')
                 .long("crate-whitelist")
                 .value_name("CRATES")
-                .help("Comma-separated crate names to analyze (only these crates)")
-                .value_delimiter(','),
+                .help("Comma-separated crate names to analyze (disables automatic workspace expansion)")
+                .value_delimiter(',')
+                .action(clap::ArgAction::Append),
         )
         .arg(
             Arg::new("crate_blacklist")
+                .short('b')
                 .long("crate-blacklist")
                 .value_name("CRATES")
-                .help("Comma-separated crate names to exclude from analysis")
-                .value_delimiter(','),
+                .help("Comma-separated crate names to exclude from cross-crate expansion")
+                .value_delimiter(',')
+                .action(clap::ArgAction::Append),
+        )
+        .arg(
+            Arg::new("expand_scope")
+                .long("expand-scope")
+                .value_name("SCOPE")
+                .help("Cross-crate MIR expansion scope: workspace (default) or local")
+                .value_parser(["local", "workspace"]),
+        )
+        .arg(
+            Arg::new("expand_crates")
+                .long("expand-crates")
+                .value_name("CRATES")
+                .help("Comma-separated extra crate names to expand across crate boundaries")
+                .value_delimiter(',')
+                .action(clap::ArgAction::Append),
         )
         .arg(
             Arg::new("no_reduce")
@@ -482,6 +501,15 @@ impl Options {
         } else if let Some(crates) = matches.get_many::<String>("crate_blacklist") {
             self.crate_filter = CrateNameList::Black(crates.cloned().collect());
         }
+        if let Some(scope) = matches.get_one::<String>("expand_scope") {
+            self.config.expand_scope = match scope.as_str() {
+                "local" => CrateExpandScope::Local,
+                _ => CrateExpandScope::Workspace,
+            };
+        }
+        if let Some(crates) = matches.get_many::<String>("expand_crates") {
+            self.config.expand_crates.extend(crates.cloned());
+        }
         if matches.get_flag("no_reduce") {
             self.config.reduce_net = false;
         }
@@ -626,5 +654,35 @@ mod tests {
             options.analysis_output_dir(),
             PathBuf::from("./tmp/pn-tests/dr_1")
         );
+    }
+
+    #[test]
+    fn parses_cross_crate_expansion_flags() {
+        let mut opts = Options::default();
+        assert_eq!(opts.config.expand_scope, CrateExpandScope::Workspace);
+        opts.parse_from_args(&[
+            "--expand-scope".to_string(),
+            "local".to_string(),
+            "--expand-crates".to_string(),
+            "foo,bar-baz".to_string(),
+            "-l".to_string(),
+            "dep_a".to_string(),
+        ]);
+        assert_eq!(opts.config.expand_scope, CrateExpandScope::Local);
+        assert_eq!(
+            opts.config.expand_crates,
+            vec!["foo".to_string(), "bar-baz".to_string()]
+        );
+        match opts.crate_filter {
+            CrateNameList::White(v) => assert_eq!(v, vec!["dep_a".to_string()]),
+            CrateNameList::Black(_) => panic!("expected whitelist"),
+        }
+
+        let mut opts_black = Options::default();
+        opts_black.parse_from_args(&["-b".to_string(), "dep_b".to_string()]);
+        match opts_black.crate_filter {
+            CrateNameList::Black(v) => assert_eq!(v, vec!["dep_b".to_string()]),
+            CrateNameList::White(_) => panic!("expected blacklist"),
+        }
     }
 }

@@ -25,6 +25,7 @@ use super::loc::{AbstractLoc, CiKey, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
 use super::result::PointsToResult;
 use super::solver::Solver;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
 
 /// Upper bound on closure environment fields eagerly bound per closure. Only
 /// fields that were actually captured have heap entries; unused slots get empty
@@ -65,6 +66,7 @@ pub struct PointerAnalysis<'tcx> {
     /// Unresolved indirect / `dyn Fn` calls awaiting fixed-point target discovery inside `solve`.
     indirect_calls: Vec<(Instance<'tcx>, u32, Context, PendingCall<'tcx>)>,
     bound_indirect: FxHashSet<(u32, u32, Instance<'tcx>)>,
+    expansion_policy: CrateExpansionPolicy,
 }
 
 impl<'tcx> PointerAnalysis<'tcx> {
@@ -75,6 +77,16 @@ impl<'tcx> PointerAnalysis<'tcx> {
     /// Create an analysis with call-site sensitivity depth `k` (`0` = context
     /// insensitive, `1` = last call site, etc.).
     pub fn with_k(tcx: TyCtxt<'tcx>, k: usize) -> Self {
+        Self::with_k_and_policy(tcx, k, CrateExpansionPolicy::local_only(""))
+    }
+
+    /// Create an analysis with call-site sensitivity depth `k` and a layered
+    /// cross-crate expansion policy.
+    pub fn with_k_and_policy(
+        tcx: TyCtxt<'tcx>,
+        k: usize,
+        expansion_policy: CrateExpansionPolicy,
+    ) -> Self {
         Self {
             tcx,
             arena: LocArena::default(),
@@ -93,6 +105,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             fn_obj_ids: FxHashMap::default(),
             indirect_calls: Vec::new(),
             bound_indirect: FxHashSet::default(),
+            expansion_policy,
         }
     }
 
@@ -135,6 +148,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 ctx.clone(),
                 inst,
                 &self.registry,
+                &self.expansion_policy,
                 &mut self.arena,
                 &mut self.constraints,
                 &mut self.closure_envs,
@@ -283,7 +297,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
     ) {
         if pc.is_fn_trait_call
             && Self::is_closure(self.tcx, callee)
-            && callee.def_id().is_local()
+            && self
+                .expansion_policy
+                .allows_closure_or_fn_target(self.tcx, callee.def_id())
         {
             let mut unpacked: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
             unpacked.push(pc.args.first().copied().flatten());
@@ -463,7 +479,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     }
                 }
                 for callee in resolved_insts {
-                    if !callee.def_id().is_local()
+                    if !self
+                        .expansion_policy
+                        .allows_closure_or_fn_target(self.tcx, callee.def_id())
                         || callee.args.has_non_region_param()
                         || !Self::is_user_item(self.tcx, callee)
                     {
