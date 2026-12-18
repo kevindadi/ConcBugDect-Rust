@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["store"]
+
+[package]
+name = "workspace-deadlock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ws-store = { path = "store" }

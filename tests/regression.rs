@@ -736,5 +736,76 @@ fn end_to_end_regression_suite() {
         spec_ok.bug_count
     );
 
+    // 7. Layered cross-crate MIR expansion policy across Cargo workspace members
+    let res_ws_default = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "workspace-deadlock",
+        "workspace-deadlock-default",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_ws_default.bug_count > 0,
+        "expected cross-crate deadlock bugs > 0 under default Workspace scope, got 0"
+    );
+
+    let res_ws_local = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "workspace-deadlock",
+        "workspace-deadlock-local",
+        "deadlock",
+        "--expand-scope local",
+    );
+    assert_eq!(
+        res_ws_local.bug_count, 0,
+        "expected 0 bugs under `--expand-scope local`, got {}",
+        res_ws_local.bug_count
+    );
+
+    let res_ws_explicit = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "workspace-deadlock",
+        "workspace-deadlock-explicit",
+        "deadlock",
+        "--expand-scope local --expand-crates ws-store",
+    );
+    assert!(
+        res_ws_explicit.bug_count > 0,
+        "expected cross-crate deadlock bugs > 0 under `--expand-scope local --expand-crates ws-store`, got 0"
+    );
+
+    let res_ws_blacklisted = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "workspace-deadlock",
+        "workspace-deadlock-blacklisted",
+        "deadlock",
+        "--crate-blacklist ws_store",
+    );
+    assert_eq!(
+        res_ws_blacklisted.bug_count, 0,
+        "expected 0 bugs under `--crate-blacklist ws_store`, got {}",
+        res_ws_blacklisted.bug_count
+    );
+
     let _ = std::fs::remove_dir_all(&out_root);
 }
