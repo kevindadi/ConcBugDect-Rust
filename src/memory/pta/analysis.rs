@@ -289,12 +289,43 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, callee.def_id());
         let empty = self.arena.empty_path();
 
-        // return: dest ⊇ callee._0
+        // return: dest ⊇ callee._0 (plus prefix-inclusive field expansion for aggregate returns).
         let ret = self
             .arena
             .var_ctx(callee_ctx.clone(), callee_func, 0, empty);
         self.constraints
             .add(Constraint::Copy { dst: pc.dest, src: ret });
+        let ret_ty = body.local_decls[rustc_middle::mir::Local::from_usize(0)].ty;
+        let ret_ty = callee.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            typing_env,
+            rustc_middle::ty::EarlyBinder::bind(self.tcx, ret_ty),
+        );
+        let ret_paths = crate::memory::pta::typeutil::leaf_field_paths(
+            self.tcx,
+            typing_env,
+            ret_ty,
+            &mut self.arena,
+        );
+        let mut copied_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
+        for p in ret_paths {
+            let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+            let mut prefix = empty;
+            for e in elems {
+                prefix = self.arena.extend_path(prefix, e);
+                if copied_prefixes.insert(prefix)
+                    && let (Some(dst_f), Some(ret_f)) = (
+                        self.arena.project(pc.dest, prefix),
+                        self.arena.project(ret, prefix),
+                    )
+                {
+                    self.constraints.add(Constraint::Copy {
+                        dst: dst_f,
+                        src: ret_f,
+                    });
+                }
+            }
+        }
 
         // params: callee._i ⊇ arg_i, plus field-wise expansion for aggregate params.
         for i in 1..=arg_count {

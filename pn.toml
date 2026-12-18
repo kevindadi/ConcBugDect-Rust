@@ -39,12 +39,14 @@ thread_join = [
 # Scoped thread spawn / join
 scope_spawn = [
     'std::thread::scoped[:a-zA-Z0-9_#\{\}]*::spawn',
+    'std::thread::Scope[:a-zA-Z0-9_#\{\}]*::spawn',
     'std::thread::scope::Scope::spawn',
     'crossbeam::scope::Scope::spawn',
     'rayon::scope::Scope::spawn',
 ]
 scope_join = [
     'std::thread::scoped[:a-zA-Z0-9_#\{\}]*::join',
+    'std::thread::ScopedJoinHandle[:a-zA-Z0-9_#\{\}]*::join',
     'std::thread::scope::Scope::join',
     'crossbeam::scope::Scope::join',
     'rayon::scope::Scope::join',

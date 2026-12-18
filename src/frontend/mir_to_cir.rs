@@ -51,23 +51,18 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
 
     // Build lookup maps between InstanceId/DefId and numeric func_id (`InstanceId::index() as u32`).
     let mut inst_by_func_id: FxHashMap<u32, Instance<'tcx>> = FxHashMap::default();
-    let mut func_id_by_def: FxHashMap<DefId, u32> = FxHashMap::default();
     for (idx, node) in callgraph.node_references_manual() {
-        let inst = *node.instance();
-        inst_by_func_id.insert(idx.index() as u32, inst);
-        func_id_by_def.entry(inst.def_id()).or_insert(idx.index() as u32);
+        inst_by_func_id.insert(idx.index() as u32, *node.instance());
     }
 
     let reachable = compute_reachable_instances(tcx, callgraph, options);
     let detected_mpsc_bound = detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), options);
-    let entry_def_id = tcx.entry_fn(()).map(|(id, _)| id);
-    let entry_func = entry_def_id.and_then(|d| func_id_by_def.get(&d).copied());
 
-    let mut funcs = Vec::new();
-    let mut all_alias_keys: Vec<AliasKey> = Vec::new();
+    // Collect only functions that actually produce translated MIR bodies so external/WithoutBody
+    // callees (e.g. `std::thread::scope`) do not mask higher-order closure arguments.
+    let mut func_id_by_def: FxHashMap<DefId, u32> = FxHashMap::default();
     let mut seen_defs: FxHashSet<DefId> = FxHashSet::default();
-    let mut embedded_specs: Vec<(Spur, String, SourceAnchorId)> = Vec::new();
-
+    let mut translated_nodes: Vec<(InstanceId, Instance<'tcx>)> = Vec::new();
     for (node_idx, node) in callgraph.node_references_manual() {
         if let Some(ref set) = reachable {
             if !set.contains(&node_idx) {
@@ -90,6 +85,20 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
         if body.source.promoted.is_some() {
             continue;
         }
+        func_id_by_def.entry(def_id).or_insert(node_idx.index() as u32);
+        translated_nodes.push((node_idx, instance));
+    }
+
+    let entry_def_id = tcx.entry_fn(()).map(|(id, _)| id);
+    let entry_func = entry_def_id.and_then(|d| func_id_by_def.get(&d).copied());
+
+    let mut funcs = Vec::new();
+    let mut all_alias_keys: Vec<AliasKey> = Vec::new();
+    let mut embedded_specs: Vec<(Spur, String, SourceAnchorId)> = Vec::new();
+
+    for (node_idx, instance) in translated_nodes {
+        let def_id = instance.def_id();
+        let body = tcx.instance_mir(instance.def);
 
         // Extract optional #[pn::spec("...")] attributes on this function.
         for val in crate::util::extract_pn_attr_str(tcx, def_id, "pn_spec") {
@@ -2682,8 +2691,13 @@ fn lower_mir_terminator<'tcx>(
                 rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
                 _ => None,
             };
-            let callee_ty = func.ty(body, tcx);
-            let callee_def_id = match callee_ty.kind() {
+            let call_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+            let callee_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                call_typing_env,
+                EarlyBinder::bind(tcx, func.ty(body, tcx)),
+            );
+            let (callee_def_id, resolved_callee_def_id) = match callee_ty.kind() {
                 TyKind::FnPtr(..) => {
                     let callee_funcs: Vec<u32> = callgraph
                         .get_indirect_callees(def_id, bb_idx)
@@ -2701,7 +2715,19 @@ fn lower_mir_terminator<'tcx>(
                         anchor,
                     };
                 }
-                TyKind::FnDef(id, _) | TyKind::Closure(id, _) => *id,
+                TyKind::FnDef(id, substs) => {
+                    let resolved = Instance::try_resolve(
+                        tcx,
+                        call_typing_env,
+                        *id,
+                        substs.skip_binder(),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|inst| inst.def_id());
+                    (*id, resolved)
+                }
+                TyKind::Closure(id, _) => (*id, Some(*id)),
                 _ => {
                     return CirTerminator::Call {
                         callee_funcs: Vec::new(),
@@ -3295,7 +3321,12 @@ fn lower_mir_terminator<'tcx>(
                         let arg_idx = if tc_kind == ThreadControlKind::ScopeSpawn { 1 } else { 0 };
                         let callee_func = args
                             .get(arg_idx)
-                            .and_then(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def));
+                            .and_then(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .or_else(|| {
+                                args.iter().find_map(|a| {
+                                    resolve_operand_func_id(tcx, body, &a.node, func_id_by_def)
+                                })
+                            });
                         let handle_key = AliasKey::new(func_id, destination.local.as_u32());
                         all_alias_keys.push(handle_key);
                         let spawn_kind = match tc_kind {
@@ -3469,7 +3500,10 @@ fn lower_mir_terminator<'tcx>(
                 || callee_def_path.contains("::pin")
                 || callee_def_path.contains("tokio::time::timeout");
             let mut callee_funcs = Vec::new();
-            if let Some(&fid) = func_id_by_def.get(&callee_def_id) {
+            if let Some(&fid) = resolved_callee_def_id
+                .and_then(|d| func_id_by_def.get(&d))
+                .or_else(|| func_id_by_def.get(&callee_def_id))
+            {
                 callee_funcs.push(fid);
             } else if !is_future_wrapper_call {
                 for cd in callgraph.get_indirect_callees(def_id, bb_idx) {

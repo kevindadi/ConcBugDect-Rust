@@ -227,6 +227,7 @@ fn default_thread_join() -> Vec<String> {
 fn default_scope_spawn() -> Vec<String> {
     vec![
         r"std::thread::scoped[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
+        r"std::thread::Scope[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
         r"std::thread::scope::Scope::spawn".to_string(),
         r"crossbeam::scope::Scope::spawn".to_string(),
         r"rayon::scope::Scope::spawn".to_string(),
@@ -236,6 +237,7 @@ fn default_scope_spawn() -> Vec<String> {
 fn default_scope_join() -> Vec<String> {
     vec![
         r"std::thread::scoped[:a-zA-Z0-9_#\{\}]*::join".to_string(),
+        r"std::thread::ScopedJoinHandle[:a-zA-Z0-9_#\{\}]*::join".to_string(),
         r"std::thread::scope::Scope::join".to_string(),
         r"crossbeam::scope::Scope::join".to_string(),
         r"rayon::scope::Scope::join".to_string(),

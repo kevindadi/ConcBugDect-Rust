@@ -10,12 +10,37 @@ pub fn is_arc_or_rc_clone<'tcx>(
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let fn_name = tcx.def_path_str(def_id);
-    if fn_name != "std::clone::Clone::clone" {
+    if fn_name != "std::clone::Clone::clone"
+        && fn_name != "core::clone::Clone::clone"
+        && !fn_name.ends_with("::clone")
+    {
         return false;
     }
-    if let &[arg] = substs.as_slice() {
+    if let Some(arg) = substs.as_slice().first() {
         let arg_ty_name = format!("{:?}", arg);
         if is_arc(&arg_ty_name) || is_rc(&arg_ty_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` strictly for non-atomic `Rc::clone` calls (never `Arc`).
+pub fn is_rc_clone<'tcx>(
+    def_id: DefId,
+    substs: GenericArgs<'tcx>,
+    tcx: TyCtxt<'tcx>,
+) -> bool {
+    let fn_name = tcx.def_path_str(def_id);
+    if fn_name != "std::clone::Clone::clone"
+        && fn_name != "core::clone::Clone::clone"
+        && !fn_name.ends_with("::clone")
+    {
+        return false;
+    }
+    if let Some(arg) = substs.as_slice().first() {
+        let arg_ty_name = format!("{:?}", arg);
+        if is_rc(&arg_ty_name) {
             return true;
         }
     }

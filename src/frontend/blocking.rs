@@ -443,12 +443,13 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                     } else if destination.projection.is_empty()
                         && (ownership::is_wrapper_extract(def_id, self.tcx)
                             || ownership::is_arc_rc_deref(def_id, substs, self.tcx)
+                            || ownership::is_arc_or_rc_clone(def_id, substs, self.tcx)
                             || self.lockguards.contains_key(&LockGuardId::new(
                                 self.instance_id,
                                 destination.local,
                             )))
                     {
-                        // `Result::unwrap()`, `Arc/Rc::deref()`, and any other
+                        // `Result::unwrap()`, `Arc/Rc::deref()`, `Arc/Rc::clone()`, and any other
                         // guard-producing call (e.g. custom `HandyRwLock::rl/wl`
                         // wrappers) do not change which lock object a guard
                         // protects; they only re-express the receiver through a
@@ -572,21 +573,50 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
     }
 
     /// Normalize a `lock()` receiver local back to its base lock object through
-    /// `&((*obj).field)` borrows (single path, first definition).
+    /// `&((*obj).field)` borrows and local alias/clone chains (single path, first definition).
     fn trace_to_receiver(
         def_source: &FxHashMap<Local, Vec<DefSource<'tcx>>>,
         start: Local,
     ) -> Option<(Local, Option<u32>)> {
         let mut current = start;
+        let mut last_borrow: Option<(Local, Option<u32>)> = None;
+        let mut visited: FxHashSet<Local> = FxHashSet::default();
         for _ in 0..def_source.len().saturating_add(1) {
-            let first = def_source.get(&current)?.first()?;
+            if !visited.insert(current) {
+                return last_borrow;
+            }
+            let Some(first) = def_source.get(&current).and_then(|v| v.first()) else {
+                return last_borrow;
+            };
             match first {
                 DefSource::LockAcquire { local, field } => return Some((*local, *field)),
-                DefSource::Borrow { base, field } => return Some((*base, *field)),
-                DefSource::Forward { local, .. } => current = *local,
+                DefSource::Borrow { base, field } => {
+                    if field.is_some() {
+                        return Some((*base, *field));
+                    }
+                    last_borrow = Some((*base, None));
+                    if def_source.contains_key(base) {
+                        current = *base;
+                    } else {
+                        return last_borrow;
+                    }
+                }
+                DefSource::Forward { local, projection } => {
+                    if last_borrow.is_some() {
+                        let proj_field = projection.iter().rev().find_map(|elem| {
+                            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
+                                Some(f.as_u32())
+                            } else {
+                                None
+                            }
+                        });
+                        last_borrow = Some((*local, proj_field));
+                    }
+                    current = *local;
+                }
             }
         }
-        None
+        last_borrow
     }
 
     /// Resolve a guard local to its lock object by walking all its definition
