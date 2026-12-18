@@ -807,5 +807,125 @@ fn end_to_end_regression_suite() {
         res_ws_blacklisted.bug_count
     );
 
+    // 8. Two-stage library audit for standalone `lib` crates & workspace-lib exclusion
+    let res_lib_dl_auto = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/deadlock-lib",
+        "deadlock-lib",
+        "lib-audit-deadlock-auto",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_lib_dl_auto.bug_count >= 2,
+        "expected at least 2 findings (AB-BA + PN004 reentrant) under auto lib-audit, got {}",
+        res_lib_dl_auto.bug_count
+    );
+    let lib_dl_txt = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.txt"))
+        .expect("read lib-audit deadlock report.txt");
+    assert!(
+        lib_dl_txt.contains("PN004"),
+        "expected PN004 double-lock finding in deadlock-lib report:\n{lib_dl_txt}"
+    );
+    assert!(
+        lib_dl_txt.contains("PN001") || lib_dl_txt.contains("PN002"),
+        "expected PN001/PN002 AB-BA deadlock finding in deadlock-lib report:\n{lib_dl_txt}"
+    );
+    assert!(
+        !lib_dl_txt.contains("ExclusivePair::mut_xy") && !lib_dl_txt.contains("ExclusivePair::mut_yx"),
+        "borrow-incompatible &mut self methods must not produce cross-method deadlock:\n{lib_dl_txt}"
+    );
+    let lib_html = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.html"))
+        .expect("read lib-audit report.html");
+    assert!(
+        !lib_html.contains("http://") && !lib_html.contains("https://"),
+        "lib-audit report.html must remain 100% offline self-contained"
+    );
+    let lib_sarif = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.sarif"))
+        .expect("read lib-audit report.sarif");
+    let lib_sarif_json: serde_json::Value =
+        serde_json::from_str(&lib_sarif).expect("valid lib-audit report.sarif");
+    assert_eq!(lib_sarif_json["version"], "2.1.0");
+
+    let res_lib_dl_off = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/deadlock-lib",
+        "deadlock-lib",
+        "lib-audit-deadlock-disabled",
+        "deadlock",
+        "--no-lib-audit",
+    );
+    assert_eq!(
+        res_lib_dl_off.bug_count, 0,
+        "expected 0 findings under `--no-lib-audit`, got {}",
+        res_lib_dl_off.bug_count
+    );
+
+    let res_lib_atomic = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/atomic-lib",
+        "atomic-lib",
+        "lib-audit-atomic-auto",
+        "atomic",
+        "",
+    );
+    assert!(
+        res_lib_atomic.bug_count > 0,
+        "expected PN020 atomicity violation in `atomic-lib`, got 0"
+    );
+    let lib_atom_txt = std::fs::read_to_string(res_lib_atomic.report_dir.join("report.txt"))
+        .expect("read lib-audit atomic report.txt");
+    assert!(
+        lib_atom_txt.contains("PN020"),
+        "expected PN020 in atomic-lib report:\n{lib_atom_txt}"
+    );
+
+    let res_ws_lib_skip = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "ws-store",
+        "workspace-lib-auto-skipped",
+        "deadlock",
+        "",
+    );
+    assert_eq!(
+        res_ws_lib_skip.bug_count, 0,
+        "workspace member lib `ws-store` must NOT auto-enable lib-audit, got {} findings",
+        res_ws_lib_skip.bug_count
+    );
+
+    let res_ws_lib_explicit = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/workspace-deadlock",
+        "ws-store",
+        "workspace-lib-explicit-audit",
+        "deadlock",
+        "--lib-audit",
+    );
+    assert!(
+        res_ws_lib_explicit.bug_count > 0,
+        "explicit `--lib-audit` on workspace lib `ws-store` should detect DualStore AB-BA deadlock"
+    );
+
     let _ = std::fs::remove_dir_all(&out_root);
 }
