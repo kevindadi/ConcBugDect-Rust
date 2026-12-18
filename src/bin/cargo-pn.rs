@@ -29,6 +29,9 @@ OPTIONS:
     --expand-crates <CRATES>       Comma-separated extra crates to expand across crate boundaries
     -l, --crate-whitelist <CRATES> Analyze only local crate + listed crates (disables auto workspace)
     -b, --crate-blacklist <CRATES> Exclude listed crates from cross-crate expansion
+    --lib-audit                    Force two-stage CIR audit for library APIs (overrides auto)
+    --no-lib-audit                 Disable two-stage CIR audit for standalone libraries
+    --lib-audit-max-targets <N>    Maximum Stage 2 verification slices per library crate [default: 64]
 
 VISUALIZATION OPTIONS:
         --viz-callgraph            Emit callgraph.dot

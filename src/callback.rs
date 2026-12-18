@@ -5,15 +5,24 @@ use std::fmt::{Debug, Formatter, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use log::{debug, error, info};
-use pn_check::{CheckConfig, CheckMode, CheckReport, SymbolicDeadlockVerdict, run_checks};
+use log::{debug, error, info, warn};
+use pn_check::{
+    CheckConfig, CheckFinding, CheckMode, CheckReport, CheckStats, SpecFormula,
+    SymbolicDeadlockVerdict, run_checks,
+};
 use pn_engine::{
-    CsrStateGraph, ExploreConfig, PropertyPreservingReducer, SearchStrategy, StaticPor,
+    CsrStateGraph, ExploreConfig, NetLayout, PropertyPreservingReducer, SearchStrategy, StaticPor,
     VisibleSet, explore,
 };
-use pn_ir::{CompiledNet, DiagnosticDb};
-use pn_model::{LowerOptions, compile_cir_to_net};
-use pn_report::{ReportEmitConfig, ReportFormat, emit_all_outputs};
+use pn_ir::{ApproximationWarning, CirProgram, CompiledNet, DiagnosticDb};
+use pn_model::{
+    LowerOptions, ModelRegistry, compile_cir_to_net, build_audit_slice, screen_library_candidates,
+};
+use pn_report::{
+    RefinedTrace, ReportEmitConfig, ReportFormat, SliceAggregateStats, emit_all_outputs,
+    emit_all_outputs_pre_refined, refine_finding_trace,
+};
+use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::Compilation;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface;
@@ -21,7 +30,8 @@ use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{Instance, TyCtxt};
 use serde::Serialize;
 
-use crate::config::AliasUnknownPolicy;
+use crate::config::{AliasUnknownPolicy, LibAuditMode};
+use crate::frontend::crate_scope::discover_workspace_info;
 use crate::frontend::{CallGraph, CrateExpansionPolicy, KeyApiRegex};
 use crate::memory::alias_engine::AliasEngine;
 use crate::options::{DetectorKind, Options, StopAfter};
@@ -331,8 +341,9 @@ impl PTACallbacks {
             pn_engine::PorMode::Liveness
         };
 
+        let cir_prog = &cir;
         let db_ckpt = db.checkpoint();
-        let registry = pn_model::ModelRegistry::with_builtins();
+        let registry = ModelRegistry::with_builtins();
         let check_cfg = CheckConfig {
             modes: check_modes,
             specs: specs.clone(),
@@ -340,6 +351,51 @@ impl PTACallbacks {
             compute_p_invariants: true,
             enable_symbolic_check: self.options.config.enable_symbolic_check,
         };
+
+        let is_bin_crate = tcx
+            .crate_types()
+            .iter()
+            .any(|ct| format!("{ct:?}") == "Executable")
+            || tcx.entry_fn(()).is_some()
+            || cir_prog.entry_func.is_some();
+        let ws_info = manifest_dir
+            .as_deref()
+            .map(discover_workspace_info)
+            .unwrap_or_default();
+        let should_run_lib_audit = match self.options.config.lib_audit {
+            LibAuditMode::Always => true,
+            LibAuditMode::Never => false,
+            LibAuditMode::Auto => {
+                !is_bin_crate && !ws_info.is_multi_crate_workspace && !ws_info.has_bin_target
+            }
+        } && self.options.stop_after == StopAfter::None;
+
+        if !should_run_lib_audit && !is_bin_crate {
+            info!(
+                "Skipping two-stage library audit for crate `{}` (lib_audit={:?}, multi_crate_workspace={}, has_bin_target={})",
+                current_crate_name,
+                self.options.config.lib_audit,
+                ws_info.is_multi_crate_workspace,
+                ws_info.has_bin_target
+            );
+        }
+
+        if should_run_lib_audit {
+            self.run_lib_audit_pipeline(
+                &callgraph,
+                cir_prog,
+                &mut db,
+                db_ckpt,
+                &registry,
+                &specs,
+                &check_cfg,
+                por_mode,
+                needs_shared_mem,
+                self.options.config.cegar_max_iters,
+            );
+            mem_watcher.stop();
+            return;
+        }
 
         let max_iters = if self.options.stop_after == StopAfter::AfterPetriNet
             || self.options.stop_after == StopAfter::AfterStateGraph
@@ -349,14 +405,91 @@ impl PTACallbacks {
             self.options.config.cegar_max_iters
         };
 
-        let mut active_lazy_predicates: rustc_data_structures::fx::FxHashSet<(u32, u32)> =
-            Default::default();
+        let Some(bundle) = self.verify_cir_with_cegar(
+            &callgraph,
+            cir_prog,
+            &mut db,
+            db_ckpt,
+            &registry,
+            &specs,
+            &check_cfg,
+            por_mode,
+            needs_shared_mem,
+            max_iters,
+            true,
+        ) else {
+            mem_watcher.stop();
+            return;
+        };
+
+        if let Some(ref sym) = bundle.check_report.stats.symbolic_deadlock {
+            log::info!("Structural siphon/trap deadlock analysis: {:?}", sym);
+        }
+
+        self.write_summary_metrics(
+            &callgraph,
+            &db,
+            bundle.net.places.len(),
+            bundle.net.transitions.len(),
+            bundle.csr_graph.state_count(),
+            bundle.csr_graph.edge_count(),
+            bundle.csr_graph.deadlock_states.len(),
+            bundle.csr_graph.truncated,
+            Some(&bundle.check_report),
+            bundle.net_construct_time,
+            bundle.net_reduce_time,
+            bundle.sg_build_time,
+            bundle.cegar_iterations,
+            bundle.cegar_refined_predicates,
+        );
+
+        let por = StaticPor::build(&bundle.net, &bundle.spec_trans_post);
+        let emit_cfg = self.emit_cfg();
+        if let Err(err) = emit_all_outputs(
+            &bundle.net,
+            &db,
+            &bundle.csr_graph,
+            &por,
+            &bundle.check_report,
+            &emit_cfg,
+        ) {
+            error!("failed to emit analysis reports: {err}");
+        }
+
+        mem_watcher.stop();
+    }
+
+    fn emit_cfg(&self) -> ReportEmitConfig {
+        ReportEmitConfig {
+            output_dir: self.output_directory.clone(),
+            crate_name: self.options.crate_name.clone(),
+            modes_label: self.modes_label(),
+            formats: self.report_formats(),
+            emit_stdout_color: true,
+            emit_slice_dots: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_cir_with_cegar<'tcx>(
+        &self,
+        callgraph: &CallGraph<'tcx>,
+        cir: &CirProgram,
+        db: &mut DiagnosticDb,
+        db_ckpt: (usize, usize, usize),
+        registry: &ModelRegistry,
+        specs: &[SpecFormula],
+        check_cfg: &CheckConfig,
+        por_mode: pn_engine::PorMode,
+        needs_shared_mem: bool,
+        max_iters: usize,
+        emit_debug_artifacts: bool,
+    ) -> Option<VerifiedNetBundle> {
+        let mut active_lazy_predicates: FxHashSet<(u32, u32)> = Default::default();
         let mut cegar_iterations = 0usize;
 
-        let mut final_bundle = None;
         for iter in 0..=max_iters {
             db.restore(db_ckpt);
-            let iter_db = &mut db;
             let lower_opts = LowerOptions {
                 conservative_unknown_alias: matches!(
                     self.options.config.alias_unknown_policy,
@@ -372,12 +505,12 @@ impl PTACallbacks {
             };
 
             let net_construct_start = Instant::now();
-            let raw_net = compile_cir_to_net(&cir, iter_db, &registry, &lower_opts);
+            let raw_net = compile_cir_to_net(cir, db, registry, &lower_opts);
             let net_construct_time = net_construct_start.elapsed();
             log::info!("Compiled Petri net in {:?} (cegar iter {iter})", net_construct_time);
 
-            if iter == 0 {
-                for (idx, res) in iter_db
+            if emit_debug_artifacts && iter == 0 {
+                for (idx, res) in db
                     .resources()
                     .iter()
                     .filter(|r| r.kind.is_lock())
@@ -392,14 +525,13 @@ impl PTACallbacks {
                 }
             }
 
-            if self.options.dump_options.dump_petri_net {
+            if emit_debug_artifacts && self.options.dump_options.dump_petri_net {
                 if let Err(err) = raw_net.write_dot(&self.output_directory.join("petrinet_raw.dot")) {
                     error!("failed to write raw Petri net dot file: {err}");
                 }
             }
 
-            let (spec_places, spec_trans) =
-                pn_check::collect_spec_observables(&raw_net, iter_db, &specs);
+            let (spec_places, spec_trans) = pn_check::collect_spec_observables(&raw_net, db, specs);
             let mut net_reduce_time = None::<Duration>;
             let net: CompiledNet = if self.options.config.reduce_net {
                 let reduce_start = Instant::now();
@@ -407,7 +539,7 @@ impl PTACallbacks {
                 let res = PropertyPreservingReducer::reduce(
                     &raw_net,
                     &vis,
-                    self.options.dump_options.dump_petri_net,
+                    emit_debug_artifacts && self.options.dump_options.dump_petri_net,
                 );
                 net_reduce_time = Some(reduce_start.elapsed());
                 log::info!(
@@ -416,7 +548,8 @@ impl PTACallbacks {
                     res.removed_places,
                     res.removed_transitions
                 );
-                if self.options.dump_options.dump_petri_net
+                if emit_debug_artifacts
+                    && self.options.dump_options.dump_petri_net
                     && let Some(stages) = &res.stages
                 {
                     let _ = stages
@@ -434,19 +567,18 @@ impl PTACallbacks {
                 raw_net
             };
 
-            if self.options.dump_options.dump_petri_net {
+            if emit_debug_artifacts && self.options.dump_options.dump_petri_net {
                 if let Err(err) = net.write_dot(&self.output_directory.join("petrinet.dot")) {
                     error!("failed to write Petri net dot file: {err}");
                 }
             }
 
-            if self.options.stop_after == StopAfter::AfterPetriNet {
+            if emit_debug_artifacts && self.options.stop_after == StopAfter::AfterPetriNet {
                 log::info!("Stopping analysis after Petri net construction");
-                return;
+                return None;
             }
 
-            let (_, spec_trans_post) =
-                pn_check::collect_spec_observables(&net, iter_db, &specs);
+            let (_, spec_trans_post) = pn_check::collect_spec_observables(&net, db, specs);
             let explore_cfg = ExploreConfig {
                 strategy: SearchStrategy::Bfs,
                 state_limit: self.options.config.state_limit,
@@ -466,17 +598,19 @@ impl PTACallbacks {
             );
 
             if csr_graph.truncated {
-                iter_db.push_warning(pn_ir::ApproximationWarning::StateSpaceTruncated {
+                db.push_warning(ApproximationWarning::StateSpaceTruncated {
                     explored_states: csr_graph.state_count(),
                     limit: self.options.config.state_limit.unwrap_or(0),
                 });
-                log::warn!(
-                    "State space truncated (limit={:?}); results may be incomplete",
-                    self.options.config.state_limit
-                );
+                if emit_debug_artifacts {
+                    log::warn!(
+                        "State space truncated (limit={:?}); results may be incomplete",
+                        self.options.config.state_limit
+                    );
+                }
             }
 
-            if self.options.dump_options.dump_state_graph {
+            if emit_debug_artifacts && self.options.dump_options.dump_state_graph {
                 if let Err(err) =
                     csr_graph.write_dot(&net, &self.output_directory.join("stategraph.dot"))
                 {
@@ -484,12 +618,16 @@ impl PTACallbacks {
                 }
             }
 
-            if self.options.stop_after == StopAfter::AfterStateGraph {
-                self.write_summary(
-                    &callgraph,
-                    &net,
-                    iter_db,
-                    &csr_graph,
+            if emit_debug_artifacts && self.options.stop_after == StopAfter::AfterStateGraph {
+                self.write_summary_metrics(
+                    callgraph,
+                    db,
+                    net.places.len(),
+                    net.transitions.len(),
+                    csr_graph.state_count(),
+                    csr_graph.edge_count(),
+                    csr_graph.deadlock_states.len(),
+                    csr_graph.truncated,
                     None,
                     net_construct_time,
                     net_reduce_time,
@@ -498,10 +636,10 @@ impl PTACallbacks {
                     0,
                 );
                 log::info!("Stopping analysis after state graph construction");
-                return;
+                return None;
             }
 
-            let check_report = run_checks(&net, iter_db, &csr_graph, &check_cfg);
+            let check_report = run_checks(&net, db, &csr_graph, check_cfg);
             if iter < max_iters {
                 let spurious = pn_check::find_spurious_predicates(&net, &check_report);
                 let new_preds: Vec<(u32, u32)> = spurious
@@ -520,7 +658,7 @@ impl PTACallbacks {
                 }
             }
 
-            final_bundle = Some((
+            return Some(VerifiedNetBundle {
                 net,
                 net_construct_time,
                 net_reduce_time,
@@ -528,53 +666,204 @@ impl PTACallbacks {
                 csr_graph,
                 spec_trans_post,
                 check_report,
-            ));
-            break;
+                cegar_iterations,
+                cegar_refined_predicates: active_lazy_predicates.len(),
+            });
         }
+        None
+    }
 
-        let (
-            net,
-            net_construct_time,
-            net_reduce_time,
-            sg_build_time,
-            csr_graph,
-            spec_trans_post,
-            check_report,
-        ) = final_bundle.expect("CEGAR loop produces final analysis state");
-
-        if let Some(ref sym) = check_report.stats.symbolic_deadlock {
-            log::info!("Structural siphon/trap deadlock analysis: {:?}", sym);
-        }
-
-        self.write_summary(
-            &callgraph,
-            &net,
-            &db,
-            &csr_graph,
-            Some(&check_report),
-            net_construct_time,
-            net_reduce_time,
-            sg_build_time,
-            cegar_iterations,
-            active_lazy_predicates.len(),
+    #[allow(clippy::too_many_arguments)]
+    fn run_lib_audit_pipeline<'tcx>(
+        &self,
+        callgraph: &CallGraph<'tcx>,
+        cir: &CirProgram,
+        db: &mut DiagnosticDb,
+        db_ckpt: (usize, usize, usize),
+        registry: &ModelRegistry,
+        specs: &[SpecFormula],
+        check_cfg: &CheckConfig,
+        por_mode: pn_engine::PorMode,
+        needs_shared_mem: bool,
+        max_iters: usize,
+    ) {
+        let audit_start = Instant::now();
+        let (targets, screen_stats) =
+            screen_library_candidates(cir, db, self.options.config.lib_audit_max_targets);
+        info!(
+            "Two-stage library audit for `{}`: funcs={} (pub={}), selected={} targets \
+             [single={}, abba_pairs={}, shared_pairs={}, filtered_priv={}, filtered_borrow={}]",
+            cir.crate_name,
+            screen_stats.total_funcs,
+            screen_stats.public_funcs,
+            screen_stats.targets_selected,
+            screen_stats.single_entries,
+            screen_stats.lock_order_pairs,
+            screen_stats.shared_resource_pairs,
+            screen_stats.pairs_filtered_private,
+            screen_stats.pairs_filtered_borrow
         );
 
-        let por = StaticPor::build(&net, &spec_trans_post);
-        let emit_cfg = ReportEmitConfig {
-            output_dir: self.output_directory.clone(),
-            crate_name: self.options.crate_name.clone(),
-            modes_label: self.modes_label(),
-            formats: self.report_formats(),
-            emit_stdout_color: true,
-            emit_slice_dots: true,
-        };
-        if let Err(err) =
-            emit_all_outputs(&net, &db, &csr_graph, &por, &check_report, &emit_cfg)
-        {
-            error!("failed to emit analysis reports: {err}");
+        let mut agg_findings: Vec<CheckFinding> = Vec::new();
+        let mut agg_traces: Vec<Option<RefinedTrace>> = Vec::new();
+        let mut agg_slice_nets: Vec<CompiledNet> = Vec::new();
+        let mut seen_keys: FxHashSet<(String, Vec<(u32, u32)>)> = FxHashSet::default();
+        let mut agg_stats = SliceAggregateStats::default();
+        let mut total_deadlock_states = 0usize;
+        let mut total_p_inv = 0usize;
+        let mut total_lp_pruned = 0usize;
+        let mut total_net_construct = Duration::ZERO;
+        let mut total_net_reduce: Option<Duration> = None;
+        let mut total_sg_build = Duration::ZERO;
+        let mut max_cegar_iters = 0usize;
+        let mut total_cegar_preds = 0usize;
+        let mut last_sym_verdict: Option<SymbolicDeadlockVerdict> = None;
+        let mut collected_warnings: Vec<ApproximationWarning> = Vec::new();
+
+        for (slice_idx, target) in targets.iter().enumerate() {
+            if self.options.config.lib_audit == LibAuditMode::Auto
+                && audit_start.elapsed() > Duration::from_secs(60)
+            {
+                warn!(
+                    "Two-stage library audit auto budget (60s) reached after {}/{} slices",
+                    slice_idx,
+                    targets.len()
+                );
+                agg_stats.truncated = true;
+                break;
+            }
+
+            info!(
+                "Lib-audit slice {}/{} (prio={}): {}",
+                slice_idx + 1,
+                targets.len(),
+                target.priority,
+                target.reason
+            );
+            let slice_cir = build_audit_slice(cir, db, target);
+            let Some(bundle) = self.verify_cir_with_cegar(
+                callgraph,
+                &slice_cir,
+                db,
+                db_ckpt,
+                registry,
+                specs,
+                check_cfg,
+                por_mode,
+                needs_shared_mem,
+                max_iters,
+                false,
+            ) else {
+                continue;
+            };
+
+            agg_stats.places += bundle.net.places.len();
+            agg_stats.transitions += bundle.net.transitions.len();
+            agg_stats.states += bundle.csr_graph.state_count();
+            agg_stats.edges += bundle.csr_graph.edge_count();
+            agg_stats.truncated |= bundle.csr_graph.truncated;
+            total_deadlock_states += bundle.csr_graph.deadlock_states.len();
+            total_p_inv += bundle.check_report.stats.p_invariants_found;
+            total_lp_pruned += bundle.check_report.stats.lp_pruned_targets;
+            total_net_construct += bundle.net_construct_time;
+            if let Some(rd) = bundle.net_reduce_time {
+                *total_net_reduce.get_or_insert(Duration::ZERO) += rd;
+            }
+            total_sg_build += bundle.sg_build_time;
+            max_cegar_iters = max_cegar_iters.max(bundle.cegar_iterations);
+            total_cegar_preds += bundle.cegar_refined_predicates;
+            if bundle.check_report.stats.symbolic_deadlock.is_some() {
+                last_sym_verdict = bundle.check_report.stats.symbolic_deadlock.clone();
+            }
+            collected_warnings.extend(db.warnings().iter().cloned());
+
+            let por = StaticPor::build(&bundle.net, &bundle.spec_trans_post);
+            for finding in bundle.check_report.findings {
+                let mut span_locs: Vec<(u32, u32)> = finding
+                    .spans
+                    .iter()
+                    .filter_map(|sp| db.anchor(sp.anchor).map(|a| (a.file.0, a.start_line)))
+                    .collect();
+                span_locs.sort_unstable();
+                span_locs.dedup();
+                let dedup_key = (finding.kind.code().to_string(), span_locs);
+                if seen_keys.insert(dedup_key) {
+                    // Refine trace BEFORE `db.restore(db_ckpt)` on the next slice so all
+                    // exec_unit / resource names resolve cleanly into `RefinedTrace`.
+                    let tr = refine_finding_trace(&bundle.net, db, &bundle.csr_graph, &por, &finding);
+                    agg_findings.push(finding);
+                    agg_traces.push(tr);
+                    agg_slice_nets.push(bundle.net.clone());
+                }
+            }
         }
 
-        mem_watcher.stop();
+        db.restore(db_ckpt);
+        for w in collected_warnings {
+            db.push_warning(w);
+        }
+
+        let agg_report = CheckReport {
+            findings: agg_findings,
+            p_semiflows: Vec::new(),
+            stats: CheckStats {
+                p_invariants_found: total_p_inv,
+                lp_pruned_targets: total_lp_pruned,
+                detectors_run: check_cfg
+                    .modes
+                    .iter()
+                    .map(|m| format!("{m:?}"))
+                    .collect(),
+                spec_vacuous_warnings: Vec::new(),
+                symbolic_deadlock: last_sym_verdict,
+                elapsed: audit_start.elapsed(),
+            },
+        };
+
+        self.write_summary_metrics(
+            callgraph,
+            db,
+            agg_stats.places,
+            agg_stats.transitions,
+            agg_stats.states,
+            agg_stats.edges,
+            total_deadlock_states,
+            agg_stats.truncated,
+            Some(&agg_report),
+            total_net_construct,
+            total_net_reduce,
+            total_sg_build,
+            max_cegar_iters,
+            total_cegar_preds,
+        );
+
+        let fallback_net = agg_slice_nets.first().cloned().unwrap_or_else(|| {
+            CompiledNet::from_parts(Vec::new(), Vec::new(), Vec::new(), None, None, None)
+        });
+        let fallback_graph = CsrStateGraph::from_raw(
+            &fallback_net,
+            NetLayout::from_net(&fallback_net),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            agg_stats.truncated,
+            total_sg_build,
+        );
+        let emit_cfg = self.emit_cfg();
+        if let Err(err) = emit_all_outputs_pre_refined(
+            &fallback_net,
+            db,
+            &fallback_graph,
+            &agg_report,
+            &agg_traces,
+            &agg_slice_nets,
+            Some(agg_stats),
+            &emit_cfg,
+        ) {
+            error!("failed to emit lib-audit analysis reports: {err}");
+        }
     }
 
     fn dump_mir_dots<'tcx>(&self, tcx: TyCtxt<'tcx>, instances: &[Instance<'tcx>]) {
@@ -613,12 +902,16 @@ impl PTACallbacks {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_summary<'tcx>(
+    fn write_summary_metrics<'tcx>(
         &self,
         callgraph: &CallGraph<'tcx>,
-        net: &CompiledNet,
         db: &DiagnosticDb,
-        graph: &CsrStateGraph,
+        places: usize,
+        transitions: usize,
+        state_classes: usize,
+        state_edges: usize,
+        deadlock_states: usize,
+        truncated: bool,
         check_report: Option<&CheckReport>,
         net_construct_time: Duration,
         net_reduce_time: Option<Duration>,
@@ -679,12 +972,12 @@ impl PTACallbacks {
             reduced: self.options.config.reduce_net,
             metrics: SummaryMetrics {
                 callable_functions: callgraph.graph.node_count(),
-                places: net.places.len(),
-                transitions: net.transitions.len(),
-                state_classes: graph.state_count(),
-                state_edges: graph.edge_count(),
-                deadlock_states: graph.deadlock_states.len(),
-                truncated: graph.truncated,
+                places,
+                transitions,
+                state_classes,
+                state_edges,
+                deadlock_states,
+                truncated,
                 net_construct_time_ms: net_construct_time.as_millis() as u64,
                 net_reduce_time_ms: net_reduce_time.map(|t| t.as_millis() as u64),
                 state_graph_build_time_ms: sg_build_time.as_millis() as u64,
@@ -725,6 +1018,18 @@ impl PTACallbacks {
             Err(err) => error!("failed to serialize summary: {err}"),
         }
     }
+}
+
+struct VerifiedNetBundle {
+    net: CompiledNet,
+    net_construct_time: Duration,
+    net_reduce_time: Option<Duration>,
+    sg_build_time: Duration,
+    csr_graph: CsrStateGraph,
+    spec_trans_post: Vec<pn_ir::TransId>,
+    check_report: CheckReport,
+    cegar_iterations: usize,
+    cegar_refined_predicates: usize,
 }
 
 trait UnwindCompat {

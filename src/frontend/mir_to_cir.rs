@@ -11,16 +11,20 @@ use pn_ir::{
     AliasKey, ApproximationWarning, AtomicOpKind, AtomicOrd, ChannelEndpoint, ChannelKind,
     CirBlock, CirCoroutineDropVariant, CirDropRelease, CirFunc, CirLocal, CirProgram,
     CirSelectBranch, CirStmtOp, CirTerminator, DiagnosticDb, FileId, FutureAcquireKind, LockKind,
-    PrimitiveLocalTag, SourceAnchor, SourceAnchorId, SpawnKind, Spur,
+    PrimitiveLocalTag, ReceiverMutability, SourceAnchor, SourceAnchorId, SpawnKind, Spur,
 };
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, ProjectionElem,
     RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, UnOp, VarDebugInfoContents,
 };
-use rustc_middle::ty::{self, EarlyBinder, Instance, InstanceKind, TyCtxt, TyKind, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{
+    self, EarlyBinder, Instance, InstanceKind, Mutability, TyCtxt, TyKind, TypeVisitableExt,
+    TypingEnv,
+};
 use rustc_span::{BytePos, Span};
 
 use crate::config::CycleRetentionPolicy;
@@ -1413,6 +1417,8 @@ fn extract_single_func<'tcx>(
     apply_cfg_cycle_policy(&mut blocks, cycle_policy);
 
     let predicates = collect_predicate_decls(tcx, body, &blocks, &pred_meta);
+    let (is_public, receiver_mutability, receiver_type, is_drop_impl) =
+        compute_func_api_metadata(tcx, def_id, is_coroutine, db);
 
     CirFunc {
         id: func_id,
@@ -1420,12 +1426,90 @@ fn extract_single_func<'tcx>(
         is_coroutine,
         is_entry,
         is_concurrent_root: any_concurrent,
+        is_public,
+        receiver_mutability,
+        receiver_type,
+        is_drop_impl,
         locals: cir_locals,
         projected_guards,
         coroutine_drops,
         predicates,
         blocks,
     }
+}
+
+fn compute_func_api_metadata<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    is_coroutine: bool,
+    db: &mut DiagnosticDb,
+) -> (bool, ReceiverMutability, Option<Spur>, bool) {
+    // Only lift coroutines that directly back an `async fn` signature (not inner `async {}` blocks).
+    let sig_def_id = if is_coroutine
+        && matches!(
+            tcx.coroutine_kind(def_id),
+            Some(rustc_hir::CoroutineKind::Desugared(
+                rustc_hir::CoroutineDesugaring::Async,
+                rustc_hir::CoroutineSource::Fn,
+            ))
+        ) {
+        let parent = tcx.parent(def_id);
+        if matches!(tcx.def_kind(parent), DefKind::Fn | DefKind::AssocFn) {
+            parent
+        } else {
+            def_id
+        }
+    } else {
+        def_id
+    };
+
+    let def_path_str = tcx.def_path_str(def_id);
+    let sig_path_str = tcx.def_path_str(sig_def_id);
+    let is_drop_impl = def_path_str.contains("drop_in_place") || sig_path_str.ends_with(">::drop");
+
+    let is_public = if is_drop_impl || !sig_def_id.is_local() {
+        false
+    } else if is_coroutine && sig_def_id == def_id {
+        // Non-async-fn coroutine/closure inside a function is internal, not an API entry point.
+        false
+    } else {
+        sig_def_id
+            .as_local()
+            .is_some_and(|local_id| tcx.effective_visibilities(()).is_exported(local_id))
+    };
+
+    let (receiver_mutability, receiver_type) = match tcx.opt_associated_item(sig_def_id) {
+        Some(assoc) if assoc.is_method() => {
+            let fn_sig = tcx.fn_sig(sig_def_id).instantiate_identity().skip_binder();
+            if let Some(&self_ty) = fn_sig.inputs().first() {
+                let mut unwrapped = self_ty;
+                // Unwrap `Pin<P>` (common on Poll/Future methods).
+                if let TyKind::Adt(adt, args) = unwrapped.kind()
+                    && tcx.def_path_str(adt.did()).ends_with("::Pin")
+                    && let Some(inner_ty) = args.types().next()
+                {
+                    unwrapped = inner_ty;
+                }
+                let (mutability, inner_ty) = match unwrapped.kind() {
+                    TyKind::Ref(_, inner, Mutability::Not) => {
+                        (ReceiverMutability::SharedRef, *inner)
+                    }
+                    TyKind::Ref(_, inner, Mutability::Mut) => (ReceiverMutability::MutRef, *inner),
+                    _ => (ReceiverMutability::Owned, unwrapped),
+                };
+                let canon_ty = match inner_ty.kind() {
+                    TyKind::Adt(adt, _) => db.intern(&tcx.def_path_str(adt.did())),
+                    _ => db.intern(&format!("{:?}", tcx.erase_and_anonymize_regions(inner_ty))),
+                };
+                (mutability, Some(canon_ty))
+            } else {
+                (ReceiverMutability::None, None)
+            }
+        }
+        _ => (ReceiverMutability::None, None),
+    };
+
+    (is_public, receiver_mutability, receiver_type, is_drop_impl)
 }
 
 fn resolve_copy_root_local(

@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 
-use crate::config::{AliasUnknownPolicy, CrateExpandScope, PnConfig, ReportLevel};
+use crate::config::{
+    AliasUnknownPolicy, CrateExpandScope, LibAuditMode, PnConfig, ReportLevel,
+};
 use clap::{Arg, ArgGroup, Command};
 use rustc_session::EarlyDiagCtxt;
 
@@ -293,6 +295,25 @@ fn make_options_parser() -> clap::Command {
                 .long("symbolic-check")
                 .help("Run structural Siphon/Trap deadlock verification alongside state exploration")
                 .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("lib_audit")
+                .long("lib-audit")
+                .help("Force enabling two-stage CIR screening + targeted verification for library APIs")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("no_lib_audit")
+                .long("no-lib-audit")
+                .help("Disable two-stage library audit even for standalone library crates")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("lib_audit_max_targets")
+                .long("lib-audit-max-targets")
+                .value_name("N")
+                .help("Maximum Stage 2 verification slices run per library crate (default: 64, 0 = unlimited)")
+                .value_parser(clap::value_parser!(usize)),
         );
     parser
 }
@@ -554,6 +575,14 @@ impl Options {
         if matches.get_flag("symbolic_check") {
             self.config.enable_symbolic_check = true;
         }
+        if matches.get_flag("no_lib_audit") {
+            self.config.lib_audit = LibAuditMode::Never;
+        } else if matches.get_flag("lib_audit") {
+            self.config.lib_audit = LibAuditMode::Always;
+        }
+        if let Some(&n) = matches.get_one::<usize>("lib_audit_max_targets") {
+            self.config.lib_audit_max_targets = n;
+        }
 
         rustc_args.to_vec()
     }
@@ -684,5 +713,24 @@ mod tests {
             CrateNameList::Black(v) => assert_eq!(v, vec!["dep_b".to_string()]),
             CrateNameList::White(_) => panic!("expected blacklist"),
         }
+    }
+
+    #[test]
+    fn parses_lib_audit_flags() {
+        let mut opts = Options::default();
+        assert_eq!(opts.config.lib_audit, LibAuditMode::Auto);
+        assert_eq!(opts.config.lib_audit_max_targets, 64);
+
+        opts.parse_from_args(&[
+            "--lib-audit".to_string(),
+            "--lib-audit-max-targets".to_string(),
+            "16".to_string(),
+        ]);
+        assert_eq!(opts.config.lib_audit, LibAuditMode::Always);
+        assert_eq!(opts.config.lib_audit_max_targets, 16);
+
+        let mut opts_off = Options::default();
+        opts_off.parse_from_args(&["--no-lib-audit".to_string()]);
+        assert_eq!(opts_off.config.lib_audit, LibAuditMode::Never);
     }
 }

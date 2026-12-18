@@ -97,6 +97,26 @@ pub struct PnConfig {
     /// Explicit extra crate names whose MIR may be expanded across crate boundaries.
     #[serde(default)]
     pub expand_crates: Vec<String>,
+    /// Two-stage CIR library auditing policy: `auto` (default), `always`, or `never`.
+    #[serde(default)]
+    pub lib_audit: LibAuditMode,
+    /// Maximum Stage 2 verification slices run per library crate (0 = unlimited).
+    #[serde(default = "default_lib_audit_max_targets")]
+    pub lib_audit_max_targets: usize,
+}
+
+/// Two-stage library audit mode for library crates without `main()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LibAuditMode {
+    /// Automatically enable only for standalone library crates (excludes binaries,
+    /// mixed `bin+lib` packages, and `lib` crates belonging to a Cargo workspace).
+    #[default]
+    Auto,
+    /// Always run two-stage CIR screening + Stage 2 slice verification.
+    Always,
+    /// Never run two-stage library audit.
+    Never,
 }
 
 /// Default scope for cross-crate MIR expansion in call-graph and CIR construction.
@@ -170,8 +190,14 @@ impl Default for PnConfig {
             enable_symbolic_check: false,
             expand_scope: CrateExpandScope::default(),
             expand_crates: Vec::new(),
+            lib_audit: LibAuditMode::default(),
+            lib_audit_max_targets: default_lib_audit_max_targets(),
         }
     }
+}
+
+fn default_lib_audit_max_targets() -> usize {
+    64
 }
 
 fn default_cegar_max_iters() -> usize {

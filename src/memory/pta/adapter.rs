@@ -11,9 +11,11 @@
 
 extern crate rustc_middle;
 
-use rustc_middle::mir::Local;
-use rustc_middle::ty::Instance;
-use rustc_middle::ty::TypingEnv;
+use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
+use rustc_middle::mir::{
+    Const, ConstValue, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
+};
+use rustc_middle::ty::{Instance, TyKind, TypingEnv};
 
 use super::analysis::PointerAnalysis;
 use super::result::PointsToResult;
@@ -291,7 +293,7 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         };
         let summary_cikeys = self.pta.compute_summary_cikeys(result);
         let mut alloc_intern: HashMap<super::loc::CiKey, u32> = HashMap::new();
-        let mut tparam_intern: HashMap<(usize, String), u32> = HashMap::new();
+        let mut tparam_intern: HashMap<String, u32> = HashMap::new();
 
         for &ak in keys {
             let Some(&inst) = instance_map.get(&ak.func_id) else {
@@ -310,33 +312,171 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                     out.mark_summary_alloc(id);
                 }
             }
+            let is_empty_bm = bm.is_empty();
             out.insert_points_to(ak, bm);
 
             if self.pta.tcx().is_mir_available(inst.def_id()) {
-                let body = self.pta.tcx().instance_mir(inst.def);
+                let tcx = self.pta.tcx();
+                let body = tcx.instance_mir(inst.def);
                 if body.source.promoted.is_none() {
-                    let local = rustc_middle::mir::Local::from_u32(ak.local);
+                    let local = Local::from_u32(ak.local);
                     if let Some(pos) = body.args_iter().position(|l| l == local) {
-                        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(
-                            self.pta.tcx(),
-                            inst.def_id(),
-                        );
+                        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
                         let ty = inst.instantiate_mir_and_normalize_erasing_regions(
-                            self.pta.tcx(),
+                            tcx,
                             typing_env,
-                            rustc_middle::ty::EarlyBinder::bind(
-                                self.pta.tcx(),
-                                body.local_decls[local].ty,
-                            ),
+                            rustc_middle::ty::EarlyBinder::bind(tcx, body.local_decls[local].ty),
                         );
-                        let tp_key = (pos, format!("{ty:?}"));
+                        let tp_key = format!("arg:{pos}:{ty:?}");
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(tp_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
+                    } else if is_empty_bm {
+                        if let Some(proj_key) =
+                            derive_indirect_resource_group_key(tcx, inst, body, local, ak.field)
+                        {
+                            let next_tp = tparam_intern.len() as u32;
+                            let gid = *tparam_intern.entry(proj_key).or_insert(next_tp);
+                            out.insert_type_param_group(ak, gid);
+                        }
                     }
                 }
             }
         }
         out
     }
+}
+
+/// Trace an unresolved `AliasKey` local up to 6 intraprocedural MIR assignment/deref steps
+/// back to a parameter (`&self.field`) or global `static` item when whole-program PTA has no
+/// concrete allocation bitmap (e.g. uncalled library API functions).
+fn derive_indirect_resource_group_key<'tcx>(
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    inst: Instance<'tcx>,
+    body: &rustc_middle::mir::Body<'tcx>,
+    start_local: Local,
+    tail_field: Option<u32>,
+) -> Option<String> {
+    let mut cur = start_local;
+    let mut field_path: Vec<u32> = Vec::new();
+    let mut found_static: Option<String> = None;
+
+    for _ in 0..6 {
+        if body.args_iter().any(|l| l == cur) {
+            break;
+        }
+        let mut stepped = false;
+        'bb_scan: for bb_data in body.basic_blocks.iter() {
+            for stmt in &bb_data.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind
+                    && assign.0.local == cur
+                    && assign.0.projection.is_empty()
+                {
+                    let rvalue = &assign.1;
+                    let place = match rvalue {
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _)
+                        | Rvalue::Ref(_, _, p)
+                        | Rvalue::RawPtr(_, p)
+                        | Rvalue::CopyForDeref(p) => Some(p),
+                        Rvalue::Use(Operand::Constant(c), _) => {
+                            if let Const::Val(ConstValue::Scalar(Scalar::Ptr(ptr, _)), _) = c.const_
+                                && let GlobalAlloc::Static(did) =
+                                    tcx.global_alloc(ptr.provenance.alloc_id())
+                            {
+                                found_static = Some(tcx.def_path_str(did));
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if found_static.is_some() {
+                        break 'bb_scan;
+                    }
+                    if let Some(p) = place {
+                        let mut prefix: Vec<u32> = p
+                            .projection
+                            .iter()
+                            .filter_map(|elem| match elem {
+                                ProjectionElem::Field(f, _) => Some(f.as_u32()),
+                                _ => None,
+                            })
+                            .collect();
+                        prefix.extend(field_path);
+                        field_path = prefix;
+                        cur = p.local;
+                        stepped = true;
+                        break 'bb_scan;
+                    }
+                }
+            }
+            if let TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } = &bb_data.terminator.kind
+                && destination.local == cur
+                && destination.projection.is_empty()
+                && args.len() == 1
+                && let Some((callee_did, _)) = func.const_fn_def()
+            {
+                let callee_path = tcx.def_path_str(callee_did);
+                if callee_path.ends_with("::deref")
+                    || callee_path.ends_with("::as_ref")
+                    || callee_path.ends_with("::borrow")
+                {
+                    let p = match &args[0].node {
+                        Operand::Copy(p) | Operand::Move(p) => Some(p),
+                        _ => None,
+                    };
+                    if let Some(p) = p {
+                        let mut prefix: Vec<u32> = p
+                            .projection
+                            .iter()
+                            .filter_map(|elem| match elem {
+                                ProjectionElem::Field(f, _) => Some(f.as_u32()),
+                                _ => None,
+                            })
+                            .collect();
+                        prefix.extend(field_path);
+                        field_path = prefix;
+                        cur = p.local;
+                        stepped = true;
+                        break 'bb_scan;
+                    }
+                }
+            }
+        }
+        if found_static.is_some() || !stepped {
+            break;
+        }
+    }
+
+    if let Some(f) = tail_field {
+        field_path.push(f);
+    }
+
+    if let Some(static_path) = found_static {
+        return Some(format!("static:{static_path}:{field_path:?}"));
+    }
+
+    let pos = body.args_iter().position(|l| l == cur)?;
+    if field_path.is_empty() {
+        return None;
+    }
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
+    let arg_ty = inst.instantiate_mir_and_normalize_erasing_regions(
+        tcx,
+        typing_env,
+        rustc_middle::ty::EarlyBinder::bind(tcx, body.local_decls[cur].ty),
+    );
+    let inner_ty = match arg_ty.kind() {
+        TyKind::Ref(_, inner, _) => *inner,
+        _ => arg_ty,
+    };
+    let canon_ty = match inner_ty.kind() {
+        TyKind::Adt(adt, _) => tcx.def_path_str(adt.did()),
+        _ => format!("{:?}", tcx.erase_and_anonymize_regions(inner_ty)),
+    };
+    Some(format!("arg:{pos}:{canon_ty}:{field_path:?}"))
 }
