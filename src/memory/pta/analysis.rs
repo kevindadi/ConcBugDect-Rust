@@ -729,6 +729,30 @@ impl<'tcx> PointerAnalysis<'tcx> {
         keys
     }
 
+    /// Returns `true` if `local` in `instance` has at least one resolved PTA pointee
+    /// (as opposed to only its own `CiKey::Var` / `stored_into` fallback entries).
+    pub fn local_has_resolved_pointee(
+        &self,
+        result: &PointsToResult,
+        instance: Instance<'tcx>,
+        local: u32,
+    ) -> bool {
+        let Some(func) = self.funcs.get_id(&instance) else {
+            return false;
+        };
+        self.arena.iter_locs().any(|(id, loc)| {
+            matches!(
+                loc,
+                AbstractLoc::Var {
+                    func: f,
+                    base,
+                    path,
+                    ..
+                } if *f == func && *base == local && self.arena.path(*path).is_empty()
+            ) && !result.points_to(id).is_empty()
+        })
+    }
+
     /// Locations a value at `start` (transitively, through copies/moves) is
     /// stored into, collapsed to context-insensitive keys. Backed by
     /// [`Self::value_flow_succ`]; ownership-insensitive (moves == copies).

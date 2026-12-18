@@ -331,7 +331,9 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(tp_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
-                    } else if is_empty_bm {
+                    } else if is_empty_bm
+                        || !self.pta.local_has_resolved_pointee(result, inst, ak.local)
+                    {
                         if let Some(proj_key) =
                             derive_indirect_resource_group_key(tcx, inst, body, local, ak.field)
                         {
