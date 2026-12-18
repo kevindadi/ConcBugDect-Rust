@@ -47,9 +47,9 @@ Outputs and logs are written under `tmp/real-bugs-results/` (gitignored), with a
 
 ## 3. Baseline Detection Matrix (20 Bugs / 30 Runs)
 
-Current evaluation executed with `pn.exe` (release build after Batch 1 Plan A + Plan B fixes) on `nightly-2026-11-30`:
-- **Driver runs (20 total)**: **13** `DETECTED_EXPECTED`, **0** `DETECTED_OTHER` (the prior false `PN001` deadlock on un-summarized macro wrappers is eliminated), **7** `MISSED` (0 timeouts, 0 crashes).
-- **Upstream `--full` library runs (10 total)**: **10** `MISSED` (`state_classes = 1`, `state_edges = 0` on all 10).
+Current evaluation executed with `pn.exe` (release build with Batch 1 fixes + Two-Stage Library Audit) on `nightly-2026-11-30`:
+- **Driver runs (20 total)**: **13** `DETECTED_EXPECTED`, **0** `DETECTED_OTHER`, **7** `MISSED` (0 timeouts, 0 crashes).
+- **Upstream `--full` library runs (10 total)**: Two-Stage Library Audit now automatically explores standalone non-generic library APIs without `main()` (`tokio`: `P=22790 / T=20866 / S=1099640`, **318** findings across 64 slices in 18.3s; `futures-intrusive`: `P=58 / T=39 / S=114`, **1** `PN001` in 0.47s; `crossbeam-channel`: `P=2316 / T=2166 / S=143254` in 0.80s). Six generic-parameterized libraries (`rand`, `heapless`, `spin`, `crossbeam-deque`, `lock_api`, `oneshot`) remain at 0 states until instantiated with concrete type arguments.
 
 ### 3.1 `double-lock/` (6 LockBud cases — 6/6 detected)
 
@@ -74,7 +74,7 @@ Current evaluation executed with `pn.exe` (release build after Batch 1 Plan A + 
 
 | Case ID | Upstream / Advisory | Pinned Crate | Mode | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- | --- |
-| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `atomic` | `MISSED` (`0`, `18/16/39`) | `MISSED` (`0`, `266/275/1`) |
+| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `atomic` | `MISSED` (`0`, `18/16/39`) | `MISSED` (`0`, `2316/2166/143254`) |
 | `rand-911` | [rand#911](https://github.com/rust-random/rand/issues/911) | `rand =0.7.2` | `atomic` | `MISSED` (`0`, `11/8/17`) | `MISSED` (`0`, `331/274/1`) |
 | `heapless-rustsec-2026-0575` | [RUSTSEC-2026-0575](https://rustsec.org/advisories/RUSTSEC-2026-0575.html) | `heapless =0.9.3` | `atomic` | `MISSED` (`0`, `14/10/19`) | `MISSED` (`0`, `1/0/1`) |
 | `spin-rustsec-2019-0013` | [RUSTSEC-2019-0013](https://rustsec.org/advisories/RUSTSEC-2019-0013.html) | `spin =0.5.0` | `atomic` | `MISSED` (`0`, `26/20/51`) | `MISSED` (`0`, `3/0/1`) |
@@ -92,9 +92,9 @@ Current evaluation executed with `pn.exe` (release build after Batch 1 Plan A + 
 
 | Case ID | Advisory | Pinned Crate | Mode | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- | --- |
-| `tokio-rustsec-2021-0124` | [RUSTSEC-2021-0124](https://rustsec.org/advisories/RUSTSEC-2021-0124.html) | `tokio =1.13.0` | `all` | `DETECTED_EXPECTED` (`1`: `PN041`, `34/27/24`) | `MISSED` (`0`, `3920/3736/1`) |
-| `oneshot-rustsec-2026-0005` | [RUSTSEC-2026-0005](https://rustsec.org/advisories/RUSTSEC-2026-0005.html) | `oneshot =0.1.11` | `all` | `MISSED` (`0`, `55/52/53`) | `MISSED` (`0`, `10/6/1`) |
-| `futures-intrusive-rustsec-2020-0072` | [RUSTSEC-2020-0072](https://rustsec.org/advisories/RUSTSEC-2020-0072.html) | `futures-intrusive =0.3.1` | `all` | `DETECTED_EXPECTED` (`1`: `PN010`, `21/16/28`) | `MISSED` (`0`, `361/385/1`) |
+| `tokio-rustsec-2021-0124` | [RUSTSEC-2021-0124](https://rustsec.org/advisories/RUSTSEC-2021-0124.html) | `tokio =1.13.0` | `all` | `DETECTED_EXPECTED` (`1`: `PN041`, `34/27/24`) | `DETECTED_EXPECTED` (`318`, `22790/20866/1099640`) |
+| `oneshot-rustsec-2026-0005` | [RUSTSEC-2026-0005](https://rustsec.org/advisories/RUSTSEC-2026-0005.html) | `oneshot =0.1.11` | `all` | `MISSED` (`0`, `55/52/53`) | `MISSED` (`0`, `0/0/0`) |
+| `futures-intrusive-rustsec-2020-0072` | [RUSTSEC-2020-0072](https://rustsec.org/advisories/RUSTSEC-2020-0072.html) | `futures-intrusive =0.3.1` | `all` | `DETECTED_EXPECTED` (`1`: `PN010`, `21/16/28`) | `DETECTED_OTHER` (`1`: `PN001`, `58/39/114`) |
 
 ---
 
@@ -109,12 +109,14 @@ Current evaluation executed with `pn.exe` (release build after Batch 1 Plan A + 
 - **Interior-Mutability `SharedMemAccess` & Enum/Closure PTA Flow (`lock-api-rustsec-2020-0070` & `futures-intrusive-rustsec-2020-0072` -> `PN010`)**:
   - `mir_to_cir.rs` emits `SharedMemAccess` ops for `Cell`, `RefCell`, `Rc::clone`, and `core::ptr::{read*,write*,replace,swap}`, while PTA fixes handle `Downcast` vs coroutine variants, `mem::replace` / deref-assignment field flow, local `Fn*` closure tuple unpacking, and projected closure upvars.
 
-### 4.2 Remaining Tool Gaps (7 Missed Driver Runs & 10 Upstream `--full` Runs)
+- **Two-Stage Library Audit for Standalone Libraries (`lib_audit`)**:
+  - Standalone `lib` crates without `main()` now automatically run Stage 1 CIR screening (`screen_library_candidates` with `is_public` + `&self`/`&mut self` borrow-compatibility filtering and `&self.field` PTA projection fallback) + Stage 2 slice verification (`build_audit_slice`, `--lib-audit-max-targets 64`), exploring `tokio`, `crossbeam-channel`, and `futures-intrusive` upstream libraries cleanly without `state_classes == 1` stagnation. Workspace `lib` crates and mixed `bin+lib` packages remain excluded under default `LibAuditMode::Auto` (overridable via `--lib-audit` / `--no-lib-audit`).
 
-1. **P0 — Library Crates Without `main()` Explore Zero States (`state_classes == 1`)**
-   - Every `--full` library run (`tokio`, `crossbeam-channel`, `rand`, `spin`, `oneshot`, `futures-intrusive`, `heapless`, `crossbeam-deque`, `lock_api`) produced `state_classes = 1`, `state_edges = 0`.
-   - Cause: `entry_func == None` leaves zero `FuncStart` places with `initial = 1`, so `explore()` immediately terminates at the empty initial marking; in addition, generic library items without local monomorphizations emit empty nets (`heapless`, `crossbeam-deque`, `lock_api` all produced `P=1, T=0`).
-   - Fix direction: Synthesize concurrent multi-unit driver harnesses over public/exported concurrency methods (and instantiate generic harnesses) when analyzing `crate-type = lib` targets.
+### 4.2 Remaining Tool Gaps (7 Missed Driver Runs & Generic Library Instantiation)
+
+1. **P1 — Uninstantiated Generic Library Items (`has_non_region_param()`)**:
+   - While concrete/non-generic library APIs now explore deeply under Two-Stage Library Audit (`tokio`, `crossbeam-channel`, `futures-intrusive`), generic libraries (`rand`, `heapless`, `spin`, `crossbeam-deque`, `lock_api`, `oneshot`) emit zero monomorphized `MonoItem::Fn` bodies until instantiated by concrete tests, benchmarks, or downstream binary drivers.
+   - Fix direction: synthesize monomorphizing dummy type instantiations (or `cargo check`/`test` harness discovery) when auditing generic `lib` targets.
 
 2. **P0 — Cross-Crate MIR Boundary (`WithoutBody` / `OpaqueCalleeSkipped` for Unlisted Third-Party Dependencies)**
    - Under default `--expand-scope workspace`, Cargo workspace siblings expand automatically up to modeled primitive API boundaries, whereas the remaining 7 missed third-party driver runs (`crossbeam-channel-451`, `rand-911`, `heapless-rustsec-2026-0575`, `spin-rustsec-2019-0013`, `crossbeam-deque-rustsec-2021-0093`, `heapless-rustsec-2026-0580`, `oneshot-rustsec-2026-0005`) stay opaque by default (`OpaqueCalleeSkipped`) unless explicitly penetrated with `--expand-crates <crate>` or `-l/--crate-whitelist <crate>` (excludable via `-b/--crate-blacklist`, overridden to `local` via `--expand-scope local`).
