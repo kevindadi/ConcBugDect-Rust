@@ -32,21 +32,68 @@ pub enum SummaryStep {
 }
 
 #[derive(Debug, Clone)]
+pub enum InlineTerm {
+    Goto(u32),
+    Switch(Vec<u32>),
+    LockAcquire {
+        kind: LockKind,
+        guard_key: AliasKey,
+        receiver_key: AliasKey,
+        target: u32,
+        anchor: SourceAnchorId,
+    },
+    LockRelease {
+        kind: LockKind,
+        guard_key: AliasKey,
+        target: u32,
+        anchor: SourceAnchorId,
+    },
+    AtomicAccess {
+        atomic_key: AliasKey,
+        op: AtomicOpKind,
+        ord: AtomicOrd,
+        target: u32,
+        anchor: SourceAnchorId,
+    },
+    Return,
+    Unreachable,
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineNode {
+    pub id: u32,
+    pub shared_events: Vec<(AliasKey, bool, Spur, u32, SourceAnchorId)>,
+    pub anchor: SourceAnchorId,
+    pub term: InlineTerm,
+}
+
+#[derive(Debug, Clone)]
 pub enum FuncSummary {
     /// Side-effect-free helper with no concurrency primitives, atomics, shared-memory ops, or blocking.
     Pure,
+    /// Side-effect-opaque non-concurrency helper (no locks, atomics, shared-mem, or spawns);
+    /// preserves `OpaqueCalleeSkipped` warnings at call sites without serializing via `FuncStart(1)`.
+    OpaqueWrapper { opaque_callees: Vec<Spur> },
     /// Single-path acyclic helper with balanced lock acquire/release, atomics, or shared-mem accesses.
     InlineLeaf { steps: Vec<SummaryStep> },
+    /// Small acyclic branching helper with balanced locks, atomics, or shared-mem accesses.
+    InlineGraph {
+        entry: u32,
+        nodes: Vec<InlineNode>,
+        opaque_callees: Vec<Spur>,
+    },
 }
 
 const MAX_SUMMARY_BLOCKS: usize = 24;
 const MAX_INLINE_STEPS: usize = 16;
+const MAX_INLINE_GRAPH_NODES: usize = 32;
 
 pub struct FuncSummaryTable;
 
 impl FuncSummaryTable {
     /// Bottom-up fixed-point classification of eligible non-coroutine helper functions into
-    /// `Pure` or `InlineLeaf` summaries so concurrent call sites do not share a bottleneck `FuncStart(1)`.
+    /// `Pure`, `OpaqueWrapper`, `InlineLeaf`, or `InlineGraph` summaries so concurrent call sites
+    /// do not share a bottleneck `FuncStart(1)`.
     pub fn compute(prog: &CirProgram, db: &DiagnosticDb) -> FxHashMap<u32, FuncSummary> {
         let non_summarizable = collect_non_summarizable(prog);
         let known_funcs: FxHashSet<u32> = prog.funcs.iter().map(|f| f.id).collect();
@@ -64,8 +111,18 @@ impl FuncSummaryTable {
                 if is_pure_func(func, &summaries, &known_funcs, db) {
                     summaries.insert(func.id, FuncSummary::Pure);
                     changed = true;
+                } else if let Some(opaque_callees) =
+                    try_opaque_wrapper(func, &summaries, &known_funcs, db)
+                {
+                    summaries.insert(func.id, FuncSummary::OpaqueWrapper { opaque_callees });
+                    changed = true;
                 } else if let Some(steps) = try_inline_leaf(func, &summaries, &known_funcs, db) {
                     summaries.insert(func.id, FuncSummary::InlineLeaf { steps });
+                    changed = true;
+                } else if let Some(summary) =
+                    try_inline_graph(func, &summaries, &known_funcs, db)
+                {
+                    summaries.insert(func.id, summary);
                     changed = true;
                 }
             }
@@ -494,7 +551,9 @@ fn try_inline_leaf(
                         Some(FuncSummary::InlineLeaf { steps: sub }) => {
                             steps.extend(sub.iter().cloned());
                         }
-                        None => return None,
+                        Some(FuncSummary::OpaqueWrapper { .. })
+                        | Some(FuncSummary::InlineGraph { .. })
+                        | None => return None,
                     }
                 } else if callee_funcs.iter().all(|fid| !known_funcs.contains(fid)) {
                     let cname = db.resolve(*callee_name);
@@ -533,4 +592,594 @@ fn try_inline_leaf(
             return None;
         }
     }
+}
+
+fn should_warn_opaque_callee(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("core::")
+        && !name.starts_with("alloc::")
+        && !name.starts_with("std::")
+}
+
+fn is_forbidden_opaque_prefix(name: &str) -> bool {
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "core::sync::atomic",
+        "core::hint::spin_loop",
+        "std::hint::spin_loop",
+        "alloc::sync::Mutex",
+        "alloc::sync::RwLock",
+        "std::sync::",
+        "std::thread::",
+        "std::io::",
+        "std::net::",
+        "std::fs::",
+        "std::process::",
+        "tokio::",
+    ];
+    FORBIDDEN_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn push_unique_spur(out: &mut Vec<Spur>, sym: Spur) {
+    if !out.contains(&sym) {
+        out.push(sym);
+    }
+}
+
+fn try_opaque_wrapper(
+    func: &CirFunc,
+    summaries: &FxHashMap<u32, FuncSummary>,
+    known_funcs: &FxHashSet<u32>,
+    db: &DiagnosticDb,
+) -> Option<Vec<Spur>> {
+    let block_map: FxHashMap<u32, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    if !block_map.contains_key(&0) {
+        return None;
+    }
+
+    let mut color: FxHashMap<u32, u8> = FxHashMap::default();
+    let mut stack: Vec<(u32, bool)> = vec![(0, false)];
+    let mut saw_return = false;
+    let mut opaque_callees: Vec<Spur> = Vec::new();
+
+    while let Some((bb, exiting)) = stack.pop() {
+        if exiting {
+            color.insert(bb, 2);
+            continue;
+        }
+        match color.get(&bb).copied().unwrap_or(0) {
+            1 => return None,
+            2 => continue,
+            _ => {}
+        }
+        let idx = *block_map.get(&bb)?;
+        let blk = &func.blocks[idx];
+        if blk.is_cleanup {
+            continue;
+        }
+        if !blk.ops.is_empty() {
+            return None;
+        }
+        color.insert(bb, 1);
+        stack.push((bb, true));
+
+        let succs: Vec<u32> = match &blk.term {
+            CirTerminator::Goto { target } => vec![*target],
+            CirTerminator::Switch {
+                targets,
+                predicate_guard: None,
+                ..
+            } => targets.clone(),
+            CirTerminator::Drop {
+                local,
+                target: Some(t),
+                ..
+            } => {
+                if has_concurrency_local_tag(func, *local) {
+                    return None;
+                }
+                vec![*t]
+            }
+            CirTerminator::Fallthrough {
+                target: Some(t), ..
+            } => vec![*t],
+            CirTerminator::Call {
+                callee_funcs,
+                callee_name,
+                target: Some(t),
+                ..
+            } => {
+                if callee_funcs.len() == 1 && known_funcs.contains(&callee_funcs[0]) {
+                    match summaries.get(&callee_funcs[0]) {
+                        Some(FuncSummary::Pure) => {}
+                        Some(FuncSummary::OpaqueWrapper { opaque_callees: sub }) => {
+                            for &sym in sub {
+                                push_unique_spur(&mut opaque_callees, sym);
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else if callee_funcs.iter().all(|fid| !known_funcs.contains(fid)) {
+                    let cname = db.resolve(*callee_name);
+                    if is_forbidden_opaque_prefix(cname) {
+                        return None;
+                    }
+                    if !callee_funcs.is_empty() || should_warn_opaque_callee(cname) {
+                        push_unique_spur(&mut opaque_callees, *callee_name);
+                    }
+                } else {
+                    return None;
+                }
+                vec![*t]
+            }
+            CirTerminator::Return {
+                is_poll_pending: false,
+                ..
+            } => {
+                saw_return = true;
+                Vec::new()
+            }
+            CirTerminator::Terminal { label, .. } if label == "unreachable" => Vec::new(),
+            _ => return None,
+        };
+
+        for s in succs {
+            if color.get(&s).copied().unwrap_or(0) == 1 {
+                return None;
+            }
+            if !color.contains_key(&s) {
+                stack.push((s, false));
+            }
+        }
+    }
+
+    saw_return.then_some(opaque_callees)
+}
+
+fn try_inline_graph(
+    func: &CirFunc,
+    summaries: &FxHashMap<u32, FuncSummary>,
+    known_funcs: &FxHashSet<u32>,
+    db: &DiagnosticDb,
+) -> Option<FuncSummary> {
+    let block_map: FxHashMap<u32, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    if !block_map.contains_key(&0) {
+        return None;
+    }
+
+    // Step 1: Verify reachable non-cleanup CFG is acyclic and compute reverse postorder.
+    let mut color: FxHashMap<u32, u8> = FxHashMap::default();
+    let mut stack: Vec<(u32, bool)> = vec![(0, false)];
+    let mut postorder: Vec<u32> = Vec::new();
+    let mut succ_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+
+    while let Some((bb, exiting)) = stack.pop() {
+        if exiting {
+            color.insert(bb, 2);
+            postorder.push(bb);
+            continue;
+        }
+        match color.get(&bb).copied().unwrap_or(0) {
+            1 => return None,
+            2 => continue,
+            _ => {}
+        }
+        let idx = *block_map.get(&bb)?;
+        let blk = &func.blocks[idx];
+        if blk.is_cleanup {
+            continue;
+        }
+        for op in &blk.ops {
+            if matches!(op, CirStmtOp::PredicateAssign { .. }) {
+                return None;
+            }
+        }
+        color.insert(bb, 1);
+        stack.push((bb, true));
+
+        let raw_succs: Vec<u32> = match &blk.term {
+            CirTerminator::Goto { target } => vec![*target],
+            CirTerminator::Switch {
+                targets,
+                predicate_guard: None,
+                ..
+            } => targets.clone(),
+            CirTerminator::Drop {
+                local,
+                target: Some(t),
+                ..
+            } => {
+                if has_concurrency_local_tag(func, *local) {
+                    return None;
+                }
+                vec![*t]
+            }
+            CirTerminator::Fallthrough {
+                target: Some(t), ..
+            } => vec![*t],
+            CirTerminator::LockAcquire {
+                kind,
+                target: Some(t),
+                ..
+            } if !kind.is_async() => vec![*t],
+            CirTerminator::LockRelease {
+                kind,
+                target: Some(t),
+                is_cleanup: false,
+                ..
+            } if !kind.is_async() => vec![*t],
+            CirTerminator::AtomicAccess {
+                target: Some(t), ..
+            } => vec![*t],
+            CirTerminator::Call {
+                target: Some(t), ..
+            } => vec![*t],
+            CirTerminator::Return {
+                is_poll_pending: false,
+                ..
+            }
+            | CirTerminator::Terminal { .. } => Vec::new(),
+            _ => return None,
+        };
+
+        let mut non_cleanup_succs = Vec::with_capacity(raw_succs.len());
+        for s in raw_succs {
+            let s_idx = *block_map.get(&s)?;
+            if func.blocks[s_idx].is_cleanup {
+                continue;
+            }
+            non_cleanup_succs.push(s);
+            if color.get(&s).copied().unwrap_or(0) == 1 {
+                return None;
+            }
+            if !color.contains_key(&s) {
+                stack.push((s, false));
+            }
+        }
+        succ_map.insert(bb, non_cleanup_succs);
+    }
+
+    postorder.reverse();
+    let rpo = postorder;
+
+    // Step 2: Topological dataflow check (lock balance + effectful op count + inline node emission).
+    let mut held_at_entry: FxHashMap<u32, FxHashSet<AliasKey>> = FxHashMap::default();
+    held_at_entry.insert(0, FxHashSet::default());
+
+    let mut nodes: Vec<InlineNode> = Vec::with_capacity(rpo.len());
+    let mut opaque_callees: Vec<Spur> = Vec::new();
+    let mut saw_return = false;
+    let mut has_effect = false;
+    let mut next_synth_id = func
+        .blocks
+        .iter()
+        .map(|b| b.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    for bb in rpo {
+        let mut held = held_at_entry.get(&bb)?.clone();
+        let blk = &func.blocks[*block_map.get(&bb)?];
+        let succs = succ_map.get(&bb).cloned().unwrap_or_default();
+
+        let shared_events: Vec<(AliasKey, bool, Spur, u32, SourceAnchorId)> = blk
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CirStmtOp::SharedMemAccess {
+                    alias,
+                    is_write,
+                    ty_name,
+                    bb,
+                    anchor,
+                } => Some((*alias, *is_write, *ty_name, *bb, *anchor)),
+                CirStmtOp::PredicateAssign { .. } => None,
+            })
+            .collect();
+        if !shared_events.is_empty() {
+            has_effect = true;
+        }
+
+        let term = match &blk.term {
+            CirTerminator::Goto { target }
+            | CirTerminator::Fallthrough {
+                target: Some(target),
+                ..
+            }
+            | CirTerminator::Drop {
+                target: Some(target),
+                ..
+            } => {
+                if succs.is_empty() {
+                    InlineTerm::Unreachable
+                } else {
+                    InlineTerm::Goto(*target)
+                }
+            }
+            CirTerminator::Switch { .. } => {
+                if succs.is_empty() {
+                    InlineTerm::Unreachable
+                } else if succs.len() == 1 {
+                    InlineTerm::Goto(succs[0])
+                } else {
+                    InlineTerm::Switch(succs.clone())
+                }
+            }
+            CirTerminator::LockAcquire {
+                kind,
+                guard_key,
+                receiver_key,
+                target: Some(target),
+                anchor,
+                ..
+            } if !kind.is_async() => {
+                if !held.insert(*guard_key) {
+                    return None;
+                }
+                has_effect = true;
+                InlineTerm::LockAcquire {
+                    kind: *kind,
+                    guard_key: *guard_key,
+                    receiver_key: *receiver_key,
+                    target: *target,
+                    anchor: *anchor,
+                }
+            }
+            CirTerminator::LockRelease {
+                guard_key,
+                kind,
+                target: Some(target),
+                is_cleanup: false,
+                anchor,
+            } if !kind.is_async() => {
+                if !held.remove(guard_key) {
+                    return None;
+                }
+                has_effect = true;
+                InlineTerm::LockRelease {
+                    kind: *kind,
+                    guard_key: *guard_key,
+                    target: *target,
+                    anchor: *anchor,
+                }
+            }
+            CirTerminator::AtomicAccess {
+                atomic_key,
+                op,
+                ord,
+                target: Some(target),
+                anchor,
+            } => {
+                has_effect = true;
+                InlineTerm::AtomicAccess {
+                    atomic_key: *atomic_key,
+                    op: *op,
+                    ord: *ord,
+                    target: *target,
+                    anchor: *anchor,
+                }
+            }
+            CirTerminator::Call {
+                callee_funcs,
+                callee_name,
+                target: Some(target),
+                anchor,
+                ..
+            } => {
+                if callee_funcs.len() == 1 && known_funcs.contains(&callee_funcs[0]) {
+                    match summaries.get(&callee_funcs[0]) {
+                        Some(FuncSummary::Pure) => {
+                            if succs.is_empty() {
+                                InlineTerm::Unreachable
+                            } else {
+                                InlineTerm::Goto(*target)
+                            }
+                        }
+                        Some(FuncSummary::OpaqueWrapper { opaque_callees: sub }) => {
+                            for &sym in sub {
+                                push_unique_spur(&mut opaque_callees, sym);
+                            }
+                            if succs.is_empty() {
+                                InlineTerm::Unreachable
+                            } else {
+                                InlineTerm::Goto(*target)
+                            }
+                        }
+                        Some(FuncSummary::InlineLeaf { steps: sub }) => {
+                            has_effect = true;
+                            if sub.is_empty() || succs.is_empty() {
+                                InlineTerm::Goto(*target)
+                            } else {
+                                // Splice linear steps across synthetic node ids before branching out to `target`.
+                                let mut cur_id = bb;
+                                let mut cur_shared = shared_events.clone();
+                                for (si, step) in sub.iter().enumerate() {
+                                    let is_last = si + 1 == sub.len();
+                                    let next_id = if is_last {
+                                        *target
+                                    } else {
+                                        let sid = next_synth_id;
+                                        next_synth_id = next_synth_id.saturating_add(1);
+                                        sid
+                                    };
+                                    let (step_shared, step_term) = match step {
+                                        SummaryStep::SharedMem {
+                                            events,
+                                            anchor: s_anchor,
+                                        } => {
+                                            let mut evs = std::mem::take(&mut cur_shared);
+                                            evs.extend(events.iter().copied());
+                                            nodes.push(InlineNode {
+                                                id: cur_id,
+                                                shared_events: evs,
+                                                anchor: *s_anchor,
+                                                term: InlineTerm::Goto(next_id),
+                                            });
+                                            if !is_last {
+                                                cur_id = next_id;
+                                            }
+                                            continue;
+                                        }
+                                        SummaryStep::LockAcquire {
+                                            kind,
+                                            guard_key,
+                                            receiver_key,
+                                            anchor: s_anchor,
+                                        } => {
+                                            if !held.insert(*guard_key) {
+                                                return None;
+                                            }
+                                            (
+                                                std::mem::take(&mut cur_shared),
+                                                InlineTerm::LockAcquire {
+                                                    kind: *kind,
+                                                    guard_key: *guard_key,
+                                                    receiver_key: *receiver_key,
+                                                    target: next_id,
+                                                    anchor: *s_anchor,
+                                                },
+                                            )
+                                        }
+                                        SummaryStep::LockRelease {
+                                            kind,
+                                            guard_key,
+                                            anchor: s_anchor,
+                                        } => {
+                                            if !held.remove(guard_key) {
+                                                return None;
+                                            }
+                                            (
+                                                std::mem::take(&mut cur_shared),
+                                                InlineTerm::LockRelease {
+                                                    kind: *kind,
+                                                    guard_key: *guard_key,
+                                                    target: next_id,
+                                                    anchor: *s_anchor,
+                                                },
+                                            )
+                                        }
+                                        SummaryStep::AtomicAccess {
+                                            atomic_key,
+                                            op,
+                                            ord,
+                                            anchor: s_anchor,
+                                        } => (
+                                            std::mem::take(&mut cur_shared),
+                                            InlineTerm::AtomicAccess {
+                                                atomic_key: *atomic_key,
+                                                op: *op,
+                                                ord: *ord,
+                                                target: next_id,
+                                                anchor: *s_anchor,
+                                            },
+                                        ),
+                                    };
+                                    nodes.push(InlineNode {
+                                        id: cur_id,
+                                        shared_events: step_shared,
+                                        anchor: *anchor,
+                                        term: step_term,
+                                    });
+                                    if !is_last {
+                                        cur_id = next_id;
+                                    }
+                                }
+                                for s in succs {
+                                    if let Some(prev) = held_at_entry.get(&s) {
+                                        if prev != &held {
+                                            return None;
+                                        }
+                                    } else {
+                                        held_at_entry.insert(s, held.clone());
+                                    }
+                                }
+                                if nodes.len() > MAX_INLINE_GRAPH_NODES {
+                                    return None;
+                                }
+                                continue;
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else if callee_funcs.iter().all(|fid| !known_funcs.contains(fid)) {
+                    let cname = db.resolve(*callee_name);
+                    let is_followed_by_lock_acquire = block_map
+                        .get(target)
+                        .and_then(|&idx| func.blocks.get(idx))
+                        .is_some_and(|nxt| {
+                            nxt.ops.is_empty()
+                                && matches!(
+                                    &nxt.term,
+                                    CirTerminator::LockAcquire { kind, .. } if !kind.is_async()
+                                )
+                        });
+                    if is_forbidden_opaque_prefix(cname)
+                        && !(is_lock_acquire_wrapper(cname) && is_followed_by_lock_acquire)
+                    {
+                        return None;
+                    }
+                    if (!callee_funcs.is_empty() || should_warn_opaque_callee(cname))
+                        && !is_lock_acquire_wrapper(cname)
+                    {
+                        push_unique_spur(&mut opaque_callees, *callee_name);
+                    }
+                    if succs.is_empty() {
+                        InlineTerm::Unreachable
+                    } else {
+                        InlineTerm::Goto(*target)
+                    }
+                } else {
+                    return None;
+                }
+            }
+            CirTerminator::Return {
+                is_poll_pending: false,
+                ..
+            } => {
+                if !held.is_empty() {
+                    return None;
+                }
+                saw_return = true;
+                InlineTerm::Return
+            }
+            CirTerminator::Terminal { .. } => InlineTerm::Unreachable,
+            _ => return None,
+        };
+
+        for s in succs {
+            if let Some(prev) = held_at_entry.get(&s) {
+                if prev != &held {
+                    return None;
+                }
+            } else {
+                held_at_entry.insert(s, held.clone());
+            }
+        }
+
+        nodes.push(InlineNode {
+            id: bb,
+            shared_events,
+            anchor: blk.anchor,
+            term,
+        });
+        if nodes.len() > MAX_INLINE_GRAPH_NODES {
+            return None;
+        }
+    }
+
+    (saw_return && has_effect && !nodes.is_empty()).then_some(FuncSummary::InlineGraph {
+        entry: 0,
+        nodes,
+        opaque_callees,
+    })
 }

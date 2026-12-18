@@ -15,7 +15,7 @@ pub use plugin::{
     ChannelPlaces, DEFAULT_CHANNEL_CAPACITY, DEFAULT_RWLOCK_CAPACITY, LowerOptions, LoweringCtx,
     ModelRegistry, PrimitiveModel, ResourceTable, compile_cir_to_net,
 };
-pub use summary::{FuncSummary, FuncSummaryTable, SummaryStep};
+pub use summary::{FuncSummary, FuncSummaryTable, InlineNode, InlineTerm, SummaryStep};
 
 #[cfg(test)]
 mod tests {
@@ -4312,5 +4312,541 @@ use pn_ir::{
         assert!(!net.places.iter().any(|p| p.name.contains("lock_pair_start")));
         let (_states, has_dl) = simulate_net_reachable(&net, 5000);
         assert!(has_dl, "InlineLeaf summary must still preserve AB-BA deadlock");
+    }
+
+    #[test]
+    fn modular_inline_graph_preserves_branching_atomic_av1() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_init = db.intern("MetricsLogger::init");
+        let f_w1 = db.intern("w1");
+        let f_w2 = db.intern("w2");
+        let atom_sym = db.intern("is_initialized");
+
+        let a_init = AliasKey::new(1, 1);
+        let a_shared = AliasKey::new(0, 1);
+        let mut pts = PointsToIndex::default();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(55);
+        pts.insert_points_to(a_init, bm.clone());
+        pts.insert_points_to(a_shared, bm);
+
+        let prog = CirProgram {
+            crate_name: "inline_graph_av1_test".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(atom_sym),
+                        ty_str: db.intern("AtomicBool"),
+                        tag: Some(PrimitiveLocalTag::Atomic),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(2),
+                                handle_local: Some(AliasKey::new(0, 2)),
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(3),
+                                handle_local: Some(AliasKey::new(0, 3)),
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: Some(AliasKey::new(0, 2)),
+                                matching_callees: vec![2],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: Some(AliasKey::new(0, 3)),
+                                matching_callees: vec![3],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_init,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(atom_sym),
+                        ty_str: db.intern("AtomicBool"),
+                        tag: Some(PrimitiveLocalTag::Atomic),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AtomicAccess {
+                                atomic_key: a_init,
+                                op: pn_ir::AtomicOpKind::Load,
+                                ord: pn_ir::AtomicOrd::Relaxed,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Switch {
+                                targets: vec![2, 3],
+                                is_coroutine_entry_dispatch: false,
+                                predicate_guard: None,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AtomicAccess {
+                                atomic_key: a_init,
+                                op: pn_ir::AtomicOpKind::Store,
+                                ord: pn_ir::AtomicOrd::Relaxed,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_w1,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: vec![1],
+                                callee_name: f_init,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 3,
+                    def_path: f_w2,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: vec![1],
+                                callee_name: f_init,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        assert!(
+            !net.places.iter().any(|p| p.name.contains("MetricsLogger::init_start")),
+            "branching atomic helper must be summarized as InlineGraph without FuncStart(1)"
+        );
+        let load_units: rustc_hash::FxHashSet<_> = net
+            .transitions
+            .iter()
+            .filter_map(|t| match t.action {
+                pn_ir::SemanticAction::AtomicLoad { unit, .. } => Some(unit),
+                _ => None,
+            })
+            .collect();
+        let store_units: rustc_hash::FxHashSet<_> = net
+            .transitions
+            .iter()
+            .filter_map(|t| match t.action {
+                pn_ir::SemanticAction::AtomicStore { unit, .. } => Some(unit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(load_units.len(), 2, "both worker units should execute inlined AtomicLoad");
+        assert_eq!(store_units.len(), 2, "both worker units should execute inlined AtomicStore");
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(!has_dl, "InlineGraph summary must not introduce deadlock");
+    }
+
+    #[test]
+    fn modular_opaque_wrapper_avoids_concurrent_func_start_deadlock_and_preserves_warning() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_pool_alloc = db.intern("MyPool::alloc");
+        let f_ext_alloc = db.intern("heapless::pool::BoxPool::alloc");
+        let f_w1 = db.intern("w1");
+        let f_w2 = db.intern("w2");
+
+        let prog = CirProgram {
+            crate_name: "opaque_wrapper_test".into(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(2),
+                                handle_local: Some(AliasKey::new(0, 1)),
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(3),
+                                handle_local: Some(AliasKey::new(0, 2)),
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: Some(AliasKey::new(0, 1)),
+                                matching_callees: vec![2],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: Some(AliasKey::new(0, 2)),
+                                matching_callees: vec![3],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_pool_alloc,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: Vec::new(),
+                                callee_name: f_ext_alloc,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_w1,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: vec![1],
+                                callee_name: f_pool_alloc,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 3,
+                    def_path: f_w2,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Call {
+                                callee_funcs: vec![1],
+                                callee_name: f_pool_alloc,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        assert!(
+            !net.places.iter().any(|p| p.name.contains("MyPool::alloc_start")),
+            "opaque wrapper helper must not create shared FuncStart(1)"
+        );
+        assert!(
+            db.warnings().iter().any(|w| matches!(
+                w,
+                pn_ir::ApproximationWarning::OpaqueCalleeSkipped { callee }
+                    if callee == "heapless::pool::BoxPool::alloc"
+            )),
+            "OpaqueCalleeSkipped warning must be preserved across OpaqueWrapper inline"
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            !has_dl,
+            "concurrent calls to OpaqueWrapper must not deadlock"
+        );
     }
 }

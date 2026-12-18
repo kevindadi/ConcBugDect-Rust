@@ -8,7 +8,7 @@ use pn_ir::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alias_unifier::InvertedAliasLookup;
-use crate::summary::{FuncSummary, FuncSummaryTable, SummaryStep};
+use crate::summary::{FuncSummary, FuncSummaryTable, InlineNode, InlineTerm, SummaryStep};
 use crate::{atomics, channels, condvar_sync, shared_mem, sync_locks, tasks, tokio_async};
 
 pub const DEFAULT_RWLOCK_CAPACITY: u16 = 10;
@@ -1538,8 +1538,46 @@ fn lower_default_terminator(
                         ctx.connect_to_target(t, *target);
                         return;
                     }
+                    FuncSummary::OpaqueWrapper { opaque_callees } => {
+                        for sym in opaque_callees {
+                            let cname = ctx.db.resolve(sym).to_string();
+                            if !cname.is_empty() {
+                                ctx.db.push_warning(
+                                    pn_ir::ApproximationWarning::OpaqueCalleeSkipped {
+                                        callee: cname,
+                                    },
+                                );
+                            }
+                        }
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_opaque_wrapper_call"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.connect_to_target(t, *target);
+                        return;
+                    }
                     FuncSummary::InlineLeaf { steps } => {
                         lower_inline_summary(ctx, bb, bb_last, &steps, *target, *anchor);
+                        return;
+                    }
+                    FuncSummary::InlineGraph {
+                        entry,
+                        nodes,
+                        opaque_callees,
+                    } => {
+                        lower_inline_graph(
+                            ctx,
+                            bb,
+                            bb_last,
+                            entry,
+                            &nodes,
+                            &opaque_callees,
+                            *target,
+                            *anchor,
+                        );
                         return;
                     }
                 }
@@ -1951,6 +1989,207 @@ fn lower_inline_summary(
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_inline_graph(
+    ctx: &mut LoweringCtx<'_>,
+    bb: u32,
+    bb_last: PlaceId,
+    entry: u32,
+    nodes: &[InlineNode],
+    opaque_callees: &[pn_ir::Spur],
+    target: Option<u32>,
+    call_anchor: SourceAnchorId,
+) {
+    for &sym in opaque_callees {
+        let cname = ctx.db.resolve(sym).to_string();
+        if !cname.is_empty() {
+            ctx.db
+                .push_warning(pn_ir::ApproximationWarning::OpaqueCalleeSkipped { callee: cname });
+        }
+    }
+
+    let fn_name = ctx.func_label().to_string();
+    let synth_id = |nid: u32| -> u32 { u32::MAX - 1024 - nid };
+
+    let mut node_places: FxHashMap<u32, PlaceId> = FxHashMap::default();
+    let mut inserted_sids: Vec<u32> = Vec::with_capacity(nodes.len());
+
+    for node in nodes {
+        if matches!(node.term, InlineTerm::Unreachable) {
+            continue;
+        }
+        let place = if node.id == entry {
+            bb_last
+        } else {
+            ctx.add_control_place(format!("{fn_name}_bb{bb}_ingraph_{}", node.id), node.anchor)
+        };
+        node_places.insert(node.id, place);
+        let sid = synth_id(node.id);
+        ctx.bb_start.insert(sid, place);
+        inserted_sids.push(sid);
+    }
+
+    let mut sub_bb_seq: u32 = 0;
+    for node in nodes {
+        if matches!(node.term, InlineTerm::Unreachable) {
+            continue;
+        }
+        let Some(&node_pc) = node_places.get(&node.id) else {
+            continue;
+        };
+        sub_bb_seq += 1;
+        let step_bb = bb.saturating_mul(1000).saturating_add(sub_bb_seq);
+        let mut cur_pc = node_pc;
+
+        if !node.shared_events.is_empty() {
+            let old_last = ctx.bb_last.insert(step_bb, cur_pc);
+            let model = shared_mem::SharedMemModel;
+            for &(alias, is_write, ty_name, ev_bb, ev_anchor) in &node.shared_events {
+                let op = CirStmtOp::SharedMemAccess {
+                    alias,
+                    is_write,
+                    ty_name,
+                    bb: ev_bb,
+                    anchor: ev_anchor,
+                };
+                model.lower_stmt(ctx, step_bb, &op);
+            }
+            shared_mem::flush_block_shared_ops(ctx, step_bb, node.anchor);
+            cur_pc = ctx.bb_last[&step_bb];
+            if let Some(prev) = old_last {
+                ctx.bb_last.insert(step_bb, prev);
+            } else {
+                ctx.bb_last.remove(&step_bb);
+            }
+        }
+
+        match &node.term {
+            InlineTerm::Goto(dst) => {
+                if let Some(dst_p) = ctx.bb_start_of(synth_id(*dst)) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_goto"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        node.anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.net.add_output(t, dst_p, 1);
+                }
+            }
+            InlineTerm::Switch(targets) => {
+                for (arm_i, &dst) in targets.iter().enumerate() {
+                    if let Some(dst_p) = ctx.bb_start_of(synth_id(dst)) {
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_sw{arm_i}"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            node.anchor,
+                        );
+                        ctx.net.add_input(cur_pc, t, 1);
+                        ctx.net.add_output(t, dst_p, 1);
+                    }
+                }
+            }
+            InlineTerm::LockAcquire {
+                kind,
+                guard_key,
+                receiver_key,
+                target: dst,
+                anchor,
+            } => {
+                let step_target = Some(synth_id(*dst));
+                let term = CirTerminator::LockAcquire {
+                    kind: *kind,
+                    guard_key: *guard_key,
+                    receiver_key: *receiver_key,
+                    target: step_target,
+                    unwind: None,
+                    anchor: *anchor,
+                };
+                let model = sync_locks::SyncLockModel;
+                if !model.lower_term(ctx, step_bb, cur_pc, &term) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_noop"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, step_target);
+                }
+            }
+            InlineTerm::LockRelease {
+                kind,
+                guard_key,
+                target: dst,
+                anchor,
+            } => {
+                let step_target = Some(synth_id(*dst));
+                let term = CirTerminator::LockRelease {
+                    guard_key: *guard_key,
+                    kind: *kind,
+                    target: step_target,
+                    is_cleanup: false,
+                    anchor: *anchor,
+                };
+                let model = sync_locks::SyncLockModel;
+                if !model.lower_term(ctx, step_bb, cur_pc, &term) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_noop"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, step_target);
+                }
+            }
+            InlineTerm::AtomicAccess {
+                atomic_key,
+                op,
+                ord,
+                target: dst,
+                anchor,
+            } => {
+                let step_target = Some(synth_id(*dst));
+                let term = CirTerminator::AtomicAccess {
+                    atomic_key: *atomic_key,
+                    op: *op,
+                    ord: *ord,
+                    target: step_target,
+                    anchor: *anchor,
+                };
+                let model = atomics::AtomicModel;
+                if !model.lower_term(ctx, step_bb, cur_pc, &term) {
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_noop"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_pc, t, 1);
+                    ctx.connect_to_target(t, step_target);
+                }
+            }
+            InlineTerm::Return => {
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_ingraph{sub_bb_seq}_ret"),
+                    Some(ctx.unit),
+                    SemanticAction::NoopControl,
+                    call_anchor,
+                );
+                ctx.net.add_input(cur_pc, t, 1);
+                ctx.connect_to_target(t, target);
+            }
+            InlineTerm::Unreachable => {}
+        }
+    }
+
+    for sid in inserted_sids {
+        ctx.bb_start.remove(&sid);
     }
 }
 
