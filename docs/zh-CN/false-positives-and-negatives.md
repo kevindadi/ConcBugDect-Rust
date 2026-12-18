@@ -39,7 +39,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 
 | 编号 | 机制与源码位置 | 误报表现 | 精确根因 |
 | --- | --- | --- | --- |
-| **FP-M1** | 递归/组合子/重复 spawn 闭包的单实例 `CirFunc`（`plugin.rs`、`tasks.rs`） | 同一闭包被 spawn 两次或递归/组合子辅助函数仍共享 `FuncStart(1)` | 纯函数与无环 `InlineLeaf` 辅助函数现已由模块化摘要（`summary.rs`，可用 `--no-summaries` 关闭）在调用点就地展开；其余函数仍共用单实例 `FuncStart(cap=1)` / `FuncEnd(cap=1)`。 |
+| **FP-M1** | 递归/组合子/重复 spawn 闭包的单实例 `CirFunc`（`plugin.rs`、`tasks.rs`） | 同一闭包被 spawn 两次或递归/组合子辅助函数仍共享 `FuncStart(1)` | 纯函数、无环分支图（`InlineGraph`）、`InlineLeaf` 与可重入 `OpaqueWrapper` 辅助函数现已由模块化摘要（`summary.rs`，可用 `--no-summaries` 关闭）在调用点就地展开；其余函数仍共用单实例 `FuncStart(cap=1)` / `FuncEnd(cap=1)`。 |
 | **FP-M2** | 摘要 `RwLock` 写权重不减半 & 摘要 `Mutex` 上限 2（`sync_locks.rs:60-89`、`tokio_async.rs:73-95`） | 集合中同时锁定 2 把 `RwLock` 或 $\ge 3$ 把 `Mutex` 仍报假死锁 | 摘要 `RwLock` 写仍消耗全额 10 令牌；摘要 `Mutex` 容量仅设为 `2`。 |
 | **FP-M3** | `Drop` 忽略结构体字段卫兵 & `LockRelease` 缺少兜底查表（`sync_locks.rs:230, 271`） | 保存在结构体字段中的 `MutexGuard` 析构未归还锁 | `CirTerminator::Drop { local }` 仅查询 `field: None`；`LockRelease` 未查 `lock_receiver_lookup`。 |
 | **FP-M4** | `ScopedThread` 延后至 `FuncReturn` 才 join（`tasks.rs:69-90`） | 条件 spawn 线程分支导致函数返回阻塞，或作用域外假竞争 | 将所有作用域线程的 `c_end` 挂到 `ensure_return_exit`，而非作用域退出点。 |
@@ -71,10 +71,10 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-F1** | **`std::sync::Mutex::lock().unwrap()` 跨 `.await` 漏登记投影卫兵**（`src/frontend/blocking.rs:423-461`） | 标准库 `MutexGuard` 经 `.unwrap()` 存入协程状态后漏掉 `Drop` 释放或 `PN040` | `lock()` 返回 `LockResult` 而非卫兵；后续 `Result::unwrap()` 写入协程状态字段时被 `destination.projection.is_empty()` 条件跳过。 |
 | **FN-F2** | **Unwind / Cleanup 路径未接通**（`callback.rs:614-618`、`mir_to_cir.rs:2071-2077`、`plugin.rs:486-500`） | Panic 栈展开期间在 `Drop` 中二次加锁或释放 `Sender` 的缺陷漏报 | `unwind_enabled_compat()` 硬编码返回 `false`；前端仅保留部分 `unwind` 字段且抑制 cleanup 内 `ChannelClose`；`pn-model` 会发出 `CleanupPathSimplified` 警告但不连出 `unwind` 迁移边。 |
 | **FN-F3** | **按 `DefId` 对泛型函数单态化去重**（`mir_to_cir.rs:68, 86-88`） | 传入不同闭包/不同类型的泛型函数仅分析第 1 个单态化实例 | `seen_defs.insert(def_id)` 丢弃后续单态化 `Instance`，漏掉其余具体闭包/特质实现里的并发原语。 |
-| **FN-F4** | **间接调用与动态分发覆盖有限**（`callgraph.rs:119-223`、`pta/builder.rs:481-527`、`analysis.rs:383-407`） | `dyn Trait`（非 `Fn*`）虚表方法、泛型函数指针或多跳间接调用漏报 | 仅支持 `FnPtr` 与 `Fn`/`FnMut`/`FnOnce`，且最多执行 1 轮调用图展开 + 2 轮求解器推导，跳过非本地或泛型函数项。 |
-| **FN-F5** | **`BlockingCollector` 单路径返回 & 识别器覆盖不足**（`blocking.rs`、`ownership.rs`） | 条件分支选择锁、`&Condvar`、`parking_lot::Condvar`、`ptr::read`、`IndexMut` 漏识别 | `resolve_guard_receiver` 命中首个链即返回；`is_ptr_read` 匹配带 `::<` 的路径（`def_path_str` 不含泛型参数故永假）；`is_arc_or_rc_clone` 忽略 `core::clone`；`Condvar` 仅查无引用裸 `std::sync::Condvar`。 |
+| **FN-F4** | **间接调用与动态分发覆盖有限**（`callgraph.rs`、`pta/builder.rs`、`analysis.rs`） | `dyn Trait` 虚表方法、泛型函数指针、外部闭包的跨调用回调漏报 | 已支持经 `Instance::try_resolve` 解析具体 trait 实现、`std::thread::Scope::spawn`、本地 `Fn*` 闭包元组解包及 4 轮求解器推导；但 `dyn Trait` 虚表、泛型函数指针及非本地/泛型项仍会跳过。 |
+| **FN-F5** | **`BlockingCollector` 单路径返回 & 残留别名识别缺口**（`blocking.rs`、`ownership.rs`、`pta/builder.rs`） | 条件分支选择锁、`&Condvar`、`parking_lot::Condvar`、`IndexMut` 漏识别 | 已补齐 `Arc::clone` / `core::clone` 接收者链路追踪、聚合返回值/参数前缀字段传播、投影闭包捕获字段及 `mem::replace`/`ptr::read` PTA；`resolve_guard_receiver` 仍只取首条链，`Condvar` 仍跳过引用与 `parking_lot`。 |
 | **FN-F6** | **复合结构体多自定义 `Drop` 仅取首个 & 深度上限 3**（`mir_to_cir.rs:2214-2231`、`callgraph.rs:569`） | 第 2 个及以上字段上的局部自定义 `Drop::drop` 锁操作漏报 | 循环发现首个局部析构器即 `return`，且忽略外部依赖 crate 中的析构器。 |
-| **FN-F7** | **共享内存与原子/通道/异步 API 覆盖缺口** | 非裸指针共享写（直接 `static mut`、`ptr::read/write`、`NonNull`、`UnsafeCell`、`Call` 实参解引用）、`compare_exchange_weak`/`fence`/`fetch_update`、`flume`/`broadcast`/`watch`、`CancelUnsafeIo` 仅 5 个 API、>32 个闭包捕获字段、以及 `::tests::`/`::fmt::`/`serialize` 或外部 crate 内部并发逻辑 | 上述路径在前端阶段未生成对应 CIR 节点或被过滤规则跳过。 |
+| **FN-F7** | **共享内存与原子/通道/外部 crate 覆盖缺口** | 直接 `static mut`、原始 `UnsafeCell::get`、`NonNull`、`compare_exchange_weak`/`fence`/`fetch_update`、`flume`/`broadcast`/`watch`、>32 个捕获字段、以及外部 crate 内部并发逻辑 | `Cell`、`RefCell`、`Rc::clone` 与 `core::ptr::{read*,write*,replace,swap}` 现已生成 `SharedMemAccess`，且已接通 `std::thread::Scope::spawn`/`join`；其余路径仍未建模或被本地函数过滤规则跳过。 |
 
 ### 3.2 Petri 网建模层（`crates/pn-model/`）
 

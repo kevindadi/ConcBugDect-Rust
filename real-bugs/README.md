@@ -47,60 +47,69 @@ Outputs and logs are written under `tmp/real-bugs-results/` (gitignored), with a
 
 ## 3. Baseline Detection Matrix (20 Bugs / 30 Runs)
 
-Baseline executed with `pn.exe` (release build at `bf22fc6`) on `nightly-2026-11-30`:
-- **Driver runs (20 total)**: **8** `DETECTED_EXPECTED`, **1** `DETECTED_OTHER` (false `PN001` deadlock on un-summarized macro wrapper), **11** `MISSED` (0 timeouts, 0 crashes).
+Current evaluation executed with `pn.exe` (release build after Batch 1 Plan A + Plan B fixes) on `nightly-2026-11-30`:
+- **Driver runs (20 total)**: **13** `DETECTED_EXPECTED`, **0** `DETECTED_OTHER` (the prior false `PN001` deadlock on un-summarized macro wrappers is eliminated), **7** `MISSED` (0 timeouts, 0 crashes).
 - **Upstream `--full` library runs (10 total)**: **10** `MISSED` (`state_classes = 1`, `state_edges = 0` on all 10).
 
-### 3.1 `double-lock/` (6 LockBud cases — 4/6 detected)
+### 3.1 `double-lock/` (6 LockBud cases — 6/6 detected)
 
 | Case ID | Upstream Ref | Kind | Mode | Status | Bugs | Rules | Net / States (`P / T / S`) |
 | --- | --- | --- | --- | --- | ---: | --- | --- |
-| `openethereum-pr289` | [openethereum#289](https://github.com/openethereum/openethereum/pull/289) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN004` | `45 / 41 / 43` |
-| `winit-pr1579` | [winit#1579](https://github.com/rust-windowing/winit/pull/1579) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN004` | `28 / 22 / 19` |
-| `qdrant-issue724` | [qdrant#724](https://github.com/qdrant/qdrant/issues/724) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `48 / 38 / 168` |
+| `openethereum-pr289` | [openethereum#289](https://github.com/openethereum/openethereum/pull/289) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN004` | `41 / 38 / 40` |
+| `winit-pr1579` | [winit#1579](https://github.com/rust-windowing/winit/pull/1579) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN004` | `17 / 14 / 13` |
+| `qdrant-issue724` | [qdrant#724](https://github.com/qdrant/qdrant/issues/724) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `36 / 28 / 99` |
 | `grin-pr3337` | [grin#3337](https://github.com/mimblewimble/grin/pull/3337) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `29 / 22 / 72` |
-| `teaclave-pr269` | [teaclave-sgx-sdk#269](https://github.com/apache/teaclave-sgx-sdk/pull/269) | `extracted-repro` | `deadlock` | `MISSED` | 0 | — | `49 / 37 / 146` |
-| `lighthouse-pr1241` | [lighthouse#1241](https://github.com/sigp/lighthouse/pull/1241) | `extracted-repro` | `deadlock` | `MISSED` | 0 | — | `37 / 29 / 34` |
+| `teaclave-pr269` | [teaclave-sgx-sdk#269](https://github.com/apache/teaclave-sgx-sdk/pull/269) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `30 / 23 / 78` |
+| `lighthouse-pr1241` | [lighthouse#1241](https://github.com/sigp/lighthouse/pull/1241) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `27 / 21 / 69` |
 
 ### 3.2 `conflict-lock/` (3 LockBud cases — 3/3 detected)
 
 | Case ID | Upstream Ref | Kind | Mode | Status | Bugs | Rules | Net / States (`P / T / S`) |
 | --- | --- | --- | --- | --- | ---: | --- | --- |
-| `parity-ethereum-pr11764` | [parity-ethereum#11764](https://github.com/openethereum/parity-ethereum/pull/11764) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `48 / 37 / 167` |
-| `grin-pr3340` | [grin#3340](https://github.com/mimblewimble/grin/pull/3340) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `52 / 41 / 183` |
+| `parity-ethereum-pr11764` | [parity-ethereum#11764](https://github.com/openethereum/parity-ethereum/pull/11764) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `30 / 22 / 95` |
+| `grin-pr3340` | [grin#3340](https://github.com/mimblewimble/grin/pull/3340) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `36 / 28 / 108` |
 | `solana-pr10466` | [solana#10466](https://github.com/solana-labs/solana/pull/10466) | `extracted-repro` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `56 / 43 / 179` |
 
-### 3.3 `atomicity-violation/` (5 LockBud + RustSec cases — 0/5 detected)
+### 3.3 `atomicity-violation/` (5 LockBud + RustSec cases — 1/5 detected)
 
 | Case ID | Upstream / Advisory | Pinned Crate | Mode | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- | --- |
-| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `atomic` | `MISSED` (`0`, `18/16/39`) | `MISSED` (`0`, `373/353/1`) |
-| `rand-911` | [rand#911](https://github.com/rust-random/rand/issues/911) | `rand =0.7.2` | `atomic` | `MISSED` (`0`, `11/8/17`) | `MISSED` (`0`, `542/458/1`) |
+| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `atomic` | `MISSED` (`0`, `18/16/39`) | `MISSED` (`0`, `266/275/1`) |
+| `rand-911` | [rand#911](https://github.com/rust-random/rand/issues/911) | `rand =0.7.2` | `atomic` | `MISSED` (`0`, `11/8/17`) | `MISSED` (`0`, `331/274/1`) |
 | `heapless-rustsec-2026-0575` | [RUSTSEC-2026-0575](https://rustsec.org/advisories/RUSTSEC-2026-0575.html) | `heapless =0.9.3` | `atomic` | `MISSED` (`0`, `14/10/19`) | `MISSED` (`0`, `1/0/1`) |
-| `spin-rustsec-2019-0013` | [RUSTSEC-2019-0013](https://rustsec.org/advisories/RUSTSEC-2019-0013.html) | `spin =0.5.0` | `atomic` | `MISSED` (`0`, `26/20/51`) | `MISSED` (`0`, `10/6/1`) |
-| `firecracker-issue2486` | [firecracker#2486](https://github.com/firecracker-microvm/firecracker/issues/2486) | `extracted-repro` | `atomic` | `MISSED` (`0`, `32/23/140`) | — |
+| `spin-rustsec-2019-0013` | [RUSTSEC-2019-0013](https://rustsec.org/advisories/RUSTSEC-2019-0013.html) | `spin =0.5.0` | `atomic` | `MISSED` (`0`, `26/20/51`) | `MISSED` (`0`, `3/0/1`) |
+| `firecracker-issue2486` | [firecracker#2486](https://github.com/firecracker-microvm/firecracker/issues/2486) | `extracted-repro` | `atomic` | `DETECTED_EXPECTED` (`2`: `PN020`, `30/25/106`) | — |
 
-### 3.4 `data-race/` (3 RustSec cases — 0/3 expected, 1 `DETECTED_OTHER`)
+### 3.4 `data-race/` (3 RustSec cases — 1/3 expected, 0 `DETECTED_OTHER`)
 
 | Case ID | Advisory | Pinned Crate | Mode | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- | --- |
 | `crossbeam-deque-rustsec-2021-0093` | [RUSTSEC-2021-0093](https://rustsec.org/advisories/RUSTSEC-2021-0093.html) | `crossbeam-deque` `25f569c0` | `all` | `MISSED` (`0`, `16/12/27`) | `MISSED` (`0`, `1/0/1`) |
-| `heapless-rustsec-2026-0580` | [RUSTSEC-2026-0580](https://rustsec.org/advisories/RUSTSEC-2026-0580.html) | `heapless =0.9.3` | `all` | `DETECTED_OTHER` (`2`: `PN001`, `30/22/96`) | `MISSED` (`0`, `1/0/1`) |
-| `lock-api-rustsec-2020-0070` | [RUSTSEC-2020-0070](https://rustsec.org/advisories/RUSTSEC-2020-0070.html) | `lock_api =0.4.1` | `datarace` | `MISSED` (`0`, `24/15/5`) | `MISSED` (`0`, `1/0/1`) |
+| `heapless-rustsec-2026-0580` | [RUSTSEC-2026-0580](https://rustsec.org/advisories/RUSTSEC-2026-0580.html) | `heapless =0.9.3` | `all` | `MISSED` (`0`, `20/14/39`) | `MISSED` (`0`, `1/0/1`) |
+| `lock-api-rustsec-2020-0070` | [RUSTSEC-2020-0070](https://rustsec.org/advisories/RUSTSEC-2020-0070.html) | `lock_api =0.4.1` | `datarace` | `DETECTED_EXPECTED` (`4`: `PN010`, `30/21/24`) | `MISSED` (`0`, `1/0/1`) |
 
-### 3.5 `async-hazard/` (3 RustSec cases — 1/3 expected)
+### 3.5 `async-hazard/` (3 RustSec cases — 2/3 expected)
 
 | Case ID | Advisory | Pinned Crate | Mode | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- | --- |
-| `tokio-rustsec-2021-0124` | [RUSTSEC-2021-0124](https://rustsec.org/advisories/RUSTSEC-2021-0124.html) | `tokio =1.13.0` | `all` | `DETECTED_EXPECTED` (`1`: `PN041`, `34/27/24`) | `MISSED` (`0`, `4290/3980/1`) |
-| `oneshot-rustsec-2026-0005` | [RUSTSEC-2026-0005](https://rustsec.org/advisories/RUSTSEC-2026-0005.html) | `oneshot =0.1.11` | `all` | `MISSED` (`0`, `54/53/53`) | `MISSED` (`0`, `28/18/1`) |
-| `futures-intrusive-rustsec-2020-0072` | [RUSTSEC-2020-0072](https://rustsec.org/advisories/RUSTSEC-2020-0072.html) | `futures-intrusive =0.3.1` | `all` | `MISSED` (`0`, `18/12/5`) | `MISSED` (`0`, `482/487/1`) |
+| `tokio-rustsec-2021-0124` | [RUSTSEC-2021-0124](https://rustsec.org/advisories/RUSTSEC-2021-0124.html) | `tokio =1.13.0` | `all` | `DETECTED_EXPECTED` (`1`: `PN041`, `34/27/24`) | `MISSED` (`0`, `3920/3736/1`) |
+| `oneshot-rustsec-2026-0005` | [RUSTSEC-2026-0005](https://rustsec.org/advisories/RUSTSEC-2026-0005.html) | `oneshot =0.1.11` | `all` | `MISSED` (`0`, `55/52/53`) | `MISSED` (`0`, `10/6/1`) |
+| `futures-intrusive-rustsec-2020-0072` | [RUSTSEC-2020-0072](https://rustsec.org/advisories/RUSTSEC-2020-0072.html) | `futures-intrusive =0.3.1` | `all` | `DETECTED_EXPECTED` (`1`: `PN010`, `21/16/28`) | `MISSED` (`0`, `361/385/1`) |
 
 ---
 
-## 4. Empirical Tool Gaps Identified
+## 4. Empirical Tool Gaps: Resolved in Batch 1 & Remaining Backlog
 
-Inspecting the actual `report.txt`, `summary.json`, `stderr.log`, and `cir.txt` outputs across all 30 runs reveals seven concrete engineering gaps:
+### 4.1 Gaps Resolved in Batch 1 (8/20 -> 13/20 Driver Detections)
+
+- **Trait Impl Resolution, `std::thread::scope`, `Arc::clone` Receivers & Aggregate Return PTA (`double-lock`: 4/6 -> 6/6)**:
+  - `mir_to_cir.rs` now resolves concrete trait implementations via `Instance::try_resolve` (`lighthouse-pr1241`), excludes wrapper functions like `std::thread::scope` from `func_id_by_def` masking so `Scope::spawn` closures execute concurrently (`lock-api-rustsec-2020-0070`), and `blocking.rs` + `pta/analysis.rs` propagate `Arc::clone` aliases and aggregate return fields (`teaclave-pr269`).
+- **Branching `InlineGraph` & Reentrant `OpaqueWrapper` Summaries (`firecracker-issue2486` FN & `heapless-rustsec-2026-0580` FP)**:
+  - `FuncSummaryTable` now supports acyclic branching helpers (`FuncSummary::InlineGraph`) and wrappers containing opaque external callees (`FuncSummary::OpaqueWrapper`, preserving `OpaqueCalleeSkipped` warnings), allowing concurrent invocations without contending on a shared `FuncStart(cap=1)` place (`firecracker-issue2486` detects 2 `PN020` atomicity violations; `heapless-rustsec-2026-0580` drops from 2 false `PN001` deadlocks to 0).
+- **Interior-Mutability `SharedMemAccess` & Enum/Closure PTA Flow (`lock-api-rustsec-2020-0070` & `futures-intrusive-rustsec-2020-0072` -> `PN010`)**:
+  - `mir_to_cir.rs` emits `SharedMemAccess` ops for `Cell`, `RefCell`, `Rc::clone`, and `core::ptr::{read*,write*,replace,swap}`, while PTA fixes handle `Downcast` vs coroutine variants, `mem::replace` / deref-assignment field flow, local `Fn*` closure tuple unpacking, and projected closure upvars.
+
+### 4.2 Remaining Tool Gaps (7 Missed Driver Runs & 10 Upstream `--full` Runs)
 
 1. **P0 — Library Crates Without `main()` Explore Zero States (`state_classes == 1`)**
    - Every `--full` library run (`tokio`, `crossbeam-channel`, `rand`, `spin`, `oneshot`, `futures-intrusive`, `heapless`, `crossbeam-deque`, `lock_api`) produced `state_classes = 1`, `state_edges = 0`.
@@ -108,27 +117,8 @@ Inspecting the actual `report.txt`, `summary.json`, `stderr.log`, and `cir.txt` 
    - Fix direction: Synthesize concurrent multi-unit driver harnesses over public/exported concurrency methods (and instantiate generic harnesses) when analyzing `crate-type = lib` targets.
 
 2. **P0 — Cross-Crate MIR Boundary (`WithoutBody` / `OpaqueCalleeSkipped`)**
-   - All 9 non-Tokio `crate-dep` driver runs recorded `OpaqueCalleeSkipped` for every external synchronization, atomic, pool, or channel call (`crossbeam_channel::Sender::send`, `crossbeam_deque::Stealer::steal_batch_and_pop`, `spin::RwLock::new`, `lock_api::MutexGuard::map`, `futures_intrusive::sync::GenericMutex::try_lock`, `oneshot::channel`, `heapless::pool::boxed::BoxPool::alloc`).
-   - Even when macro expansion pulled `MyPool::alloc` into the driver crate (`heapless-rustsec-2026-0580`), its inner `BoxPool::alloc` body lived upstream and stayed opaque.
+   - Remaining 7 missed driver runs (`crossbeam-channel-451`, `rand-911`, `heapless-rustsec-2026-0575`, `spin-rustsec-2019-0013`, `crossbeam-deque-rustsec-2021-0093`, `heapless-rustsec-2026-0580`, `oneshot-rustsec-2026-0005`) fail because the buggy atomic/CAS/raw-pointer logic resides inside upstream crates compiled in separate `rustc` invocations (`OpaqueCalleeSkipped`).
    - Fix direction: Decode upstream crate MIR via `tcx.optimized_mir(def_id)` (enabled by `-Zalways-encode-mir` in dependency compilation) or extract cross-crate summaries (`CirProgram`) during multi-crate `cargo pn` builds.
 
-3. **P1 — Shared Non-Summarized Functions Serialize Callers on `FuncStart(1)` (`firecracker-issue2486` FN & `heapless-rustsec-2026-0580` FP)**
-   - In `firecracker-issue2486`, two spawned threads concurrently call `MetricsLogger::init()`. Although `cir.txt` correctly captures `AtomicLoad -> Switch -> AtomicStore` over unified `AtomicBool` locations, `FuncSummaryTable` rejects `init()` because it contains a `Switch` terminator. Consequently, both threads share a single `FuncStart(cap=1)` place, which serializes them and makes the `AV1` (`L1 -> S2 -> S1`) interleaving unreachable (`0` findings, plus 2 silent `deadlock_states`).
-   - In `heapless-rustsec-2026-0580`, `MyPool::alloc` was rejected by `FuncSummaryTable` because it calls opaque `BoxPool::alloc`, creating 2 spurious `PN001` deadlocks when two threads allocate concurrently.
-   - Fix direction: Expand `FuncSummaryTable` (or per-call-site instantiation / cloning) to handle small branching helpers (`Switch`) and explicit call-site re-entrancy instead of serializing concurrent calls on `FuncStart(1)`.
-
-4. **P1 — `std::thread::scope` & `Cell` / `UnsafeCell` Data-Race Blind Spots (`lock-api-rustsec-2020-0070`, `futures-intrusive-rustsec-2020-0072`)**
-   - Both driver runs stopped at `state_classes = 5` and logged `OpaqueCalleeSkipped { callee: "std::thread::scope" }` and `OpaqueCalleeSkipped { callee: "std::cell::Cell::<T>::set" }`.
-   - `std::thread::scope(|s| ...)` is not modeled in `callgraph.rs`/`tasks.rs` (only legacy `rayon::scope` / `std::thread::Scope::spawn` patterns were targeted, leaving the outer `thread::scope` call opaque so closure `s.spawn(...)` tasks are not spawned concurrently), and `PN010` only emits `SharedMemAccess` for `TyKind::RawPtr` dereferences rather than `UnsafeCell`/`Cell` mutations or missing `Send`/`Sync` guard bounds.
-
-5. **P1 — `Arc::clone()` Local Receiver Alias Splitting on `std::sync::RwLock` (`teaclave-pr269`)**
-   - In `teaclave-pr269`, `let db = self.db_handler.clone(); let _db_read = db.read().unwrap(); match db.read()...` split the two lock accesses into two distinct `SyncRwLock` resource groups (`group #0: RwLock_0` and `group #1: _db_read#1`) in `lockgroup-detail`, preventing write-preferring `RwLock` deadlock detection (`deadlock_states = 0`).
-   - Fix direction: Normalize `Arc::clone` / `Mutex` / `RwLock` local aliases back to the canonical `Arc` allocation in `BlockingCollector` (`src/frontend/blocking.rs`).
-
-6. **P2 — `PartialEq::eq(&self, other)` Double-Read Miss (`lighthouse-pr1241`)**
-   - `OperationPool::eq` emitted both `ParkingLotRwLockRead` acquires before releasing, `type_param_groups` grouped `self.0` and `other.0` together (`RwLock_0`), and `main::{closure#1}` emitted `ParkingLotRwLockWrite`, yet the state graph had `34` states and `0` deadlocks (`LP-pruned = 2`). Additionally, `PN004` (`DoubleLock`) skips read-read re-entry on `RwLock`.
-   - Fix direction: Verify writer `LockAcquire` target resolution inside closure calls like `p2.attestations.write()` and report potential read-read `RwLock` starvation risks when any concurrent writer exists.
-
-7. **P2 — Abstract Channel Models Mask Implementation-Level `oneshot` / `spin` Races (`tokio-rustsec-2021-0124`, `oneshot-rustsec-2026-0005`, `spin-rustsec-2019-0013`)**
-   - `tokio-rustsec-2021-0124` was caught at the API level via `PN041` (`Send on closed channel`), proving `ChannelModel` tracks `close()` -> `send()` interaction faithfully.
-   - However, wrong-ordering release UB inside lock implementations (`spin::RwLockWriteGuard::drop` using `Ordering::Relaxed` in `spin 0.5.0`) and raw state-machine drop races (`oneshot::Receiver::drop` in `oneshot 0.1.11`) require analyzing the synchronization crate's internal `unsafe` + atomic memory ordering transitions and mapping `Relaxed` unlock fences to weaker mutual exclusion semantics.
+3. **P1 — Abstract Channel/Lock Models Mask Implementation-Level Weak-Memory & Cancel-Drop UB (`spin-rustsec-2019-0013`, `oneshot-rustsec-2026-0005`)**
+   - Wrong-ordering release UB inside lock implementations (`spin::RwLockWriteGuard::drop` using `Ordering::Relaxed` in `spin 0.5.0`) and raw state-machine drop races (`oneshot::Receiver::drop` in `oneshot 0.1.11`) require analyzing the synchronization crate's internal `unsafe` + atomic memory ordering transitions and mapping `Relaxed` unlock fences to weaker mutual exclusion semantics once cross-crate MIR is available.

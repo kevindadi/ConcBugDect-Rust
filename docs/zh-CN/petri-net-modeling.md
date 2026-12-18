@@ -100,14 +100,14 @@ flowchart LR
 6. `SharedMemModel`（`shared_mem.rs`）
 7. `TaskControlModel`（`tasks.rs`）
 
-`compile_cir_to_net` 在构建前先通过 `FuncSummaryTable::compute`（除非指定 `--no-summaries`）完成自底向上的模块化摘要判定，将符合条件的纯函数或无环叶子锁/原子/共享内存辅助函数分类为 `FuncSummary::Pure` 与 `FuncSummary::InlineLeaf` 以便在调用点直接展开，避免共享 `FuncStart(1)` 造成的虚假争用，随后分 5 遍编译：
+`compile_cir_to_net` 在构建前先通过 `FuncSummaryTable::compute`（除非指定 `--no-summaries`）完成自底向上的模块化摘要判定，将符合条件的非协程辅助函数分类为 `FuncSummary::Pure`、`FuncSummary::InlineLeaf`、无环分支图 `FuncSummary::InlineGraph` 与可重入外部封装 `FuncSummary::OpaqueWrapper` 以便在调用点直接展开，避免共享 `FuncStart(1)` 造成的虚假争用，随后分 5 遍编译：
 - **Pass 0–1**：创建全局 `unwind_sink` 与各未摘要 `CirFunc` 的 `ExecUnit`、`FuncStart`（入口函数初始 token=1）与 `FuncEnd`。
 - **Pass 2**：对全部 `prog.funcs` 调用各插件 `register_resources`，创建资源库所并登记并查集映射。
 - **Pass 2.5**：
   - `prepare_select_cancellable_resources`：沿 `Call`/`DropGlueCall`/`AsyncTimeout`/`AsyncCombinator` 构建调用图，找出所有可被 `tokio::select!` 取消的传递子图（`cancellable_funcs`），预分配 `HeldGuard` 与 `ParkedWaiter` 库所。
   - `prepare_timer_epoch_places`：在 `--timer-order` 下为 `AsyncTimerWait` 与 `select!` 定时器分支分配 `TimerEpoch(unit)`，并识别从 `bb0` 出发的线性前置定时器。
   - 若存在 `AtomicAccess` 且启用排序段，则创建全局 `SeqCst_Global`（`init=1, cap=1`）。
-- **Pass 3**：逐一降维非摘要函数。为急切及已激活惰性 CEGAR 谓词生成 1-safe `PredicateFlag`（未激活惰性谓词则打标 `CirTraceTag`）；判定 `include_cleanup`（`model_unwind_cleanup` 或 cleanup 块内含 `DropGlueCall`/`LockAcquire`/`LockRelease`）；依次降维块内 `PredicateAssign`、`SharedMemAccess`（合并为单条 `SemanticAction::SharedMem` 变迁，写优先于读）与终止符（对命中 `Pure`/`InlineLeaf` 的单目标调用经 `lower_inline_summary` 直接内联，其余回退至 `lower_default_terminator`，支持 `Call` 多间接目标非确定扇出与 `DropGlueCall` 同步子网）；最后对 `cancellable_funcs` 中同时含挂起点与不可逆副作用（`AtomicStore`/`AtomicRmw`/`ChannelSend`/`ChannelRecv`/`SharedMem(write)`）的单元绑定 `UncommittedEffect`。
+- **Pass 3**：逐一降维非摘要函数。为急切及已激活惰性 CEGAR 谓词生成 1-safe `PredicateFlag`（未激活惰性谓词则打标 `CirTraceTag`）；判定 `include_cleanup`（`model_unwind_cleanup` 或 cleanup 块内含 `DropGlueCall`/`LockAcquire`/`LockRelease`）；依次降维块内 `PredicateAssign`、`SharedMemAccess`（合并为单条 `SemanticAction::SharedMem` 变迁，写优先于读，涵盖裸指针解引用及 `Cell`/`RefCell`/`Rc::clone`/`core::ptr::{read*,write*,replace,swap}`）与终止符（对命中 `Pure`/`InlineLeaf`/`InlineGraph`/`OpaqueWrapper` 的单目标调用经 `lower_inline_summary` 直接内联，其余回退至 `lower_default_terminator`，支持 `Call` 多间接目标非确定扇出与 `DropGlueCall` 同步子网）；最后对 `cancellable_funcs` 中同时含挂起点与不可逆副作用（`AtomicStore`/`AtomicRmw`/`ChannelSend`/`ChannelRecv`/`SharedMem(write)`）的单元绑定 `UncommittedEffect`。
 - **Pass 4 / 4b / 4c**：
   - `finalize_select_cancellations`：在 `SelectWinCancel` 上为失败分支添加 `Reset` 弧清理控制/等待/未提交副作用库所，并追加串行确定性清理链释放 `HeldGuard` 与 `ParkedWaiter`。
   - `finalize_timer_ordering`（`--timer-order`）：在 `TimerWake` 上对严格更小持续时间的其他活动 `TimerEpoch` 添加 `Inhibitor(1)` 抑制弧；为 `LockAcquire` / `SemaphoreAcquire` 注入 `PendingContendYield`（竞争失败时重置自身 `TimerEpoch` 并让出调度）；并在函数返回、阻塞、`Join` 与 `select!` 获胜时重置 `TimerEpoch`。
