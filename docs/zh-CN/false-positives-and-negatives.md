@@ -73,8 +73,8 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-F3** | **按 `DefId` 对泛型函数单态化去重**（`mir_to_cir.rs:68, 86-88`） | 传入不同闭包/不同类型的泛型函数仅分析第 1 个单态化实例 | `seen_defs.insert(def_id)` 丢弃后续单态化 `Instance`，漏掉其余具体闭包/特质实现里的并发原语。 |
 | **FN-F4** | **间接调用与动态分发覆盖有限**（`callgraph.rs`、`pta/builder.rs`、`analysis.rs`） | `dyn Trait` 虚表方法、泛型函数指针、外部闭包的跨调用回调漏报 | 已支持经 `Instance::try_resolve` 解析具体 trait 实现、`std::thread::Scope::spawn`、本地 `Fn*` 闭包元组解包及 4 轮求解器推导；但 `dyn Trait` 虚表、泛型函数指针及非本地/泛型项仍会跳过。 |
 | **FN-F5** | **`BlockingCollector` 单路径返回 & 残留别名识别缺口**（`blocking.rs`、`ownership.rs`、`pta/builder.rs`） | 条件分支选择锁、`&Condvar`、`parking_lot::Condvar`、`IndexMut` 漏识别 | 已补齐 `Arc::clone` / `core::clone` 接收者链路追踪、聚合返回值/参数前缀字段传播、投影闭包捕获字段及 `mem::replace`/`ptr::read` PTA；`resolve_guard_receiver` 仍只取首条链，`Condvar` 仍跳过引用与 `parking_lot`。 |
-| **FN-F6** | **复合结构体多自定义 `Drop` 仅取首个 & 深度上限 3**（`mir_to_cir.rs:2214-2231`、`callgraph.rs:569`） | 第 2 个及以上字段上的局部自定义 `Drop::drop` 锁操作漏报 | 循环发现首个局部析构器即 `return`，且忽略外部依赖 crate 中的析构器。 |
-| **FN-F7** | **共享内存与原子/通道/外部 crate 覆盖缺口** | 直接 `static mut`、原始 `UnsafeCell::get`、`NonNull`、`compare_exchange_weak`/`fence`/`fetch_update`、`flume`/`broadcast`/`watch`、>32 个捕获字段、以及外部 crate 内部并发逻辑 | `Cell`、`RefCell`、`Rc::clone` 与 `core::ptr::{read*,write*,replace,swap}` 现已生成 `SharedMemAccess`，且已接通 `std::thread::Scope::spawn`/`join`；其余路径仍未建模或被本地函数过滤规则跳过。 |
+| **FN-F6** | **复合结构体多自定义 `Drop` 仅取首个 & 深度上限 3**（`mir_to_cir.rs`、`callgraph.rs`） | 第 2 个及以上字段上的自定义 `Drop::drop` 锁操作漏报 | 循环发现首个可展开析构器即 `return`；`--expand-scope workspace` 下同 workspace 成员析构器已可自动展开，未通过 `--expand-crates` / `-l` 显式穿透的第三方依赖析构器仍被跳过。 |
+| **FN-F7** | **共享内存与原子/通道/外部 crate 覆盖缺口** | 直接 `static mut`、原始 `UnsafeCell::get`、`NonNull`、`compare_exchange_weak`/`fence`/`fetch_update`、`flume`/`broadcast`/`watch`、>32 个捕获字段、以及未显式展开的第三方依赖内部并发逻辑 | `Cell`、`RefCell`、`Rc::clone`、`core::ptr::{read*,write*,replace,swap}` 与 `std::thread::Scope::spawn`/`join` 已接通，且默认 `--expand-scope workspace` 自动展开同 workspace 成员（遇建模原语 API 边界停止，亦可通过 `--expand-crates` / `-l` 穿透第三方 crate 并以 `-b` 排除）；其余路径仍未建模或被 `should_ignore_function` 跳过。 |
 
 ### 3.2 Petri 网建模层（`crates/pn-model/`）
 
