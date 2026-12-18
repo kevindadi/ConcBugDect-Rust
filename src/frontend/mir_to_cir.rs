@@ -471,6 +471,7 @@ fn extract_single_func<'tcx>(
     // Detect JoinHandle Vecs and primitive types on local_decls.
     let mut cir_locals: Vec<CirLocal> = Vec::with_capacity(body.local_decls.len());
     let mut raw_ptr_locals: FxHashSet<Local> = FxHashSet::default();
+    let mut interior_mut_shared_locals: FxHashSet<Local> = FxHashSet::default();
     let mut channel_pair_by_local: FxHashMap<Local, Spur> = FxHashMap::default();
     let mut tokio_guards: FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)> =
         FxHashMap::default();
@@ -1349,6 +1350,8 @@ fn extract_single_func<'tcx>(
                 &union_drop_releases,
                 &local_var_names,
                 db,
+                &mut ops,
+                &mut interior_mut_shared_locals,
                 all_alias_keys,
                 &mut any_concurrent,
             )
@@ -1361,6 +1364,16 @@ fn extract_single_func<'tcx>(
             term,
             anchor: bb_anchor,
         });
+    }
+
+    for local in interior_mut_shared_locals {
+        if let Some(existing) = cir_locals.get_mut(local.as_usize())
+            && existing.tag.is_none()
+        {
+            existing.tag = Some(PrimitiveLocalTag::RawPtrOrShared {
+                is_static_mut: false,
+            });
+        }
     }
 
     // Register discovered Tokio 2-hop guards and semaphore permits in `cir_locals` / `projected_guards`.
@@ -2454,6 +2467,8 @@ fn lower_mir_terminator<'tcx>(
     union_drop_releases: &[CirDropRelease],
     local_var_names: &FxHashMap<Local, Spur>,
     db: &mut DiagnosticDb,
+    ops: &mut Vec<CirStmtOp>,
+    interior_mut_shared_locals: &mut FxHashSet<Local>,
     all_alias_keys: &mut Vec<AliasKey>,
     any_concurrent: &mut bool,
 ) -> CirTerminator {
@@ -2697,7 +2712,7 @@ fn lower_mir_terminator<'tcx>(
                 call_typing_env,
                 EarlyBinder::bind(tcx, func.ty(body, tcx)),
             );
-            let (callee_def_id, resolved_callee_def_id) = match callee_ty.kind() {
+            let (callee_def_id, resolved_callee_def_id, callee_substs) = match callee_ty.kind() {
                 TyKind::FnPtr(..) => {
                     let callee_funcs: Vec<u32> = callgraph
                         .get_indirect_callees(def_id, bb_idx)
@@ -2716,18 +2731,14 @@ fn lower_mir_terminator<'tcx>(
                     };
                 }
                 TyKind::FnDef(id, substs) => {
-                    let resolved = Instance::try_resolve(
-                        tcx,
-                        call_typing_env,
-                        *id,
-                        substs.skip_binder(),
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|inst| inst.def_id());
-                    (*id, resolved)
+                    let substs = substs.skip_binder();
+                    let resolved = Instance::try_resolve(tcx, call_typing_env, *id, substs)
+                        .ok()
+                        .flatten()
+                        .map(|inst| inst.def_id());
+                    (*id, resolved, Some(substs))
                 }
-                TyKind::Closure(id, _) => (*id, Some(*id)),
+                TyKind::Closure(id, _) => (*id, Some(*id), None),
                 _ => {
                     return CirTerminator::Call {
                         callee_funcs: Vec::new(),
@@ -2742,6 +2753,26 @@ fn lower_mir_terminator<'tcx>(
             let callee_fmt = format_name(callee_def_id);
             let callee_def_path = tcx.def_path_str(callee_def_id);
             let callee_sym = db.intern(&callee_def_path);
+
+            if !body.basic_blocks[bb_idx].is_cleanup {
+                collect_call_shared_mem_access(
+                    tcx,
+                    body,
+                    func_id,
+                    bb_idx.as_u32(),
+                    anchor,
+                    callee_def_id,
+                    &callee_def_path,
+                    callee_substs,
+                    args,
+                    destination,
+                    db,
+                    ops,
+                    interior_mut_shared_locals,
+                    all_alias_keys,
+                    any_concurrent,
+                );
+            }
 
             // Track JoinHandle Vec container flows.
             track_vec_joinhandles(
@@ -3542,6 +3573,115 @@ fn to_alias_key(a: AliasId) -> AliasKey {
         local: a.local.as_u32(),
         field: a.field,
         array_idx: a.array_index,
+    }
+}
+
+/// Emit `CirStmtOp::SharedMemAccess` for unsynchronized interior-mutability calls
+/// (`Cell`, `RefCell`, non-atomic `Rc::clone`) and raw-pointer read/write functions
+/// (`core::ptr::{read,write,...}`) so `PN010` detects data races across threads.
+#[allow(clippy::too_many_arguments)]
+fn collect_call_shared_mem_access<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func_id: u32,
+    bb: u32,
+    anchor: SourceAnchorId,
+    callee_def_id: DefId,
+    callee_def_path: &str,
+    callee_substs: Option<rustc_middle::ty::GenericArgs<'tcx>>,
+    args: &[rustc_span::Spanned<Operand<'tcx>>],
+    destination: &Place<'tcx>,
+    db: &mut DiagnosticDb,
+    ops: &mut Vec<CirStmtOp>,
+    interior_mut_shared_locals: &mut FxHashSet<Local>,
+    all_alias_keys: &mut Vec<AliasKey>,
+    any_concurrent: &mut bool,
+) {
+    let mut record = |local: Local, is_write: bool| {
+        let ty_name = db.intern(&format!("{:?}", body.local_decls[local].ty));
+        let ak = AliasKey::new(func_id, local.as_u32());
+        interior_mut_shared_locals.insert(local);
+        all_alias_keys.push(ak);
+        ops.push(CirStmtOp::SharedMemAccess {
+            alias: ak,
+            is_write,
+            ty_name,
+            bb,
+            anchor,
+        });
+        *any_concurrent = true;
+    };
+
+    if let Some(substs) = callee_substs
+        && crate::memory::ownership::is_rc_clone(callee_def_id, substs, tcx)
+    {
+        record(destination.local, true);
+        return;
+    }
+
+    let method = callee_def_path.rsplit("::").next().unwrap_or("");
+    let is_cell = callee_def_path.starts_with("core::cell::Cell")
+        || callee_def_path.starts_with("std::cell::Cell");
+    if is_cell {
+        let is_write = match method {
+            "set" | "replace" | "swap" | "take" => Some(true),
+            "get" => Some(false),
+            _ => None,
+        };
+        if let Some(w) = is_write {
+            if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                record(arg0.local, w);
+            }
+            if method == "swap"
+                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
+            {
+                record(arg1.local, true);
+            }
+        }
+        return;
+    }
+
+    let is_refcell = callee_def_path.starts_with("core::cell::RefCell")
+        || callee_def_path.starts_with("std::cell::RefCell");
+    if is_refcell {
+        let is_write = match method {
+            "borrow_mut" | "try_borrow_mut" | "replace" | "swap" | "take" => Some(true),
+            "borrow" | "try_borrow" => Some(false),
+            _ => None,
+        };
+        if let Some(w) = is_write {
+            if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                record(arg0.local, w);
+            }
+            if method == "swap"
+                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
+            {
+                record(arg1.local, true);
+            }
+        }
+        return;
+    }
+
+    let is_ptr_api = (callee_def_path.starts_with("core::ptr::")
+        || callee_def_path.starts_with("std::ptr::"))
+        && !callee_def_path.contains("NonNull")
+        && !callee_def_path.contains("Unique");
+    if is_ptr_api {
+        let is_write = match method {
+            "write" | "write_volatile" | "write_unaligned" | "replace" | "swap" => Some(true),
+            "read" | "read_volatile" | "read_unaligned" => Some(false),
+            _ => None,
+        };
+        if let Some(w) = is_write
+            && let Some(arg0) = args.first().and_then(|a| a.node.place())
+        {
+            record(arg0.local, w);
+            if method == "swap"
+                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
+            {
+                record(arg1.local, true);
+            }
+        }
     }
 }
 

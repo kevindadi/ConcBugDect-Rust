@@ -247,7 +247,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             bb: pc.bb,
                         };
                         let callee_ctx = self.policy.extend(caller_ctx.clone(), site);
-                        self.bind_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
+                        self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
                         if !self.built.contains(&(callee, callee_ctx.clone())) {
                             queue.push_back((callee, callee_ctx));
                         }
@@ -272,6 +272,37 @@ impl<'tcx> PointerAnalysis<'tcx> {
     /// handled by the conservative call model instead.
     fn is_user_item(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
         matches!(inst.def, InstanceKind::Item(_)) && tcx.is_mir_available(inst.def_id())
+    }
+
+    fn bind_pending_callee(
+        &mut self,
+        callee: Instance<'tcx>,
+        callee_ctx: Context,
+        arg_count: usize,
+        pc: &PendingCall<'tcx>,
+    ) {
+        if pc.is_fn_trait_call
+            && Self::is_closure(self.tcx, callee)
+            && callee.def_id().is_local()
+        {
+            let mut unpacked: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
+            unpacked.push(pc.args.first().copied().flatten());
+            let tuple_arg = pc.args.get(1).copied().flatten();
+            let user_arity = arg_count.saturating_sub(1);
+            let empty = self.arena.empty_path();
+            for j in 0..user_arity {
+                let elem_loc = tuple_arg.and_then(|tl| {
+                    let fp = self.arena.extend_path(empty, ProjElem::Field(j as u32));
+                    self.arena.project(tl, fp)
+                });
+                unpacked.push(elem_loc);
+            }
+            let mut effective_pc = pc.clone();
+            effective_pc.args = unpacked;
+            self.bind_callee(callee, callee_ctx, arg_count, &effective_pc);
+        } else {
+            self.bind_callee(callee, callee_ctx, arg_count, pc);
+        }
     }
 
     /// Emit interprocedural binding constraints between a call site and an
@@ -412,8 +443,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
     pub fn solve(&mut self) -> PointsToResult {
         let mut pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
 
-        for _round in 0..2 {
+        for _round in 0..4 {
             let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
+            let mut any_bound = false;
             let indirect = self.indirect_calls.clone();
             for (_caller, caller_func, caller_ctx, pc) in indirect {
                 let Some(cnode) = pc.callee_node else {
@@ -449,16 +481,19 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         bb: pc.bb,
                     };
                     let callee_ctx = self.policy.extend(caller_ctx.clone(), site);
-                    self.bind_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
+                    self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
+                    any_bound = true;
                     if !self.built.contains(&(callee, callee_ctx.clone())) {
                         new_targets.push_back((callee, callee_ctx));
                     }
                 }
             }
-            if new_targets.is_empty() {
+            if !any_bound && new_targets.is_empty() {
                 break;
             }
-            self.build_queue(new_targets);
+            if !new_targets.is_empty() {
+                self.build_queue(new_targets);
+            }
             pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
         }
 

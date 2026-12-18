@@ -18,8 +18,8 @@ use smallvec::SmallVec;
 
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
-    AggregateKind, Body, Const, LocalKind, Operand, Place, PlaceElem, ProjectionElem, Rvalue,
-    StatementKind, TerminatorKind,
+    AggregateKind, Body, Const, LocalKind, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+    TerminatorKind,
 };
 use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Spanned;
@@ -41,6 +41,9 @@ pub struct PendingCall<'tcx> {
     pub callee: Option<(DefId, GenericArgs<'tcx>)>,
     /// Value node for the callee function pointer or callable object on indirect/virtual calls.
     pub callee_node: Option<LocId>,
+    /// True for `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once`, where `args[1]`
+    /// is the argument tuple rather than individual formal parameters.
+    pub is_fn_trait_call: bool,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
@@ -408,14 +411,25 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         p
     }
 
-    fn proj_kinds(proj: &[PlaceElem<'tcx>]) -> SmallVec<[ProjKind; 4]> {
+    fn place_proj_kinds(&self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
         let mut out: SmallVec<[ProjKind; 4]> = SmallVec::new();
-        for e in proj {
-            out.push(match e {
-                ProjectionElem::Field(f, _) => ProjKind::Field(f.as_u32()),
-                ProjectionElem::Deref => ProjKind::Deref,
-                _ => ProjKind::Index,
-            });
+        for (base, elem) in place.iter_projections() {
+            match elem {
+                ProjectionElem::Field(f, _) => out.push(ProjKind::Field(f.as_u32())),
+                ProjectionElem::Deref => out.push(ProjKind::Deref),
+                ProjectionElem::Index(_)
+                | ProjectionElem::ConstantIndex { .. }
+                | ProjectionElem::Subslice { .. } => out.push(ProjKind::Index),
+                ProjectionElem::Downcast(_, _) => {
+                    if matches!(
+                        base.ty(self.body, self.tcx).ty.kind(),
+                        ty::TyKind::Coroutine(..)
+                    ) {
+                        out.push(ProjKind::Index);
+                    }
+                }
+                _ => {}
+            }
         }
         out
     }
@@ -438,7 +452,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     fn operand_value(&mut self, op: &Operand<'tcx>) -> Option<LocId> {
         match op {
             Operand::Move(p) | Operand::Copy(p) => {
-                let proj = Self::proj_kinds(p.projection);
+                let proj = self.place_proj_kinds(p);
                 let mut w = self.walk();
                 Some(w.place_value(p.local.as_u32(), &proj))
             }
@@ -557,80 +571,132 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         });
     }
 
-    /// For aggregate (struct) local-to-local moves/copies, additionally
-    /// propagate each leaf field slot (`y.p ⊇ x.p`). A plain base `Copy` only
-    /// carries the base slot's points-to set, which is empty for a value
-    /// struct, silently dropping every field (e.g. `SharedPtr(*mut i32)` copied
-    /// by value into a thread closure). Without this, raw-pointer / shared
-    /// value flows through `Copy` structs are lost and cross-thread accesses no
-    /// longer alias.
-    fn expand_aggregate_copy(&mut self, lhs_proj: &[ProjKind], lhs_local: u32, op: &Operand<'tcx>) {
-        if !lhs_proj.is_empty() {
-            return;
-        }
+    /// For aggregate (struct / enum / tuple) assignments, additionally propagate
+    /// each field-path prefix (`y.p ⊇ x.p`, including stores through `&mut` derefs
+    /// such as `*slot = taken`). A plain base `Copy` only carries the base slot's
+    /// points-to set, which silently drops nested pointer fields across moves/stores.
+    fn expand_aggregate_copy(&mut self, place: &Place<'tcx>, lhs_proj: &[ProjKind], lhs_local: u32, op: &Operand<'tcx>) {
         let Some(src) = op.place() else {
             return;
         };
-        let src_proj = Self::proj_kinds(src.projection);
+        let src_proj = self.place_proj_kinds(&src);
         let src_local = src.local.as_u32();
-        if src_local == lhs_local && src_proj.is_empty() {
+        if lhs_proj.is_empty() && src_local == lhs_local && src_proj.is_empty() {
             return;
         }
-        let ty = self.body.local_decls[rustc_middle::mir::Local::from_usize(lhs_local as usize)].ty;
+        let ty = place.ty(self.body, self.tcx).ty;
         let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             self.typing_env,
             rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
         );
-        if !matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(..)) {
-            return;
-        }
-        // Source slot prefix for a projected source (`_3 = copy (_1.0)`): the
-        // value lives at `src_local` under `src_proj`, so leaf slot `p` is
-        // `src_local.(src_proj · p)`. Skip sources with a Deref (not a slot).
-        let src_prefix: Vec<ProjElem> = src_proj
-            .iter()
-            .filter_map(|e| match e {
-                ProjKind::Field(f) => Some(ProjElem::Field(*f)),
-                ProjKind::Index => Some(ProjElem::Index),
-                ProjKind::Deref => None,
-            })
-            .collect();
-        let has_deref = src_proj.iter().any(|e| matches!(e, ProjKind::Deref));
-        if has_deref {
+        if !matches!(
+            ty.kind(),
+            rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
+        ) {
             return;
         }
 
+        let src_has_deref = src_proj.iter().any(|e| matches!(e, ProjKind::Deref));
+        let src_prefix: Vec<ProjElem> = if src_has_deref {
+            Vec::new()
+        } else {
+            src_proj
+                .iter()
+                .filter_map(|e| match e {
+                    ProjKind::Field(f) => Some(ProjElem::Field(*f)),
+                    ProjKind::Index => Some(ProjElem::Index),
+                    ProjKind::Deref => None,
+                })
+                .collect()
+        };
+        let src_addr = if src_has_deref {
+            let mut w = self.walk();
+            Some(w.place_addr(src_local, &src_proj))
+        } else {
+            None
+        };
+        let lhs_addr = if lhs_proj.is_empty() {
+            None
+        } else {
+            let mut w = self.walk();
+            Some(w.place_addr(lhs_local, lhs_proj))
+        };
+
         let paths = leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
+        let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+        let empty = self.arena.empty_path();
         for p in paths {
-            if self.arena.path(p).is_empty() {
-                continue;
+            let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+            let mut prefix = empty;
+            for e in elems {
+                prefix = self.arena.extend_path(prefix, e);
+                if !seen.insert(prefix) {
+                    continue;
+                }
+                let src_val = if let Some(sa) = src_addr {
+                    let sfa = {
+                        let mut w = self.walk();
+                        w.fresh()
+                    };
+                    self.constraints.add(Constraint::Offset {
+                        dst: sfa,
+                        src: sa,
+                        suffix: prefix,
+                    });
+                    let lv = {
+                        let mut w = self.walk();
+                        w.fresh()
+                    };
+                    self.constraints.add(Constraint::Load { dst: lv, src: sfa });
+                    lv
+                } else {
+                    let src_slot_path = if src_prefix.is_empty() {
+                        prefix
+                    } else {
+                        let tail: Vec<ProjElem> = self.arena.path(prefix).to_vec();
+                        let mut combined = empty;
+                        for pe in &src_prefix {
+                            combined = self.arena.extend_path(combined, *pe);
+                        }
+                        for te in tail {
+                            combined = self.arena.extend_path(combined, te);
+                        }
+                        combined
+                    };
+                    self.arena
+                        .var_ctx(self.ctx.clone(), self.func, src_local, src_slot_path)
+                };
+
+                if let Some(la) = lhs_addr {
+                    let dfa = {
+                        let mut w = self.walk();
+                        w.fresh()
+                    };
+                    self.constraints.add(Constraint::Offset {
+                        dst: dfa,
+                        src: la,
+                        suffix: prefix,
+                    });
+                    self.constraints.add(Constraint::Store {
+                        dst: dfa,
+                        src: src_val,
+                    });
+                } else {
+                    let dst = self
+                        .arena
+                        .var_ctx(self.ctx.clone(), self.func, lhs_local, prefix);
+                    self.constraints.add(Constraint::Copy {
+                        dst,
+                        src: src_val,
+                    });
+                }
             }
-            let dst = self
-                .arena
-                .var_ctx(self.ctx.clone(), self.func, lhs_local, p);
-            let src_slot_path = if src_prefix.is_empty() {
-                p
-            } else {
-                let tail: Vec<ProjElem> = self.arena.path(p).to_vec();
-                let mut combined = self.arena.empty_path();
-                for e in &src_prefix {
-                    combined = self.arena.extend_path(combined, *e);
-                }
-                for e in tail {
-                    combined = self.arena.extend_path(combined, e);
-                }
-                combined
-            };
-            let src = self
-                .arena
-                .var_ctx(self.ctx.clone(), self.func, src_local, src_slot_path);
-            self.constraints.add(Constraint::Copy { dst, src });
         }
     }
 
     fn process_assignment(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>) {
-        let lhs_proj = Self::proj_kinds(place.projection);
+        let lhs_proj = self.place_proj_kinds(place);
         let lhs_local = place.local.as_u32();
         match rvalue {
             Rvalue::Aggregate(kind, fields) => match &**kind {
@@ -672,7 +738,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     }
                 }
                 let src_addr = {
-                    let proj = Self::proj_kinds(src.projection);
+                    let proj = self.place_proj_kinds(src);
                     let mut w = self.walk();
                     w.place_addr(src.local.as_u32(), &proj)
                 };
@@ -682,7 +748,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 if let Some(v) = self.operand_value(op) {
                     self.store_value(&lhs_proj, lhs_local, v);
                 }
-                self.expand_aggregate_copy(&lhs_proj, lhs_local, op);
+                self.expand_aggregate_copy(place, &lhs_proj, lhs_local, op);
             }
             Rvalue::Cast(_, op, _) | Rvalue::Repeat(op, _) | Rvalue::UnaryOp(_, op) => {
                 if let Some(v) = self.operand_value(op) {
@@ -691,7 +757,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             }
             Rvalue::CopyForDeref(src) | Rvalue::Discriminant(src) => {
                 let v = {
-                    let proj = Self::proj_kinds(src.projection);
+                    let proj = self.place_proj_kinds(src);
                     let mut w = self.walk();
                     w.place_value(src.local.as_u32(), &proj)
                 };
@@ -780,32 +846,66 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             // the struct's (empty) points-to set, dropping fields such as a raw
             // pointer inside a `SharedPtr` that the closure dereferences.
             if let Some(place) = op.place() {
-                if place.projection.is_empty() {
-                    let upvar_local = place.local.as_u32();
-                    let ty = self.body.local_decls[place.local].ty;
-                    let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                        self.tcx,
-                        self.typing_env,
-                        rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
-                    );
-                    if matches!(ty.kind(), rustc_middle::ty::TyKind::Adt(..)) {
-                        let paths =
-                            leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
-                        for p in paths {
-                            if self.arena.path(p).is_empty() {
-                                continue;
+                let ty = place.ty(self.body, self.tcx).ty;
+                let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    self.typing_env,
+                    rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
+                );
+                if matches!(
+                    ty.kind(),
+                    rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
+                ) {
+                    let base_proj = self.place_proj_kinds(&place);
+                    let has_deref = base_proj.iter().any(|k| matches!(k, ProjKind::Deref));
+                    let mut base_path = empty;
+                    if !has_deref {
+                        for &pk in &base_proj {
+                            match pk {
+                                ProjKind::Field(f) => {
+                                    base_path =
+                                        self.arena.extend_path(base_path, ProjElem::Field(f));
+                                }
+                                ProjKind::Index => {
+                                    base_path =
+                                        self.arena.extend_path(base_path, ProjElem::Index);
+                                }
+                                ProjKind::Deref => {}
                             }
-                            let combined = self.extend_path_with(field_path, p);
-                            self.closure_env_paths
-                                .entry(def_id)
-                                .or_default()
-                                .push(combined);
-                            if let Some(dst) = self.arena.project(clo_heap, combined) {
-                                let src =
-                                    self.arena
-                                        .var_ctx(self.ctx.clone(), self.func, upvar_local, p);
-                                self.constraints.add(Constraint::Copy { dst, src });
-                            }
+                        }
+                    }
+                    let paths = leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
+                    for p in paths {
+                        if self.arena.path(p).is_empty() {
+                            continue;
+                        }
+                        let combined = self.extend_path_with(field_path, p);
+                        self.closure_env_paths
+                            .entry(def_id)
+                            .or_default()
+                            .push(combined);
+                        if let Some(dst) = self.arena.project(clo_heap, combined) {
+                            let src = if !has_deref {
+                                let src_path = self.extend_path_with(base_path, p);
+                                self.arena.var_ctx(
+                                    self.ctx.clone(),
+                                    self.func,
+                                    place.local.as_u32(),
+                                    src_path,
+                                )
+                            } else {
+                                let mut full_proj: SmallVec<[ProjKind; 8]> =
+                                    SmallVec::from_slice(&base_proj);
+                                for &pe in self.arena.path(p) {
+                                    match pe {
+                                        ProjElem::Field(f) => full_proj.push(ProjKind::Field(f)),
+                                        ProjElem::Index => full_proj.push(ProjKind::Index),
+                                        ProjElem::Deref => full_proj.push(ProjKind::Deref),
+                                    }
+                                }
+                                self.walk().place_value(place.local.as_u32(), &full_proj)
+                            };
+                            self.constraints.add(Constraint::Copy { dst, src });
                         }
                     }
                 }
@@ -854,7 +954,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         if dtor_defs.is_empty() {
             return;
         }
-        let proj = Self::proj_kinds(place.projection);
+        let proj = self.place_proj_kinds(place);
         let mut w = self.walk();
         let self_addr = w.place_addr(place.local.as_u32(), &proj);
         for (dtor_did, dtor_substs) in dtor_defs {
@@ -873,6 +973,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             self.pending.push(PendingCall {
                 callee: Some((dtor_did, dtor_substs)),
                 callee_node: None,
+                is_fn_trait_call: false,
                 bb,
                 dest,
                 args: smallvec::smallvec![Some(self_addr)],
@@ -891,7 +992,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         registry: &ModelRegistry,
     ) {
         let dest = {
-            let proj = Self::proj_kinds(destination.projection);
+            let proj = self.place_proj_kinds(destination);
             if proj.is_empty() {
                 let empty = self.arena.empty_path();
                 self.arena.var_ctx(
@@ -989,6 +1090,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 self.pending.push(PendingCall {
                     callee: Some((clo_def, clo_substs)),
                     callee_node: None,
+                    is_fn_trait_call: false,
                     bb,
                     dest: clo_dest,
                     args: {
@@ -1092,6 +1194,73 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 return;
             }
 
+            let def_path = self.tcx.def_path_str(def_id);
+            let method = def_path.rsplit("::").next().unwrap_or("");
+            let is_mem_replace =
+                def_path == "core::mem::replace" || def_path == "std::mem::replace";
+            let is_ptr_read_any = (def_path.starts_with("core::ptr::")
+                || def_path.starts_with("std::ptr::"))
+                && matches!(method, "read" | "read_volatile" | "read_unaligned");
+            if (is_mem_replace || is_ptr_read_any)
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                self.constraints.add(Constraint::Load {
+                    dst: dest,
+                    src: arg0,
+                });
+                let ret_ty = self.body.local_decls[destination.local].ty;
+                let ret_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    self.typing_env,
+                    ty::EarlyBinder::bind(self.tcx, ret_ty),
+                );
+                let paths = leaf_field_paths(self.tcx, self.typing_env, ret_ty, self.arena);
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                let arg1 = if is_mem_replace {
+                    arg_nodes.get(1).copied().flatten()
+                } else {
+                    None
+                };
+                if let Some(a1) = arg1 {
+                    self.constraints.add(Constraint::Store {
+                        dst: arg0,
+                        src: a1,
+                    });
+                }
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        let tmp = self.walk().fresh();
+                        self.constraints.add(Constraint::Offset {
+                            dst: tmp,
+                            src: arg0,
+                            suffix: prefix,
+                        });
+                        if let Some(dest_f) = self.arena.project(dest, prefix) {
+                            self.constraints.add(Constraint::Load {
+                                dst: dest_f,
+                                src: tmp,
+                            });
+                        }
+                        if let Some(a1) = arg1
+                            && let Some(src_f) = self.arena.project(a1, prefix)
+                        {
+                            self.constraints.add(Constraint::Store {
+                                dst: tmp,
+                                src: src_f,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+
             let nodes = CallNodes {
                 dest,
                 args: arg_nodes,
@@ -1107,7 +1276,6 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             if registry.try_specialized(self.tcx, def_id, substs, &nodes, self.constraints) {
                 return;
             }
-            let def_path = self.tcx.def_path_str(def_id);
             let is_fn_trait_call = def_path.contains("Fn::call")
                 || def_path.contains("FnMut::call_mut")
                 || def_path.contains("FnOnce::call_once");
@@ -1120,6 +1288,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             self.pending.push(PendingCall {
                 callee: Some((def_id, substs)),
                 callee_node,
+                is_fn_trait_call,
                 bb,
                 dest: nodes.dest,
                 args: nodes.args,
@@ -1132,6 +1301,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             self.pending.push(PendingCall {
                 callee: None,
                 callee_node,
+                is_fn_trait_call: false,
                 bb,
                 dest,
                 args: arg_nodes,
@@ -1423,6 +1593,64 @@ mod place_tests {
         assert!(
             pts_to_f1.is_disjoint(&pts_to_f2),
             "closure fields should point to different locks"
+        );
+    }
+
+    #[test]
+    fn deref_store_and_load_preserves_enum_field_round_trip() {
+        let mut arena = LocArena::default();
+        let mut cs = ConstraintSet::default();
+        let empty = arena.empty_path();
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let mut next_temp = 1_000_000u32;
+
+        // rc points to Heap(alloc_rc); opt.0 stores rc; *slot = opt; out = (*slot).0
+        let alloc_rc = arena.heap(
+            AllocSite {
+                func: 0,
+                bb: 0,
+                idx: 1,
+            },
+            empty,
+        );
+        let rc = arena.var_ctx(crate::memory::pta::context::Context::empty(), 0, 1, empty);
+        cs.add(Constraint::AddressOf {
+            dst: rc,
+            obj: alloc_rc,
+        });
+
+        let opt_f0 = arena.var_ctx(crate::memory::pta::context::Context::empty(), 0, 2, f0);
+        cs.add(Constraint::Copy {
+            dst: opt_f0,
+            src: rc,
+        });
+
+        let slot_obj = arena.var_ctx(crate::memory::pta::context::Context::empty(), 0, 3, empty);
+        let slot_ref = arena.var_ctx(crate::memory::pta::context::Context::empty(), 0, 4, empty);
+        cs.add(Constraint::AddressOf {
+            dst: slot_ref,
+            obj: slot_obj,
+        });
+
+        // *slot_ref field 0 <- opt_f0 (models aggregate *slot = taken)
+        let dfa = mk(&mut arena, &mut cs, &mut next_temp).fresh();
+        cs.add(Constraint::Offset {
+            dst: dfa,
+            src: slot_ref,
+            suffix: f0,
+        });
+        cs.add(Constraint::Store {
+            dst: dfa,
+            src: opt_f0,
+        });
+
+        // read (*slot_ref).0 via PlaceWalk (without Downcast->Index distortion)
+        let out_ptr = mk(&mut arena, &mut cs, &mut next_temp)
+            .place_value(4, &[ProjKind::Deref, ProjKind::Field(0)]);
+        let pts = Solver::new(0).solve(&cs, &mut arena);
+        assert!(
+            pts.points_to(out_ptr).contains(&alloc_rc),
+            "field-wise store through &mut deref must survive into downcast/field read"
         );
     }
 }
