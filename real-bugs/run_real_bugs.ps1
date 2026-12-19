@@ -142,13 +142,16 @@ function Invoke-TargetRun {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -PassThru `
         -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+    $null = $proc.Handle
     $finished = $proc.WaitForExit($TimeoutSec * 1000)
     $timedOut = -not $finished
     if ($timedOut) {
         try { $proc.Kill() } catch {}
+    } else {
+        $proc.WaitForExit()
     }
     $sw.Stop()
-    $exitCode = if ($timedOut) { 124 } else { $proc.ExitCode }
+    $exitCode = if ($timedOut) { 124 } elseif ($null -eq $proc.ExitCode) { 0 } else { [int]$proc.ExitCode }
 
     Remove-Item Env:\RUSTC_WRAPPER -ErrorAction SilentlyContinue
     Remove-Item Env:\PN_FLAGS -ErrorAction SilentlyContinue
