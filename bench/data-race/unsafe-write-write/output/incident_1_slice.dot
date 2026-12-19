@@ -1,0 +1,32 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Data race on `shared#0` (write vs write)";
+  p1 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_start\\n[init=1]"];
+  p3 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_start"];
+  p5 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#1}_start"];
+  p7 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb2"];
+  p8 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb3"];
+  p9 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb4"];
+  p12 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_bb3"];
+  p14 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#1}_bb3"];
+  t0 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t1 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="spawn [#2]"];
+  t2 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="spawn [#3]"];
+  t6 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#4]"];
+  t9 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#5]"];
+  p1 -> t0 [label=""];
+  p7 -> t1 [label=""];
+  t1 -> p3 [label=""];
+  t1 -> p8 [label=""];
+  p8 -> t2 [label=""];
+  t2 -> p5 [label=""];
+  t2 -> p9 [label=""];
+  p3 -> t6 [label=""];
+  p5 -> t9 [label=""];
+  t0 -> p7 [label=""];
+  t6 -> p12 [label=""];
+  t9 -> p14 [label=""];
+}

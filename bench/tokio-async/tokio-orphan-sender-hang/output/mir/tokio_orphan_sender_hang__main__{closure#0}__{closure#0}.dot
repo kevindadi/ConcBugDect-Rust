@@ -1,0 +1,37 @@
+digraph MIR_main__{closure#0}__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_17 = move _2 as std::ptr::NonNull\\\<std::task::Context\\\<'_\\\>\\\> (Transmute)\\n_16 = std::future::ResumeTy(move _17)\\n_15 = copy (_1.0: &mut \\\{async block@src\\\\main.rs:8:31: 8:41\\\})\\n...\\n\\n---\\nswitch (5 targets)", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n(((*_15) as variant#3).0: \\\{async fn body of tokio::sync::mpsc::Sender\\\<i32\\\>::send()\\\}) = move _3\\n\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_8 = &mut (((*_15) as variant#3).0: \\\{async fn body of tokio::sync::mpsc::Sender\\\<i32\\\>::send()\\\})\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_10 = copy _16\\n_9 = copy (_10.0: std::ptr::NonNull\\\<std::task::Context\\\<'_\\\>\\\>) as &mut std::task::Context\\\<'_\\\> (Transmute)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_11 = discriminant(_6)\\n\\n---\\nswitch (3 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_0 = std::task::Poll::\\\<()\\\>::Pending\\nSetDiscriminant\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_12 = copy ((_6 as Ready).0: std::result::Result\\\<(), tokio::sync::mpsc::error::SendError\\\<i32\\\>\\\>)\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n_0 = std::task::Poll::\\\<()\\\>::Ready(const ())\\nSetDiscriminant\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb14 [label="BB14\\n_13 = move _16\\n_16 = move _13\\n\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb15 [label="BB15\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb16 [label="BB16\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb17 [label="BB17\\n_5 = &((*_15).0: tokio::sync::mpsc::Sender\\\<i32\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb17 [label="0"];
+    bb0 -> bb16 [label="1"];
+    bb0 -> bb15 [label="2"];
+    bb0 -> bb14 [label="3"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3;
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb8 [label="0"];
+    bb5 -> bb7 [label="1"];
+    bb7 -> return [label="return"];
+    bb8 -> end_8 [label="drop((((*_15) as variant#3).0: {async fn body of tokio::sync::mpsc::Sender<i32>::send()})) -> [return: bb9, unwind: bb12]"];
+    bb9 -> end_9 [label="drop(((*_15).0: tokio::sync::mpsc::Sender<i32>)) -> [return: bb10, unwind: bb13]"];
+    bb10 -> return [label="return"];
+    bb14 -> bb3;
+    bb15 -> bb15 [label="assert"];
+    bb16 -> bb16 [label="assert"];
+    bb17 -> bb1 [label="call"];
+}

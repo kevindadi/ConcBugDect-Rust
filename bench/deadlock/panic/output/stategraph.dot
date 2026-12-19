@@ -1,0 +1,12 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1"];
+  s1 [label="s1\\npanic_macro_start:1, main_bb0_call0_wait:1"];
+  s2 [label="s2\\nmain_bb0_call0_wait:1, panic_macro_bb1:1"];
+  s3 [label="s3\\npanic_macro_unwind_end:1, main_bb0_call0_wait:1"];
+  s4 [label="s4\\nmain_unwind_end:1"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="panic_macro_start_t"];
+  s2 -> s3 [label="panic_macro_bb1_term"];
+  s3 -> s4 [label="main_bb0_call0_unwind"];
+}

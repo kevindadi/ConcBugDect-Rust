@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "correlated-enum-cegar-ok",
+  "findings": [],
+  "modes": "Deadlock",
+  "refined_traces": []
+}

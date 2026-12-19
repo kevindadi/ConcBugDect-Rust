@@ -1,0 +1,148 @@
+{
+  "bug_count": 1,
+  "crate_name": "unsafe-write-read",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Protect shared accesses with a `Mutex`/`RwLock` or replace raw shared mutation with atomic operations.",
+      "kind": {
+        "DataRace": {
+          "access1_is_write": false,
+          "access2_is_write": true,
+          "res": 0,
+          "unit1": 0,
+          "unit2": 1
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 39,
+          "label": "concurrent read to `ptr#0` by main::{closure#1} (T0)",
+          "primary": true
+        },
+        {
+          "anchor": 76,
+          "label": "conflicting write to `ptr#0` by main::{closure#0} (T1)",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#1} (T0) (read) and main::{closure#0} (T1) (write) can concurrently access shared location `ptr#0` without mutual exclusion in reachable state S10.",
+      "title": "Data race on `ptr#0` (read vs write)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Co-enabled memory accesses at S10",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 6
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 7
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 3
+          },
+          {
+            "from_state": 3,
+            "to_state": 6,
+            "trans": 8
+          },
+          {
+            "from_state": 6,
+            "to_state": 10,
+            "trans": 0
+          }
+        ],
+        "terminal_state": 10
+      }
+    }
+  ],
+  "modes": "DataRace",
+  "refined_traces": [
+    {
+      "context_switches": 3,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Co-enabled memory accesses at S10",
+      "steps": [
+        {
+          "anchor": 103,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:15:32",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 6,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 113,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:19:18",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 57,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:20:19",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 116,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#1}` (T0)",
+          "formatted_loc": "src\\main.rs:25:18",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 6,
+          "trans": 8,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 17,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:26:19",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 10,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#1})",
+          "verb": "enter"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

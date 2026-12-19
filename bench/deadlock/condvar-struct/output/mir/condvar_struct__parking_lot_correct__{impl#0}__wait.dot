@@ -1,0 +1,29 @@
+digraph MIR_parking_lot_correct__CondPair__wait {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_3 = &((*_1).0: parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, bool\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_8 = &_2\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_6 = copy (*_7)\\n\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_10 = &((*_1).1: parking_lot::Condvar)\\n_11 = &mut _2\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb12 [label="BB12\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb13 [label="BB13\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb12 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb6 [label="0"];
+    bb5 -> bb7 [label="call"];
+    bb6 -> bb13 [label="call"];
+    bb7 -> bb8 [label="call"];
+    bb8 -> end_8 [label="drop(_2) -> [return: bb9, unwind continue]"];
+    bb9 -> return [label="return"];
+    bb12 -> bb3;
+    bb13 -> bb3;
+}

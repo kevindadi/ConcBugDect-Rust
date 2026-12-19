@@ -1,0 +1,124 @@
+=== ConcBugDetector Report ===
+Crate: workspace-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: High
+Verification stats: P-invariants=9, LP-pruned=0, check-time=1.06ms
+
+[PN001] Error: [#1] Deadlock detected (3 execution unit(s) permanently blocked at S53)
+    ╭─[ store\src\lib.rs:23:37 ]
+    │
+ 18 │             let gb = self.b.lock().unwrap();
+    │     ───────────┬──────────  
+    │                ╰──────────── main::{closure#0} (T1) blocked waiting for `gb#0`
+    │ 
+ 23 │ ╭─▶         let gb = self.b.lock().unwrap();
+ 24 │ ├─▶         let ga = self.a.lock().unwrap();
+    │ │                                               
+    │ ╰─────────────────────────────────────────────── main::{closure#1} (T0) blocked waiting for `ga#1`
+    │
+    ├─[ src\main.rs:15:13 ]
+    │
+ 15 │     let _ = t1.join();
+    │             ────┬────  
+    │                 ╰────── main (T2) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main::{closure#1} (T0) holds [gb#0] and waits for `ga#1`; main::{closure#0} (T1) holds [ga#1] and waits for `gb#0`; main (T2) blocked
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#1}) ──waits(ga#1)──▶ T1 (main::{closure#0})
+    T1 (main::{closure#0}) ──waits(gb#0)──▶ T0 (main::{closure#1})
+    T2 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (13 steps, 5 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:6:26
+     2 | T3 (ws_store::DualSto... | ⚡enter execution unit            | store\src\lib.rs:11:16
+     3 | T3 (ws_store::DualSto... |   return from execution unit     | store\src\lib.rs:14:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:8:14
+     5 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:17
+     6 | T1 (main::{closure#0})   |   try write/excl lock `ga#1`     | store\src\lib.rs:17:18
+     7 | T1 (main::{closure#0})   |   acquired `ga#1`                | store\src\lib.rs:17:18
+     8 | T1 (main::{closure#0})   |   try write/excl lock `gb#0`     | store\src\lib.rs:18:18
+     9 | T2 (main)                | ⚡spawn task `main::{closure#1... | src\main.rs:12:14
+    10 | T0 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:13:17
+    11 | T0 (main::{closure#1})   |   try write/excl lock `gb#0`     | store\src\lib.rs:23:18
+    12 | T0 (main::{closure#1})   |   acquired `gb#0`                | store\src\lib.rs:23:18
+    13 | T0 (main::{closure#1})   |   try write/excl lock `ga#1`     | store\src\lib.rs:24:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#1} (T0) permanently blocked on `ga#1`
+    ╭─[ store\src\lib.rs:23:37 ]
+    │
+ 23 │ ╭─▶         let gb = self.b.lock().unwrap();
+ 24 │ ├─▶         let ga = self.a.lock().unwrap();
+    │ │                                               
+    │ ╰─────────────────────────────────────────────── main::{closure#1} (T0) becomes permanently stuck on `ga#1`
+    │     
+    │     Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │     
+    │     Note: From S46, main::{closure#1} (T0) cannot ever acquire `ga#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#1}) ──waits(ga#1)──▶ T1 (main::{closure#0})
+    T1 (main::{closure#0}) ──waits(gb#0)──▶ T0 (main::{closure#1})
+    T2 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (12 steps, 5 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:6:26
+     2 | T3 (ws_store::DualSto... | ⚡enter execution unit            | store\src\lib.rs:11:16
+     3 | T3 (ws_store::DualSto... |   return from execution unit     | store\src\lib.rs:14:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:8:14
+     5 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:17
+     6 | T1 (main::{closure#0})   |   try write/excl lock `ga#1`     | store\src\lib.rs:17:18
+     7 | T1 (main::{closure#0})   |   acquired `ga#1`                | store\src\lib.rs:17:18
+     8 | T2 (main)                | ⚡spawn task `main::{closure#1... | src\main.rs:12:14
+     9 | T0 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:13:17
+    10 | T0 (main::{closure#1})   |   try write/excl lock `gb#0`     | store\src\lib.rs:23:18
+    11 | T0 (main::{closure#1})   |   acquired `gb#0`                | store\src\lib.rs:23:18
+    12 | T0 (main::{closure#1})   |   try write/excl lock `ga#1`     | store\src\lib.rs:24:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main::{closure#0} (T1) permanently blocked on `gb#0`
+    ╭─[ store\src\lib.rs:18:1 ]
+    │
+ 18 │         let gb = self.b.lock().unwrap();
+    │ ───────────┬──────────  
+    │            ╰──────────── main::{closure#0} (T1) becomes permanently stuck on `gb#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S45, main::{closure#0} (T1) cannot ever acquire `gb#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#1}) ──waits(ga#1)──▶ T1 (main::{closure#0})
+    T1 (main::{closure#0}) ──waits(gb#0)──▶ T0 (main::{closure#1})
+    T2 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (12 steps, 5 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:6:26
+     2 | T3 (ws_store::DualSto... | ⚡enter execution unit            | store\src\lib.rs:11:16
+     3 | T3 (ws_store::DualSto... |   return from execution unit     | store\src\lib.rs:14:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:8:14
+     5 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:17
+     6 | T1 (main::{closure#0})   |   try write/excl lock `ga#1`     | store\src\lib.rs:17:18
+     7 | T1 (main::{closure#0})   |   acquired `ga#1`                | store\src\lib.rs:17:18
+     8 | T1 (main::{closure#0})   |   try write/excl lock `gb#0`     | store\src\lib.rs:18:18
+     9 | T2 (main)                | ⚡spawn task `main::{closure#1... | src\main.rs:12:14
+    10 | T0 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:13:17
+    11 | T0 (main::{closure#1})   |   try write/excl lock `gb#0`     | store\src\lib.rs:23:18
+    12 | T0 (main::{closure#1})   |   acquired `gb#0`                | store\src\lib.rs:23:18
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "main::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }

@@ -1,0 +1,16 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1"];
+  s1 [label="s1\\nmain::\{closure#0\}_start:1, main_bb4_call0_wait:1"];
+  s2 [label="s2\\nmain_bb4_call0_wait:1, main::\{closure#0\}_bb1:1"];
+  s3 [label="s3\\nmain_bb4_call0_wait:1, main::\{closure#0\}_ret_join:1"];
+  s4 [label="s4\\nmain::\{closure#0\}_end:1, main_bb4_call0_wait:1"];
+  s5 [label="s5\\nmain_ret_join:1"];
+  s6 [label="s6\\nmain_end:1"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="main::\{closure#0\}_start_t"];
+  s2 -> s3 [label="main::\{closure#0\}_bb1_blocking"];
+  s3 -> s4 [label="main::\{closure#0\}_return"];
+  s4 -> s5 [label="main_bb4_call0_ret"];
+  s5 -> s6 [label="main_return"];
+}

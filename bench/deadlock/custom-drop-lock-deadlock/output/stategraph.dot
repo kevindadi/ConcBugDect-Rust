@@ -1,0 +1,14 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1, _inner#0:1"];
+  s1 [label="s1\\n_inner#0:1, main_bb4:1"];
+  s2 [label="s2\\n_inner#0:1, main_bb4_lock_wait:1"];
+  s3 [label="s3\\n\<DropLocker as std::ops::Drop\>::drop_start:1, main_bb6_drop_glue_0_wait:1"];
+  s4 [label="s4\\n\<DropLocker as std::ops::Drop\>::drop_bb2:1, main_bb6_drop_glue_0_wait:1"];
+  s5 [label="s5\\n\<DropLocker as std::ops::Drop\>::drop_bb2_lock_wait:1, main_bb6_drop_glue_0_wait:1", color=red, penwidth=2];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="main_bb4_lock_enter"];
+  s2 -> s3 [label="main_bb4_lock_ret"];
+  s3 -> s4 [label="\<DropLocker as std::ops::Drop\>::drop_start_t"];
+  s4 -> s5 [label="\<DropLocker as std::ops::Drop\>::drop_bb2_lock_enter"];
+}

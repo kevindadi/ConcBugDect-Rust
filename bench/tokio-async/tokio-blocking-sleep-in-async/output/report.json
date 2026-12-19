@@ -1,0 +1,102 @@
+{
+  "bug_count": 1,
+  "crate_name": "tokio-blocking-sleep-in-async",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Move blocking I/O or `std::thread::sleep` into `tokio::task::spawn_blocking` or replace with an async equivalent (`tokio::time::sleep`, `tokio::fs`, `tokio::net`).",
+      "kind": {
+        "BlockingInAsync": {
+          "api_name": "std::thread::sleep",
+          "unit": 1
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 86,
+          "label": "synchronous blocking call `std::thread::sleep` inside async task",
+          "primary": true
+        }
+      ],
+      "summary": "Async execution unit main::{closure#0} (T1) invokes synchronous blocking operation `std::thread::sleep`, risking executor worker starvation or runtime deadlock.",
+      "title": "Blocking call `std::thread::sleep` inside async context main::{closure#0} (T1)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Blocking syscall inside async poll",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 3
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 4
+          }
+        ],
+        "terminal_state": 3
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 1,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Blocking syscall inside async poll",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:5:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 74,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 86,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:5:5",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "blocking_syscall"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

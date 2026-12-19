@@ -1,0 +1,2128 @@
+CirProgram {
+    crate_name: "conflict-inter",
+    entry_func: Some(
+        195,
+    ),
+    funcs: [
+        CirFunc {
+            id: 13,
+            def_path: Spur(1),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: false,
+            is_public: false,
+            receiver_mutability: None,
+            receiver_type: None,
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        0,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(4),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        1,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        2,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        3,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(6),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        4,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: Some(
+                            4,
+                        ),
+                        anchor: SourceAnchorId(
+                            7,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        5,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [
+                            188,
+                        ],
+                        callee_name: Spur(8),
+                        target: Some(
+                            2,
+                        ),
+                        unwind: Some(
+                            4,
+                        ),
+                        anchor: SourceAnchorId(
+                            9,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        8,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Drop {
+                        local: 1,
+                        target: Some(
+                            3,
+                        ),
+                        anchor: SourceAnchorId(
+                            12,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        10,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            14,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        13,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Drop {
+                        local: 1,
+                        target: Some(
+                            5,
+                        ),
+                        anchor: SourceAnchorId(
+                            16,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        15,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            18,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        17,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 188,
+            def_path: Spur(8),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: true,
+            is_public: false,
+            receiver_mutability: SharedRef,
+            receiver_type: Some(
+                Spur(19),
+            ),
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        19,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(
+                        Spur(9),
+                    ),
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        20,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(10),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        21,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(11),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        22,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(12),
+                    tag: Some(
+                        LockGuard {
+                            kind: StdMutex,
+                            receiver: Some(
+                                AliasKey {
+                                    func_id: 188,
+                                    local: 1,
+                                    field: Some(
+                                        0,
+                                    ),
+                                    array_idx: None,
+                                },
+                            ),
+                            field: None,
+                        },
+                    ),
+                    anchor: SourceAnchorId(
+                        23,
+                    ),
+                },
+                CirLocal {
+                    idx: 5,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(13),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        24,
+                    ),
+                },
+                CirLocal {
+                    idx: 6,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(14),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        25,
+                    ),
+                },
+                CirLocal {
+                    idx: 7,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(15),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        26,
+                    ),
+                },
+                CirLocal {
+                    idx: 8,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        27,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            30,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        28,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(16),
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            32,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        31,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockAcquire {
+                        kind: StdMutex,
+                        guard_key: AliasKey {
+                            func_id: 188,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        receiver_key: AliasKey {
+                            func_id: 188,
+                            local: 1,
+                            field: Some(
+                                0,
+                            ),
+                            array_idx: None,
+                        },
+                        target: Some(
+                            3,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            34,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        33,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            4,
+                        ),
+                        unwind: Some(
+                            8,
+                        ),
+                        anchor: SourceAnchorId(
+                            37,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        35,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Switch {
+                        targets: [
+                            6,
+                            5,
+                        ],
+                        is_coroutine_entry_dispatch: false,
+                        predicate_guard: None,
+                    },
+                    anchor: SourceAnchorId(
+                        38,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [
+                            192,
+                        ],
+                        callee_name: Spur(18),
+                        target: Some(
+                            10,
+                        ),
+                        unwind: Some(
+                            8,
+                        ),
+                        anchor: SourceAnchorId(
+                            41,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        40,
+                    ),
+                },
+                CirBlock {
+                    id: 6,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 188,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdMutex,
+                        target: Some(
+                            7,
+                        ),
+                        is_cleanup: false,
+                        anchor: SourceAnchorId(
+                            43,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        42,
+                    ),
+                },
+                CirBlock {
+                    id: 7,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            46,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        44,
+                    ),
+                },
+                CirBlock {
+                    id: 8,
+                    is_cleanup: true,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 188,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdMutex,
+                        target: Some(
+                            9,
+                        ),
+                        is_cleanup: true,
+                        anchor: SourceAnchorId(
+                            48,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        47,
+                    ),
+                },
+                CirBlock {
+                    id: 9,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            50,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        49,
+                    ),
+                },
+                CirBlock {
+                    id: 10,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Goto {
+                        target: 6,
+                    },
+                    anchor: SourceAnchorId(
+                        51,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 190,
+            def_path: Spur(20),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: true,
+            is_public: false,
+            receiver_mutability: SharedRef,
+            receiver_type: Some(
+                Spur(19),
+            ),
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        53,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(
+                        Spur(9),
+                    ),
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        54,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(10),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        55,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(21),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        56,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(22),
+                    tag: Some(
+                        LockGuard {
+                            kind: StdRwLockRead,
+                            receiver: Some(
+                                AliasKey {
+                                    func_id: 190,
+                                    local: 1,
+                                    field: Some(
+                                        1,
+                                    ),
+                                    array_idx: None,
+                                },
+                            ),
+                            field: None,
+                        },
+                    ),
+                    anchor: SourceAnchorId(
+                        57,
+                    ),
+                },
+                CirLocal {
+                    idx: 5,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(23),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        58,
+                    ),
+                },
+                CirLocal {
+                    idx: 6,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(24),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        59,
+                    ),
+                },
+                CirLocal {
+                    idx: 7,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        60,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(25),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            63,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        61,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockAcquire {
+                        kind: StdRwLockRead,
+                        guard_key: AliasKey {
+                            func_id: 190,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        receiver_key: AliasKey {
+                            func_id: 190,
+                            local: 1,
+                            field: Some(
+                                1,
+                            ),
+                            array_idx: None,
+                        },
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            65,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        64,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            3,
+                        ),
+                        unwind: Some(
+                            9,
+                        ),
+                        anchor: SourceAnchorId(
+                            68,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        66,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Switch {
+                        targets: [
+                            5,
+                            4,
+                        ],
+                        is_coroutine_entry_dispatch: false,
+                        predicate_guard: None,
+                    },
+                    anchor: SourceAnchorId(
+                        69,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [
+                            194,
+                        ],
+                        callee_name: Spur(26),
+                        target: Some(
+                            6,
+                        ),
+                        unwind: Some(
+                            9,
+                        ),
+                        anchor: SourceAnchorId(
+                            72,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        71,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Goto {
+                        target: 7,
+                    },
+                    anchor: SourceAnchorId(
+                        73,
+                    ),
+                },
+                CirBlock {
+                    id: 6,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Goto {
+                        target: 7,
+                    },
+                    anchor: SourceAnchorId(
+                        76,
+                    ),
+                },
+                CirBlock {
+                    id: 7,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 190,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdRwLockRead,
+                        target: Some(
+                            8,
+                        ),
+                        is_cleanup: false,
+                        anchor: SourceAnchorId(
+                            80,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        79,
+                    ),
+                },
+                CirBlock {
+                    id: 8,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            82,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        81,
+                    ),
+                },
+                CirBlock {
+                    id: 9,
+                    is_cleanup: true,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 190,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdRwLockRead,
+                        target: Some(
+                            10,
+                        ),
+                        is_cleanup: true,
+                        anchor: SourceAnchorId(
+                            84,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        83,
+                    ),
+                },
+                CirBlock {
+                    id: 10,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            86,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        85,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 192,
+            def_path: Spur(18),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: true,
+            is_public: false,
+            receiver_mutability: SharedRef,
+            receiver_type: Some(
+                Spur(19),
+            ),
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        87,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(
+                        Spur(9),
+                    ),
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        88,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(27),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        89,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(28),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        90,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(29),
+                    tag: Some(
+                        LockGuard {
+                            kind: StdRwLockWrite,
+                            receiver: Some(
+                                AliasKey {
+                                    func_id: 192,
+                                    local: 1,
+                                    field: Some(
+                                        1,
+                                    ),
+                                    array_idx: None,
+                                },
+                            ),
+                            field: None,
+                        },
+                    ),
+                    anchor: SourceAnchorId(
+                        91,
+                    ),
+                },
+                CirLocal {
+                    idx: 5,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(30),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        92,
+                    ),
+                },
+                CirLocal {
+                    idx: 6,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(24),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        93,
+                    ),
+                },
+                CirLocal {
+                    idx: 7,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(31),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        94,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(32),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            97,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        95,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockAcquire {
+                        kind: StdRwLockWrite,
+                        guard_key: AliasKey {
+                            func_id: 192,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        receiver_key: AliasKey {
+                            func_id: 192,
+                            local: 1,
+                            field: Some(
+                                1,
+                            ),
+                            array_idx: None,
+                        },
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            99,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        98,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(33),
+                        target: Some(
+                            3,
+                        ),
+                        unwind: Some(
+                            6,
+                        ),
+                        anchor: SourceAnchorId(
+                            102,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        100,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Fallthrough {
+                        target: Some(
+                            4,
+                        ),
+                        label: "assert_unwind",
+                    },
+                    anchor: SourceAnchorId(
+                        103,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 192,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdRwLockWrite,
+                        target: Some(
+                            5,
+                        ),
+                        is_cleanup: false,
+                        anchor: SourceAnchorId(
+                            108,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        106,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            111,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        109,
+                    ),
+                },
+                CirBlock {
+                    id: 6,
+                    is_cleanup: true,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 192,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdRwLockWrite,
+                        target: Some(
+                            7,
+                        ),
+                        is_cleanup: true,
+                        anchor: SourceAnchorId(
+                            113,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        112,
+                    ),
+                },
+                CirBlock {
+                    id: 7,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            115,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        114,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 194,
+            def_path: Spur(26),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: true,
+            is_public: false,
+            receiver_mutability: SharedRef,
+            receiver_type: Some(
+                Spur(19),
+            ),
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        116,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(
+                        Spur(9),
+                    ),
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        117,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(27),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        118,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(34),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        119,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(12),
+                    tag: Some(
+                        LockGuard {
+                            kind: StdMutex,
+                            receiver: Some(
+                                AliasKey {
+                                    func_id: 194,
+                                    local: 1,
+                                    field: Some(
+                                        0,
+                                    ),
+                                    array_idx: None,
+                                },
+                            ),
+                            field: None,
+                        },
+                    ),
+                    anchor: SourceAnchorId(
+                        120,
+                    ),
+                },
+                CirLocal {
+                    idx: 5,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(13),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        121,
+                    ),
+                },
+                CirLocal {
+                    idx: 6,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(14),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        122,
+                    ),
+                },
+                CirLocal {
+                    idx: 7,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(15),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        123,
+                    ),
+                },
+                CirLocal {
+                    idx: 8,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(31),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        124,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            127,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        125,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(16),
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            129,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        128,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockAcquire {
+                        kind: StdMutex,
+                        guard_key: AliasKey {
+                            func_id: 194,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        receiver_key: AliasKey {
+                            func_id: 194,
+                            local: 1,
+                            field: Some(
+                                0,
+                            ),
+                            array_idx: None,
+                        },
+                        target: Some(
+                            3,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            131,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        130,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(33),
+                        target: Some(
+                            4,
+                        ),
+                        unwind: Some(
+                            7,
+                        ),
+                        anchor: SourceAnchorId(
+                            134,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        132,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Fallthrough {
+                        target: Some(
+                            5,
+                        ),
+                        label: "assert_unwind",
+                    },
+                    anchor: SourceAnchorId(
+                        135,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: false,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 194,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdMutex,
+                        target: Some(
+                            6,
+                        ),
+                        is_cleanup: false,
+                        anchor: SourceAnchorId(
+                            140,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        138,
+                    ),
+                },
+                CirBlock {
+                    id: 6,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            143,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        141,
+                    ),
+                },
+                CirBlock {
+                    id: 7,
+                    is_cleanup: true,
+                    ops: [],
+                    term: LockRelease {
+                        guard_key: AliasKey {
+                            func_id: 194,
+                            local: 4,
+                            field: None,
+                            array_idx: None,
+                        },
+                        kind: StdMutex,
+                        target: Some(
+                            8,
+                        ),
+                        is_cleanup: true,
+                        anchor: SourceAnchorId(
+                            145,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        144,
+                    ),
+                },
+                CirBlock {
+                    id: 8,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            147,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        146,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 195,
+            def_path: Spur(35),
+            is_coroutine: false,
+            is_entry: true,
+            is_concurrent_root: true,
+            is_public: false,
+            receiver_mutability: None,
+            receiver_type: None,
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        148,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: Some(
+                        Spur(36),
+                    ),
+                    ty_str: Spur(39),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        149,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(19),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        150,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: Some(
+                        Spur(37),
+                    ),
+                    ty_str: Spur(39),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        151,
+                    ),
+                },
+                CirLocal {
+                    idx: 4,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(6),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        152,
+                    ),
+                },
+                CirLocal {
+                    idx: 5,
+                    field: None,
+                    var_name: Some(
+                        Spur(38),
+                    ),
+                    ty_str: Spur(40),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        153,
+                    ),
+                },
+                CirLocal {
+                    idx: 6,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(4),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        154,
+                    ),
+                },
+                CirLocal {
+                    idx: 7,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        155,
+                    ),
+                },
+                CirLocal {
+                    idx: 8,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(5),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        156,
+                    ),
+                },
+                CirLocal {
+                    idx: 9,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(6),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        157,
+                    ),
+                },
+                CirLocal {
+                    idx: 10,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(2),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        158,
+                    ),
+                },
+                CirLocal {
+                    idx: 11,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(41),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        159,
+                    ),
+                },
+                CirLocal {
+                    idx: 12,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(40),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        160,
+                    ),
+                },
+                CirLocal {
+                    idx: 13,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(42),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        161,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [
+                            197,
+                        ],
+                        callee_name: Spur(43),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            164,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        162,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(44),
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            166,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        165,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(45),
+                        target: Some(
+                            3,
+                        ),
+                        unwind: Some(
+                            10,
+                        ),
+                        anchor: SourceAnchorId(
+                            169,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        167,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Spawn {
+                        kind: OsThread,
+                        callee_func: Some(
+                            13,
+                        ),
+                        handle_local: Some(
+                            AliasKey {
+                                func_id: 195,
+                                local: 5,
+                                field: None,
+                                array_idx: None,
+                            },
+                        ),
+                        vec_root_local: None,
+                        target: Some(
+                            4,
+                        ),
+                        anchor: SourceAnchorId(
+                            172,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        170,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(7),
+                        target: Some(
+                            5,
+                        ),
+                        unwind: Some(
+                            13,
+                        ),
+                        anchor: SourceAnchorId(
+                            176,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        173,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [
+                            190,
+                        ],
+                        callee_name: Spur(20),
+                        target: Some(
+                            6,
+                        ),
+                        unwind: Some(
+                            13,
+                        ),
+                        anchor: SourceAnchorId(
+                            178,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        177,
+                    ),
+                },
+                CirBlock {
+                    id: 6,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Join {
+                        kind: OsThread,
+                        handle_key: Some(
+                            AliasKey {
+                                func_id: 195,
+                                local: 5,
+                                field: None,
+                                array_idx: None,
+                            },
+                        ),
+                        matching_callees: [
+                            13,
+                        ],
+                        ordered_fallback: true,
+                        vec_root_local: None,
+                        target: Some(
+                            7,
+                        ),
+                        anchor: SourceAnchorId(
+                            182,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        179,
+                    ),
+                },
+                CirBlock {
+                    id: 7,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(17),
+                        target: Some(
+                            8,
+                        ),
+                        unwind: Some(
+                            13,
+                        ),
+                        anchor: SourceAnchorId(
+                            184,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        183,
+                    ),
+                },
+                CirBlock {
+                    id: 8,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Drop {
+                        local: 1,
+                        target: Some(
+                            9,
+                        ),
+                        anchor: SourceAnchorId(
+                            188,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        185,
+                    ),
+                },
+                CirBlock {
+                    id: 9,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            190,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        189,
+                    ),
+                },
+                CirBlock {
+                    id: 10,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Drop {
+                        local: 1,
+                        target: Some(
+                            11,
+                        ),
+                        anchor: SourceAnchorId(
+                            192,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        191,
+                    ),
+                },
+                CirBlock {
+                    id: 11,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            194,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        193,
+                    ),
+                },
+                CirBlock {
+                    id: 12,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Drop {
+                        local: 5,
+                        target: Some(
+                            10,
+                        ),
+                        anchor: SourceAnchorId(
+                            196,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        195,
+                    ),
+                },
+                CirBlock {
+                    id: 13,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Switch {
+                        targets: [
+                            10,
+                            12,
+                        ],
+                        is_coroutine_entry_dispatch: false,
+                        predicate_guard: None,
+                    },
+                    anchor: SourceAnchorId(
+                        197,
+                    ),
+                },
+            ],
+        },
+        CirFunc {
+            id: 197,
+            def_path: Spur(43),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: false,
+            is_public: false,
+            receiver_mutability: None,
+            receiver_type: None,
+            is_drop_impl: false,
+            is_test_entry: false,
+            locals: [
+                CirLocal {
+                    idx: 0,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(19),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        199,
+                    ),
+                },
+                CirLocal {
+                    idx: 1,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(48),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        200,
+                    ),
+                },
+                CirLocal {
+                    idx: 2,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(49),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        201,
+                    ),
+                },
+                CirLocal {
+                    idx: 3,
+                    field: None,
+                    var_name: None,
+                    ty_str: Spur(50),
+                    tag: None,
+                    anchor: SourceAnchorId(
+                        202,
+                    ),
+                },
+            ],
+            projected_guards: [],
+            coroutine_drops: [],
+            predicates: [],
+            blocks: [
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(51),
+                        target: Some(
+                            1,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            204,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        203,
+                    ),
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(44),
+                        target: Some(
+                            2,
+                        ),
+                        unwind: None,
+                        anchor: SourceAnchorId(
+                            206,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        205,
+                    ),
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Call {
+                        callee_funcs: [],
+                        callee_name: Spur(52),
+                        target: Some(
+                            3,
+                        ),
+                        unwind: Some(
+                            4,
+                        ),
+                        anchor: SourceAnchorId(
+                            208,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        207,
+                    ),
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: [],
+                    term: Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId(
+                            211,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        209,
+                    ),
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Drop {
+                        local: 1,
+                        target: Some(
+                            5,
+                        ),
+                        anchor: SourceAnchorId(
+                            213,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        212,
+                    ),
+                },
+                CirBlock {
+                    id: 5,
+                    is_cleanup: true,
+                    ops: [],
+                    term: Unwind {
+                        cleanup_target: None,
+                        anchor: SourceAnchorId(
+                            215,
+                        ),
+                    },
+                    anchor: SourceAnchorId(
+                        214,
+                    ),
+                },
+            ],
+        },
+    ],
+    pts: PointsToIndex {
+        points_to: {
+            AliasKey {
+                func_id: 192,
+                local: 4,
+                field: None,
+                array_idx: None,
+            }: RoaringBitmap<[5, 6, 8, 9]>,
+            AliasKey {
+                func_id: 188,
+                local: 4,
+                field: None,
+                array_idx: None,
+            }: RoaringBitmap<[0, 1, 2, 3]>,
+            AliasKey {
+                func_id: 190,
+                local: 1,
+                field: Some(
+                    1,
+                ),
+                array_idx: None,
+            }: RoaringBitmap<[4, 5, 6]>,
+            AliasKey {
+                func_id: 194,
+                local: 1,
+                field: Some(
+                    0,
+                ),
+                array_idx: None,
+            }: RoaringBitmap<[0, 1, 10, 11]>,
+            AliasKey {
+                func_id: 194,
+                local: 4,
+                field: None,
+                array_idx: None,
+            }: RoaringBitmap<[0, 1, 10, 11, 12]>,
+            AliasKey {
+                func_id: 188,
+                local: 1,
+                field: Some(
+                    0,
+                ),
+                array_idx: None,
+            }: RoaringBitmap<[0, 1, 2]>,
+            AliasKey {
+                func_id: 195,
+                local: 5,
+                field: None,
+                array_idx: None,
+            }: RoaringBitmap<[13, 14, 15]>,
+            AliasKey {
+                func_id: 190,
+                local: 4,
+                field: None,
+                array_idx: None,
+            }: RoaringBitmap<[4, 5, 6, 7]>,
+            AliasKey {
+                func_id: 192,
+                local: 1,
+                field: Some(
+                    1,
+                ),
+                array_idx: None,
+            }: RoaringBitmap<[5, 6, 8]>,
+        },
+        type_param_groups: {},
+        summary_allocs: RoaringBitmap<[]>,
+    },
+    embedded_specs: [],
+}

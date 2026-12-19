@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "tokio-select-cancel-release-ok",
+  "findings": [],
+  "modes": "All",
+  "refined_traces": []
+}

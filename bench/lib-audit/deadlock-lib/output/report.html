@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ConcBugDetector Verification Report</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --danger: #f87171;
+    --warn: #fbbf24; --ok: #4ade80; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc; --panel: #ffffff; --panel-2: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #0284c7; --danger: #dc2626;
+      --warn: #d97706; --ok: #16a34a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .metrics { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+  .metric strong { color: var(--text); font-size: 15px; margin-right: 4px; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+  .badge-err { background: rgba(248,113,113,.15); color: var(--danger); border: 1px solid var(--danger); }
+  .badge-ok { background: rgba(74,222,128,.15); color: var(--ok); border: 1px solid var(--ok); }
+  .layout { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 68px); }
+  .sidebar { border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; background: var(--panel-2); }
+  .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .incident-item { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px; cursor: pointer; background: var(--panel); transition: border-color .15s; }
+  .incident-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .incident-code { font-family: var(--mono); font-size: 11px; color: var(--danger); font-weight: 700; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  tr.step-row { cursor: pointer; }
+  tr.step-row.active { background: rgba(56,189,248,.16); }
+  pre.code { font-family: var(--mono); font-size: 12px; line-height: 1.5; background: var(--panel-2); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 0; border: 1px solid var(--border); }
+  .code-line { display: block; padding: 0 6px; }
+  .code-line.hl { background: rgba(248,113,113,.22); border-left: 3px solid var(--danger); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .grid-2 { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 280px; background: var(--panel-2); border-radius: 8px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h2 style="margin:0;font-size:18px;">ConcBugDetector Report — <span id="crate-name"></span></h2>
+    <div style="font-size:12px;color:var(--muted);margin-top:2px;">Modes: <span id="modes"></span> | Confidence: <span id="confidence"></span></div>
+  </div>
+  <div class="metrics" id="metrics-bar"></div>
+</header>
+<div class="layout">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main" id="main"></main>
+</div>
+<script>
+const DATA = {"bugCount":5,"confidence":"High","crateName":"deadlock-lib","files":{"src\\lib.rs":"use std::sync::Mutex;\n\npub struct Bank {\n    a: Mutex<u32>,\n    b: Mutex<u32>,\n}\n\nimpl Bank {\n    pub fn new(a: u32, b: u32) -> Self {\n        Self {\n            a: Mutex::new(a),\n            b: Mutex::new(b),\n        }\n    }\n\n    pub fn transfer_ab(&self, amount: u32) -> u32 {\n        let mut ga = self.a.lock().unwrap();\n        let mut gb = self.b.lock().unwrap();\n        *ga = ga.saturating_sub(amount);\n        *gb += amount;\n        *gb\n    }\n\n    pub fn transfer_ba(&self, amount: u32) -> u32 {\n        let mut gb = self.b.lock().unwrap();\n        let mut ga = self.a.lock().unwrap();\n        *gb = gb.saturating_sub(amount);\n        *ga += amount;\n        *ga\n    }\n}\n\nfn internal_reentrant(m: &Mutex<u32>) -> u32 {\n    let g1 = m.lock().unwrap();\n    let g2 = m.lock().unwrap();\n    *g1 + *g2\n}\n\npub fn trigger_helper(m: &Mutex<u32>) -> u32 {\n    internal_reentrant(m)\n}\n\npub struct ExclusivePair {\n    x: Mutex<u32>,\n    y: Mutex<u32>,\n}\n\nimpl ExclusivePair {\n    pub fn new() -> Self {\n        Self {\n            x: Mutex::new(0),\n            y: Mutex::new(0),\n        }\n    }\n\n    pub fn mut_xy(&mut self) -> u32 {\n        let gx = self.x.lock().unwrap();\n        let gy = self.y.lock().unwrap();\n        *gx + *gy\n    }\n\n    pub fn mut_yx(&mut self) -> u32 {\n        let gy = self.y.lock().unwrap();\n        let gx = self.x.lock().unwrap();\n        *gx + *gy\n    }\n}\n"},"incidents":[{"category":"deadlock","code":"PN001","contextSwitches":2,"elidedNoop":0,"hint":"Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.","index":1,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":9,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":16,"toKind":"p"},{"from":16,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":7,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":10,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":17,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":19,"fromKind":"p","style":"Input(1)","to":12,"toKind":"t"},{"from":12,"fromKind":"t","style":"Output","to":26,"toKind":"p"},{"from":26,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":8,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":20,"fromKind":"p","style":"Input(1)","to":14,"toKind":"t"},{"from":14,"fromKind":"t","style":"Output","to":27,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":22,"toKind":"t"},{"from":0,"fromKind":"t","style":"Output","to":9,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":10,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":19,"toKind":"p"},{"from":13,"fromKind":"t","style":"Output","to":20,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":29,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"Bank::transfer_ab_start","row":0},{"id":3,"initial":0,"kind":"control","name":"Bank::transfer_ba_start","row":1},{"id":5,"initial":1,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_start","row":2},{"id":7,"initial":1,"kind":"resource","name":"ga#0","row":3},{"id":8,"initial":1,"kind":"resource","name":"gb#1","row":4},{"id":9,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb1","row":5},{"id":10,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb3","row":6},{"id":16,"initial":0,"kind":"wait","name":"Bank::transfer_ab_bb1_lock_wait","row":7},{"id":17,"initial":0,"kind":"wait","name":"Bank::transfer_ab_bb3_lock_wait","row":8},{"id":19,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb1","row":9},{"id":20,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb3","row":10},{"id":26,"initial":0,"kind":"wait","name":"Bank::transfer_ba_bb1_lock_wait","row":11},{"id":27,"initial":0,"kind":"wait","name":"Bank::transfer_ba_bb3_lock_wait","row":12},{"id":29,"initial":0,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_bb0_rayon_wait","row":13}],"transitions":[{"id":0,"label":"enter","name":"Bank::transfer_ab_start_t","row":0},{"id":1,"label":"try_lock","name":"Bank::transfer_ab_bb1_lock_enter","row":1},{"id":2,"label":"lock","name":"Bank::transfer_ab_bb1_lock_ret","row":2},{"id":3,"label":"try_lock","name":"Bank::transfer_ab_bb3_lock_enter","row":3},{"id":11,"label":"enter","name":"Bank::transfer_ba_start_t","row":4},{"id":12,"label":"try_lock","name":"Bank::transfer_ba_bb1_lock_enter","row":5},{"id":13,"label":"lock","name":"Bank::transfer_ba_bb1_lock_ret","row":6},{"id":14,"label":"try_lock","name":"Bank::transfer_ba_bb3_lock_enter","row":7},{"id":22,"label":"enter","name":"deadlock-lib::__pn_lib_audit_entry_start_t","row":8}]},"severity":"Error","spans":[{"endLine":18,"file":"src\\lib.rs","label":"Bank::transfer_ab (T0) blocked waiting for `gb#1`","primary":true,"startLine":18},{"endLine":26,"file":"src\\lib.rs","label":"Bank::transfer_ba (T1) blocked waiting for `ga#0`","primary":false,"startLine":26}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":null,"fromState":0,"isLoopEntry":false,"line":0,"loc":"deadlock-lib::__pn_lib_audit_entry_start_t","stepNo":1,"toState":1,"transId":22,"unitName":"T2 (deadlock-lib::__pn_lib_audit_entry)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":1,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":2,"toState":2,"transId":0,"unitName":"T0 (Bank::transfer_ab)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `ga#0`","file":"src\\lib.rs","fromState":2,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":3,"toState":4,"transId":1,"unitName":"T0 (Bank::transfer_ab)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `ga#0`","file":"src\\lib.rs","fromState":4,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":4,"toState":7,"transId":2,"unitName":"T0 (Bank::transfer_ab)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `gb#1`","file":"src\\lib.rs","fromState":7,"isLoopEntry":false,"line":18,"loc":"src\\lib.rs:18:22","stepNo":5,"toState":11,"transId":3,"unitName":"T0 (Bank::transfer_ab)","verb":"try_lock"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":11,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":6,"toState":17,"transId":11,"unitName":"T1 (Bank::transfer_ba)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `gb#1`","file":"src\\lib.rs","fromState":17,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":7,"toState":24,"transId":12,"unitName":"T1 (Bank::transfer_ba)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `gb#1`","file":"src\\lib.rs","fromState":24,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":8,"toState":32,"transId":13,"unitName":"T1 (Bank::transfer_ba)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `ga#0`","file":"src\\lib.rs","fromState":32,"isLoopEntry":false,"line":26,"loc":"src\\lib.rs:26:22","stepNo":9,"toState":40,"transId":14,"unitName":"T1 (Bank::transfer_ba)","verb":"try_lock"}],"summary":"Bank::transfer_ab (T0) holds [ga#0] and waits for `gb#1`; Bank::transfer_ba (T1) holds [gb#1] and waits for `ga#0`; deadlock-lib::__pn_lib_audit_entry (T2) blocked","title":"Deadlock detected (3 execution unit(s) permanently blocked at S40)","waitFor":[{"holder":"T1 (Bank::transfer_ba)","resource":"gb#1","unit":"T0 (Bank::transfer_ab)"},{"holder":"T0 (Bank::transfer_ab)","resource":"ga#0","unit":"T1 (Bank::transfer_ba)"},{"holder":null,"resource":"control","unit":"T2 (deadlock-lib::__pn_lib_audit_entry)"}]},{"category":"deadlock","code":"PN003","contextSwitches":2,"elidedNoop":0,"hint":"Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.","index":2,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":9,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":16,"toKind":"p"},{"from":16,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":7,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":10,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":17,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":19,"fromKind":"p","style":"Input(1)","to":12,"toKind":"t"},{"from":12,"fromKind":"t","style":"Output","to":26,"toKind":"p"},{"from":26,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":8,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":5,"fromKind":"p","style":"Input(1)","to":22,"toKind":"t"},{"from":0,"fromKind":"t","style":"Output","to":9,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":10,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":19,"toKind":"p"},{"from":13,"fromKind":"t","style":"Output","to":20,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":29,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"Bank::transfer_ab_start","row":0},{"id":3,"initial":0,"kind":"control","name":"Bank::transfer_ba_start","row":1},{"id":5,"initial":1,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_start","row":2},{"id":7,"initial":1,"kind":"resource","name":"ga#0","row":3},{"id":8,"initial":1,"kind":"resource","name":"gb#1","row":4},{"id":9,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb1","row":5},{"id":10,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb3","row":6},{"id":16,"initial":0,"kind":"wait","name":"Bank::transfer_ab_bb1_lock_wait","row":7},{"id":17,"initial":0,"kind":"wait","name":"Bank::transfer_ab_bb3_lock_wait","row":8},{"id":19,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb1","row":9},{"id":20,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb3","row":10},{"id":26,"initial":0,"kind":"wait","name":"Bank::transfer_ba_bb1_lock_wait","row":11},{"id":29,"initial":0,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_bb0_rayon_wait","row":12}],"transitions":[{"id":0,"label":"enter","name":"Bank::transfer_ab_start_t","row":0},{"id":1,"label":"try_lock","name":"Bank::transfer_ab_bb1_lock_enter","row":1},{"id":2,"label":"lock","name":"Bank::transfer_ab_bb1_lock_ret","row":2},{"id":3,"label":"try_lock","name":"Bank::transfer_ab_bb3_lock_enter","row":3},{"id":11,"label":"enter","name":"Bank::transfer_ba_start_t","row":4},{"id":12,"label":"try_lock","name":"Bank::transfer_ba_bb1_lock_enter","row":5},{"id":13,"label":"lock","name":"Bank::transfer_ba_bb1_lock_ret","row":6},{"id":22,"label":"enter","name":"deadlock-lib::__pn_lib_audit_entry_start_t","row":7}]},"severity":"Error","spans":[{"endLine":18,"file":"src\\lib.rs","label":"Bank::transfer_ab (T0) becomes permanently stuck on `gb#1`","primary":true,"startLine":18}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":null,"fromState":0,"isLoopEntry":false,"line":0,"loc":"deadlock-lib::__pn_lib_audit_entry_start_t","stepNo":1,"toState":1,"transId":22,"unitName":"T2 (deadlock-lib::__pn_lib_audit_entry)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":1,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":2,"toState":2,"transId":0,"unitName":"T0 (Bank::transfer_ab)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `ga#0`","file":"src\\lib.rs","fromState":2,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":3,"toState":4,"transId":1,"unitName":"T0 (Bank::transfer_ab)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `ga#0`","file":"src\\lib.rs","fromState":4,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":4,"toState":7,"transId":2,"unitName":"T0 (Bank::transfer_ab)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `gb#1`","file":"src\\lib.rs","fromState":7,"isLoopEntry":false,"line":18,"loc":"src\\lib.rs:18:22","stepNo":5,"toState":11,"transId":3,"unitName":"T0 (Bank::transfer_ab)","verb":"try_lock"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":11,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":6,"toState":17,"transId":11,"unitName":"T1 (Bank::transfer_ba)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `gb#1`","file":"src\\lib.rs","fromState":17,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":7,"toState":24,"transId":12,"unitName":"T1 (Bank::transfer_ba)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `gb#1`","file":"src\\lib.rs","fromState":24,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":8,"toState":32,"transId":13,"unitName":"T1 (Bank::transfer_ba)","verb":"lock"}],"summary":"From S32, Bank::transfer_ab (T0) cannot ever acquire `gb#1` along any future execution path, even while other tasks continue.","title":"Partial deadlock: Bank::transfer_ab (T0) permanently blocked on `gb#1`","waitFor":[{"holder":"T1 (Bank::transfer_ba)","resource":"gb#1","unit":"T0 (Bank::transfer_ab)"},{"holder":"T0 (Bank::transfer_ab)","resource":"ga#0","unit":"T1 (Bank::transfer_ba)"},{"holder":null,"resource":"control","unit":"T2 (deadlock-lib::__pn_lib_audit_entry)"}]},{"category":"deadlock","code":"PN003","contextSwitches":2,"elidedNoop":0,"hint":"Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.","index":3,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":9,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":16,"toKind":"p"},{"from":16,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":7,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":3,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":19,"fromKind":"p","style":"Input(1)","to":12,"toKind":"t"},{"from":12,"fromKind":"t","style":"Output","to":26,"toKind":"p"},{"from":26,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":8,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":20,"fromKind":"p","style":"Input(1)","to":14,"toKind":"t"},{"from":14,"fromKind":"t","style":"Output","to":27,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":22,"toKind":"t"},{"from":0,"fromKind":"t","style":"Output","to":9,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":10,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":19,"toKind":"p"},{"from":13,"fromKind":"t","style":"Output","to":20,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":29,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":22,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"Bank::transfer_ab_start","row":0},{"id":3,"initial":0,"kind":"control","name":"Bank::transfer_ba_start","row":1},{"id":5,"initial":1,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_start","row":2},{"id":7,"initial":1,"kind":"resource","name":"ga#0","row":3},{"id":8,"initial":1,"kind":"resource","name":"gb#1","row":4},{"id":9,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb1","row":5},{"id":10,"initial":0,"kind":"control","name":"Bank::transfer_ab_bb3","row":6},{"id":16,"initial":0,"kind":"wait","name":"Bank::transfer_ab_bb1_lock_wait","row":7},{"id":19,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb1","row":8},{"id":20,"initial":0,"kind":"control","name":"Bank::transfer_ba_bb3","row":9},{"id":26,"initial":0,"kind":"wait","name":"Bank::transfer_ba_bb1_lock_wait","row":10},{"id":27,"initial":0,"kind":"wait","name":"Bank::transfer_ba_bb3_lock_wait","row":11},{"id":29,"initial":0,"kind":"control","name":"deadlock-lib::__pn_lib_audit_entry_bb0_rayon_wait","row":12}],"transitions":[{"id":0,"label":"enter","name":"Bank::transfer_ab_start_t","row":0},{"id":1,"label":"try_lock","name":"Bank::transfer_ab_bb1_lock_enter","row":1},{"id":2,"label":"lock","name":"Bank::transfer_ab_bb1_lock_ret","row":2},{"id":11,"label":"enter","name":"Bank::transfer_ba_start_t","row":3},{"id":12,"label":"try_lock","name":"Bank::transfer_ba_bb1_lock_enter","row":4},{"id":13,"label":"lock","name":"Bank::transfer_ba_bb1_lock_ret","row":5},{"id":14,"label":"try_lock","name":"Bank::transfer_ba_bb3_lock_enter","row":6},{"id":22,"label":"enter","name":"deadlock-lib::__pn_lib_audit_entry_start_t","row":7}]},"severity":"Error","spans":[{"endLine":26,"file":"src\\lib.rs","label":"Bank::transfer_ba (T1) becomes permanently stuck on `ga#0`","primary":true,"startLine":26}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":null,"fromState":0,"isLoopEntry":false,"line":0,"loc":"deadlock-lib::__pn_lib_audit_entry_start_t","stepNo":1,"toState":1,"transId":22,"unitName":"T2 (deadlock-lib::__pn_lib_audit_entry)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":1,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":2,"toState":2,"transId":0,"unitName":"T0 (Bank::transfer_ab)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `ga#0`","file":"src\\lib.rs","fromState":2,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":3,"toState":4,"transId":1,"unitName":"T0 (Bank::transfer_ab)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `ga#0`","file":"src\\lib.rs","fromState":4,"isLoopEntry":false,"line":17,"loc":"src\\lib.rs:17:22","stepNo":4,"toState":7,"transId":2,"unitName":"T0 (Bank::transfer_ab)","verb":"lock"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\lib.rs","fromState":7,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":5,"toState":12,"transId":11,"unitName":"T1 (Bank::transfer_ba)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `gb#1`","file":"src\\lib.rs","fromState":12,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":6,"toState":18,"transId":12,"unitName":"T1 (Bank::transfer_ba)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `gb#1`","file":"src\\lib.rs","fromState":18,"isLoopEntry":false,"line":25,"loc":"src\\lib.rs:25:22","stepNo":7,"toState":25,"transId":13,"unitName":"T1 (Bank::transfer_ba)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `ga#0`","file":"src\\lib.rs","fromState":25,"isLoopEntry":false,"line":26,"loc":"src\\lib.rs:26:22","stepNo":8,"toState":33,"transId":14,"unitName":"T1 (Bank::transfer_ba)","verb":"try_lock"}],"summary":"From S33, Bank::transfer_ba (T1) cannot ever acquire `ga#0` along any future execution path, even while other tasks continue.","title":"Partial deadlock: Bank::transfer_ba (T1) permanently blocked on `ga#0`","waitFor":[{"holder":"T1 (Bank::transfer_ba)","resource":"gb#1","unit":"T0 (Bank::transfer_ab)"},{"holder":"T0 (Bank::transfer_ab)","resource":"ga#0","unit":"T1 (Bank::transfer_ba)"},{"holder":null,"resource":"control","unit":"T2 (deadlock-lib::__pn_lib_audit_entry)"}]},{"category":"deadlock","code":"PN001","contextSwitches":0,"elidedNoop":0,"hint":"Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.","index":4,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":4,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":11,"toKind":"p"},{"from":11,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":3,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":5,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":12,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":4,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":5,"toKind":"p"}],"places":[{"id":1,"initial":1,"kind":"control","name":"internal_reentrant_start","row":0},{"id":3,"initial":1,"kind":"resource","name":"g1#0","row":1},{"id":4,"initial":0,"kind":"control","name":"internal_reentrant_bb1","row":2},{"id":5,"initial":0,"kind":"control","name":"internal_reentrant_bb3","row":3},{"id":11,"initial":0,"kind":"wait","name":"internal_reentrant_bb1_lock_wait","row":4},{"id":12,"initial":0,"kind":"wait","name":"internal_reentrant_bb3_lock_wait","row":5}],"transitions":[{"id":0,"label":"enter","name":"internal_reentrant_start_t","row":0},{"id":1,"label":"try_lock","name":"internal_reentrant_bb1_lock_enter","row":1},{"id":2,"label":"lock","name":"internal_reentrant_bb1_lock_ret","row":2},{"id":3,"label":"try_lock","name":"internal_reentrant_bb3_lock_enter","row":3}]},"severity":"Error","spans":[{"endLine":35,"file":"src\\lib.rs","label":"internal_reentrant (T0) blocked waiting for `g1#0`","primary":true,"startLine":35}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\lib.rs","fromState":0,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":1,"toState":1,"transId":0,"unitName":"T0 (internal_reentrant)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `g1#0`","file":"src\\lib.rs","fromState":1,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":2,"toState":2,"transId":1,"unitName":"T0 (internal_reentrant)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `g1#0`","file":"src\\lib.rs","fromState":2,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":3,"toState":3,"transId":2,"unitName":"T0 (internal_reentrant)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `g1#0`","file":"src\\lib.rs","fromState":3,"isLoopEntry":false,"line":35,"loc":"src\\lib.rs:35:14","stepNo":4,"toState":4,"transId":3,"unitName":"T0 (internal_reentrant)","verb":"try_lock"}],"summary":"internal_reentrant (T0) holds [g1#0] and waits for `g1#0`","title":"Deadlock detected (1 execution unit(s) permanently blocked at S4)","waitFor":[{"holder":"T0 (internal_reentrant)","resource":"g1#0","unit":"T0 (internal_reentrant)"}]},{"category":"deadlock","code":"PN004","contextSwitches":0,"elidedNoop":0,"hint":"Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.","index":5,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":4,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":11,"toKind":"p"},{"from":11,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":3,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":5,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":12,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":4,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":5,"toKind":"p"}],"places":[{"id":1,"initial":1,"kind":"control","name":"internal_reentrant_start","row":0},{"id":3,"initial":1,"kind":"resource","name":"g1#0","row":1},{"id":4,"initial":0,"kind":"control","name":"internal_reentrant_bb1","row":2},{"id":5,"initial":0,"kind":"control","name":"internal_reentrant_bb3","row":3},{"id":11,"initial":0,"kind":"wait","name":"internal_reentrant_bb1_lock_wait","row":4},{"id":12,"initial":0,"kind":"wait","name":"internal_reentrant_bb3_lock_wait","row":5}],"transitions":[{"id":0,"label":"enter","name":"internal_reentrant_start_t","row":0},{"id":1,"label":"try_lock","name":"internal_reentrant_bb1_lock_enter","row":1},{"id":2,"label":"lock","name":"internal_reentrant_bb1_lock_ret","row":2},{"id":3,"label":"try_lock","name":"internal_reentrant_bb3_lock_enter","row":3}]},"severity":"Error","spans":[{"endLine":35,"file":"src\\lib.rs","label":"re-entrant lock attempt on `g1#0`","primary":true,"startLine":35}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\lib.rs","fromState":0,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":1,"toState":1,"transId":0,"unitName":"T0 (internal_reentrant)","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `g1#0`","file":"src\\lib.rs","fromState":1,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":2,"toState":2,"transId":1,"unitName":"T0 (internal_reentrant)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `g1#0`","file":"src\\lib.rs","fromState":2,"isLoopEntry":false,"line":34,"loc":"src\\lib.rs:34:14","stepNo":3,"toState":3,"transId":2,"unitName":"T0 (internal_reentrant)","verb":"lock"},{"contextSwitch":false,"description":"try write/excl lock `g1#0`","file":"src\\lib.rs","fromState":3,"isLoopEntry":false,"line":35,"loc":"src\\lib.rs:35:14","stepNo":4,"toState":4,"transId":3,"unitName":"T0 (internal_reentrant)","verb":"try_lock"}],"summary":"internal_reentrant (T0) attempts to re-acquire non-reentrant lock `g1#0` while already holding it.","title":"Double-lock on `g1#0` in internal_reentrant (T0)","waitFor":[]}],"modes":"All","stats":{"checkMs":1.7934999999999999,"edges":131,"lpPruned":0,"pInvariants":12,"places":56,"states":86,"transitions":44,"truncated":false},"warnings":[{"kind":"CleanupPathSimplified { func_name: \"Bank::transfer_ab\" }","message":"CleanupPathSimplified { func_name: \"Bank::transfer_ab\" }"},{"kind":"CleanupPathSimplified { func_name: \"Bank::transfer_ba\" }","message":"CleanupPathSimplified { func_name: \"Bank::transfer_ba\" }"},{"kind":"CleanupPathSimplified { func_name: \"internal_reentrant\" }","message":"CleanupPathSimplified { func_name: \"internal_reentrant\" }"}]};
+let selectedIdx = 0;
+let activeStep = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function init() {
+  document.getElementById("crate-name").textContent = DATA.crateName;
+  document.getElementById("modes").textContent = DATA.modes;
+  document.getElementById("confidence").textContent = DATA.confidence;
+  const st = DATA.stats || {};
+  const badgeClass = DATA.bugCount > 0 ? "badge-err" : "badge-ok";
+  const badgeTxt = DATA.bugCount > 0 ? DATA.bugCount + " Bug(s) Found" : "0 Bugs (OK)";
+  document.getElementById("metrics-bar").innerHTML =
+    `<span class="badge ${badgeClass}">${badgeTxt}</span>` +
+    `<span class="metric"><strong>${st.states||0}</strong>states</span>` +
+    `<span class="metric"><strong>${st.edges||0}</strong>edges</span>` +
+    `<span class="metric"><strong>${st.pInvariants||0}</strong>P-invariants</span>` +
+    `<span class="metric"><strong>${(st.checkMs||0).toFixed(1)}ms</strong>check</span>`;
+  renderSidebar();
+  renderMain();
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight") stepBy(1);
+    if (e.key === "ArrowLeft") stepBy(-1);
+  });
+}
+
+function stepBy(delta) {
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc || !inc.steps || inc.steps.length === 0) return;
+  activeStep = Math.max(0, Math.min(inc.steps.length - 1, activeStep + delta));
+  renderMain();
+}
+
+function renderSidebar() {
+  const sb = document.getElementById("sidebar");
+  if (!DATA.incidents || DATA.incidents.length === 0) {
+    sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${DATA.stats.states||0} reachable states.</p></div>`;
+    return;
+  }
+  sb.innerHTML = DATA.incidents.map((inc, i) =>
+    `<div class="incident-item ${i===selectedIdx?'active':''}" onclick="selectIncident(${i})">` +
+    `<div class="incident-code">#${inc.index} · ${esc(inc.code)} (${esc(inc.category)})</div>` +
+    `<div style="font-size:13px;font-weight:600;margin-top:4px">${esc(inc.title)}</div>` +
+    `</div>`
+  ).join("");
+}
+
+function selectIncident(i) {
+  selectedIdx = i;
+  activeStep = 0;
+  renderSidebar();
+  renderMain();
+}
+
+function renderCodeSnippet(inc) {
+  const step = inc.steps && inc.steps[activeStep];
+  const targetFile = (step && step.file) || (inc.spans[0] && inc.spans[0].file);
+  const targetLine = (step && step.line > 0 ? step.line : (inc.spans[0] && inc.spans[0].startLine)) || 0;
+  if (!targetFile || !DATA.files[targetFile]) {
+    return `<pre class="code">Source preview unavailable for this span.</pre>`;
+  }
+  const lines = DATA.files[targetFile].split("\n");
+  const start = Math.max(1, targetLine - 8);
+  const end = Math.min(lines.length, targetLine + 8);
+  let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc(targetFile)}:${targetLine}</div><pre class="code">`;
+  for (let ln = start; ln <= end; ln++) {
+    const cls = ln === targetLine ? "code-line hl" : "code-line";
+    html += `<span class="${cls}">${String(ln).padStart(4," ")} | ${esc(lines[ln-1])}</span>`;
+  }
+  return html + "</pre>";
+}
+
+function renderSvgNet(inc) {
+  const slice = inc.netSlice || { places: [], transitions: [], edges: [] };
+  const ps = slice.places || [], ts = slice.transitions || [], es = slice.edges || [];
+  const step = inc.steps && inc.steps[activeStep];
+  const activeTid = step ? step.transId : -1;
+  const h = Math.max(260, Math.max(ps.length, ts.length) * 44 + 40);
+  const pPos = {}, tPos = {};
+  let svg = `<svg viewBox="0 0 640 ${h}">`;
+  ps.forEach((p, i) => {
+    const x = 90, y = 32 + i * 40;
+    pPos[p.id] = { x, y };
+    const fill = p.kind === "wait" ? "#ef4444" : p.kind === "resource" ? "#f59e0b" : "#38bdf8";
+    svg += `<circle cx="${x}" cy="${y}" r="12" fill="${fill}" fill-opacity="0.2" stroke="${fill}" stroke-width="2"/>`;
+    svg += `<text x="${x+18}" y="${y+4}" fill="currentColor" font-size="11">${esc(p.name.slice(0,22))}</text>`;
+  });
+  ts.forEach((t, i) => {
+    const x = 440, y = 32 + i * 40;
+    tPos[t.id] = { x, y };
+    const isAct = t.id === activeTid;
+    const stroke = isAct ? "#ef4444" : "#64748b";
+    const fill = isAct ? "#ef4444" : "#94a3b8";
+    svg += `<rect x="${x-14}" y="${y-11}" width="28" height="22" rx="4" fill="${fill}" fill-opacity="${isAct?0.45:0.15}" stroke="${stroke}" stroke-width="${isAct?3:1.5}"/>`;
+    svg += `<text x="${x+20}" y="${y+4}" fill="currentColor" font-size="11">${esc(t.label)}</text>`;
+  });
+  es.forEach((e) => {
+    const a = e.fromKind === "p" ? pPos[e.from] : tPos[e.from];
+    const b = e.toKind === "p" ? pPos[e.to] : tPos[e.to];
+    if (!a || !b) return;
+    svg += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#64748b" stroke-opacity="0.5" stroke-width="1.3"/>`;
+  });
+  return svg + "</svg>";
+}
+
+function renderMain() {
+  const main = document.getElementById("main");
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc) {
+    main.innerHTML = `<div class="card"><h3>Verification Summary</h3><p style="color:var(--muted)">No findings reported.</p></div>`;
+    return;
+  }
+  const waitHtml = (inc.waitFor && inc.waitFor.length)
+    ? `<div class="card"><strong>Wait-For Dependencies</strong><ul>` +
+      inc.waitFor.map(w => `<li>${esc(w.unit)} waits on <code>${esc(w.resource)}</code>${w.holder ? " held by " + esc(w.holder) : ""}</li>`).join("") +
+      `</ul></div>`
+    : "";
+  const stepsHtml = (inc.steps || []).map((st, idx) =>
+    `<tr class="step-row ${idx===activeStep?'active':''}" onclick="activeStep=${idx};renderMain()">` +
+    `<td>${st.stepNo}${st.isLoopEntry?' ↻':st.contextSwitch?' ⚡':''}</td>` +
+    `<td>${esc(st.unitName)}</td><td>${esc(st.description)}</td><td><code>${esc(st.loc)}</code></td></tr>`
+  ).join("");
+  main.innerHTML =
+    `<div class="card">` +
+    `<div class="incident-code">${esc(inc.code)} · ${esc(inc.severity)}</div>` +
+    `<h3 style="margin:6px 0">${esc(inc.title)}</h3>` +
+    `<p style="margin:6px 0;color:var(--muted)">${esc(inc.summary)}</p>` +
+    `<div style="font-size:13px;color:var(--ok)">Hint: ${esc(inc.hint)}</div>` +
+    `</div>` +
+    waitHtml +
+    `<div class="grid-2">` +
+    `<div class="card"><div class="controls"><strong>Source Focus</strong>` +
+    `<button onclick="stepBy(-1)">◀ Prev</button><button onclick="stepBy(1)">Next ▶</button>` +
+    `<span style="font-size:12px;color:var(--muted)">Step ${(inc.steps.length?activeStep+1:0)}/${inc.steps.length} (←/→ keys)</span></div>` +
+    renderCodeSnippet(inc) + `</div>` +
+    `<div class="card"><strong>Petri-Net Slice</strong><div style="margin-top:8px">${renderSvgNet(inc)}</div></div>` +
+    `</div>` +
+    `<div class="card"><strong>Counterexample Swimlane (${inc.contextSwitches} context switches, ${inc.elidedNoop} elided)</strong>` +
+    `<table><thead><tr><th>#</th><th>Execution Unit</th><th>Action</th><th>Location</th></tr></thead><tbody>${stepsHtml}</tbody></table></div>`;
+}
+
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1"];
+  s1 [label="s1\\nmain_ret_join:1"];
+  s2 [label="s2\\nmain_end:1"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="main_return"];
+}

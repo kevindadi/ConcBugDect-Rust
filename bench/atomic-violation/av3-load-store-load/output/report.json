@@ -1,0 +1,209 @@
+{
+  "bug_count": 1,
+  "crate_name": "av3-load-store-load",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Combine load+compute+store into an atomic `fetch_update` / `compare_exchange` loop or hold a mutex across both accesses.",
+      "kind": {
+        "AtomicityViolation": {
+          "intruder": 1,
+          "pattern": "AV3",
+          "res": 0,
+          "victim": 0
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 16,
+          "label": "[1/3] main::{closure#0} (T0) starts atomic sequence on `Atomic_0`",
+          "primary": false
+        },
+        {
+          "anchor": 46,
+          "label": "[2/3] main::{closure#1} (T1) interleaves store to `Atomic_0`",
+          "primary": true
+        },
+        {
+          "anchor": 25,
+          "label": "[3/3] main::{closure#0} (T0) completes atomic sequence with stale state",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#0} (T0)'s non-atomic read/write pair on `Atomic_0` can be interleaved by main::{closure#1} (T1)'s write.",
+      "title": "Atomicity violation (AV3) on `Atomic_0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AV3 atomicity violation on Atomic_0",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 7
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 8
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 0
+          },
+          {
+            "from_state": 3,
+            "to_state": 5,
+            "trans": 1
+          },
+          {
+            "from_state": 5,
+            "to_state": 9,
+            "trans": 9
+          },
+          {
+            "from_state": 9,
+            "to_state": 14,
+            "trans": 4
+          },
+          {
+            "from_state": 14,
+            "to_state": 19,
+            "trans": 5
+          },
+          {
+            "from_state": 19,
+            "to_state": 23,
+            "trans": 2
+          }
+        ],
+        "terminal_state": 23
+      }
+    }
+  ],
+  "modes": "AtomicityViolation",
+  "refined_traces": [
+    {
+      "context_switches": 4,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "AV3 atomicity violation on Atomic_0",
+      "steps": [
+        {
+          "anchor": 79,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:6:27",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 90,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}` (T0)",
+          "formatted_loc": "src\\main.rs:9:20",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 8,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 11,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:10:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 16,
+          "context_switch": false,
+          "description": "atomic load `Atomic_0` (Relaxed)",
+          "formatted_loc": "src\\main.rs:10:21",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "atomic_load"
+        },
+        {
+          "anchor": 97,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#1}` (T1)",
+          "formatted_loc": "src\\main.rs:16:20",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 9,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 41,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:17:9",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 14,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 46,
+          "context_switch": false,
+          "description": "atomic store `Atomic_0` (Relaxed)",
+          "formatted_loc": "src\\main.rs:17:9",
+          "from_state": 14,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 19,
+          "trans": 5,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#1})",
+          "verb": "atomic_store"
+        },
+        {
+          "anchor": 25,
+          "context_switch": true,
+          "description": "atomic load `Atomic_0` (Relaxed)",
+          "formatted_loc": "src\\main.rs:12:23",
+          "from_state": 19,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 23,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "atomic_load"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

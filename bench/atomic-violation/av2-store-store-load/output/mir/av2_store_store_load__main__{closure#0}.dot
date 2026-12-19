@@ -1,0 +1,17 @@
+digraph MIR_main__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_4 = &(_1.0: std::sync::Arc\\\<std::sync::atomic::Atomic\\\<usize\\\>\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_5 = std::sync::atomic::Ordering::Relaxed\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_8 = &(_1.0: std::sync::Arc\\\<std::sync::atomic::Atomic\\\<usize\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_9 = std::sync::atomic::Ordering::Relaxed\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> end_4 [label="drop(_1) -> [return: bb5, unwind continue]"];
+    bb5 -> return [label="return"];
+}

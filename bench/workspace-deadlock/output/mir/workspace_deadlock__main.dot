@@ -1,0 +1,29 @@
+digraph MIR_main {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_16 = const false\\n_15 = const false\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_4 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_6 = \\\{closure@src\\\\main.rs:8:28: 8:35\\\} \\\{ s1: move _3 \\\}\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_16 = const true\\n_8 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_10 = \\\{closure@src\\\\main.rs:12:28: 12:35\\\} \\\{ s2: move _7 \\\}\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_15 = const true\\n_16 = const false\\n_12 = move _5\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_15 = const false\\n_14 = move _9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n_0 = const ()\\n_15 = const false\\n_16 = const false\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> end_7 [label="drop(_11) -> [return: bb8, unwind: bb15]"];
+    bb8 -> bb9 [label="call"];
+    bb9 -> end_9 [label="drop(_13) -> [return: bb10, unwind: bb15]"];
+    bb10 -> end_10 [label="drop(_1) -> [return: bb11, unwind continue]"];
+    bb11 -> return [label="return"];
+}

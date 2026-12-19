@@ -1,0 +1,2515 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "results": [
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 8,
+                            "startColumn": 17,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `blocked control point`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 16,
+                  "endLine": 41,
+                  "startColumn": 5,
+                  "startLine": 41
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "std_mutex (T1) blocked waiting for `Mutex_0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 36,
+                  "endLine": 8,
+                  "startColumn": 17,
+                  "startLine": 8
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (2 execution unit(s) permanently blocked at S8) — main (T0) blocked; std_mutex (T1) holds [Mutex_0] and waits for `Mutex_0`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try write/excl lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 16,
+                            "startColumn": 17,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `blocked control point`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 17,
+                  "endLine": 42,
+                  "startColumn": 5,
+                  "startLine": 42
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "std_rwlock (T2) blocked waiting for `RwLock_1`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 37,
+                  "endLine": 16,
+                  "startColumn": 17,
+                  "startLine": 16
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (2 execution unit(s) permanently blocked at S16) — main (T0) blocked; std_rwlock (T2) holds [RwLock_1] and waits for `RwLock_1`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 17,
+                            "startColumn": 40,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 18,
+                            "startColumn": 6,
+                            "startLine": 18
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (std_rwlock): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 20,
+                            "startColumn": 2,
+                            "startLine": 20
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T0 (main): acquired `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 27,
+                            "endLine": 26,
+                            "startColumn": 17,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `Mutex_3`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 27,
+                  "endLine": 26,
+                  "startColumn": 17,
+                  "startLine": 26
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (1 execution unit(s) permanently blocked at S28) — main (T0) holds [Mutex_3] and waits for `Mutex_3`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 17,
+                            "startColumn": 40,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 18,
+                            "startColumn": 6,
+                            "startLine": 18
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (std_rwlock): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 20,
+                            "startColumn": 2,
+                            "startLine": 20
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T0 (main): acquired `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T0 (main): released `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 27,
+                            "startColumn": 6,
+                            "startLine": 27
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 18,
+                      "location": {
+                        "message": {
+                          "text": "[Step #18] T0 (main): try read lock `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 33,
+                            "startColumn": 12,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 19,
+                      "location": {
+                        "message": {
+                          "text": "[Step #19] T0 (main): read-acquired `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 33,
+                            "startColumn": 12,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 20,
+                      "location": {
+                        "message": {
+                          "text": "[Step #20] T0 (main): try write/excl lock `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 28,
+                            "endLine": 34,
+                            "startColumn": 17,
+                            "startLine": 34
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `RwLock_2`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 28,
+                  "endLine": 34,
+                  "startColumn": 17,
+                  "startLine": 34
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (1 execution unit(s) permanently blocked at S33) — main (T0) holds [RwLock_2] and waits for `RwLock_2`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 8,
+                            "startColumn": 17,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "re-entrant lock attempt on `Mutex_0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 36,
+                  "endLine": 8,
+                  "startColumn": 17,
+                  "startLine": 8
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Double-lock on `Mutex_0` in std_mutex (T1) — std_mutex (T1) attempts to re-acquire non-reentrant lock `Mutex_0` while already holding it."
+          },
+          "ruleId": "PN004"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try write/excl lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 16,
+                            "startColumn": 17,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "re-entrant lock attempt on `RwLock_1`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 37,
+                  "endLine": 16,
+                  "startColumn": 17,
+                  "startLine": 16
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Double-lock on `RwLock_1` in std_rwlock (T2) — std_rwlock (T2) attempts to re-acquire non-reentrant lock `RwLock_1` while already holding it."
+          },
+          "ruleId": "PN004"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 17,
+                            "startColumn": 40,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 18,
+                            "startColumn": 6,
+                            "startLine": 18
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (std_rwlock): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 20,
+                            "startColumn": 2,
+                            "startLine": 20
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T0 (main): acquired `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 27,
+                            "endLine": 26,
+                            "startColumn": 17,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "re-entrant lock attempt on `Mutex_3`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 27,
+                  "endLine": 26,
+                  "startColumn": 17,
+                  "startLine": 26
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Double-lock on `Mutex_3` in main (T0) — main (T0) attempts to re-acquire non-reentrant lock `Mutex_3` while already holding it."
+          },
+          "ruleId": "PN004"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 16,
+                            "endLine": 41,
+                            "startColumn": 5,
+                            "startLine": 41
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (std_mutex): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 5,
+                            "startColumn": 15,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T1 (std_mutex): try write/excl lock `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T1 (std_mutex): acquired `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 36,
+                            "endLine": 6,
+                            "startColumn": 12,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (std_mutex): released `Mutex_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 9,
+                            "startColumn": 6,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (std_mutex): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 10,
+                            "startColumn": 2,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T2 (std_rwlock): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 13,
+                            "startColumn": 15,
+                            "startLine": 13
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 15,
+                            "startColumn": 12,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T2 (std_rwlock): try read lock `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (std_rwlock): read-acquired `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 17,
+                            "startColumn": 21,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 17,
+                            "startColumn": 40,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (std_rwlock): released `RwLock_1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 18,
+                            "startColumn": 6,
+                            "startLine": 18
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (std_rwlock): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 3,
+                            "endLine": 20,
+                            "startColumn": 2,
+                            "startLine": 20
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T0 (main): try write/excl lock `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T0 (main): acquired `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 24,
+                            "startColumn": 12,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T0 (main): released `Mutex_3`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 27,
+                            "startColumn": 6,
+                            "startLine": 27
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 18,
+                      "location": {
+                        "message": {
+                          "text": "[Step #18] T0 (main): try read lock `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 33,
+                            "startColumn": 12,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 19,
+                      "location": {
+                        "message": {
+                          "text": "[Step #19] T0 (main): read-acquired `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 22,
+                            "endLine": 33,
+                            "startColumn": 12,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 20,
+                      "location": {
+                        "message": {
+                          "text": "[Step #20] T0 (main): try write/excl lock `RwLock_2`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 28,
+                            "endLine": 34,
+                            "startColumn": 17,
+                            "startLine": 34
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "re-entrant lock attempt on `RwLock_2`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 28,
+                  "endLine": 34,
+                  "startColumn": 17,
+                  "startLine": 34
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Double-lock on `RwLock_2` in main (T0) — main (T0) attempts to re-acquire non-reentrant lock `RwLock_2` while already holding it."
+          },
+          "ruleId": "PN004"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "ConcBugDetector",
+          "rules": [
+            {
+              "id": "PN001",
+              "name": "GlobalDeadlock",
+              "shortDescription": {
+                "text": "Global deadlock across blocking primitives"
+              }
+            },
+            {
+              "id": "PN002",
+              "name": "CycleDeadlock",
+              "shortDescription": {
+                "text": "Cycle deadlock or spin livelock"
+              }
+            },
+            {
+              "id": "PN003",
+              "name": "PartialDeadlock",
+              "shortDescription": {
+                "text": "Partial deadlock blocking a subset of tasks"
+              }
+            },
+            {
+              "id": "PN004",
+              "name": "DoubleLock",
+              "shortDescription": {
+                "text": "Non-reentrant double lock acquisition"
+              }
+            },
+            {
+              "id": "PN005",
+              "name": "LostWakeup",
+              "shortDescription": {
+                "text": "Lost notification wakeup on Condvar/Notify"
+              }
+            },
+            {
+              "id": "PN006",
+              "name": "Starvation",
+              "shortDescription": {
+                "text": "Unfair lock scheduling starvation"
+              }
+            },
+            {
+              "id": "PN010",
+              "name": "DataRace",
+              "shortDescription": {
+                "text": "Unsynchronized concurrent memory access"
+              }
+            },
+            {
+              "id": "PN020",
+              "name": "AtomicityViolation",
+              "shortDescription": {
+                "text": "Non-atomic interleaved read/write sequence"
+              }
+            },
+            {
+              "id": "PN030",
+              "name": "OrderViolation",
+              "shortDescription": {
+                "text": "Temporal ordering protocol violation"
+              }
+            },
+            {
+              "id": "PN040",
+              "name": "SyncLockAcrossAwait",
+              "shortDescription": {
+                "text": "Blocking sync lock held across .await point"
+              }
+            },
+            {
+              "id": "PN041",
+              "name": "ChannelDeadlock",
+              "shortDescription": {
+                "text": "Channel bounded/closed protocol violation"
+              }
+            },
+            {
+              "id": "PN042",
+              "name": "CancelSafetyViolation",
+              "shortDescription": {
+                "text": "Non-cancel-safe partial mutation dropped by tokio::select!"
+              }
+            },
+            {
+              "id": "PN043",
+              "name": "BlockingInAsync",
+              "shortDescription": {
+                "text": "Synchronous blocking call inside async runtime context"
+              }
+            },
+            {
+              "id": "PN044",
+              "name": "ChannelShutdownHang",
+              "shortDescription": {
+                "text": "Channel receiver hangs waiting for EOF due to leaked Sender clone"
+              }
+            },
+            {
+              "id": "PN050",
+              "name": "SpecViolation",
+              "shortDescription": {
+                "text": "User temporal logic specification violation"
+              }
+            }
+          ],
+          "version": "0.3.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

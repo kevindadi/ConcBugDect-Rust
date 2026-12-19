@@ -1,0 +1,35 @@
+digraph MIR_main__{closure#0}__{closure#1} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_16 = move _2 as std::ptr::NonNull\\\<std::task::Context\\\<'_\\\>\\\> (Transmute)\\n_15 = std::future::ResumeTy(move _16)\\n_14 = copy (_1.0: &mut \\\{async block@src\\\\main.rs:21:13: 21:18\\\})\\n...\\n\\n---\\nswitch (5 targets)", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n(((*_14) as variant#3).0: \\\{async fn body of tokio::task::yield_now::yield_now()\\\}) = move _3\\n\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_7 = &mut (((*_14) as variant#3).0: \\\{async fn body of tokio::task::yield_now::yield_now()\\\})\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_9 = copy _15\\n_8 = copy (_9.0: std::ptr::NonNull\\\<std::task::Context\\\<'_\\\>\\\>) as &mut std::task::Context\\\<'_\\\> (Transmute)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_10 = discriminant(_5)\\n\\n---\\nswitch (3 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_0 = std::task::Poll::\\\<()\\\>::Pending\\nSetDiscriminant\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_11 = copy ((_5 as Ready).0: ())\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n_0 = std::task::Poll::\\\<()\\\>::Ready(const ())\\nSetDiscriminant\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb12 [label="BB12\\n_12 = move _15\\n_15 = move _12\\n\\n---\\ngoto BB3", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb13 [label="BB13\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb14 [label="BB14\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb15 [label="BB15\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb15 [label="0"];
+    bb0 -> bb14 [label="1"];
+    bb0 -> bb13 [label="2"];
+    bb0 -> bb12 [label="3"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3;
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb8 [label="0"];
+    bb5 -> bb7 [label="1"];
+    bb7 -> return [label="return"];
+    bb8 -> end_8 [label="drop((((*_14) as variant#3).0: {async fn body of tokio::task::yield_now::yield_now()})) -> [return: bb9, unwind: bb11]"];
+    bb9 -> return [label="return"];
+    bb12 -> bb3;
+    bb13 -> bb13 [label="assert"];
+    bb14 -> bb14 [label="assert"];
+    bb15 -> bb1 [label="call"];
+}

@@ -1,0 +1,1514 @@
+=== ConcBugDetector Report ===
+Crate: condvar-struct
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 16
+Confidence: Medium
+Verification stats: P-invariants=0, LP-pruned=0, check-time=146.34ms
+
+[PN001] Error: [#1] Deadlock detected (4 execution unit(s) permanently blocked at S203)
+     ╭─[ src\main.rs:40:9 ]
+     │
+  23 │                 started = self.cvar.wait(started).unwrap();
+     │                           ───────────┬───────────  
+     │                                      ╰───────────── std_correct::CondPair::wait (T22) blocked waiting for `Condvar_5`
+     │ 
+  40 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── std_correct::{closure#0} (T5) blocked waiting for `blocked control point`
+     │ 
+  44 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── std_correct (T21) blocked waiting for `blocked control point`
+     │ 
+ 267 │     std_correct();
+     │     ──────┬──────  
+     │           ╰──────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: std_correct::{closure#0} (T5) blocked; main (T19) blocked; std_correct (T21) blocked; std_correct::CondPair::wait (T22) holds [started#5] and waits for `Condvar_5`
+─────╯
+  Wait-For Graph:
+    T5 (std_correct::{closure#0}) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T21 (std_correct) ──blocked on(control)──▶ ⊗
+    T22 (std_correct::CondPair::wait) ──blocked on(Condvar_5)──▶ ⊗
+  Execution Timeline (18 steps, 6 context switches, 16 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   parked waiting on `Condvar_5`  | src\main.rs:23:27
+    17 | T22 (std_correct::Con... |   woken up from `Condvar_5`      | src\main.rs:23:27
+    18 | T22 (std_correct::Con... |   parked waiting on `Condvar_5`  | src\main.rs:23:27
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#2] Deadlock detected (5 execution unit(s) permanently blocked at S418)
+     ╭─[ src\main.rs:87:9 ]
+     │
+  69 │                 started = self.cvar.wait(started).unwrap();
+     │                           ───────────┬───────────  
+     │                                      ╰───────────── std_deadlock_wait::CondPair::wait (T8) blocked waiting for `Condvar_1`
+     │ 
+  74 │             let _i = self.other.lock().unwrap();
+     │                      ─────────────┬────────────  
+     │                                   ╰────────────── std_deadlock_wait::CondPair::notify (T7) blocked waiting for `_i#0`
+     │ 
+  87 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── std_deadlock_wait::{closure#0} (T0) blocked waiting for `blocked control point`
+     │ 
+  90 │     condvar2.notify();
+     │     ────────┬────────  
+     │             ╰────────── std_deadlock_wait (T18) blocked waiting for `blocked control point`
+     │ 
+ 268 │     std_deadlock_wait();
+     │     ─────────┬─────────  
+     │              ╰─────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: std_deadlock_wait::{closure#0} (T0) blocked; std_deadlock_wait::CondPair::notify (T7) waits for `_i#0`; std_deadlock_wait::CondPair::wait (T8) holds [_i#0, started#1] and waits for `Condvar_1`; std_deadlock_wait (T18) blocked; main (T19) blocked
+─────╯
+  Wait-For Graph:
+    T0 (std_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T7 (std_deadlock_wait::CondPair::notify) ──waits(_i#0)──▶ T8 (std_deadlock_wait::CondPair::wait)
+    T8 (std_deadlock_wait::CondPair::wait) ──blocked on(Condvar_1)──▶ ⊗
+    T18 (std_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (33 steps, 14 context switches, 22 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    29 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    30 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    31 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    32 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    33 | T8 (std_deadlock_wait... |   parked waiting on `Condvar_1`  | src\main.rs:69:27
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#3] Deadlock detected (4 execution unit(s) permanently blocked at S663)
+     ╭─[ src\main.rs:87:9 ]
+     │
+  69 │                 started = self.cvar.wait(started).unwrap();
+     │                           ───────────┬───────────  
+     │                                      ╰───────────── std_deadlock_wait::CondPair::wait (T8) blocked waiting for `Condvar_1`
+     │ 
+  87 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── std_deadlock_wait::{closure#0} (T0) blocked waiting for `blocked control point`
+     │ 
+  91 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── std_deadlock_wait (T18) blocked waiting for `blocked control point`
+     │ 
+ 268 │     std_deadlock_wait();
+     │     ─────────┬─────────  
+     │              ╰─────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: std_deadlock_wait::{closure#0} (T0) blocked; std_deadlock_wait::CondPair::wait (T8) holds [_i#0, started#1] and waits for `Condvar_1`; std_deadlock_wait (T18) blocked; main (T19) blocked
+─────╯
+  Wait-For Graph:
+    T0 (std_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T8 (std_deadlock_wait::CondPair::wait) ──blocked on(Condvar_1)──▶ ⊗
+    T18 (std_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (42 steps, 14 context switches, 29 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   parked waiting on `Condvar_1`  | src\main.rs:69:27
+    41 | T8 (std_deadlock_wait... |   woken up from `Condvar_1`      | src\main.rs:69:27
+    42 | T8 (std_deadlock_wait... |   parked waiting on `Condvar_1`  | src\main.rs:69:27
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#4] Deadlock detected (4 execution unit(s) permanently blocked at S1149)
+     ╭─[ src\main.rs:128:9 ]
+     │
+ 113 │                 started = self.cvar.wait(started).unwrap();
+     │                           ───────────┬───────────  
+     │                                      ╰───────────── std_missing_lock_before_notify::CondPair::wait (T24) blocked waiting for `Condvar_10`
+     │ 
+ 128 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── std_missing_lock_before_notify::{closure#0} (T2) blocked waiting for `blocked control point`
+     │ 
+ 132 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── std_missing_lock_before_notify (T20) blocked waiting for `blocked control point`
+     │ 
+ 269 │     std_missing_lock_before_notify();
+     │     ────────────────┬───────────────  
+     │                     ╰───────────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: std_missing_lock_before_notify::{closure#0} (T2) blocked; main (T19) blocked; std_missing_lock_before_notify (T20) blocked; std_missing_lock_before_notify::CondPair::wait (T24) holds [started#7] and waits for `Condvar_10`
+─────╯
+  Wait-For Graph:
+    T2 (std_missing_lock_before_notify::{closure#0}) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T20 (std_missing_lock_before_notify) ──blocked on(control)──▶ ⊗
+    T24 (std_missing_lock_before_notify::CondPair::wait) ──blocked on(Condvar_10)──▶ ⊗
+  Execution Timeline (59 steps, 24 context switches, 41 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   parked waiting on `Condvar_10` | src\main.rs:113:27
+    55 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    56 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    57 | T24 (std_missing_lock... | ⚡woken up from `Condvar_10`      | src\main.rs:113:27
+    58 | T24 (std_missing_lock... |   parked waiting on `Condvar_10` | src\main.rs:113:27
+    59 | T26 (std_missing_lock... | ⚡return from execution unit      | src\main.rs:121:10
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#5] Deadlock detected (4 execution unit(s) permanently blocked at S1758)
+     ╭─[ src\main.rs:171:9 ]
+     │
+ 154 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_correct::CondPair::wait (T11) blocked waiting for `Condvar_3`
+     │ 
+ 171 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── parking_lot_correct::{closure#0} (T3) blocked waiting for `blocked control point`
+     │ 
+ 175 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── parking_lot_correct (T9) blocked waiting for `blocked control point`
+     │ 
+ 270 │     parking_lot_correct();
+     │     ──────────┬──────────  
+     │               ╰──────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: parking_lot_correct::{closure#0} (T3) blocked; parking_lot_correct (T9) blocked; parking_lot_correct::CondPair::wait (T11) holds [started#4] and waits for `Condvar_3`; main (T19) blocked
+─────╯
+  Wait-For Graph:
+    T3 (parking_lot_correct::{closure#0}) ──blocked on(control)──▶ ⊗
+    T9 (parking_lot_correct) ──blocked on(control)──▶ ⊗
+    T11 (parking_lot_correct::CondPair::wait) ──blocked on(Condvar_3)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (76 steps, 30 context switches, 44 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   parked waiting on `Condvar_3`  | src\main.rs:154:17
+    69 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    70 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    71 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    73 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    74 | T11 (parking_lot_corr... | ⚡woken up from `Condvar_3`       | src\main.rs:154:17
+    75 | T11 (parking_lot_corr... |   parked waiting on `Condvar_3`  | src\main.rs:154:17
+    76 | T13 (parking_lot_corr... | ⚡return from execution unit      | src\main.rs:164:10
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#6] Deadlock detected (5 execution unit(s) permanently blocked at S2446)
+     ╭─[ src\main.rs:218:9 ]
+     │
+ 200 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_deadlock_wait::CondPair::wait (T16) blocked waiting for `Condvar_2`
+     │ 
+ 205 │             let _i = self.other.lock();
+     │                      ────────┬────────  
+     │                              ╰────────── parking_lot_deadlock_wait::CondPair::notify (T10) blocked waiting for `_i#2`
+     │ 
+ 218 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── parking_lot_deadlock_wait::{closure#0} (T4) blocked waiting for `blocked control point`
+     │ 
+ 221 │     condvar2.notify();
+     │     ────────┬────────  
+     │             ╰────────── parking_lot_deadlock_wait (T17) blocked waiting for `blocked control point`
+     │ 
+ 271 │     parking_lot_deadlock_wait();
+     │     ─────────────┬─────────────  
+     │                  ╰─────────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: parking_lot_deadlock_wait::{closure#0} (T4) blocked; parking_lot_deadlock_wait::CondPair::notify (T10) waits for `_i#2`; parking_lot_deadlock_wait::CondPair::wait (T16) holds [_i#2, started#3] and waits for `Condvar_2`; parking_lot_deadlock_wait (T17) blocked; main (T19) blocked
+─────╯
+  Wait-For Graph:
+    T4 (parking_lot_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T10 (parking_lot_deadlock_wait::CondPair::notify) ──waits(_i#2)──▶ T16 (parking_lot_deadlock_wait::CondPair::wait)
+    T16 (parking_lot_deadlock_wait::CondPair::wait) ──blocked on(Condvar_2)──▶ ⊗
+    T17 (parking_lot_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (89 steps, 34 context switches, 45 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T10 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:205:22
+    83 | T10 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:205:22
+    84 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    85 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    86 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    87 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    88 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+    89 | T16 (parking_lot_dead... |   parked waiting on `Condvar_2`  | src\main.rs:200:17
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#7] Deadlock detected (4 execution unit(s) permanently blocked at S3431)
+     ╭─[ src\main.rs:218:9 ]
+     │
+ 200 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_deadlock_wait::CondPair::wait (T16) blocked waiting for `Condvar_2`
+     │ 
+ 218 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── parking_lot_deadlock_wait::{closure#0} (T4) blocked waiting for `blocked control point`
+     │ 
+ 222 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── parking_lot_deadlock_wait (T17) blocked waiting for `blocked control point`
+     │ 
+ 271 │     parking_lot_deadlock_wait();
+     │     ─────────────┬─────────────  
+     │                  ╰─────────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: parking_lot_deadlock_wait::{closure#0} (T4) blocked; parking_lot_deadlock_wait::CondPair::wait (T16) holds [_i#2, started#3] and waits for `Condvar_2`; parking_lot_deadlock_wait (T17) blocked; main (T19) blocked
+─────╯
+  Wait-For Graph:
+    T4 (parking_lot_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T16 (parking_lot_deadlock_wait::CondPair::wait) ──blocked on(Condvar_2)──▶ ⊗
+    T17 (parking_lot_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (98 steps, 34 context switches, 49 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T10 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:205:22
+    83 | T10 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:205:22
+    84 | T10 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:205:22
+    85 | T10 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:206:31
+    86 | T10 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:206:31
+    87 | T10 (parking_lot_dead... |   notify_one on `Condvar_2`      | src\main.rs:209:13
+    88 | T10 (parking_lot_dead... |   released `started#3`           | src\main.rs:211:9
+    89 | T10 (parking_lot_dead... |   released `_i#2`                | src\main.rs:211:9
+    90 | T10 (parking_lot_dead... |   return from execution unit     | src\main.rs:211:10
+    91 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    92 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    93 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    94 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    95 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+    96 | T16 (parking_lot_dead... |   parked waiting on `Condvar_2`  | src\main.rs:200:17
+    97 | T16 (parking_lot_dead... |   woken up from `Condvar_2`      | src\main.rs:200:17
+    98 | T16 (parking_lot_dead... |   parked waiting on `Condvar_2`  | src\main.rs:200:17
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#8] Deadlock detected (4 execution unit(s) permanently blocked at S5527)
+     ╭─[ src\main.rs:259:9 ]
+     │
+ 244 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_missing_lock_before_notify::CondPair::wait (T23) blocked waiting for `Condvar_4`
+     │ 
+ 259 │         condvar1.wait();
+     │         ───────┬───────  
+     │                ╰───────── parking_lot_missing_lock_before_notify::{closure#0} (T1) blocked waiting for `blocked control point`
+     │ 
+ 263 │     th1.join().unwrap();
+     │     ─────┬────  
+     │          ╰────── parking_lot_missing_lock_before_notify (T25) blocked waiting for `blocked control point`
+     │ 
+ 272 │     parking_lot_missing_lock_before_notify();
+     │     ────────────────────┬───────────────────  
+     │                         ╰───────────────────── main (T19) blocked waiting for `blocked control point`
+     │ 
+     │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │ 
+     │ Note: parking_lot_missing_lock_before_notify::{closure#0} (T1) blocked; main (T19) blocked; parking_lot_missing_lock_before_notify::CondPair::wait (T23) holds [started#6] and waits for `Condvar_4`; parking_lot_missing_lock_before_notify (T25) blocked
+─────╯
+  Wait-For Graph:
+    T1 (parking_lot_missing_lock_before_notify::{closure#0}) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T23 (parking_lot_missing_lock_before_notify::CondPair::wait) ──blocked on(Condvar_4)──▶ ⊗
+    T25 (parking_lot_missing_lock_before_notify) ──blocked on(control)──▶ ⊗
+  Execution Timeline (113 steps, 40 context switches, 54 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T10 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:205:22
+    83 | T10 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:205:22
+    84 | T10 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:205:22
+    85 | T10 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:206:31
+    86 | T10 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:206:31
+    87 | T10 (parking_lot_dead... |   notify_one on `Condvar_2`      | src\main.rs:209:13
+    88 | T10 (parking_lot_dead... |   released `started#3`           | src\main.rs:211:9
+    89 | T10 (parking_lot_dead... |   released `_i#2`                | src\main.rs:211:9
+    90 | T10 (parking_lot_dead... |   return from execution unit     | src\main.rs:211:10
+    91 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    92 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    93 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    94 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    95 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+    96 | T16 (parking_lot_dead... |   released `started#3`           | src\main.rs:203:9
+    97 | T16 (parking_lot_dead... |   released `_i#2`                | src\main.rs:203:9
+    98 | T16 (parking_lot_dead... |   return from execution unit     | src\main.rs:203:10
+    99 | T4 (parking_lot_deadl... | ⚡return from execution unit      | src\main.rs:219:6
+   100 | T17 (parking_lot_dead... | ⚡join `parking_lot_deadlock_w... | src\main.rs:222:5
+   101 | T17 (parking_lot_dead... |   return from execution unit     | src\main.rs:223:2
+   102 | T25 (parking_lot_miss... | ⚡enter execution unit            | src\main.rs:255:29
+   103 | T25 (parking_lot_miss... |   spawn task `parking_lot_mis... | src\main.rs:258:15
+   104 | T1 (parking_lot_missi... | ⚡enter execution unit            | src\main.rs:259:9
+   105 | T12 (parking_lot_miss... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+   106 | T12 (parking_lot_miss... |   notify_one on `Condvar_4`      | src\main.rs:250:13
+   107 | T12 (parking_lot_miss... |   return from execution unit     | src\main.rs:252:10
+   108 | T23 (parking_lot_miss... | ⚡enter execution unit            | src\main.rs:241:31
+   109 | T23 (parking_lot_miss... |   try write/excl lock `starte... | src\main.rs:241:31
+   110 | T23 (parking_lot_miss... |   acquired `started#6`           | src\main.rs:241:31
+   111 | T23 (parking_lot_miss... |   parked waiting on `Condvar_4`  | src\main.rs:244:17
+   112 | T23 (parking_lot_miss... |   woken up from `Condvar_4`      | src\main.rs:244:17
+   113 | T23 (parking_lot_miss... |   parked waiting on `Condvar_4`  | src\main.rs:244:17
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#9] Partial deadlock: std_deadlock_wait::CondPair::notify (T7) permanently blocked on `_i#0`
+    ╭─[ src\main.rs:74:22 ]
+    │
+ 74 │             let _i = self.other.lock().unwrap();
+    │                      ─────────────┬────────────  
+    │                                   ╰────────────── std_deadlock_wait::CondPair::notify (T7) becomes permanently stuck on `_i#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S380, std_deadlock_wait::CondPair::notify (T7) cannot ever acquire `_i#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (std_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T7 (std_deadlock_wait::CondPair::notify) ──waits(_i#0)──▶ T8 (std_deadlock_wait::CondPair::wait)
+    T8 (std_deadlock_wait::CondPair::wait) ──blocked on(control)──▶ ⊗
+    T18 (std_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (32 steps, 14 context switches, 21 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    29 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    30 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    31 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    32 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#10] Partial deadlock: parking_lot_deadlock_wait::CondPair::notify (T10) permanently blocked on `_i#2`
+     ╭─[ src\main.rs:205:22 ]
+     │
+ 205 │             let _i = self.other.lock();
+     │                      ────────┬────────  
+     │                              ╰────────── parking_lot_deadlock_wait::CondPair::notify (T10) becomes permanently stuck on `_i#2`
+     │ 
+     │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+     │ 
+     │ Note: From S2390, parking_lot_deadlock_wait::CondPair::notify (T10) cannot ever acquire `_i#2` along any future execution path, even while other tasks continue.
+─────╯
+  Wait-For Graph:
+    T4 (parking_lot_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T10 (parking_lot_deadlock_wait::CondPair::notify) ──waits(_i#2)──▶ T16 (parking_lot_deadlock_wait::CondPair::wait)
+    T16 (parking_lot_deadlock_wait::CondPair::wait) ──blocked on(Condvar_2)──▶ ⊗
+    T17 (parking_lot_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (88 steps, 34 context switches, 45 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T10 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:205:22
+    83 | T10 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:205:22
+    84 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    85 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    86 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    87 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    88 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#11] Lost wakeup on `Condvar_1`: std_deadlock_wait::CondPair::wait (T8) can park permanently
+    ╭─[ src\main.rs:69:27 ]
+    │
+ 69 │                 started = self.cvar.wait(started).unwrap();
+    │                           ───────────┬───────────  
+    │                                      ╰───────────── std_deadlock_wait::CondPair::wait (T8) waits on `Condvar_1` without guaranteed subsequent wakeup
+    │ 
+    │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+    │ 
+    │ Note: Notification on `Condvar_1` can fire before std_deadlock_wait::CondPair::wait (T8) enters wait, leaving std_deadlock_wait::CondPair::wait (T8) parked forever with no remaining wakeup.
+────╯
+  Wait-For Graph:
+    T0 (std_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T8 (std_deadlock_wait::CondPair::wait) ──blocked on(Condvar_1)──▶ ⊗
+    T18 (std_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (31 steps, 13 context switches, 22 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    27 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    28 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    29 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    30 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    31 | T8 (std_deadlock_wait... |   parked waiting on `Condvar_1`  | src\main.rs:69:27
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#12] Lost wakeup on `Condvar_3`: parking_lot_correct::CondPair::wait (T11) can park permanently
+     ╭─[ src\main.rs:154:17 ]
+     │
+ 154 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_correct::CondPair::wait (T11) waits on `Condvar_3` without guaranteed subsequent wakeup
+     │ 
+     │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+     │ 
+     │ Note: Notification on `Condvar_3` can fire before parking_lot_correct::CondPair::wait (T11) enters wait, leaving parking_lot_correct::CondPair::wait (T11) parked forever with no remaining wakeup.
+─────╯
+  Wait-For Graph:
+    T3 (parking_lot_correct::{closure#0}) ──blocked on(control)──▶ ⊗
+    T9 (parking_lot_correct) ──blocked on(control)──▶ ⊗
+    T11 (parking_lot_correct::CondPair::wait) ──blocked on(Condvar_3)──▶ ⊗
+    T13 (parking_lot_correct::CondPair::notify) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (75 steps, 29 context switches, 43 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   parked waiting on `Condvar_3`  | src\main.rs:154:17
+    69 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    70 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    71 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    73 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    74 | T11 (parking_lot_corr... | ⚡woken up from `Condvar_3`       | src\main.rs:154:17
+    75 | T11 (parking_lot_corr... |   parked waiting on `Condvar_3`  | src\main.rs:154:17
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#13] Lost wakeup on `Condvar_2`: parking_lot_deadlock_wait::CondPair::wait (T16) can park permanently
+     ╭─[ src\main.rs:200:17 ]
+     │
+ 200 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_deadlock_wait::CondPair::wait (T16) waits on `Condvar_2` without guaranteed subsequent wakeup
+     │ 
+     │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+     │ 
+     │ Note: Notification on `Condvar_2` can fire before parking_lot_deadlock_wait::CondPair::wait (T16) enters wait, leaving parking_lot_deadlock_wait::CondPair::wait (T16) parked forever with no remaining wakeup.
+─────╯
+  Wait-For Graph:
+    T4 (parking_lot_deadlock_wait::{closure#0}) ──blocked on(control)──▶ ⊗
+    T16 (parking_lot_deadlock_wait::CondPair::wait) ──blocked on(Condvar_2)──▶ ⊗
+    T17 (parking_lot_deadlock_wait) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (87 steps, 33 context switches, 45 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    83 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    84 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    85 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    86 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+    87 | T16 (parking_lot_dead... |   parked waiting on `Condvar_2`  | src\main.rs:200:17
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#14] Lost wakeup on `Condvar_5`: std_correct::CondPair::wait (T22) can park permanently
+    ╭─[ src\main.rs:23:27 ]
+    │
+ 23 │                 started = self.cvar.wait(started).unwrap();
+    │                           ───────────┬───────────  
+    │                                      ╰───────────── std_correct::CondPair::wait (T22) waits on `Condvar_5` without guaranteed subsequent wakeup
+    │ 
+    │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+    │ 
+    │ Note: Notification on `Condvar_5` can fire before std_correct::CondPair::wait (T22) enters wait, leaving std_correct::CondPair::wait (T22) parked forever with no remaining wakeup.
+────╯
+  Wait-For Graph:
+    T5 (std_correct::{closure#0}) ──blocked on(control)──▶ ⊗
+    T14 (std_correct::CondPair::notify) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T21 (std_correct) ──blocked on(control)──▶ ⊗
+    T22 (std_correct::CondPair::wait) ──blocked on(Condvar_5)──▶ ⊗
+  Execution Timeline (17 steps, 6 context switches, 15 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    13 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   parked waiting on `Condvar_5`  | src\main.rs:23:27
+    16 | T22 (std_correct::Con... |   woken up from `Condvar_5`      | src\main.rs:23:27
+    17 | T22 (std_correct::Con... |   parked waiting on `Condvar_5`  | src\main.rs:23:27
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#15] Lost wakeup on `Condvar_4`: parking_lot_missing_lock_before_notify::CondPair::wait (T23) can park permanently
+     ╭─[ src\main.rs:244:17 ]
+     │
+ 244 │                 self.cvar.wait(&mut started);
+     │                 ──────────────┬─────────────  
+     │                               ╰─────────────── parking_lot_missing_lock_before_notify::CondPair::wait (T23) waits on `Condvar_4` without guaranteed subsequent wakeup
+     │ 
+     │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+     │ 
+     │ Note: Notification on `Condvar_4` can fire before parking_lot_missing_lock_before_notify::CondPair::wait (T23) enters wait, leaving parking_lot_missing_lock_before_notify::CondPair::wait (T23) parked forever with no remaining wakeup.
+─────╯
+  Wait-For Graph:
+    T1 (parking_lot_missing_lock_before_notify::{closure#0}) ──blocked on(control)──▶ ⊗
+    T12 (parking_lot_missing_lock_before_notify::CondPair::notify) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T23 (parking_lot_missing_lock_before_notify::CondPair::wait) ──blocked on(Condvar_4)──▶ ⊗
+    T25 (parking_lot_missing_lock_before_notify) ──blocked on(control)──▶ ⊗
+  Execution Timeline (112 steps, 40 context switches, 53 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   released `started#7`           | src\main.rs:116:9
+    55 | T24 (std_missing_lock... |   return from execution unit     | src\main.rs:116:10
+    56 | T2 (std_missing_lock_... | ⚡return from execution unit      | src\main.rs:129:6
+    57 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    58 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    59 | T26 (std_missing_lock... |   return from execution unit     | src\main.rs:121:10
+    60 | T20 (std_missing_lock... | ⚡join `std_missing_lock_befor... | src\main.rs:132:5
+    61 | T20 (std_missing_lock... |   return from execution unit     | src\main.rs:133:2
+    62 | T9 (parking_lot_correct) | ⚡enter execution unit            | src\main.rs:167:29
+    63 | T9 (parking_lot_correct) |   spawn task `parking_lot_cor... | src\main.rs:170:15
+    64 | T3 (parking_lot_corre... | ⚡enter execution unit            | src\main.rs:171:9
+    65 | T11 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:151:31
+    66 | T11 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:151:31
+    67 | T11 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:151:31
+    68 | T11 (parking_lot_corr... |   released `started#4`           | src\main.rs:157:9
+    69 | T11 (parking_lot_corr... |   return from execution unit     | src\main.rs:157:10
+    70 | T3 (parking_lot_corre... | ⚡return from execution unit      | src\main.rs:172:6
+    71 | T13 (parking_lot_corr... | ⚡enter execution unit            | src\main.rs:159:31
+    72 | T13 (parking_lot_corr... |   try write/excl lock `starte... | src\main.rs:159:31
+    73 | T13 (parking_lot_corr... |   acquired `started#4`           | src\main.rs:159:31
+    74 | T13 (parking_lot_corr... |   notify_one on `Condvar_3`      | src\main.rs:162:13
+    75 | T13 (parking_lot_corr... |   released `started#4`           | src\main.rs:164:9
+    76 | T13 (parking_lot_corr... |   return from execution unit     | src\main.rs:164:10
+    77 | T9 (parking_lot_correct) | ⚡join `parking_lot_correct::{... | src\main.rs:175:5
+    78 | T9 (parking_lot_correct) |   return from execution unit     | src\main.rs:176:2
+    79 | T17 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:214:29
+    80 | T17 (parking_lot_dead... |   spawn task `parking_lot_dea... | src\main.rs:217:15
+    81 | T4 (parking_lot_deadl... | ⚡enter execution unit            | src\main.rs:218:9
+    82 | T10 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:205:22
+    83 | T10 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:205:22
+    84 | T10 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:205:22
+    85 | T10 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:206:31
+    86 | T10 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:206:31
+    87 | T10 (parking_lot_dead... |   notify_one on `Condvar_2`      | src\main.rs:209:13
+    88 | T10 (parking_lot_dead... |   released `started#3`           | src\main.rs:211:9
+    89 | T10 (parking_lot_dead... |   released `_i#2`                | src\main.rs:211:9
+    90 | T10 (parking_lot_dead... |   return from execution unit     | src\main.rs:211:10
+    91 | T16 (parking_lot_dead... | ⚡enter execution unit            | src\main.rs:196:22
+    92 | T16 (parking_lot_dead... |   try write/excl lock `_i#2`     | src\main.rs:196:22
+    93 | T16 (parking_lot_dead... |   acquired `_i#2`                | src\main.rs:196:22
+    94 | T16 (parking_lot_dead... |   try write/excl lock `starte... | src\main.rs:197:31
+    95 | T16 (parking_lot_dead... |   acquired `started#3`           | src\main.rs:197:31
+    96 | T16 (parking_lot_dead... |   released `started#3`           | src\main.rs:203:9
+    97 | T16 (parking_lot_dead... |   released `_i#2`                | src\main.rs:203:9
+    98 | T16 (parking_lot_dead... |   return from execution unit     | src\main.rs:203:10
+    99 | T4 (parking_lot_deadl... | ⚡return from execution unit      | src\main.rs:219:6
+   100 | T17 (parking_lot_dead... | ⚡join `parking_lot_deadlock_w... | src\main.rs:222:5
+   101 | T17 (parking_lot_dead... |   return from execution unit     | src\main.rs:223:2
+   102 | T25 (parking_lot_miss... | ⚡enter execution unit            | src\main.rs:255:29
+   103 | T25 (parking_lot_miss... |   spawn task `parking_lot_mis... | src\main.rs:258:15
+   104 | T1 (parking_lot_missi... | ⚡enter execution unit            | src\main.rs:259:9
+   105 | T12 (parking_lot_miss... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+   106 | T12 (parking_lot_miss... |   notify_one on `Condvar_4`      | src\main.rs:250:13
+   107 | T23 (parking_lot_miss... | ⚡enter execution unit            | src\main.rs:241:31
+   108 | T23 (parking_lot_miss... |   try write/excl lock `starte... | src\main.rs:241:31
+   109 | T23 (parking_lot_miss... |   acquired `started#6`           | src\main.rs:241:31
+   110 | T23 (parking_lot_miss... |   parked waiting on `Condvar_4`  | src\main.rs:244:17
+   111 | T23 (parking_lot_miss... |   woken up from `Condvar_4`      | src\main.rs:244:17
+   112 | T23 (parking_lot_miss... |   parked waiting on `Condvar_4`  | src\main.rs:244:17
+  ------------------------------------------------------------------------------
+
+[PN005] Error: [#16] Lost wakeup on `Condvar_10`: std_missing_lock_before_notify::CondPair::wait (T24) can park permanently
+     ╭─[ src\main.rs:113:27 ]
+     │
+ 113 │                 started = self.cvar.wait(started).unwrap();
+     │                           ───────────┬───────────  
+     │                                      ╰───────────── std_missing_lock_before_notify::CondPair::wait (T24) waits on `Condvar_10` without guaranteed subsequent wakeup
+     │ 
+     │ Help: Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.
+     │ 
+     │ Note: Notification on `Condvar_10` can fire before std_missing_lock_before_notify::CondPair::wait (T24) enters wait, leaving std_missing_lock_before_notify::CondPair::wait (T24) parked forever with no remaining wakeup.
+─────╯
+  Wait-For Graph:
+    T2 (std_missing_lock_before_notify::{closure#0}) ──blocked on(control)──▶ ⊗
+    T19 (main) ──blocked on(control)──▶ ⊗
+    T20 (std_missing_lock_before_notify) ──blocked on(control)──▶ ⊗
+    T24 (std_missing_lock_before_notify::CondPair::wait) ──blocked on(Condvar_10)──▶ ⊗
+    T26 (std_missing_lock_before_notify::CondPair::notify) ──blocked on(control)──▶ ⊗
+  Execution Timeline (58 steps, 23 context switches, 40 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T19 (main)               |   enter execution unit           | src\main.rs:267:5
+     2 | T21 (std_correct)        | ⚡enter execution unit            | src\main.rs:36:29
+     3 | T15 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:15:23
+     4 | T15 (std_correct::Con... |   return from execution unit     | src\main.rs:18:10
+     5 | T21 (std_correct)        | ⚡spawn task `std_correct::{cl... | src\main.rs:39:15
+     6 | T5 (std_correct::{clo... | ⚡enter execution unit            | src\main.rs:40:9
+     7 | T14 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:28:31
+     8 | T14 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:28:31
+     9 | T14 (std_correct::Con... |   acquired `started#5`           | src\main.rs:28:31
+    10 | T14 (std_correct::Con... |   notify_one on `Condvar_5`      | src\main.rs:31:13
+    11 | T14 (std_correct::Con... |   released `started#5`           | src\main.rs:33:9
+    12 | T14 (std_correct::Con... |   return from execution unit     | src\main.rs:33:10
+    13 | T22 (std_correct::Con... | ⚡enter execution unit            | src\main.rs:20:31
+    14 | T22 (std_correct::Con... |   try write/excl lock `starte... | src\main.rs:20:31
+    15 | T22 (std_correct::Con... |   acquired `started#5`           | src\main.rs:20:31
+    16 | T22 (std_correct::Con... |   released `started#5`           | src\main.rs:26:9
+    17 | T22 (std_correct::Con... |   return from execution unit     | src\main.rs:26:10
+    18 | T5 (std_correct::{clo... | ⚡return from execution unit      | src\main.rs:41:6
+    19 | T21 (std_correct)        | ⚡join `std_correct::{closure#... | src\main.rs:44:5
+    20 | T21 (std_correct)        |   return from execution unit     | src\main.rs:45:2
+    21 | T18 (std_deadlock_wait)  | ⚡enter execution unit            | src\main.rs:83:29
+    22 | T27 (std_deadlock_wai... | ⚡enter execution unit            | src\main.rs:59:23
+    23 | T27 (std_deadlock_wai... |   return from execution unit     | src\main.rs:63:10
+    24 | T18 (std_deadlock_wait)  | ⚡spawn task `std_deadlock_wai... | src\main.rs:86:15
+    25 | T0 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:87:9
+    26 | T7 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:74:22
+    27 | T7 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:74:22
+    28 | T7 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:74:22
+    29 | T7 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:75:31
+    30 | T7 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:75:31
+    31 | T7 (std_deadlock_wait... |   notify_one on `Condvar_1`      | src\main.rs:78:13
+    32 | T7 (std_deadlock_wait... |   released `started#1`           | src\main.rs:80:9
+    33 | T7 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:80:9
+    34 | T7 (std_deadlock_wait... |   return from execution unit     | src\main.rs:80:10
+    35 | T8 (std_deadlock_wait... | ⚡enter execution unit            | src\main.rs:65:22
+    36 | T8 (std_deadlock_wait... |   try write/excl lock `_i#0`     | src\main.rs:65:22
+    37 | T8 (std_deadlock_wait... |   acquired `_i#0`                | src\main.rs:65:22
+    38 | T8 (std_deadlock_wait... |   try write/excl lock `starte... | src\main.rs:66:31
+    39 | T8 (std_deadlock_wait... |   acquired `started#1`           | src\main.rs:66:31
+    40 | T8 (std_deadlock_wait... |   released `started#1`           | src\main.rs:72:9
+    41 | T8 (std_deadlock_wait... |   released `_i#0`                | src\main.rs:72:9
+    42 | T8 (std_deadlock_wait... |   return from execution unit     | src\main.rs:72:10
+    43 | T0 (std_deadlock_wait... | ⚡return from execution unit      | src\main.rs:88:6
+    44 | T18 (std_deadlock_wait)  | ⚡join `std_deadlock_wait::{cl... | src\main.rs:91:5
+    45 | T18 (std_deadlock_wait)  |   return from execution unit     | src\main.rs:92:2
+    46 | T20 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:124:29
+    47 | T6 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:105:23
+    48 | T6 (std_missing_lock_... |   return from execution unit     | src\main.rs:108:10
+    49 | T20 (std_missing_lock... | ⚡spawn task `std_missing_lock... | src\main.rs:127:15
+    50 | T2 (std_missing_lock_... | ⚡enter execution unit            | src\main.rs:128:9
+    51 | T24 (std_missing_lock... | ⚡enter execution unit            | src\main.rs:110:31
+    52 | T24 (std_missing_lock... |   try write/excl lock `starte... | src\main.rs:110:31
+    53 | T24 (std_missing_lock... |   acquired `started#7`           | src\main.rs:110:31
+    54 | T24 (std_missing_lock... |   parked waiting on `Condvar_10` | src\main.rs:113:27
+    55 | T26 (std_missing_lock... | ⚡enter execution unit            | C:\Users\78680\.rustup\toolchains\nightly-2026-11-30-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\macros.rs:148:28
+    56 | T26 (std_missing_lock... |   notify_one on `Condvar_10`     | src\main.rs:119:13
+    57 | T24 (std_missing_lock... | ⚡woken up from `Condvar_10`      | src\main.rs:113:27
+    58 | T24 (std_missing_lock... |   parked waiting on `Condvar_10` | src\main.rs:113:27
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (24):
+  - CleanupPathSimplified { func_name: "std_deadlock_wait::{closure#0}" }
+  - CleanupPathSimplified { func_name: "parking_lot_missing_lock_before_notify::{closure#0}" }
+  - CleanupPathSimplified { func_name: "std_missing_lock_before_notify::{closure#0}" }
+  - CleanupPathSimplified { func_name: "parking_lot_correct::{closure#0}" }
+  - CleanupPathSimplified { func_name: "parking_lot_deadlock_wait::{closure#0}" }
+  - CleanupPathSimplified { func_name: "std_correct::{closure#0}" }
+  - CleanupPathSimplified { func_name: "std_deadlock_wait::CondPair::notify" }
+  - CleanupPathSimplified { func_name: "std_deadlock_wait::CondPair::wait" }
+  - CleanupPathSimplified { func_name: "parking_lot_correct" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::Condvar::new" }
+  - CleanupPathSimplified { func_name: "parking_lot_deadlock_wait::CondPair::notify" }
+  ... and 12 more warning(s)

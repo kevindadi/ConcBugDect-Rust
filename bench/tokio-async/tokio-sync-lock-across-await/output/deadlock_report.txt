@@ -1,0 +1,17 @@
+=== ConcBugDetector Report ===
+Crate: tokio-sync-lock-across-await
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=7, LP-pruned=0, check-time=0.87ms
+
+Approximation / Coverage Warnings (8):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::task::yield_now" }

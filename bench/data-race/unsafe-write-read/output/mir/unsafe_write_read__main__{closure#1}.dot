@@ -1,0 +1,15 @@
+digraph MIR_main__{closure#1} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_3 = copy (_1.0: SharedPtr)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_6 = copy _2 as *const () (PtrToPtr)\\n_7 = copy _6 as usize (Transmute)\\n_8 = Sub(const \\\<i32 as std::mem::SizedTypeProperties\\\>::ALIGN, const 1_usize)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_11 = copy _2 as *const () (PtrToPtr)\\n_12 = copy _11 as usize (Transmute)\\n_13 = Ne(const \\\<i32 as std::mem::SizedTypeProperties\\\>::SIZE, const 0_usize)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_4 = copy (*_2)\\n_5 = AddWithOverflow(copy _4, const 1_i32)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb3 [label="assert"];
+    bb2 -> return [label="return"];
+    bb3 -> bb4 [label="assert"];
+    bb4 -> bb2 [label="assert"];
+}

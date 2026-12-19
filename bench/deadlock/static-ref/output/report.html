@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ConcBugDetector Verification Report</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --danger: #f87171;
+    --warn: #fbbf24; --ok: #4ade80; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc; --panel: #ffffff; --panel-2: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #0284c7; --danger: #dc2626;
+      --warn: #d97706; --ok: #16a34a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .metrics { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+  .metric strong { color: var(--text); font-size: 15px; margin-right: 4px; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+  .badge-err { background: rgba(248,113,113,.15); color: var(--danger); border: 1px solid var(--danger); }
+  .badge-ok { background: rgba(74,222,128,.15); color: var(--ok); border: 1px solid var(--ok); }
+  .layout { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 68px); }
+  .sidebar { border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; background: var(--panel-2); }
+  .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .incident-item { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px; cursor: pointer; background: var(--panel); transition: border-color .15s; }
+  .incident-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .incident-code { font-family: var(--mono); font-size: 11px; color: var(--danger); font-weight: 700; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  tr.step-row { cursor: pointer; }
+  tr.step-row.active { background: rgba(56,189,248,.16); }
+  pre.code { font-family: var(--mono); font-size: 12px; line-height: 1.5; background: var(--panel-2); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 0; border: 1px solid var(--border); }
+  .code-line { display: block; padding: 0 6px; }
+  .code-line.hl { background: rgba(248,113,113,.22); border-left: 3px solid var(--danger); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .grid-2 { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 280px; background: var(--panel-2); border-radius: 8px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h2 style="margin:0;font-size:18px;">ConcBugDetector Report — <span id="crate-name"></span></h2>
+    <div style="font-size:12px;color:var(--muted);margin-top:2px;">Modes: <span id="modes"></span> | Confidence: <span id="confidence"></span></div>
+  </div>
+  <div class="metrics" id="metrics-bar"></div>
+</header>
+<div class="layout">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main" id="main"></main>
+</div>
+<script>
+const DATA = {"bugCount":2,"confidence":"High","crateName":"static-ref","files":{"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs":"// Copyright 2016 lazy-static.rs Developers\n//\n// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or\n// https://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or\n// https://opensource.org/licenses/MIT>, at your option. This file may not be\n// copied, modified, or distributed except according to those terms.\n\n/*!\n<div class=\"warning\">\n\nThis crate has been replaced by the [`LazyLock`] type, which is stable since Rust 1.80.0 with a slightly different syntax. Barring breakages and security fixes, this crate will no longer be updated.\n\n[`LazyLock`]: https://doc.rust-lang.org/std/sync/struct.LazyLock.html\n\n<\/div>\n\nA macro for declaring lazily evaluated statics.\n\nUsing this macro, it is possible to have `static`s that require code to be\nexecuted at runtime in order to be initialized.\nThis includes anything requiring heap allocations, like vectors or hash maps,\nas well as anything that requires function calls to be computed.\n\n# Syntax\n\n```ignore\nlazy_static! {\n    [pub] static ref NAME_1: TYPE_1 = EXPR_1;\n    [pub] static ref NAME_2: TYPE_2 = EXPR_2;\n    ...\n    [pub] static ref NAME_N: TYPE_N = EXPR_N;\n}\n```\n\nAttributes (including doc comments) are supported as well:\n\n```rust\nuse lazy_static::lazy_static;\n\n# fn main() {\nlazy_static! {\n    /// This is an example of using doc comment attributes\n    static ref EXAMPLE: u8 = 42;\n}\n# }\n```\n\n# Semantics\n\nFor a given `static ref NAME: TYPE = EXPR;`, the macro generates a unique type that\nimplements `Deref<TYPE>` and stores it in a static with name `NAME`. (Attributes end up\nattaching to this type.)\n\nOn first deref, `EXPR` gets evaluated and stored internally, such that all further derefs\ncan return a reference to the same object. Note that this can lead to deadlocks\nif you have multiple lazy statics that depend on each other in their initialization.\n\nApart from the lazy initialization, the resulting \"static ref\" variables\nhave generally the same properties as regular \"static\" variables:\n\n- Any type in them needs to fulfill the `Sync` trait.\n- If the type has a destructor, then it will not run when the process exits.\n\n# Example\n\nUsing the macro:\n\n```rust\nuse lazy_static::lazy_static;\nuse std::collections::HashMap;\n\nlazy_static! {\n    static ref HASHMAP: HashMap<u32, &'static str> = {\n        let mut m = HashMap::new();\n        m.insert(0, \"foo\");\n        m.insert(1, \"bar\");\n        m.insert(2, \"baz\");\n        m\n    };\n    static ref COUNT: usize = HASHMAP.len();\n    static ref NUMBER: u32 = times_two(21);\n}\n\nfn times_two(n: u32) -> u32 { n * 2 }\n\nfn main() {\n    println!(\"The map has {} entries.\", *COUNT);\n    println!(\"The entry for `0` is \\\"{}\\\".\", HASHMAP.get(&0).unwrap());\n    println!(\"A expensive calculation on a static results in: {}.\", *NUMBER);\n}\n```\n\n# Implementation details\n\nThe `Deref` implementation uses a hidden static variable that is guarded by an atomic check on each access.\n\n# Cargo features\n\nThis crate provides one cargo feature:\n\n- `spin_no_std`: This allows using this crate in a no-std environment, by depending on the standalone `spin` crate.\n\n*/\n\n#![doc(html_root_url = \"https://docs.rs/lazy_static/1.5.1\")]\n#![no_std]\n\n#[cfg(doctest)]\n#[macro_use]\nextern crate doc_comment;\n\n#[cfg(doctest)]\ndoctest!(\"../README.md\");\n\n#[cfg_attr(feature = \"spin_no_std\", path = \"core_lazy.rs\")]\n#[cfg_attr(not(feature = \"spin_no_std\"), path = \"inline_lazy.rs\")]\n#[doc(hidden)]\npub mod lazy;\n\n#[doc(hidden)]\npub use core::ops::Deref as __Deref;\n\n#[macro_export(local_inner_macros)]\n#[doc(hidden)]\nmacro_rules! __lazy_static_internal {\n    // optional visibility restrictions are wrapped in `()` to allow for\n    // explicitly passing otherwise implicit information about private items\n    ($(#[$attr:meta])* ($($vis:tt)*) static ref $N:ident : $T:ty = $e:expr; $($t:tt)*) => {\n        __lazy_static_internal!(@MAKE TY, $(#[$attr])*, ($($vis)*), $N);\n        __lazy_static_internal!(@TAIL, $N : $T = $e);\n        lazy_static!($($t)*);\n    };\n    (@TAIL, $N:ident : $T:ty = $e:expr) => {\n        impl $crate::__Deref for $N {\n            type Target = $T;\n            fn deref(&self) -> &$T {\n                #[inline(always)]\n                fn __static_ref_initialize() -> $T { $e }\n\n                #[inline(always)]\n                fn __stability() -> &'static $T {\n                    __lazy_static_create!(LAZY, $T);\n                    LAZY.get(__static_ref_initialize)\n                }\n                __stability()\n            }\n        }\n        impl $crate::LazyStatic for $N {\n            fn initialize(lazy: &Self) {\n                let _ = &**lazy;\n            }\n        }\n    };\n    // `vis` is wrapped in `()` to prevent parsing ambiguity\n    (@MAKE TY, $(#[$attr:meta])*, ($($vis:tt)*), $N:ident) => {\n        #[allow(missing_copy_implementations)]\n        #[allow(non_camel_case_types)]\n        #[allow(dead_code)]\n        $(#[$attr])*\n        $($vis)* struct $N {__private_field: ()}\n        #[doc(hidden)]\n        #[allow(non_upper_case_globals)]\n        $($vis)* static $N: $N = $N {__private_field: ()};\n    };\n    () => ()\n}\n\n#[macro_export(local_inner_macros)]\nmacro_rules! lazy_static {\n    ($(#[$attr:meta])* static ref $N:ident : $T:ty = $e:expr; $($t:tt)*) => {\n        // use `()` to explicitly forward the information about private items\n        __lazy_static_internal!($(#[$attr])* () static ref $N : $T = $e; $($t)*);\n    };\n    ($(#[$attr:meta])* pub static ref $N:ident : $T:ty = $e:expr; $($t:tt)*) => {\n        __lazy_static_internal!($(#[$attr])* (pub) static ref $N : $T = $e; $($t)*);\n    };\n    ($(#[$attr:meta])* pub ($($vis:tt)+) static ref $N:ident : $T:ty = $e:expr; $($t:tt)*) => {\n        __lazy_static_internal!($(#[$attr])* (pub ($($vis)+)) static ref $N : $T = $e; $($t)*);\n    };\n    () => ()\n}\n\n/// Support trait for enabling a few common operations on lazy static values.\n///\n/// This is implemented by each defined lazy static, and\n/// used by the free functions in this crate.\npub trait LazyStatic {\n    #[doc(hidden)]\n    fn initialize(lazy: &Self);\n}\n\n/// Takes a shared reference to a lazy static and initializes\n/// it if it has not been already.\n///\n/// This can be used to control the initialization point of a lazy static.\n///\n/// Example:\n///\n/// ```rust\n/// use lazy_static::lazy_static;\n///\n/// lazy_static! {\n///     static ref BUFFER: Vec<u8> = (0..255).collect();\n/// }\n///\n/// fn main() {\n///     lazy_static::initialize(&BUFFER);\n///\n///     // ...\n///     work_with_initialized_data(&BUFFER);\n/// }\n/// # fn work_with_initialized_data(_: &[u8]) {}\n/// ```\npub fn initialize<T: LazyStatic>(lazy: &T) {\n    LazyStatic::initialize(lazy);\n}\n","src\\main.rs":"use std::sync::Mutex;\nuse std::sync::Arc;\n#[macro_use]\nextern crate lazy_static;\n\nlazy_static! {\n    static ref GRAPH_ACQUIRE_LOCK: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));\n}\n\nfn main() {\n    let _tmp = GRAPH_ACQUIRE_LOCK.lock().unwrap();\n    let _tmp2 = GRAPH_ACQUIRE_LOCK.lock().unwrap();\n}\n"},"incidents":[{"category":"deadlock","code":"PN001","contextSwitches":12,"elidedNoop":6,"hint":"Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.","index":1,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":10,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":2,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":12,"fromKind":"p","style":"Input(1)","to":4,"toKind":"t"},{"from":4,"fromKind":"t","style":"Output","to":4,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":5,"toKind":"t"},{"from":14,"fromKind":"p","style":"Input(1)","to":7,"toKind":"t"},{"from":7,"fromKind":"t","style":"Output","to":6,"toKind":"p"},{"from":7,"fromKind":"p","style":"Input(1)","to":8,"toKind":"t"},{"from":15,"fromKind":"p","style":"Input(1)","to":10,"toKind":"t"},{"from":10,"fromKind":"t","style":"Output","to":22,"toKind":"p"},{"from":22,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":9,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":16,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":13,"fromKind":"t","style":"Output","to":24,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":11,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":5,"toKind":"p"},{"from":5,"fromKind":"t","style":"Output","to":13,"toKind":"p"},{"from":5,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":8,"fromKind":"t","style":"Output","to":21,"toKind":"p"},{"from":8,"fromKind":"t","style":"Output","to":3,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":23,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":3,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":10,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_start","row":0},{"id":2,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_end","row":1},{"id":3,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_start","row":2},{"id":4,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_end","row":3},{"id":5,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_start","row":4},{"id":6,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_end","row":5},{"id":7,"initial":1,"kind":"control","name":"main_start","row":6},{"id":9,"initial":1,"kind":"resource","name":"_tmp#0","row":7},{"id":10,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_ret_join","row":8},{"id":11,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_bb0_call0_wait","row":9},{"id":12,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_ret_join","row":10},{"id":13,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_bb0_call0_wait","row":11},{"id":14,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_ret_join","row":12},{"id":15,"initial":0,"kind":"control","name":"main_bb3","row":13},{"id":16,"initial":0,"kind":"control","name":"main_bb7","row":14},{"id":21,"initial":0,"kind":"control","name":"main_bb0_call0_wait","row":15},{"id":22,"initial":0,"kind":"wait","name":"main_bb3_lock_wait","row":16},{"id":23,"initial":0,"kind":"control","name":"main_bb4_call0_wait","row":17},{"id":24,"initial":0,"kind":"wait","name":"main_bb7_lock_wait","row":18}],"transitions":[{"id":0,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_start_t","row":0},{"id":1,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_return","row":1},{"id":2,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_start_t","row":2},{"id":4,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_return","row":3},{"id":5,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_start_t","row":4},{"id":7,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_return","row":5},{"id":8,"label":"enter","name":"main_start_t","row":6},{"id":10,"label":"try_lock","name":"main_bb3_lock_enter","row":7},{"id":11,"label":"lock","name":"main_bb3_lock_ret","row":8},{"id":13,"label":"try_lock","name":"main_bb7_lock_enter","row":9}]},"severity":"Error","spans":[{"endLine":12,"file":"src\\main.rs","label":"main (T3) blocked waiting for `_tmp#0`","primary":true,"startLine":12}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\main.rs","fromState":0,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":1,"toState":1,"transId":8,"unitName":"T3 (main)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":1,"isLoopEntry":false,"line":145,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17","stepNo":2,"toState":2,"transId":2,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":2,"isLoopEntry":false,"line":143,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21","stepNo":3,"toState":3,"transId":5,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":3,"isLoopEntry":false,"line":7,"loc":"src\\main.rs:7:64","stepNo":4,"toState":4,"transId":0,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"enter"},{"contextSwitch":false,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":4,"isLoopEntry":false,"line":138,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58","stepNo":5,"toState":5,"transId":1,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":6,"isLoopEntry":false,"line":144,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18","stepNo":6,"toState":7,"transId":7,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":8,"isLoopEntry":false,"line":146,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14","stepNo":7,"toState":9,"transId":4,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"return"},{"contextSwitch":true,"description":"try write/excl lock `_tmp#0`","file":"src\\main.rs","fromState":10,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":8,"toState":11,"transId":10,"unitName":"T3 (main)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `_tmp#0`","file":"src\\main.rs","fromState":11,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":9,"toState":12,"transId":11,"unitName":"T3 (main)","verb":"lock"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":12,"isLoopEntry":false,"line":145,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17","stepNo":10,"toState":13,"transId":2,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":13,"isLoopEntry":false,"line":143,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21","stepNo":11,"toState":14,"transId":5,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":14,"isLoopEntry":false,"line":7,"loc":"src\\main.rs:7:64","stepNo":12,"toState":15,"transId":0,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"enter"},{"contextSwitch":false,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":15,"isLoopEntry":false,"line":138,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58","stepNo":13,"toState":16,"transId":1,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":17,"isLoopEntry":false,"line":144,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18","stepNo":14,"toState":18,"transId":7,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":19,"isLoopEntry":false,"line":146,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14","stepNo":15,"toState":20,"transId":4,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"return"},{"contextSwitch":true,"description":"try write/excl lock `_tmp#0`","file":"src\\main.rs","fromState":21,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:17","stepNo":16,"toState":22,"transId":13,"unitName":"T3 (main)","verb":"try_lock"}],"summary":"main (T3) holds [_tmp#0] and waits for `_tmp#0`","title":"Deadlock detected (1 execution unit(s) permanently blocked at S22)","waitFor":[{"holder":"T3 (main)","resource":"_tmp#0","unit":"T3 (main)"}]},{"category":"deadlock","code":"PN004","contextSwitches":12,"elidedNoop":6,"hint":"Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.","index":2,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":10,"fromKind":"p","style":"Input(1)","to":1,"toKind":"t"},{"from":1,"fromKind":"t","style":"Output","to":2,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":12,"fromKind":"p","style":"Input(1)","to":4,"toKind":"t"},{"from":4,"fromKind":"t","style":"Output","to":4,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":5,"toKind":"t"},{"from":14,"fromKind":"p","style":"Input(1)","to":7,"toKind":"t"},{"from":7,"fromKind":"t","style":"Output","to":6,"toKind":"p"},{"from":7,"fromKind":"p","style":"Input(1)","to":8,"toKind":"t"},{"from":15,"fromKind":"p","style":"Input(1)","to":10,"toKind":"t"},{"from":10,"fromKind":"t","style":"Output","to":22,"toKind":"p"},{"from":22,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":9,"fromKind":"p","style":"Input(1)","to":11,"toKind":"t"},{"from":16,"fromKind":"p","style":"Input(1)","to":13,"toKind":"t"},{"from":13,"fromKind":"t","style":"Output","to":24,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":11,"toKind":"p"},{"from":2,"fromKind":"t","style":"Output","to":5,"toKind":"p"},{"from":5,"fromKind":"t","style":"Output","to":13,"toKind":"p"},{"from":5,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":8,"fromKind":"t","style":"Output","to":21,"toKind":"p"},{"from":8,"fromKind":"t","style":"Output","to":3,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":23,"toKind":"p"},{"from":11,"fromKind":"t","style":"Output","to":3,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":10,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_start","row":0},{"id":2,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_end","row":1},{"id":3,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_start","row":2},{"id":4,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_end","row":3},{"id":5,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_start","row":4},{"id":6,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_end","row":5},{"id":7,"initial":1,"kind":"control","name":"main_start","row":6},{"id":9,"initial":1,"kind":"resource","name":"_tmp#0","row":7},{"id":10,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_ret_join","row":8},{"id":11,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_bb0_call0_wait","row":9},{"id":12,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_ret_join","row":10},{"id":13,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_bb0_call0_wait","row":11},{"id":14,"initial":0,"kind":"control","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_ret_join","row":12},{"id":15,"initial":0,"kind":"control","name":"main_bb3","row":13},{"id":16,"initial":0,"kind":"control","name":"main_bb7","row":14},{"id":21,"initial":0,"kind":"control","name":"main_bb0_call0_wait","row":15},{"id":22,"initial":0,"kind":"wait","name":"main_bb3_lock_wait","row":16},{"id":23,"initial":0,"kind":"control","name":"main_bb4_call0_wait","row":17},{"id":24,"initial":0,"kind":"wait","name":"main_bb7_lock_wait","row":18}],"transitions":[{"id":0,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_start_t","row":0},{"id":1,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize_return","row":1},{"id":2,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_start_t","row":2},{"id":4,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref_return","row":3},{"id":5,"label":"enter","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_start_t","row":4},{"id":7,"label":"return","name":"<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability_return","row":5},{"id":8,"label":"enter","name":"main_start_t","row":6},{"id":10,"label":"try_lock","name":"main_bb3_lock_enter","row":7},{"id":11,"label":"lock","name":"main_bb3_lock_ret","row":8},{"id":13,"label":"try_lock","name":"main_bb7_lock_enter","row":9}]},"severity":"Error","spans":[{"endLine":12,"file":"src\\main.rs","label":"re-entrant lock attempt on `_tmp#0`","primary":true,"startLine":12}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\main.rs","fromState":0,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":1,"toState":1,"transId":8,"unitName":"T3 (main)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":1,"isLoopEntry":false,"line":145,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17","stepNo":2,"toState":2,"transId":2,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":2,"isLoopEntry":false,"line":143,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21","stepNo":3,"toState":3,"transId":5,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":3,"isLoopEntry":false,"line":7,"loc":"src\\main.rs:7:64","stepNo":4,"toState":4,"transId":0,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"enter"},{"contextSwitch":false,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":4,"isLoopEntry":false,"line":138,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58","stepNo":5,"toState":5,"transId":1,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":6,"isLoopEntry":false,"line":144,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18","stepNo":6,"toState":7,"transId":7,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":8,"isLoopEntry":false,"line":146,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14","stepNo":7,"toState":9,"transId":4,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"return"},{"contextSwitch":true,"description":"try write/excl lock `_tmp#0`","file":"src\\main.rs","fromState":10,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":8,"toState":11,"transId":10,"unitName":"T3 (main)","verb":"try_lock"},{"contextSwitch":false,"description":"acquired `_tmp#0`","file":"src\\main.rs","fromState":11,"isLoopEntry":false,"line":11,"loc":"src\\main.rs:11:16","stepNo":9,"toState":12,"transId":11,"unitName":"T3 (main)","verb":"lock"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":12,"isLoopEntry":false,"line":145,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17","stepNo":10,"toState":13,"transId":2,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":13,"isLoopEntry":false,"line":143,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21","stepNo":11,"toState":14,"transId":5,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":14,"isLoopEntry":false,"line":7,"loc":"src\\main.rs:7:64","stepNo":12,"toState":15,"transId":0,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"enter"},{"contextSwitch":false,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":15,"isLoopEntry":false,"line":138,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58","stepNo":13,"toState":16,"transId":1,"unitName":"T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":17,"isLoopEntry":false,"line":144,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18","stepNo":14,"toState":18,"transId":7,"unitName":"T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)","verb":"return"},{"contextSwitch":true,"description":"return from execution unit","file":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs","fromState":19,"isLoopEntry":false,"line":146,"loc":"C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14","stepNo":15,"toState":20,"transId":4,"unitName":"T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)","verb":"return"},{"contextSwitch":true,"description":"try write/excl lock `_tmp#0`","file":"src\\main.rs","fromState":21,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:17","stepNo":16,"toState":22,"transId":13,"unitName":"T3 (main)","verb":"try_lock"}],"summary":"main (T3) attempts to re-acquire non-reentrant lock `_tmp#0` while already holding it.","title":"Double-lock on `_tmp#0` in main (T3)","waitFor":[]}],"modes":"Deadlock","stats":{"checkMs":0.8153,"edges":22,"lpPruned":0,"pInvariants":6,"places":26,"states":23,"transitions":20,"truncated":false},"warnings":[{"kind":"CleanupPathSimplified { func_name: \"main\" }","message":"CleanupPathSimplified { func_name: \"main\" }"}]};
+let selectedIdx = 0;
+let activeStep = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function init() {
+  document.getElementById("crate-name").textContent = DATA.crateName;
+  document.getElementById("modes").textContent = DATA.modes;
+  document.getElementById("confidence").textContent = DATA.confidence;
+  const st = DATA.stats || {};
+  const badgeClass = DATA.bugCount > 0 ? "badge-err" : "badge-ok";
+  const badgeTxt = DATA.bugCount > 0 ? DATA.bugCount + " Bug(s) Found" : "0 Bugs (OK)";
+  document.getElementById("metrics-bar").innerHTML =
+    `<span class="badge ${badgeClass}">${badgeTxt}</span>` +
+    `<span class="metric"><strong>${st.states||0}</strong>states</span>` +
+    `<span class="metric"><strong>${st.edges||0}</strong>edges</span>` +
+    `<span class="metric"><strong>${st.pInvariants||0}</strong>P-invariants</span>` +
+    `<span class="metric"><strong>${(st.checkMs||0).toFixed(1)}ms</strong>check</span>`;
+  renderSidebar();
+  renderMain();
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight") stepBy(1);
+    if (e.key === "ArrowLeft") stepBy(-1);
+  });
+}
+
+function stepBy(delta) {
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc || !inc.steps || inc.steps.length === 0) return;
+  activeStep = Math.max(0, Math.min(inc.steps.length - 1, activeStep + delta));
+  renderMain();
+}
+
+function renderSidebar() {
+  const sb = document.getElementById("sidebar");
+  if (!DATA.incidents || DATA.incidents.length === 0) {
+    sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${DATA.stats.states||0} reachable states.</p></div>`;
+    return;
+  }
+  sb.innerHTML = DATA.incidents.map((inc, i) =>
+    `<div class="incident-item ${i===selectedIdx?'active':''}" onclick="selectIncident(${i})">` +
+    `<div class="incident-code">#${inc.index} · ${esc(inc.code)} (${esc(inc.category)})</div>` +
+    `<div style="font-size:13px;font-weight:600;margin-top:4px">${esc(inc.title)}</div>` +
+    `</div>`
+  ).join("");
+}
+
+function selectIncident(i) {
+  selectedIdx = i;
+  activeStep = 0;
+  renderSidebar();
+  renderMain();
+}
+
+function renderCodeSnippet(inc) {
+  const step = inc.steps && inc.steps[activeStep];
+  const targetFile = (step && step.file) || (inc.spans[0] && inc.spans[0].file);
+  const targetLine = (step && step.line > 0 ? step.line : (inc.spans[0] && inc.spans[0].startLine)) || 0;
+  if (!targetFile || !DATA.files[targetFile]) {
+    return `<pre class="code">Source preview unavailable for this span.</pre>`;
+  }
+  const lines = DATA.files[targetFile].split("\n");
+  const start = Math.max(1, targetLine - 8);
+  const end = Math.min(lines.length, targetLine + 8);
+  let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc(targetFile)}:${targetLine}</div><pre class="code">`;
+  for (let ln = start; ln <= end; ln++) {
+    const cls = ln === targetLine ? "code-line hl" : "code-line";
+    html += `<span class="${cls}">${String(ln).padStart(4," ")} | ${esc(lines[ln-1])}</span>`;
+  }
+  return html + "</pre>";
+}
+
+function renderSvgNet(inc) {
+  const slice = inc.netSlice || { places: [], transitions: [], edges: [] };
+  const ps = slice.places || [], ts = slice.transitions || [], es = slice.edges || [];
+  const step = inc.steps && inc.steps[activeStep];
+  const activeTid = step ? step.transId : -1;
+  const h = Math.max(260, Math.max(ps.length, ts.length) * 44 + 40);
+  const pPos = {}, tPos = {};
+  let svg = `<svg viewBox="0 0 640 ${h}">`;
+  ps.forEach((p, i) => {
+    const x = 90, y = 32 + i * 40;
+    pPos[p.id] = { x, y };
+    const fill = p.kind === "wait" ? "#ef4444" : p.kind === "resource" ? "#f59e0b" : "#38bdf8";
+    svg += `<circle cx="${x}" cy="${y}" r="12" fill="${fill}" fill-opacity="0.2" stroke="${fill}" stroke-width="2"/>`;
+    svg += `<text x="${x+18}" y="${y+4}" fill="currentColor" font-size="11">${esc(p.name.slice(0,22))}</text>`;
+  });
+  ts.forEach((t, i) => {
+    const x = 440, y = 32 + i * 40;
+    tPos[t.id] = { x, y };
+    const isAct = t.id === activeTid;
+    const stroke = isAct ? "#ef4444" : "#64748b";
+    const fill = isAct ? "#ef4444" : "#94a3b8";
+    svg += `<rect x="${x-14}" y="${y-11}" width="28" height="22" rx="4" fill="${fill}" fill-opacity="${isAct?0.45:0.15}" stroke="${stroke}" stroke-width="${isAct?3:1.5}"/>`;
+    svg += `<text x="${x+20}" y="${y+4}" fill="currentColor" font-size="11">${esc(t.label)}</text>`;
+  });
+  es.forEach((e) => {
+    const a = e.fromKind === "p" ? pPos[e.from] : tPos[e.from];
+    const b = e.toKind === "p" ? pPos[e.to] : tPos[e.to];
+    if (!a || !b) return;
+    svg += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#64748b" stroke-opacity="0.5" stroke-width="1.3"/>`;
+  });
+  return svg + "</svg>";
+}
+
+function renderMain() {
+  const main = document.getElementById("main");
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc) {
+    main.innerHTML = `<div class="card"><h3>Verification Summary</h3><p style="color:var(--muted)">No findings reported.</p></div>`;
+    return;
+  }
+  const waitHtml = (inc.waitFor && inc.waitFor.length)
+    ? `<div class="card"><strong>Wait-For Dependencies</strong><ul>` +
+      inc.waitFor.map(w => `<li>${esc(w.unit)} waits on <code>${esc(w.resource)}</code>${w.holder ? " held by " + esc(w.holder) : ""}</li>`).join("") +
+      `</ul></div>`
+    : "";
+  const stepsHtml = (inc.steps || []).map((st, idx) =>
+    `<tr class="step-row ${idx===activeStep?'active':''}" onclick="activeStep=${idx};renderMain()">` +
+    `<td>${st.stepNo}${st.isLoopEntry?' ↻':st.contextSwitch?' ⚡':''}</td>` +
+    `<td>${esc(st.unitName)}</td><td>${esc(st.description)}</td><td><code>${esc(st.loc)}</code></td></tr>`
+  ).join("");
+  main.innerHTML =
+    `<div class="card">` +
+    `<div class="incident-code">${esc(inc.code)} · ${esc(inc.severity)}</div>` +
+    `<h3 style="margin:6px 0">${esc(inc.title)}</h3>` +
+    `<p style="margin:6px 0;color:var(--muted)">${esc(inc.summary)}</p>` +
+    `<div style="font-size:13px;color:var(--ok)">Hint: ${esc(inc.hint)}</div>` +
+    `</div>` +
+    waitHtml +
+    `<div class="grid-2">` +
+    `<div class="card"><div class="controls"><strong>Source Focus</strong>` +
+    `<button onclick="stepBy(-1)">◀ Prev</button><button onclick="stepBy(1)">Next ▶</button>` +
+    `<span style="font-size:12px;color:var(--muted)">Step ${(inc.steps.length?activeStep+1:0)}/${inc.steps.length} (←/→ keys)</span></div>` +
+    renderCodeSnippet(inc) + `</div>` +
+    `<div class="card"><strong>Petri-Net Slice</strong><div style="margin-top:8px">${renderSvgNet(inc)}</div></div>` +
+    `</div>` +
+    `<div class="card"><strong>Counterexample Swimlane (${inc.contextSwitches} context switches, ${inc.elidedNoop} elided)</strong>` +
+    `<table><thead><tr><th>#</th><th>Execution Unit</th><th>Action</th><th>Location</th></tr></thead><tbody>${stepsHtml}</tbody></table></div>`;
+}
+
+init();
+</script>
+</body>
+</html>

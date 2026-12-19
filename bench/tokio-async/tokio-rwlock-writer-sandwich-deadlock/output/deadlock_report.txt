@@ -1,0 +1,136 @@
+=== ConcBugDetector Report ===
+Crate: tokio-rwlock-writer-sandwich-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: Medium
+Verification stats: P-invariants=13, LP-pruned=0, check-time=2.80ms
+
+[PN001] Error: [#1] Deadlock detected (5 execution unit(s) permanently blocked at S306)
+    ╭─[ src\main.rs:15:20 ]
+    │
+ 13 │             let _r3 = rw3.read().await;
+    │                                  ──┬──  
+    │                                    ╰──── main::{closure#0}::{closure#0}::{closure#0} (T2) blocked waiting for `_r1#0`
+    │ 
+ 15 │         let _ = h3.await;
+    │                    ──┬──  
+    │                      ╰──── main::{closure#0}::{closure#0} (T0) blocked waiting for `blocked control point`
+    │ 
+ 20 │         let _w = rw2.write().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#1} (T3) blocked waiting for `_r1#0`
+    │ 
+ 23 │     let _ = h1.await;
+    │                ──┬──  
+    │                  ╰──── main::{closure#0} (T1) blocked waiting for `blocked control point`
+ 24 │     let _ = h2.await;
+    │     ────────┬────────  
+    │             ╰────────── main (T4) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main::{closure#0}::{closure#0} (T0) holds [_r1#0] and blocked; main::{closure#0} (T1) blocked; main::{closure#0}::{closure#0}::{closure#0} (T2) waits for `_r1#0`; main::{closure#0}::{closure#1} (T3) waits for `_r1#0`; main (T4) blocked
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}::{closure#0}::{closure#0}) ──waits(_r1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T3 (main::{closure#0}::{closure#1}) ──waits(_r1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T4 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (12 steps, 5 context switches, 7 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T4 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:9:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:9:27
+     5 | T0 (main::{closure#0}... |   try read lock `_r1#0`          | src\main.rs:10:30
+     6 | T0 (main::{closure#0}... |   read-acquired `_r1#0`          | src\main.rs:10:30
+     7 | T0 (main::{closure#0}... |   spawn task `main::{closure#... | src\main.rs:12:18
+     8 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     9 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:12:31
+    10 | T2 (main::{closure#0}... |   try read lock `_r1#0`          | src\main.rs:13:34
+    11 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+    12 | T3 (main::{closure#0}... |   try write/excl lock `_r1#0`    | src\main.rs:20:30
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0}::{closure#0}::{closure#0} (T2) permanently blocked on `_r1#0`
+    ╭─[ src\main.rs:13:34 ]
+    │
+ 13 │             let _r3 = rw3.read().await;
+    │                                  ──┬──  
+    │                                    ╰──── main::{closure#0}::{closure#0}::{closure#0} (T2) becomes permanently stuck on `_r1#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S248, main::{closure#0}::{closure#0}::{closure#0} (T2) cannot ever acquire `_r1#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}::{closure#0}::{closure#0}) ──waits(_r1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T3 (main::{closure#0}::{closure#1}) ──waits(_r1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T4 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (12 steps, 5 context switches, 5 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T4 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:9:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:9:27
+     5 | T0 (main::{closure#0}... |   try read lock `_r1#0`          | src\main.rs:10:30
+     6 | T0 (main::{closure#0}... |   read-acquired `_r1#0`          | src\main.rs:10:30
+     7 | T0 (main::{closure#0}... |   spawn task `main::{closure#... | src\main.rs:12:18
+     8 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     9 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:12:31
+    10 | T2 (main::{closure#0}... |   try read lock `_r1#0`          | src\main.rs:13:34
+    11 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+    12 | T3 (main::{closure#0}... |   try write/excl lock `_r1#0`    | src\main.rs:20:30
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main::{closure#0}::{closure#1} (T3) permanently blocked on `_r1#0`
+    ╭─[ src\main.rs:20:30 ]
+    │
+ 20 │         let _w = rw2.write().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#1} (T3) becomes permanently stuck on `_r1#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S82, main::{closure#0}::{closure#1} (T3) cannot ever acquire `_r1#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T3 (main::{closure#0}::{closure#1}) ──waits(_r1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T4 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (9 steps, 4 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T4 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:9:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:9:27
+     5 | T0 (main::{closure#0}... |   try read lock `_r1#0`          | src\main.rs:10:30
+     6 | T0 (main::{closure#0}... |   read-acquired `_r1#0`          | src\main.rs:10:30
+     7 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     8 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+     9 | T3 (main::{closure#0}... |   try write/excl lock `_r1#0`    | src\main.rs:20:30
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (11):
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::RwLock::<T>::read" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::RwLock::<T>::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::RwLock::<T>::write" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }

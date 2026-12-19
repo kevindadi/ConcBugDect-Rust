@@ -1,0 +1,100 @@
+=== ConcBugDetector Report ===
+Crate: issue71
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: High
+Verification stats: P-invariants=8, LP-pruned=0, check-time=1.19ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S51)
+    ╭─[ src\main.rs:11:18 ]
+    │
+ 11 │         let _a = mut_a_clone.lock().unwrap();
+    │                  ─────────────┬─────────────  
+    │                               ╰─────────────── main::{closure#0} (T0) blocked waiting for `_a#1`
+    │ 
+ 17 │         let _b = mut_b.lock().unwrap();
+    │                  ──────────┬──────────  
+    │                            ╰──────────── main (T1) blocked waiting for `_b#0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main::{closure#0} (T0) holds [_b#0] and waits for `_a#1`; main (T1) holds [_a#1] and waits for `_b#0`
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(_a#1)──▶ T1 (main)
+    T1 (main) ──waits(_b#0)──▶ T0 (main::{closure#0})
+  Execution Timeline (9 steps, 2 context switches, 8 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:4:26
+     2 | T1 (main)                |   spawn task `main::{closure#... | src\main.rs:9:5
+     3 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:32
+     4 | T0 (main::{closure#0})   |   try write/excl lock `_b#0`     | src\main.rs:10:18
+     5 | T0 (main::{closure#0})   |   acquired `_b#0`                | src\main.rs:10:18
+     6 | T0 (main::{closure#0})   |   try write/excl lock `_a#1`     | src\main.rs:11:18
+     7 | T1 (main)                | ⚡try write/excl lock `_a#1`      | src\main.rs:16:18
+     8 | T1 (main)                |   acquired `_a#1`                | src\main.rs:16:18
+     9 | T1 (main)                |   try write/excl lock `_b#0`     | src\main.rs:17:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0} (T0) permanently blocked on `_a#1`
+    ╭─[ src\main.rs:11:18 ]
+    │
+ 11 │         let _a = mut_a_clone.lock().unwrap();
+    │                  ─────────────┬─────────────  
+    │                               ╰─────────────── main::{closure#0} (T0) becomes permanently stuck on `_a#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S46, main::{closure#0} (T0) cannot ever acquire `_a#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(_a#1)──▶ T1 (main)
+    T1 (main) ──waits(_b#0)──▶ T0 (main::{closure#0})
+  Execution Timeline (8 steps, 2 context switches, 8 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:4:26
+     2 | T1 (main)                |   spawn task `main::{closure#... | src\main.rs:9:5
+     3 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:32
+     4 | T0 (main::{closure#0})   |   try write/excl lock `_b#0`     | src\main.rs:10:18
+     5 | T0 (main::{closure#0})   |   acquired `_b#0`                | src\main.rs:10:18
+     6 | T0 (main::{closure#0})   |   try write/excl lock `_a#1`     | src\main.rs:11:18
+     7 | T1 (main)                | ⚡try write/excl lock `_a#1`      | src\main.rs:16:18
+     8 | T1 (main)                |   acquired `_a#1`                | src\main.rs:16:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main (T1) permanently blocked on `_b#0`
+    ╭─[ src\main.rs:17:18 ]
+    │
+ 17 │         let _b = mut_b.lock().unwrap();
+    │                  ──────────┬──────────  
+    │                            ╰──────────── main (T1) becomes permanently stuck on `_b#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S47, main (T1) cannot ever acquire `_b#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(_a#1)──▶ T1 (main)
+    T1 (main) ──waits(_b#0)──▶ T0 (main::{closure#0})
+  Execution Timeline (8 steps, 2 context switches, 8 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:4:26
+     2 | T1 (main)                |   spawn task `main::{closure#... | src\main.rs:9:5
+     3 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:9:32
+     4 | T0 (main::{closure#0})   |   try write/excl lock `_b#0`     | src\main.rs:10:18
+     5 | T0 (main::{closure#0})   |   acquired `_b#0`                | src\main.rs:10:18
+     6 | T1 (main)                | ⚡try write/excl lock `_a#1`      | src\main.rs:16:18
+     7 | T1 (main)                |   acquired `_a#1`                | src\main.rs:16:18
+     8 | T1 (main)                |   try write/excl lock `_b#0`     | src\main.rs:17:18
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (2):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }

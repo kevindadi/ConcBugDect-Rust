@@ -1,0 +1,27 @@
+digraph MIR_Foo__foo {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_6 = &((*_1).0: std::sync::Arc\\\<std::sync::RwLock\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_3 = &_4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_11 = &((*_1).0: std::sync::Arc\\\<std::sync::RwLock\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_8 = &mut _9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_12 = AddWithOverflow(copy (*_7), const 1_i32)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n(*_7) = move (_12.0: i32)\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="1"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="assert"];
+    bb8 -> end_8 [label="drop(_9) -> [return: bb9, unwind: bb12]"];
+    bb9 -> end_9 [label="drop(_4) -> [return: bb10, unwind continue]"];
+    bb10 -> return [label="return"];
+}

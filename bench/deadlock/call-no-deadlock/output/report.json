@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "call-no-deadlock",
+  "findings": [],
+  "modes": "Deadlock",
+  "refined_traces": []
+}

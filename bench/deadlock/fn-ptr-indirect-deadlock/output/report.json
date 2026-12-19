@@ -1,0 +1,187 @@
+{
+  "bug_count": 1,
+  "crate_name": "fn-ptr-indirect-deadlock",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 47,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 78,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 47,
+          "label": "main (T0) blocked waiting for `blocked control point`",
+          "primary": true
+        },
+        {
+          "anchor": 78,
+          "label": "relock (T2) blocked waiting for `_outer#0`",
+          "primary": false
+        }
+      ],
+      "summary": "main (T0) holds [_outer#0] and blocked; relock (T2) waits for `_outer#0`",
+      "title": "Deadlock detected (2 execution unit(s) permanently blocked at S11)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S11",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 1
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 2
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 4
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 7
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 17
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 18
+          }
+        ],
+        "terminal_state": 11
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 1,
+      "elided_noop_count": 3,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S11",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:10:22",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 43,
+          "context_switch": false,
+          "description": "try write/excl lock `_outer#0`",
+          "formatted_loc": "src\\main.rs:16:18",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 4,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 43,
+          "context_switch": false,
+          "description": "acquired `_outer#0`",
+          "formatted_loc": "src\\main.rs:16:18",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 5,
+          "trans": 4,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 73,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:6:14",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 9,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (relock)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 78,
+          "context_switch": false,
+          "description": "try write/excl lock `_outer#0`",
+          "formatted_loc": "src\\main.rs:6:14",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 11,
+          "trans": 18,
+          "unit": 2,
+          "unit_name": "T2 (relock)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": "T0 (main)",
+          "holder_unit": 0,
+          "resource_name": "_outer#0",
+          "unit": 2,
+          "unit_name": "T2 (relock)",
+          "waiting_on": 0
+        }
+      ]
+    }
+  ]
+}

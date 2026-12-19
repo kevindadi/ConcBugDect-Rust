@@ -1,0 +1,1982 @@
+{
+  "bug_count": 4,
+  "crate_name": "conflict",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 60,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 169,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 270,
+          "holding": [
+            1
+          ],
+          "unit": 3,
+          "waiting_on": 2
+        },
+        {
+          "anchor": 370,
+          "holding": [
+            2
+          ],
+          "unit": 4,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 420,
+          "holding": [],
+          "unit": 5,
+          "waiting_on": null
+        },
+        {
+          "anchor": 439,
+          "holding": [],
+          "unit": 6,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 60,
+          "label": "MyStruct::mu_rw1 (T0) blocked waiting for `ret#1`",
+          "primary": true
+        },
+        {
+          "anchor": 169,
+          "label": "main (T2) blocked waiting for `blocked control point`",
+          "primary": false
+        },
+        {
+          "anchor": 270,
+          "label": "MyStruct::rw1_rw2 (T3) blocked waiting for `ret#2`",
+          "primary": false
+        },
+        {
+          "anchor": 370,
+          "label": "MyStruct::rw2_mu (T4) blocked waiting for `mu#0`",
+          "primary": false
+        },
+        {
+          "anchor": 420,
+          "label": "main::{closure#1} (T5) blocked waiting for `blocked control point`",
+          "primary": false
+        },
+        {
+          "anchor": 439,
+          "label": "main::{closure#0} (T6) blocked waiting for `blocked control point`",
+          "primary": false
+        }
+      ],
+      "summary": "MyStruct::mu_rw1 (T0) holds [mu#0] and waits for `ret#1`; main (T2) blocked; MyStruct::rw1_rw2 (T3) holds [ret#1] and waits for `ret#2`; MyStruct::rw2_mu (T4) holds [ret#2] and waits for `mu#0`; main::{closure#1} (T5) blocked; main::{closure#0} (T6) blocked",
+      "title": "Deadlock detected (6 execution unit(s) permanently blocked at S1140)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S1140",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 17
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 15
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 16
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 18
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 19
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 20
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 37
+          },
+          {
+            "from_state": 8,
+            "to_state": 12,
+            "trans": 38
+          },
+          {
+            "from_state": 12,
+            "to_state": 19,
+            "trans": 39
+          },
+          {
+            "from_state": 19,
+            "to_state": 30,
+            "trans": 40
+          },
+          {
+            "from_state": 30,
+            "to_state": 46,
+            "trans": 41
+          },
+          {
+            "from_state": 46,
+            "to_state": 70,
+            "trans": 49
+          },
+          {
+            "from_state": 70,
+            "to_state": 103,
+            "trans": 25
+          },
+          {
+            "from_state": 103,
+            "to_state": 147,
+            "trans": 26
+          },
+          {
+            "from_state": 147,
+            "to_state": 203,
+            "trans": 27
+          },
+          {
+            "from_state": 203,
+            "to_state": 272,
+            "trans": 28
+          },
+          {
+            "from_state": 272,
+            "to_state": 353,
+            "trans": 29
+          },
+          {
+            "from_state": 353,
+            "to_state": 445,
+            "trans": 52
+          },
+          {
+            "from_state": 445,
+            "to_state": 546,
+            "trans": 0
+          },
+          {
+            "from_state": 546,
+            "to_state": 654,
+            "trans": 1
+          },
+          {
+            "from_state": 654,
+            "to_state": 769,
+            "trans": 2
+          },
+          {
+            "from_state": 769,
+            "to_state": 890,
+            "trans": 3
+          },
+          {
+            "from_state": 890,
+            "to_state": 1015,
+            "trans": 5
+          },
+          {
+            "from_state": 1015,
+            "to_state": 1140,
+            "trans": 6
+          }
+        ],
+        "terminal_state": 1140
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 60,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 169,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 246,
+          "holding": [],
+          "unit": 3,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 346,
+          "holding": [],
+          "unit": 4,
+          "waiting_on": 2
+        },
+        {
+          "anchor": 420,
+          "holding": [],
+          "unit": 5,
+          "waiting_on": null
+        },
+        {
+          "anchor": 439,
+          "holding": [],
+          "unit": 6,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            0
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 60,
+          "label": "MyStruct::mu_rw1 (T0) becomes permanently stuck on `ret#1`",
+          "primary": true
+        }
+      ],
+      "summary": "From S479, MyStruct::mu_rw1 (T0) cannot ever acquire `ret#1` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: MyStruct::mu_rw1 (T0) permanently blocked on `ret#1`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 17
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 15
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 16
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 18
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 19
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 20
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 37
+          },
+          {
+            "from_state": 8,
+            "to_state": 12,
+            "trans": 38
+          },
+          {
+            "from_state": 12,
+            "to_state": 20,
+            "trans": 49
+          },
+          {
+            "from_state": 20,
+            "to_state": 33,
+            "trans": 25
+          },
+          {
+            "from_state": 33,
+            "to_state": 52,
+            "trans": 26
+          },
+          {
+            "from_state": 52,
+            "to_state": 80,
+            "trans": 52
+          },
+          {
+            "from_state": 80,
+            "to_state": 117,
+            "trans": 0
+          },
+          {
+            "from_state": 117,
+            "to_state": 165,
+            "trans": 1
+          },
+          {
+            "from_state": 165,
+            "to_state": 225,
+            "trans": 2
+          },
+          {
+            "from_state": 225,
+            "to_state": 298,
+            "trans": 3
+          },
+          {
+            "from_state": 298,
+            "to_state": 384,
+            "trans": 5
+          },
+          {
+            "from_state": 384,
+            "to_state": 479,
+            "trans": 6
+          }
+        ],
+        "terminal_state": 479
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 60,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 169,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 270,
+          "holding": [
+            1
+          ],
+          "unit": 3,
+          "waiting_on": 2
+        },
+        {
+          "anchor": 346,
+          "holding": [],
+          "unit": 4,
+          "waiting_on": 2
+        },
+        {
+          "anchor": 420,
+          "holding": [],
+          "unit": 5,
+          "waiting_on": null
+        },
+        {
+          "anchor": 439,
+          "holding": [],
+          "unit": 6,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            3
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 270,
+          "label": "MyStruct::rw1_rw2 (T3) becomes permanently stuck on `ret#2`",
+          "primary": true
+        }
+      ],
+      "summary": "From S686, MyStruct::rw1_rw2 (T3) cannot ever acquire `ret#2` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: MyStruct::rw1_rw2 (T3) permanently blocked on `ret#2`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 17
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 15
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 16
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 18
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 19
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 20
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 37
+          },
+          {
+            "from_state": 8,
+            "to_state": 12,
+            "trans": 38
+          },
+          {
+            "from_state": 12,
+            "to_state": 20,
+            "trans": 49
+          },
+          {
+            "from_state": 20,
+            "to_state": 33,
+            "trans": 25
+          },
+          {
+            "from_state": 33,
+            "to_state": 52,
+            "trans": 26
+          },
+          {
+            "from_state": 52,
+            "to_state": 79,
+            "trans": 27
+          },
+          {
+            "from_state": 79,
+            "to_state": 115,
+            "trans": 28
+          },
+          {
+            "from_state": 115,
+            "to_state": 162,
+            "trans": 29
+          },
+          {
+            "from_state": 162,
+            "to_state": 222,
+            "trans": 52
+          },
+          {
+            "from_state": 222,
+            "to_state": 295,
+            "trans": 0
+          },
+          {
+            "from_state": 295,
+            "to_state": 380,
+            "trans": 1
+          },
+          {
+            "from_state": 380,
+            "to_state": 474,
+            "trans": 2
+          },
+          {
+            "from_state": 474,
+            "to_state": 576,
+            "trans": 3
+          },
+          {
+            "from_state": 576,
+            "to_state": 686,
+            "trans": 5
+          }
+        ],
+        "terminal_state": 686
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 60,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 169,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 246,
+          "holding": [],
+          "unit": 3,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 370,
+          "holding": [
+            2
+          ],
+          "unit": 4,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 420,
+          "holding": [],
+          "unit": 5,
+          "waiting_on": null
+        },
+        {
+          "anchor": 439,
+          "holding": [],
+          "unit": 6,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            4
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 370,
+          "label": "MyStruct::rw2_mu (T4) becomes permanently stuck on `mu#0`",
+          "primary": true
+        }
+      ],
+      "summary": "From S658, MyStruct::rw2_mu (T4) cannot ever acquire `mu#0` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: MyStruct::rw2_mu (T4) permanently blocked on `mu#0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 17
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 15
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 16
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 18
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 19
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 20
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 37
+          },
+          {
+            "from_state": 8,
+            "to_state": 12,
+            "trans": 38
+          },
+          {
+            "from_state": 12,
+            "to_state": 19,
+            "trans": 39
+          },
+          {
+            "from_state": 19,
+            "to_state": 30,
+            "trans": 40
+          },
+          {
+            "from_state": 30,
+            "to_state": 46,
+            "trans": 41
+          },
+          {
+            "from_state": 46,
+            "to_state": 70,
+            "trans": 49
+          },
+          {
+            "from_state": 70,
+            "to_state": 103,
+            "trans": 25
+          },
+          {
+            "from_state": 103,
+            "to_state": 147,
+            "trans": 26
+          },
+          {
+            "from_state": 147,
+            "to_state": 204,
+            "trans": 52
+          },
+          {
+            "from_state": 204,
+            "to_state": 274,
+            "trans": 0
+          },
+          {
+            "from_state": 274,
+            "to_state": 356,
+            "trans": 1
+          },
+          {
+            "from_state": 356,
+            "to_state": 448,
+            "trans": 2
+          },
+          {
+            "from_state": 448,
+            "to_state": 549,
+            "trans": 3
+          },
+          {
+            "from_state": 549,
+            "to_state": 658,
+            "trans": 5
+          }
+        ],
+        "terminal_state": 658
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 7,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S1140",
+      "steps": [
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:63:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 106,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 15,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 114,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:18:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 158,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T6)",
+          "formatted_loc": "src\\main.rs:66:15",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 19,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 163,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#1}` (T5)",
+          "formatted_loc": "src\\main.rs:69:15",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 20,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 342,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 37,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 38,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "acquired `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 19,
+          "trans": 39,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 358,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:52:9",
+          "from_state": 19,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 30,
+          "trans": 40,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 370,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:54:19",
+          "from_state": 30,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 46,
+          "trans": 41,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 416,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:70:9",
+          "from_state": 46,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 70,
+          "trans": 49,
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 242,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 70,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 103,
+          "trans": 25,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 103,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 147,
+          "trans": 26,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "acquired `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 147,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 203,
+          "trans": 27,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 258,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:40:9",
+          "from_state": 203,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 272,
+          "trans": 28,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 270,
+          "context_switch": false,
+          "description": "try read lock `ret#2`",
+          "formatted_loc": "src\\main.rs:42:19",
+          "from_state": 272,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 353,
+          "trans": 29,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 435,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:67:9",
+          "from_state": 353,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 445,
+          "trans": 52,
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 31,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 445,
+          "is_loop_entry": false,
+          "step_no": 18,
+          "to_state": 546,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 546,
+          "is_loop_entry": false,
+          "step_no": 19,
+          "to_state": 654,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "acquired `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 654,
+          "is_loop_entry": false,
+          "step_no": 20,
+          "to_state": 769,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:23:9",
+          "from_state": 769,
+          "is_loop_entry": false,
+          "step_no": 21,
+          "to_state": 890,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 60,
+          "context_switch": false,
+          "description": "try read lock `ret#1`",
+          "formatted_loc": "src\\main.rs:26:27",
+          "from_state": 1015,
+          "is_loop_entry": false,
+          "step_no": 22,
+          "to_state": 1140,
+          "trans": 6,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T3 (MyStruct::rw1_rw2)",
+          "holder_unit": 3,
+          "resource_name": "ret#1",
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": "T4 (MyStruct::rw2_mu)",
+          "holder_unit": 4,
+          "resource_name": "ret#2",
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "waiting_on": 2
+        },
+        {
+          "holder_name": "T0 (MyStruct::mu_rw1)",
+          "holder_unit": 0,
+          "resource_name": "mu#0",
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 7,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:63:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 106,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 15,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 114,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:18:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 158,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T6)",
+          "formatted_loc": "src\\main.rs:66:15",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 19,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 163,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#1}` (T5)",
+          "formatted_loc": "src\\main.rs:69:15",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 20,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 342,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 37,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 38,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 416,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:70:9",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 20,
+          "trans": 49,
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 242,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 20,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 33,
+          "trans": 25,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 33,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 52,
+          "trans": 26,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 435,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:67:9",
+          "from_state": 52,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 80,
+          "trans": 52,
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 31,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 80,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 117,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 117,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 165,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "acquired `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 165,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 225,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:23:9",
+          "from_state": 225,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 298,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 60,
+          "context_switch": false,
+          "description": "try read lock `ret#1`",
+          "formatted_loc": "src\\main.rs:26:27",
+          "from_state": 384,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 479,
+          "trans": 6,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#1",
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#1",
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#2",
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "waiting_on": 2
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 7,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:63:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 106,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 15,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 114,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:18:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 158,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T6)",
+          "formatted_loc": "src\\main.rs:66:15",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 19,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 163,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#1}` (T5)",
+          "formatted_loc": "src\\main.rs:69:15",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 20,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 342,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 37,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 38,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 416,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:70:9",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 20,
+          "trans": 49,
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 242,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 20,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 33,
+          "trans": 25,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 33,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 52,
+          "trans": 26,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "acquired `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 52,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 79,
+          "trans": 27,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 258,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:40:9",
+          "from_state": 79,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 115,
+          "trans": 28,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 270,
+          "context_switch": false,
+          "description": "try read lock `ret#2`",
+          "formatted_loc": "src\\main.rs:42:19",
+          "from_state": 115,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 162,
+          "trans": 29,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 435,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:67:9",
+          "from_state": 162,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 222,
+          "trans": 52,
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 31,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 222,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 295,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 295,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 380,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "acquired `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 380,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 474,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:23:9",
+          "from_state": 474,
+          "is_loop_entry": false,
+          "step_no": 18,
+          "to_state": 576,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "blocking_syscall"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T3 (MyStruct::rw1_rw2)",
+          "holder_unit": 3,
+          "resource_name": "ret#1",
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#2",
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "waiting_on": 2
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#2",
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "waiting_on": 2
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 7,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:63:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 106,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 15,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 114,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:18:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (MyStruct::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 158,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T6)",
+          "formatted_loc": "src\\main.rs:66:15",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 19,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 163,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#1}` (T5)",
+          "formatted_loc": "src\\main.rs:69:15",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 20,
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 342,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 37,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 38,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 346,
+          "context_switch": false,
+          "description": "acquired `ret#2`",
+          "formatted_loc": "src\\main.rs:50:23",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 19,
+          "trans": 39,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 358,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:52:9",
+          "from_state": 19,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 30,
+          "trans": 40,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "blocking_syscall"
+        },
+        {
+          "anchor": 370,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:54:19",
+          "from_state": 30,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 46,
+          "trans": 41,
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 416,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:70:9",
+          "from_state": 46,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 70,
+          "trans": 49,
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 242,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 70,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 103,
+          "trans": 25,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 246,
+          "context_switch": false,
+          "description": "try write/excl lock `ret#1`",
+          "formatted_loc": "src\\main.rs:38:23",
+          "from_state": 103,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 147,
+          "trans": 26,
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 435,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:67:9",
+          "from_state": 147,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 204,
+          "trans": 52,
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 31,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 204,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 274,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "try write/excl lock `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 274,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 356,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 35,
+          "context_switch": false,
+          "description": "acquired `mu#0`",
+          "formatted_loc": "src\\main.rs:21:18",
+          "from_state": 356,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 448,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "blocking syscall `std::thread::sleep`",
+          "formatted_loc": "src\\main.rs:23:9",
+          "from_state": 448,
+          "is_loop_entry": false,
+          "step_no": 18,
+          "to_state": 549,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "verb": "blocking_syscall"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#1",
+          "unit": 0,
+          "unit_name": "T0 (MyStruct::mu_rw1)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "ret#1",
+          "unit": 3,
+          "unit_name": "T3 (MyStruct::rw1_rw2)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (MyStruct::mu_rw1)",
+          "holder_unit": 0,
+          "resource_name": "mu#0",
+          "unit": 4,
+          "unit_name": "T4 (MyStruct::rw2_mu)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 5,
+          "unit_name": "T5 (main::{closure#1})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 6,
+          "unit_name": "T6 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    }
+  ]
+}

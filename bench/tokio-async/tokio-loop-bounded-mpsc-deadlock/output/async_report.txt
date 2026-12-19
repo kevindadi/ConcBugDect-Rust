@@ -1,0 +1,15 @@
+=== ConcBugDetector Report ===
+Crate: tokio-loop-bounded-mpsc-deadlock
+Mode: AsyncHazard
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=5, LP-pruned=0, check-time=0.83ms
+
+Approximation / Coverage Warnings (6):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::mpsc::channel" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }

@@ -1,0 +1,149 @@
+=== ConcBugDetector Report ===
+Crate: tokio-timer-order-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: Medium
+Verification stats: P-invariants=13, LP-pruned=0, check-time=3.37ms
+
+[PN001] Error: [#1] Deadlock detected (4 execution unit(s) permanently blocked at S747)
+    ╭─[ src\main.rs:33:5 ]
+    │
+ 17 │         let g2 = m2_a.lock().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#0} (T3) blocked waiting for `g2#1`
+    │ 
+ 27 │         let g1 = m1_b.lock().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#1} (T1) blocked waiting for `g1#0`
+    │ 
+ 32 │     let _ = h1.await;
+    │                ──┬──  
+    │                  ╰──── main::{closure#0} (T2) blocked waiting for `blocked control point`
+ 33 │     let _ = h2.await;
+    │     ────────┬────────  
+    │             ╰────────── main (T0) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) blocked; main::{closure#0}::{closure#1} (T1) holds [g2#1] and waits for `g1#0`; main::{closure#0} (T2) blocked; main::{closure#0}::{closure#0} (T3) holds [g1#0] and waits for `g2#1`
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#1}) ──waits(g1#0)──▶ T3 (main::{closure#0}::{closure#0})
+    T2 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T3 (main::{closure#0}::{closure#0}) ──waits(g2#1)──▶ T1 (main::{closure#0}::{closure#1})
+  Execution Timeline (18 steps, 5 context switches, 20 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:33:5
+     2 | T2 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:5:1
+     3 | T2 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:12:14
+     4 | T2 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:24:14
+     5 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:24:27
+     6 | T1 (main::{closure#0}... |   wait for sleep (20ms)          | src\main.rs:25:55
+     7 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:12:27
+     8 | T3 (main::{closure#0}... |   wait for interval tick (0ms)   | src\main.rs:14:19
+     9 | T3 (main::{closure#0}... |   wake from interval tick (0ms)  | src\main.rs:14:19
+    10 | T3 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:15:30
+    11 | T3 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:15:30
+    12 | T3 (main::{closure#0}... |   wait for interval tick (50ms)  | src\main.rs:16:19
+    13 | T1 (main::{closure#0}... | ⚡wake from sleep (20ms)          | src\main.rs:25:55
+    14 | T1 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:26:30
+    15 | T1 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:26:30
+    16 | T1 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:27:30
+    17 | T3 (main::{closure#0}... | ⚡wake from interval tick (50ms)  | src\main.rs:16:19
+    18 | T3 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:17:30
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0}::{closure#1} (T1) permanently blocked on `g1#0`
+    ╭─[ src\main.rs:27:30 ]
+    │
+ 27 │         let g1 = m1_b.lock().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#1} (T1) becomes permanently stuck on `g1#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S447, main::{closure#0}::{closure#1} (T1) cannot ever acquire `g1#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#1}) ──waits(g1#0)──▶ T3 (main::{closure#0}::{closure#0})
+    T2 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T3 (main::{closure#0}::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (16 steps, 4 context switches, 14 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:33:5
+     2 | T2 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:5:1
+     3 | T2 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:12:14
+     4 | T2 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:24:14
+     5 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:24:27
+     6 | T1 (main::{closure#0}... |   wait for sleep (20ms)          | src\main.rs:25:55
+     7 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:12:27
+     8 | T3 (main::{closure#0}... |   wait for interval tick (0ms)   | src\main.rs:14:19
+     9 | T3 (main::{closure#0}... |   wake from interval tick (0ms)  | src\main.rs:14:19
+    10 | T3 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:15:30
+    11 | T3 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:15:30
+    12 | T3 (main::{closure#0}... |   wait for interval tick (50ms)  | src\main.rs:16:19
+    13 | T1 (main::{closure#0}... | ⚡wake from sleep (20ms)          | src\main.rs:25:55
+    14 | T1 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:26:30
+    15 | T1 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:26:30
+    16 | T1 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:27:30
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main::{closure#0}::{closure#0} (T3) permanently blocked on `g2#1`
+    ╭─[ src\main.rs:17:30 ]
+    │
+ 17 │         let g2 = m2_a.lock().await;
+    │                              ──┬──  
+    │                                ╰──── main::{closure#0}::{closure#0} (T3) becomes permanently stuck on `g2#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S514, main::{closure#0}::{closure#0} (T3) cannot ever acquire `g2#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#1}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T3 (main::{closure#0}::{closure#0}) ──waits(g2#1)──▶ T1 (main::{closure#0}::{closure#1})
+  Execution Timeline (17 steps, 5 context switches, 14 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:33:5
+     2 | T2 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:5:1
+     3 | T2 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:12:14
+     4 | T3 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:12:27
+     5 | T3 (main::{closure#0}... |   wait for interval tick (0ms)   | src\main.rs:14:19
+     6 | T3 (main::{closure#0}... |   wake from interval tick (0ms)  | src\main.rs:14:19
+     7 | T3 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:15:30
+     8 | T3 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:15:30
+     9 | T3 (main::{closure#0}... |   wait for interval tick (50ms)  | src\main.rs:16:19
+    10 | T3 (main::{closure#0}... |   wake from interval tick (50ms) | src\main.rs:16:19
+    11 | T2 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:24:14
+    12 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:24:27
+    13 | T1 (main::{closure#0}... |   wait for sleep (20ms)          | src\main.rs:25:55
+    14 | T1 (main::{closure#0}... |   wake from sleep (20ms)         | src\main.rs:25:55
+    15 | T1 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:26:30
+    16 | T1 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:26:30
+    17 | T3 (main::{closure#0}... | ⚡try write/excl lock `g2#1`      | src\main.rs:17:30
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (12):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::sleep" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::lock" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::interval" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::Interval::tick" }

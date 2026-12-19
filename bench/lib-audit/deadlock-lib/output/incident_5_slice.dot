@@ -1,0 +1,26 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Double-lock on `g1#0` in internal_reentrant (T0)";
+  p1 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="internal_reentrant_start\\n[init=1]"];
+  p3 [shape=doublecircle, style=filled, fillcolor="#fef3c7", color="#d97706", label="g1#0\\n[init=1]"];
+  p4 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="internal_reentrant_bb1"];
+  p5 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="internal_reentrant_bb3"];
+  p11 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="internal_reentrant_bb1_lock_wait"];
+  p12 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="internal_reentrant_bb3_lock_wait"];
+  t0 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t1 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#2]"];
+  t2 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="lock [#3]"];
+  t3 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#4]"];
+  p1 -> t0 [label=""];
+  p4 -> t1 [label=""];
+  t1 -> p11 [label=""];
+  p11 -> t2 [label=""];
+  p3 -> t2 [label=""];
+  p5 -> t3 [label=""];
+  t3 -> p12 [label=""];
+  t0 -> p4 [label=""];
+  t2 -> p5 [label=""];
+}

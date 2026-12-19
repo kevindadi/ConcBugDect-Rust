@@ -1,0 +1,855 @@
+{
+  "bug_count": 3,
+  "crate_name": "conflict-inter",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 99,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 131,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 99,
+          "label": "main::{closure#0} (T0) blocked waiting for `RwLock_1`",
+          "primary": true
+        },
+        {
+          "anchor": 131,
+          "label": "main (T1) blocked waiting for `Mutex_0`",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#0} (T0) holds [Mutex_0] and waits for `RwLock_1`; main (T1) holds [RwLock_1] and waits for `Mutex_0`",
+      "title": "Deadlock detected (2 execution unit(s) permanently blocked at S70)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S70",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 10
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 23
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 24
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 11
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 12
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 0
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 1
+          },
+          {
+            "from_state": 8,
+            "to_state": 11,
+            "trans": 2
+          },
+          {
+            "from_state": 11,
+            "to_state": 17,
+            "trans": 4
+          },
+          {
+            "from_state": 17,
+            "to_state": 27,
+            "trans": 13
+          },
+          {
+            "from_state": 27,
+            "to_state": 39,
+            "trans": 14
+          },
+          {
+            "from_state": 39,
+            "to_state": 50,
+            "trans": 5
+          },
+          {
+            "from_state": 50,
+            "to_state": 62,
+            "trans": 16
+          },
+          {
+            "from_state": 62,
+            "to_state": 70,
+            "trans": 17
+          }
+        ],
+        "terminal_state": 70
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 99,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 131,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            0
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 99,
+          "label": "main::{closure#0} (T0) becomes permanently stuck on `RwLock_1`",
+          "primary": true
+        }
+      ],
+      "summary": "From S62, main::{closure#0} (T0) cannot ever acquire `RwLock_1` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: main::{closure#0} (T0) permanently blocked on `RwLock_1`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 10
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 23
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 24
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 11
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 12
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 0
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 1
+          },
+          {
+            "from_state": 8,
+            "to_state": 11,
+            "trans": 2
+          },
+          {
+            "from_state": 11,
+            "to_state": 17,
+            "trans": 4
+          },
+          {
+            "from_state": 17,
+            "to_state": 27,
+            "trans": 13
+          },
+          {
+            "from_state": 27,
+            "to_state": 39,
+            "trans": 14
+          },
+          {
+            "from_state": 39,
+            "to_state": 50,
+            "trans": 5
+          },
+          {
+            "from_state": 50,
+            "to_state": 62,
+            "trans": 16
+          }
+        ],
+        "terminal_state": 62
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 99,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 131,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            1
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 131,
+          "label": "main (T1) becomes permanently stuck on `Mutex_0`",
+          "primary": true
+        }
+      ],
+      "summary": "From S64, main (T1) cannot ever acquire `Mutex_0` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: main (T1) permanently blocked on `Mutex_0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 10
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 23
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 24
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 11
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 12
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 0
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 1
+          },
+          {
+            "from_state": 8,
+            "to_state": 11,
+            "trans": 2
+          },
+          {
+            "from_state": 11,
+            "to_state": 17,
+            "trans": 4
+          },
+          {
+            "from_state": 17,
+            "to_state": 27,
+            "trans": 13
+          },
+          {
+            "from_state": 27,
+            "to_state": 39,
+            "trans": 14
+          },
+          {
+            "from_state": 39,
+            "to_state": 52,
+            "trans": 16
+          },
+          {
+            "from_state": 52,
+            "to_state": 64,
+            "trans": 17
+          }
+        ],
+        "terminal_state": 64
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 6,
+      "elided_noop_count": 3,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S70",
+      "steps": [
+        {
+          "anchor": 162,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:41:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 10,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 203,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:12:33",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 23,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 211,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:15:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 172,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T0)",
+          "formatted_loc": "src\\main.rs:43:14",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 5,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:44:9",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "try write/excl lock `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "acquired `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 11,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": true,
+          "description": "try read lock `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 27,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": false,
+          "description": "read-acquired `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 39,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "read_lock"
+        },
+        {
+          "anchor": 99,
+          "context_switch": true,
+          "description": "try write/excl lock `RwLock_1`",
+          "formatted_loc": "src\\main.rs:25:10",
+          "from_state": 52,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 62,
+          "trans": 5,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 131,
+          "context_switch": true,
+          "description": "try write/excl lock `Mutex_0`",
+          "formatted_loc": "src\\main.rs:36:10",
+          "from_state": 62,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 70,
+          "trans": 17,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (main)",
+          "holder_unit": 1,
+          "resource_name": "RwLock_1",
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (main::{closure#0})",
+          "holder_unit": 0,
+          "resource_name": "Mutex_0",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 5,
+      "elided_noop_count": 3,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 162,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:41:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 10,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 203,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:12:33",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 23,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 211,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:15:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 172,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T0)",
+          "formatted_loc": "src\\main.rs:43:14",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 5,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:44:9",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "try write/excl lock `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "acquired `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 11,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": true,
+          "description": "try read lock `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 27,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": false,
+          "description": "read-acquired `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 39,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "read_lock"
+        },
+        {
+          "anchor": 99,
+          "context_switch": true,
+          "description": "try write/excl lock `RwLock_1`",
+          "formatted_loc": "src\\main.rs:25:10",
+          "from_state": 52,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 62,
+          "trans": 5,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (main)",
+          "holder_unit": 1,
+          "resource_name": "RwLock_1",
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (main::{closure#0})",
+          "holder_unit": 0,
+          "resource_name": "Mutex_0",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 4,
+      "elided_noop_count": 3,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 162,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:41:30",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 10,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 203,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:12:33",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 23,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 211,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:15:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (Foo::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 172,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}` (T0)",
+          "formatted_loc": "src\\main.rs:43:14",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 5,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:44:9",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "try write/excl lock `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 34,
+          "context_switch": false,
+          "description": "acquired `Mutex_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 11,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": true,
+          "description": "try read lock `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 27,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": false,
+          "description": "read-acquired `RwLock_1`",
+          "formatted_loc": "src\\main.rs:29:16",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 39,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "read_lock"
+        },
+        {
+          "anchor": 131,
+          "context_switch": false,
+          "description": "try write/excl lock `Mutex_0`",
+          "formatted_loc": "src\\main.rs:36:10",
+          "from_state": 52,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 64,
+          "trans": 17,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (main)",
+          "holder_unit": 1,
+          "resource_name": "RwLock_1",
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (main::{closure#0})",
+          "holder_unit": 0,
+          "resource_name": "Mutex_0",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": 0
+        }
+      ]
+    }
+  ]
+}

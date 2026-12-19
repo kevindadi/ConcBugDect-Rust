@@ -1,0 +1,975 @@
+{
+  "bug_count": 5,
+  "crate_name": "deadlock-lib",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 29,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 253,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 4294967295,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 29,
+          "label": "Bank::transfer_ab (T0) blocked waiting for `gb#1`",
+          "primary": true
+        },
+        {
+          "anchor": 253,
+          "label": "Bank::transfer_ba (T1) blocked waiting for `ga#0`",
+          "primary": false
+        }
+      ],
+      "summary": "Bank::transfer_ab (T0) holds [ga#0] and waits for `gb#1`; Bank::transfer_ba (T1) holds [gb#1] and waits for `ga#0`; deadlock-lib::__pn_lib_audit_entry (T2) blocked",
+      "title": "Deadlock detected (3 execution unit(s) permanently blocked at S40)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S40",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 22
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 4,
+            "trans": 1
+          },
+          {
+            "from_state": 4,
+            "to_state": 7,
+            "trans": 2
+          },
+          {
+            "from_state": 7,
+            "to_state": 11,
+            "trans": 3
+          },
+          {
+            "from_state": 11,
+            "to_state": 17,
+            "trans": 11
+          },
+          {
+            "from_state": 17,
+            "to_state": 24,
+            "trans": 12
+          },
+          {
+            "from_state": 24,
+            "to_state": 32,
+            "trans": 13
+          },
+          {
+            "from_state": 32,
+            "to_state": 40,
+            "trans": 14
+          }
+        ],
+        "terminal_state": 40
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 29,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 253,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 4294967295,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            0
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 29,
+          "label": "Bank::transfer_ab (T0) becomes permanently stuck on `gb#1`",
+          "primary": true
+        }
+      ],
+      "summary": "From S32, Bank::transfer_ab (T0) cannot ever acquire `gb#1` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: Bank::transfer_ab (T0) permanently blocked on `gb#1`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 22
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 4,
+            "trans": 1
+          },
+          {
+            "from_state": 4,
+            "to_state": 7,
+            "trans": 2
+          },
+          {
+            "from_state": 7,
+            "to_state": 11,
+            "trans": 3
+          },
+          {
+            "from_state": 11,
+            "to_state": 17,
+            "trans": 11
+          },
+          {
+            "from_state": 17,
+            "to_state": 24,
+            "trans": 12
+          },
+          {
+            "from_state": 24,
+            "to_state": 32,
+            "trans": 13
+          }
+        ],
+        "terminal_state": 32
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 29,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 253,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 4294967295,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            1
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 253,
+          "label": "Bank::transfer_ba (T1) becomes permanently stuck on `ga#0`",
+          "primary": true
+        }
+      ],
+      "summary": "From S33, Bank::transfer_ba (T1) cannot ever acquire `ga#0` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: Bank::transfer_ba (T1) permanently blocked on `ga#0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 22
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 4,
+            "trans": 1
+          },
+          {
+            "from_state": 4,
+            "to_state": 7,
+            "trans": 2
+          },
+          {
+            "from_state": 7,
+            "to_state": 12,
+            "trans": 11
+          },
+          {
+            "from_state": 12,
+            "to_state": 18,
+            "trans": 12
+          },
+          {
+            "from_state": 18,
+            "to_state": 25,
+            "trans": 13
+          },
+          {
+            "from_state": 25,
+            "to_state": 33,
+            "trans": 14
+          }
+        ],
+        "terminal_state": 33
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 83,
+          "holding": [
+            0
+          ],
+          "unit": 0,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 83,
+          "label": "internal_reentrant (T0) blocked waiting for `g1#0`",
+          "primary": true
+        }
+      ],
+      "summary": "internal_reentrant (T0) holds [g1#0] and waits for `g1#0`",
+      "title": "Deadlock detected (1 execution unit(s) permanently blocked at S4)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S4",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 1
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 2
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          }
+        ],
+        "terminal_state": 4
+      }
+    },
+    {
+      "blocked_units": [],
+      "hint": "Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.",
+      "kind": {
+        "DoubleLock": {
+          "res": 0,
+          "unit": 0
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 83,
+          "label": "re-entrant lock attempt on `g1#0`",
+          "primary": true
+        }
+      ],
+      "summary": "internal_reentrant (T0) attempts to re-acquire non-reentrant lock `g1#0` while already holding it.",
+      "title": "Double-lock on `g1#0` in internal_reentrant (T0)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Double-lock trigger step",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 1
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 2
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          }
+        ],
+        "terminal_state": 4
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 2,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S40",
+      "steps": [
+        {
+          "anchor": 4294967295,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "deadlock-lib::__pn_lib_audit_entry_start_t",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 22,
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 20,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "try write/excl lock `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 4,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "acquired `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 7,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 29,
+          "context_switch": false,
+          "description": "try write/excl lock `gb#1`",
+          "formatted_loc": "src\\lib.rs:18:22",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 11,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 244,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 11,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 17,
+          "trans": 11,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "try write/excl lock `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 24,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "acquired `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 24,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 32,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 253,
+          "context_switch": false,
+          "description": "try write/excl lock `ga#0`",
+          "formatted_loc": "src\\lib.rs:26:22",
+          "from_state": 32,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 40,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (Bank::transfer_ba)",
+          "holder_unit": 1,
+          "resource_name": "gb#1",
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (Bank::transfer_ab)",
+          "holder_unit": 0,
+          "resource_name": "ga#0",
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 2,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 4294967295,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "deadlock-lib::__pn_lib_audit_entry_start_t",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 22,
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 20,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "try write/excl lock `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 4,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "acquired `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 7,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 29,
+          "context_switch": false,
+          "description": "try write/excl lock `gb#1`",
+          "formatted_loc": "src\\lib.rs:18:22",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 11,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 244,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 11,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 17,
+          "trans": 11,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "try write/excl lock `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 24,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "acquired `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 24,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 32,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (Bank::transfer_ba)",
+          "holder_unit": 1,
+          "resource_name": "gb#1",
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (Bank::transfer_ab)",
+          "holder_unit": 0,
+          "resource_name": "ga#0",
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 2,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 4294967295,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "deadlock-lib::__pn_lib_audit_entry_start_t",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 22,
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 20,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "try write/excl lock `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 4,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 24,
+          "context_switch": false,
+          "description": "acquired `ga#0`",
+          "formatted_loc": "src\\lib.rs:17:22",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 7,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 244,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 12,
+          "trans": 11,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "try write/excl lock `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 18,
+          "trans": 12,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "acquired `gb#1`",
+          "formatted_loc": "src\\lib.rs:25:22",
+          "from_state": 18,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 25,
+          "trans": 13,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 253,
+          "context_switch": false,
+          "description": "try write/excl lock `ga#0`",
+          "formatted_loc": "src\\lib.rs:26:22",
+          "from_state": 25,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 33,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (Bank::transfer_ba)",
+          "holder_unit": 1,
+          "resource_name": "gb#1",
+          "unit": 0,
+          "unit_name": "T0 (Bank::transfer_ab)",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": "T0 (Bank::transfer_ab)",
+          "holder_unit": 0,
+          "resource_name": "ga#0",
+          "unit": 1,
+          "unit_name": "T1 (Bank::transfer_ba)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (deadlock-lib::__pn_lib_audit_entry)",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 0,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S4",
+      "steps": [
+        {
+          "anchor": 76,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 79,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#0`",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 79,
+          "context_switch": false,
+          "description": "acquired `g1#0`",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 83,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#0`",
+          "formatted_loc": "src\\lib.rs:35:14",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T0 (internal_reentrant)",
+          "holder_unit": 0,
+          "resource_name": "g1#0",
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 0,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Double-lock trigger step",
+      "steps": [
+        {
+          "anchor": 76,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 79,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#0`",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 79,
+          "context_switch": false,
+          "description": "acquired `g1#0`",
+          "formatted_loc": "src\\lib.rs:34:14",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 83,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#0`",
+          "formatted_loc": "src\\lib.rs:35:14",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 3,
+          "unit": 0,
+          "unit_name": "T0 (internal_reentrant)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

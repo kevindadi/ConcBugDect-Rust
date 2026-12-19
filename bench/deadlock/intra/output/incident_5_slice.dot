@@ -1,0 +1,33 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Double-lock on `Mutex_0` in std_mutex (T1)";
+  p1 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_start\\n[init=1]"];
+  p3 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="std_mutex_start"];
+  p7 [shape=doublecircle, style=filled, fillcolor="#fef3c7", color="#d97706", label="Mutex_0\\n[init=1]"];
+  p13 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb0_call0_wait"];
+  p33 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="std_mutex_bb3"];
+  p34 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="std_mutex_bb5"];
+  p35 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="std_mutex_bb7"];
+  p41 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="std_mutex_bb3_lock_wait"];
+  p42 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="std_mutex_bb7_lock_wait"];
+  t0 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t23 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#2]"];
+  t24 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#3]"];
+  t25 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="lock [#4]"];
+  t28 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#5]"];
+  p1 -> t0 [label=""];
+  p3 -> t23 [label=""];
+  p33 -> t24 [label=""];
+  t24 -> p41 [label=""];
+  p41 -> t25 [label=""];
+  p7 -> t25 [label=""];
+  p35 -> t28 [label=""];
+  t28 -> p42 [label=""];
+  t0 -> p13 [label=""];
+  t0 -> p3 [label=""];
+  t25 -> p34 [label=""];
+  t23 -> p33 [label=""];
+}

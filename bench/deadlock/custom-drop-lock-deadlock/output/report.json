@@ -1,0 +1,172 @@
+{
+  "bug_count": 1,
+  "crate_name": "custom-drop-lock-deadlock",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 12,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 45,
+          "holding": [
+            0
+          ],
+          "unit": 1,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 12,
+          "label": "<DropLocker as std::ops::Drop>::drop (T0) blocked waiting for `_inner#0`",
+          "primary": true
+        },
+        {
+          "anchor": 45,
+          "label": "main (T1) blocked waiting for `blocked control point`",
+          "primary": false
+        }
+      ],
+      "summary": "<DropLocker as std::ops::Drop>::drop (T0) waits for `_inner#0`; main (T1) holds [_inner#0] and blocked",
+      "title": "Deadlock detected (2 execution unit(s) permanently blocked at S5)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S5",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 5
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 6
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 7
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 0
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 1
+          }
+        ],
+        "terminal_state": 5
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 1,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S5",
+      "steps": [
+        {
+          "anchor": 28,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:22",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 5,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 38,
+          "context_switch": false,
+          "description": "try write/excl lock `_inner#0`",
+          "formatted_loc": "src\\main.rs:15:18",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 38,
+          "context_switch": false,
+          "description": "acquired `_inner#0`",
+          "formatted_loc": "src\\main.rs:15:18",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 7,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 6,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:9:22",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (<DropLocker as std::ops::Drop>::drop)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 12,
+          "context_switch": false,
+          "description": "try write/excl lock `_inner#0`",
+          "formatted_loc": "src\\main.rs:9:22",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 5,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (<DropLocker as std::ops::Drop>::drop)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (main)",
+          "holder_unit": 1,
+          "resource_name": "_inner#0",
+          "unit": 0,
+          "unit_name": "T0 (<DropLocker as std::ops::Drop>::drop)",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": null
+        }
+      ]
+    }
+  ]
+}

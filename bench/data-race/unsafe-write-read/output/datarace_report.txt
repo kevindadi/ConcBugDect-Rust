@@ -1,0 +1,36 @@
+=== ConcBugDetector Report ===
+Crate: unsafe-write-read
+Mode: DataRace
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=4, LP-pruned=0, check-time=0.60ms
+
+[PN010] Error: [#1] Data race on `ptr#0` (read vs write)
+    ╭─[ src\main.rs:27:17 ]
+    │
+ 21 │         *ptr = 1;
+    │         ────┬───  
+    │             ╰───── conflicting write to `ptr#0` by main::{closure#0} (T1)
+    │ 
+ 27 │         let _ = *ptr + 1;
+    │                 ──┬─  
+    │                   ╰─── concurrent read to `ptr#0` by main::{closure#1} (T0)
+    │ 
+    │ Help: Protect shared accesses with a `Mutex`/`RwLock` or replace raw shared mutation with atomic operations.
+    │ 
+    │ Note: main::{closure#1} (T0) (read) and main::{closure#0} (T1) (write) can concurrently access shared location `ptr#0` without mutual exclusion in reachable state S10.
+────╯
+  Execution Timeline (5 steps, 3 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:15:32
+     2 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:19:18
+     3 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:20:19
+     4 | T2 (main)                | ⚡spawn task `main::{closure#1... | src\main.rs:25:18
+     5 | T0 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:26:19
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

@@ -1,0 +1,833 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "results": [
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T3 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 30,
+                            "endLine": 145,
+                            "startColumn": 17,
+                            "startLine": 145
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 54,
+                            "endLine": 143,
+                            "startColumn": 21,
+                            "startLine": 143
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 81,
+                            "endLine": 7,
+                            "startColumn": 64,
+                            "startLine": 7
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 59,
+                            "endLine": 138,
+                            "startColumn": 58,
+                            "startLine": 138
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 19,
+                            "endLine": 144,
+                            "startColumn": 18,
+                            "startLine": 144
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 146,
+                            "startColumn": 14,
+                            "startLine": 146
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T3 (main): try write/excl lock `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 50,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T3 (main): acquired `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 50,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 30,
+                            "endLine": 145,
+                            "startColumn": 17,
+                            "startLine": 145
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 54,
+                            "endLine": 143,
+                            "startColumn": 21,
+                            "startLine": 143
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 81,
+                            "endLine": 7,
+                            "startColumn": 64,
+                            "startLine": 7
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 59,
+                            "endLine": 138,
+                            "startColumn": 58,
+                            "startLine": 138
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 19,
+                            "endLine": 144,
+                            "startColumn": 18,
+                            "startLine": 144
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 146,
+                            "startColumn": 14,
+                            "startLine": 146
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T3 (main): try write/excl lock `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 51,
+                            "endLine": 12,
+                            "startColumn": 17,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T3) blocked waiting for `_tmp#0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 51,
+                  "endLine": 12,
+                  "startColumn": 17,
+                  "startLine": 12
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (1 execution unit(s) permanently blocked at S22) — main (T3) holds [_tmp#0] and waits for `_tmp#0`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T3 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 41,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 30,
+                            "endLine": 145,
+                            "startColumn": 17,
+                            "startLine": 145
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 54,
+                            "endLine": 143,
+                            "startColumn": 21,
+                            "startLine": 143
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 81,
+                            "endLine": 7,
+                            "startColumn": 64,
+                            "startLine": 7
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 59,
+                            "endLine": 138,
+                            "startColumn": 58,
+                            "startLine": 138
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 19,
+                            "endLine": 144,
+                            "startColumn": 18,
+                            "startLine": 144
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 146,
+                            "startColumn": 14,
+                            "startLine": 146
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T3 (main): try write/excl lock `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 50,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T3 (main): acquired `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 50,
+                            "endLine": 11,
+                            "startColumn": 16,
+                            "startLine": 11
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 30,
+                            "endLine": 145,
+                            "startColumn": 17,
+                            "startLine": 145
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 54,
+                            "endLine": 143,
+                            "startColumn": 21,
+                            "startLine": 143
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 81,
+                            "endLine": 7,
+                            "startColumn": 64,
+                            "startLine": 7
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 59,
+                            "endLine": 138,
+                            "startColumn": 58,
+                            "startLine": 138
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 19,
+                            "endLine": 144,
+                            "startColumn": 18,
+                            "startLine": 144
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "C:/Users/78680/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lazy_static-1.5.1/src/lib.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 146,
+                            "startColumn": 14,
+                            "startLine": 146
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T3 (main): try write/excl lock `_tmp#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 51,
+                            "endLine": 12,
+                            "startColumn": 17,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "re-entrant lock attempt on `_tmp#0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 51,
+                  "endLine": 12,
+                  "startColumn": 17,
+                  "startLine": 12
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Double-lock on `_tmp#0` in main (T3) — main (T3) attempts to re-acquire non-reentrant lock `_tmp#0` while already holding it."
+          },
+          "ruleId": "PN004"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "ConcBugDetector",
+          "rules": [
+            {
+              "id": "PN001",
+              "name": "GlobalDeadlock",
+              "shortDescription": {
+                "text": "Global deadlock across blocking primitives"
+              }
+            },
+            {
+              "id": "PN002",
+              "name": "CycleDeadlock",
+              "shortDescription": {
+                "text": "Cycle deadlock or spin livelock"
+              }
+            },
+            {
+              "id": "PN003",
+              "name": "PartialDeadlock",
+              "shortDescription": {
+                "text": "Partial deadlock blocking a subset of tasks"
+              }
+            },
+            {
+              "id": "PN004",
+              "name": "DoubleLock",
+              "shortDescription": {
+                "text": "Non-reentrant double lock acquisition"
+              }
+            },
+            {
+              "id": "PN005",
+              "name": "LostWakeup",
+              "shortDescription": {
+                "text": "Lost notification wakeup on Condvar/Notify"
+              }
+            },
+            {
+              "id": "PN006",
+              "name": "Starvation",
+              "shortDescription": {
+                "text": "Unfair lock scheduling starvation"
+              }
+            },
+            {
+              "id": "PN010",
+              "name": "DataRace",
+              "shortDescription": {
+                "text": "Unsynchronized concurrent memory access"
+              }
+            },
+            {
+              "id": "PN020",
+              "name": "AtomicityViolation",
+              "shortDescription": {
+                "text": "Non-atomic interleaved read/write sequence"
+              }
+            },
+            {
+              "id": "PN030",
+              "name": "OrderViolation",
+              "shortDescription": {
+                "text": "Temporal ordering protocol violation"
+              }
+            },
+            {
+              "id": "PN040",
+              "name": "SyncLockAcrossAwait",
+              "shortDescription": {
+                "text": "Blocking sync lock held across .await point"
+              }
+            },
+            {
+              "id": "PN041",
+              "name": "ChannelDeadlock",
+              "shortDescription": {
+                "text": "Channel bounded/closed protocol violation"
+              }
+            },
+            {
+              "id": "PN042",
+              "name": "CancelSafetyViolation",
+              "shortDescription": {
+                "text": "Non-cancel-safe partial mutation dropped by tokio::select!"
+              }
+            },
+            {
+              "id": "PN043",
+              "name": "BlockingInAsync",
+              "shortDescription": {
+                "text": "Synchronous blocking call inside async runtime context"
+              }
+            },
+            {
+              "id": "PN044",
+              "name": "ChannelShutdownHang",
+              "shortDescription": {
+                "text": "Channel receiver hangs waiting for EOF due to leaked Sender clone"
+              }
+            },
+            {
+              "id": "PN050",
+              "name": "SpecViolation",
+              "shortDescription": {
+                "text": "User temporal logic specification violation"
+              }
+            }
+          ],
+          "version": "0.3.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

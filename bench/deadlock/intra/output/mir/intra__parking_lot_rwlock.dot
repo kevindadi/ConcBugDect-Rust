@@ -1,0 +1,31 @@
+digraph MIR_parking_lot_rwlock {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_2 = const 0_i32\\n_6 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_4 = &_5\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_16 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_10 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_8 = &mut _9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_11 = AddWithOverflow(copy (*_7), const 1_i32)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n(*_7) = move (_11.0: i32)\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n_14 = &_15\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n_12 = copy (*_13)\\n_2 = move _12\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb12 [label="BB12\\n_0 = copy _2\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb5 [label="1"];
+    bb4 -> bb9 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="assert"];
+    bb8 -> end_8 [label="drop(_9) -> [return: bb11, unwind: bb15]"];
+    bb9 -> bb10 [label="call"];
+    bb10 -> end_10 [label="drop(_15) -> [return: bb11, unwind: bb15]"];
+    bb11 -> end_11 [label="drop(_5) -> [return: bb12, unwind continue]"];
+    bb12 -> return [label="return"];
+}

@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "vec-mutex-shards-ok",
+  "findings": [],
+  "modes": "Deadlock",
+  "refined_traces": []
+}

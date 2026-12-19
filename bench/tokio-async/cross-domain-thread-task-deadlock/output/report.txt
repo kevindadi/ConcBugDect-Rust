@@ -1,0 +1,127 @@
+=== ConcBugDetector Report ===
+Crate: cross-domain-thread-task-deadlock
+Mode: All
+Result: BUG FOUND
+Bug count: 3
+Confidence: Medium
+Verification stats: P-invariants=9, LP-pruned=0, check-time=2.23ms
+
+[PN001] Error: [#1] Deadlock detected (4 execution unit(s) permanently blocked at S268)
+    ╭─[ src\main.rs:12:18 ]
+    │
+ 12 │         let g2 = m2_t.lock().unwrap();
+    │                  ──────────┬─────────  
+    │                            ╰─────────── main::{closure#0}::{closure#0} (T0) blocked waiting for `g2#1`
+    │ 
+ 21 │         let g1 = m1_a.lock().unwrap();
+    │                  ──────────┬─────────  
+    │                            ╰─────────── main::{closure#0}::{closure#1} (T2) blocked waiting for `g1#0`
+    │ 
+ 26 │     let _ = th.join();
+    │             ────┬────  
+    │                 ╰────── main::{closure#0} (T1) blocked waiting for `blocked control point`
+ 27 │     let _ = tk.await;
+    │     ────────┬────────  
+    │             ╰────────── main (T3) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main::{closure#0}::{closure#0} (T0) holds [g1#0] and waits for `g2#1`; main::{closure#0} (T1) blocked; main::{closure#0}::{closure#1} (T2) holds [g2#1] and waits for `g1#0`; main (T3) blocked
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──waits(g2#1)──▶ T2 (main::{closure#0}::{closure#1})
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}::{closure#1}) ──waits(g1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T3 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (12 steps, 4 context switches, 11 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:27:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:3:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:10:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:11:18
+     5 | T0 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:11:18
+     6 | T0 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:11:18
+     7 | T0 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:12:18
+     8 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     9 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+    10 | T2 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:20:18
+    11 | T2 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:20:18
+    12 | T2 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:21:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0}::{closure#0} (T0) permanently blocked on `g2#1`
+    ╭─[ src\main.rs:12:18 ]
+    │
+ 12 │         let g2 = m2_t.lock().unwrap();
+    │                  ──────────┬─────────  
+    │                            ╰─────────── main::{closure#0}::{closure#0} (T0) becomes permanently stuck on `g2#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S209, main::{closure#0}::{closure#0} (T0) cannot ever acquire `g2#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──waits(g2#1)──▶ T2 (main::{closure#0}::{closure#1})
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}::{closure#1}) ──blocked on(control)──▶ ⊗
+    T3 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (11 steps, 4 context switches, 9 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:27:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:3:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:10:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:11:18
+     5 | T0 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:11:18
+     6 | T0 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:11:18
+     7 | T0 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:12:18
+     8 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     9 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+    10 | T2 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:20:18
+    11 | T2 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:20:18
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main::{closure#0}::{closure#1} (T2) permanently blocked on `g1#0`
+    ╭─[ src\main.rs:21:18 ]
+    │
+ 21 │         let g1 = m1_a.lock().unwrap();
+    │                  ──────────┬─────────  
+    │                            ╰─────────── main::{closure#0}::{closure#1} (T2) becomes permanently stuck on `g1#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S212, main::{closure#0}::{closure#1} (T2) cannot ever acquire `g1#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}::{closure#0}) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (main::{closure#0}::{closure#1}) ──waits(g1#0)──▶ T0 (main::{closure#0}::{closure#0})
+    T3 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (11 steps, 4 context switches, 9 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:27:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:3:1
+     3 | T1 (main::{closure#0})   |   spawn task `main::{closure#... | src\main.rs:10:14
+     4 | T0 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:11:18
+     5 | T0 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:11:18
+     6 | T0 (main::{closure#0}... |   acquired `g1#0`                | src\main.rs:11:18
+     7 | T1 (main::{closure#0})   | ⚡spawn task `main::{closure#0... | src\main.rs:19:14
+     8 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:19:27
+     9 | T2 (main::{closure#0}... |   try write/excl lock `g2#1`     | src\main.rs:20:18
+    10 | T2 (main::{closure#0}... |   acquired `g2#1`                | src\main.rs:20:18
+    11 | T2 (main::{closure#0}... |   try write/excl lock `g1#0`     | src\main.rs:21:18
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (7):
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }

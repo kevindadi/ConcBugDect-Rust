@@ -1,0 +1,37 @@
+digraph MIR_main {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_14 = copy (_3.0: std::boxed::BoxRaw\\\<std::mem::MaybeUninit\\\<[std::sync::Mutex\\\<i32\\\>; 2]\\\>\\\>) as *const std::mem::MaybeUninit\\\<[std::sync::Mutex\\\<i32\\\>; 2]\\\> (BoxDerefTransmute)\\n_15 = copy _14 as *const () (PtrToPtr)\\n_16 = copy _15 as usize (Transmute)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_9 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_13 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb12 [label="BB12\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb13 [label="BB13\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb18 [label="BB18\\n_20 = copy _14 as *const () (PtrToPtr)\\n_21 = copy _20 as usize (Transmute)\\n_22 = Ne(const \\\<std::mem::MaybeUninit\\\<[std::sync::Mutex\\\<i32\\\>; 2]\\\> as std::mem::SizedTypeProperties\\\>::SIZE, const 0_usize)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb19 [label="BB19\\n(((*_14).1: std::mem::ManuallyDrop\\\<[std::sync::Mutex\\\<i32\\\>; 2]\\\>).0: [std::sync::Mutex\\\<i32\\\>; 2]) = [move _4, move _5]\\n_2 = move _3\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb18 [label="assert"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="call"];
+    bb8 -> bb9 [label="call"];
+    bb9 -> bb10 [label="call"];
+    bb10 -> end_10 [label="drop(_10) -> [return: bb11, unwind: bb14]"];
+    bb11 -> end_11 [label="drop(_6) -> [return: bb12, unwind: bb15]"];
+    bb12 -> end_12 [label="drop(_1) -> [return: bb13, unwind continue]"];
+    bb13 -> return [label="return"];
+    bb18 -> bb19 [label="assert"];
+    bb19 -> bb4 [label="call"];
+}

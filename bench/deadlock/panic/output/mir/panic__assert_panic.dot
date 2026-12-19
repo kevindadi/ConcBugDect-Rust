@@ -1,0 +1,10 @@
+digraph MIR_assert_panic {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_1 = const 10_i32\\n_3 = &_1\\n_4 = const assert_panic::promoted[0]\\n...\\n\\n---\\nswitch (2 targets)", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_10 = core::panicking::AssertKind::Eq\\n_12 = std::option::Option::\\\<std::fmt::Arguments\\\<'_\\\>\\\>::None\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb2 [label="0"];
+    bb1 -> return [label="return"];
+}

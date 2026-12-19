@@ -1,0 +1,8 @@
+=== ConcBugDetector Report ===
+Crate: panic
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=9, LP-pruned=0, check-time=0.67ms
+

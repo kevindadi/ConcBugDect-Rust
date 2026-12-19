@@ -1,0 +1,133 @@
+=== ConcBugDetector Report ===
+Crate: tokio-select-branch-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: Medium
+Verification stats: P-invariants=10, LP-pruned=0, check-time=5.85ms
+
+[PN001] Error: [#1] Deadlock detected (4 execution unit(s) permanently blocked at S1209)
+     ╭─[ src\main.rs:14:5 ]
+     │
+  14 │ ╭─▶     tokio::select! {
+     ┆ ┆   
+  18 │ │               let g2 = b1_m2.lock().await;
+     │ │                                     ──┬──  
+     │ │                                       ╰──── main::{closure#0}::{closure#0} (T1) blocked waiting for `g2#0`
+     ┆ ┆   
+  24 │ │               let g1 = b2_m1.lock().await;
+     │ │                                     ──┬──  
+     │ │                                       ╰──── main::{closure#0}::{closure#1} (T2) blocked waiting for `g1#1`
+     ┆ ┆   
+  27 │ ├─▶     }
+     │ │           
+     │ ╰─────────── main (T0) blocked waiting for `blocked control point`
+     │
+     ├─[ C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tokio-1.54.2\src\macros\select.rs:664:13 ]
+     │
+ 664 │ ╭─▶             $crate::macros::support::poll_fn(|cx| {
+     ┆ ┆   
+ 746 │ ├─▶             }).await
+     │ │                          
+     │ ╰────────────────────────── main::{closure#0} (T4) blocked waiting for `blocked control point`
+     │     
+     │     Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+     │     
+     │     Note: main (T0) blocked; main::{closure#0}::{closure#0} (T1) holds [g1#1] and waits for `g2#0`; main::{closure#0}::{closure#1} (T2) holds [g2#0] and waits for `g1#1`; main::{closure#0} (T4) blocked
+─────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#0}) ──waits(g2#0)──▶ T2 (main::{closure#0}::{closure#1})
+    T2 (main::{closure#0}::{closure#1}) ──waits(g1#1)──▶ T1 (main::{closure#0}::{closure#0})
+    T4 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (10 steps, 3 context switches, 40 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:14:5
+     2 | T4 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:15:13
+     4 | T1 (main::{closure#0}... |   try write/excl lock `g1#1`     | src\main.rs:16:35
+     5 | T1 (main::{closure#0}... |   acquired `g1#1`                | src\main.rs:16:35
+     6 | T1 (main::{closure#0}... |   try write/excl lock `g2#0`     | src\main.rs:18:35
+     7 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:21:13
+     8 | T2 (main::{closure#0}... |   try write/excl lock `g2#0`     | src\main.rs:22:35
+     9 | T2 (main::{closure#0}... |   acquired `g2#0`                | src\main.rs:22:35
+    10 | T2 (main::{closure#0}... |   try write/excl lock `g1#1`     | src\main.rs:24:35
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0}::{closure#0} (T1) permanently blocked on `g2#0`
+    ╭─[ src\main.rs:18:35 ]
+    │
+ 18 │             let g2 = b1_m2.lock().await;
+    │                                   ──┬──  
+    │                                     ╰──── main::{closure#0}::{closure#0} (T1) becomes permanently stuck on `g2#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S764, main::{closure#0}::{closure#0} (T1) cannot ever acquire `g2#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#0}) ──waits(g2#0)──▶ T2 (main::{closure#0}::{closure#1})
+    T2 (main::{closure#0}::{closure#1}) ──waits(g2#0)──▶ T2 (main::{closure#0}::{closure#1})
+    T4 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (9 steps, 3 context switches, 26 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:14:5
+     2 | T4 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:15:13
+     4 | T1 (main::{closure#0}... |   try write/excl lock `g1#1`     | src\main.rs:16:35
+     5 | T1 (main::{closure#0}... |   acquired `g1#1`                | src\main.rs:16:35
+     6 | T1 (main::{closure#0}... |   try write/excl lock `g2#0`     | src\main.rs:18:35
+     7 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:21:13
+     8 | T2 (main::{closure#0}... |   try write/excl lock `g2#0`     | src\main.rs:22:35
+     9 | T2 (main::{closure#0}... |   acquired `g2#0`                | src\main.rs:22:35
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main::{closure#0}::{closure#1} (T2) permanently blocked on `g1#1`
+    ╭─[ src\main.rs:24:35 ]
+    │
+ 24 │             let g1 = b2_m1.lock().await;
+    │                                   ──┬──  
+    │                                     ╰──── main::{closure#0}::{closure#1} (T2) becomes permanently stuck on `g1#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S787, main::{closure#0}::{closure#1} (T2) cannot ever acquire `g1#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (main::{closure#0}::{closure#0}) ──waits(g1#1)──▶ T1 (main::{closure#0}::{closure#0})
+    T2 (main::{closure#0}::{closure#1}) ──waits(g1#1)──▶ T1 (main::{closure#0}::{closure#0})
+    T4 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (9 steps, 3 context switches, 26 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:14:5
+     2 | T4 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:4:1
+     3 | T1 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:15:13
+     4 | T1 (main::{closure#0}... |   try write/excl lock `g1#1`     | src\main.rs:16:35
+     5 | T1 (main::{closure#0}... |   acquired `g1#1`                | src\main.rs:16:35
+     6 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:21:13
+     7 | T2 (main::{closure#0}... |   try write/excl lock `g2#0`     | src\main.rs:22:35
+     8 | T2 (main::{closure#0}... |   acquired `g2#0`                | src\main.rs:22:35
+     9 | T2 (main::{closure#0}... |   try write/excl lock `g1#1`     | src\main.rs:24:35
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (12):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::lock" }
+  - OpaqueCalleeSkipped { callee: "tokio::task::yield_now" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::poll_budget_available" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::thread_rng_n" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::new" }

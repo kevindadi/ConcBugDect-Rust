@@ -1,0 +1,18 @@
+=== ConcBugDetector Report ===
+Crate: async-no-deadlock
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=8, LP-pruned=0, check-time=1.10ms
+
+Approximation / Coverage Warnings (9):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "task1::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::sleep" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }
+  - CleanupPathSimplified { func_name: "task2::{closure#0}" }

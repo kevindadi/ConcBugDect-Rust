@@ -1,0 +1,53 @@
+=== ConcBugDetector Report ===
+Crate: tokio-select-cancel-unsafe
+Mode: All
+Result: BUG FOUND
+Bug count: 1
+Confidence: Medium
+Verification stats: P-invariants=14, LP-pruned=0, check-time=0.97ms
+
+[PN042] Error: [#1] `tokio::select!` cancellation drops uncommitted effect in main::{closure#0}::{closure#0} (T4)
+     ╭─[ src\main.rs:17:13 ]
+     │
+  17 │             s_branch.store(1, Ordering::SeqCst);
+     │             ─────────────────┬─────────────────  
+     │                              ╰─────────────────── main::{closure#0}::{closure#0} (T4) performs uncommitted side-effect prior to suspension
+     │
+     ├─[ C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tokio-1.54.2\src\macros\select.rs:664:13 ]
+     │
+ 664 │ ╭─▶             $crate::macros::support::poll_fn(|cx| {
+     ┆ ┆   
+ 746 │ ├─▶             }).await
+     │ │                          
+     │ ╰────────────────────────── sibling `tokio::select!` branch wins and cancels main::{closure#0}::{closure#0} (T4)
+     │     
+     │     Help: Use cancel-safe primitives outside `select!`, hoist state mutations past `.await`, or pin/reuse the future across iterations.
+     │     
+     │     Note: Cancelled select! branch main::{closure#0}::{closure#0} (T4) holds uncommitted side-effect at site 142 across an `.await` point when dropped by a winning sibling branch.
+─────╯
+  Execution Timeline (7 steps, 4 context switches, 12 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:13:5
+     2 | T3 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:5:1
+     3 | T2 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:21:13
+     4 | T2 (main::{closure#0}... |   return from execution unit     | src\main.rs:23:10
+     5 | T4 (main::{closure#0}... | ⚡enter execution unit            | src\main.rs:14:13
+     6 | T4 (main::{closure#0}... |   atomic store `Atomic_1` (Se... | src\main.rs:17:13
+     7 | T3 (main::{closure#0})   | ⚡select! branch won, cancelli... | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tokio-1.54.2\src\macros\select.rs:664:13
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (12):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::poll_budget_available" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::thread_rng_n" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::task::yield_now" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Notify::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Notify::notified" }

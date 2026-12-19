@@ -1,0 +1,1341 @@
+{
+  "bug_count": 3,
+  "crate_name": "tokio-orphan-sender-hang",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 39,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 301,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 39,
+          "label": "main (T0) blocked waiting for `blocked control point`",
+          "primary": true
+        },
+        {
+          "anchor": 301,
+          "label": "main::{closure#0} (T2) blocked waiting for `Channel_0`",
+          "primary": false
+        }
+      ],
+      "summary": "main (T0) blocked; main::{closure#0} (T2) waits for `Channel_0`",
+      "title": "Deadlock detected (2 execution unit(s) permanently blocked at S48)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S48",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 24
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 25
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 26
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 3
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 21
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 22
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 4
+          },
+          {
+            "from_state": 11,
+            "to_state": 13,
+            "trans": 5
+          },
+          {
+            "from_state": 13,
+            "to_state": 15,
+            "trans": 6
+          },
+          {
+            "from_state": 15,
+            "to_state": 17,
+            "trans": 7
+          },
+          {
+            "from_state": 17,
+            "to_state": 19,
+            "trans": 9
+          },
+          {
+            "from_state": 19,
+            "to_state": 22,
+            "trans": 13
+          },
+          {
+            "from_state": 22,
+            "to_state": 26,
+            "trans": 14
+          },
+          {
+            "from_state": 26,
+            "to_state": 29,
+            "trans": 17
+          },
+          {
+            "from_state": 29,
+            "to_state": 31,
+            "trans": 16
+          },
+          {
+            "from_state": 31,
+            "to_state": 33,
+            "trans": 27
+          },
+          {
+            "from_state": 33,
+            "to_state": 34,
+            "trans": 28
+          },
+          {
+            "from_state": 34,
+            "to_state": 35,
+            "trans": 29
+          },
+          {
+            "from_state": 35,
+            "to_state": 37,
+            "trans": 33
+          },
+          {
+            "from_state": 37,
+            "to_state": 39,
+            "trans": 34
+          },
+          {
+            "from_state": 39,
+            "to_state": 40,
+            "trans": 35
+          },
+          {
+            "from_state": 40,
+            "to_state": 41,
+            "trans": 36
+          },
+          {
+            "from_state": 41,
+            "to_state": 42,
+            "trans": 37
+          },
+          {
+            "from_state": 42,
+            "to_state": 43,
+            "trans": 38
+          },
+          {
+            "from_state": 43,
+            "to_state": 44,
+            "trans": 40
+          },
+          {
+            "from_state": 44,
+            "to_state": 46,
+            "trans": 44
+          },
+          {
+            "from_state": 46,
+            "to_state": 48,
+            "trans": 34
+          }
+        ],
+        "terminal_state": 48
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 39,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 301,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.",
+      "kind": {
+        "LostWakeup": {
+          "res": 0,
+          "unit": 2
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 301,
+          "label": "main::{closure#0} (T2) waits on `Channel_0` without guaranteed subsequent wakeup",
+          "primary": true
+        }
+      ],
+      "summary": "Notification on `Channel_0` can fire before main::{closure#0} (T2) enters wait, leaving main::{closure#0} (T2) parked forever with no remaining wakeup.",
+      "title": "Lost wakeup on `Channel_0`: main::{closure#0} (T2) can park permanently",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 24
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 25
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 26
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 3
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 21
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 22
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 4
+          },
+          {
+            "from_state": 11,
+            "to_state": 13,
+            "trans": 5
+          },
+          {
+            "from_state": 13,
+            "to_state": 15,
+            "trans": 6
+          },
+          {
+            "from_state": 15,
+            "to_state": 17,
+            "trans": 7
+          },
+          {
+            "from_state": 17,
+            "to_state": 19,
+            "trans": 9
+          },
+          {
+            "from_state": 19,
+            "to_state": 22,
+            "trans": 13
+          },
+          {
+            "from_state": 22,
+            "to_state": 26,
+            "trans": 14
+          },
+          {
+            "from_state": 26,
+            "to_state": 29,
+            "trans": 17
+          },
+          {
+            "from_state": 29,
+            "to_state": 31,
+            "trans": 16
+          },
+          {
+            "from_state": 31,
+            "to_state": 33,
+            "trans": 27
+          },
+          {
+            "from_state": 33,
+            "to_state": 34,
+            "trans": 28
+          },
+          {
+            "from_state": 34,
+            "to_state": 35,
+            "trans": 29
+          },
+          {
+            "from_state": 35,
+            "to_state": 37,
+            "trans": 33
+          },
+          {
+            "from_state": 37,
+            "to_state": 39,
+            "trans": 34
+          },
+          {
+            "from_state": 39,
+            "to_state": 40,
+            "trans": 35
+          },
+          {
+            "from_state": 40,
+            "to_state": 41,
+            "trans": 36
+          },
+          {
+            "from_state": 41,
+            "to_state": 42,
+            "trans": 37
+          },
+          {
+            "from_state": 42,
+            "to_state": 43,
+            "trans": 38
+          },
+          {
+            "from_state": 43,
+            "to_state": 44,
+            "trans": 40
+          },
+          {
+            "from_state": 44,
+            "to_state": 46,
+            "trans": 44
+          },
+          {
+            "from_state": 46,
+            "to_state": 48,
+            "trans": 34
+          }
+        ],
+        "terminal_state": 48
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 39,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 301,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Drop all unused `Sender` handles before awaiting receiver loop termination (`while let Some(_) = rx.recv().await`).",
+      "kind": {
+        "ChannelShutdownHang": {
+          "res": 0,
+          "unit": 2
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 301,
+          "label": "main::{closure#0} (T2) parked awaiting `Channel_0` while `Sender` ref-count > 0",
+          "primary": true
+        }
+      ],
+      "summary": "main::{closure#0} (T2) waits indefinitely for `Channel_0` EOF because at least one `Sender` clone remains alive in a blocked/parent scope.",
+      "title": "Channel `Channel_0` receiver hang in main::{closure#0} (T2) due to live `Sender`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Channel `Channel_0` shutdown hang at S48",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 24
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 25
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 26
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 3
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 21
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 22
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 4
+          },
+          {
+            "from_state": 11,
+            "to_state": 13,
+            "trans": 5
+          },
+          {
+            "from_state": 13,
+            "to_state": 15,
+            "trans": 6
+          },
+          {
+            "from_state": 15,
+            "to_state": 17,
+            "trans": 7
+          },
+          {
+            "from_state": 17,
+            "to_state": 19,
+            "trans": 9
+          },
+          {
+            "from_state": 19,
+            "to_state": 22,
+            "trans": 13
+          },
+          {
+            "from_state": 22,
+            "to_state": 26,
+            "trans": 14
+          },
+          {
+            "from_state": 26,
+            "to_state": 29,
+            "trans": 17
+          },
+          {
+            "from_state": 29,
+            "to_state": 31,
+            "trans": 16
+          },
+          {
+            "from_state": 31,
+            "to_state": 33,
+            "trans": 27
+          },
+          {
+            "from_state": 33,
+            "to_state": 34,
+            "trans": 28
+          },
+          {
+            "from_state": 34,
+            "to_state": 35,
+            "trans": 29
+          },
+          {
+            "from_state": 35,
+            "to_state": 37,
+            "trans": 33
+          },
+          {
+            "from_state": 37,
+            "to_state": 39,
+            "trans": 34
+          },
+          {
+            "from_state": 39,
+            "to_state": 40,
+            "trans": 35
+          },
+          {
+            "from_state": 40,
+            "to_state": 41,
+            "trans": 36
+          },
+          {
+            "from_state": 41,
+            "to_state": 42,
+            "trans": 37
+          },
+          {
+            "from_state": 42,
+            "to_state": 43,
+            "trans": 38
+          },
+          {
+            "from_state": 43,
+            "to_state": 44,
+            "trans": 40
+          },
+          {
+            "from_state": 44,
+            "to_state": 46,
+            "trans": 44
+          },
+          {
+            "from_state": 46,
+            "to_state": 48,
+            "trans": 34
+          }
+        ],
+        "terminal_state": 48
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 3,
+      "elided_noop_count": 11,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S48",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 232,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "clone sender for channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:6:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 25,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "chan_clone"
+        },
+        {
+          "anchor": 251,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:8:18",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 26,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 86,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:8:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 8,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 10,
+          "trans": 21,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 10,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 22,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 16,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 18,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 18,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 21,
+          "trans": 7,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 136,
+          "context_switch": false,
+          "description": "close channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:10:5",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 30,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "close"
+        },
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:10:6",
+          "from_state": 32,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 33,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "return"
+        },
+        {
+          "anchor": 275,
+          "context_switch": true,
+          "description": "join `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:12:20",
+          "from_state": 33,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 34,
+          "trans": 28,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "join"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 37,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 39,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 39,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 40,
+          "trans": 35,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 41,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 42,
+          "trans": 37,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 42,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 43,
+          "trans": 38,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 46,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 48,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 3,
+      "elided_noop_count": 11,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 232,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "clone sender for channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:6:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 25,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "chan_clone"
+        },
+        {
+          "anchor": 251,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:8:18",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 26,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 86,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:8:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 8,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 10,
+          "trans": 21,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 10,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 22,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 16,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 18,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 18,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 21,
+          "trans": 7,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 136,
+          "context_switch": false,
+          "description": "close channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:10:5",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 30,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "close"
+        },
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:10:6",
+          "from_state": 32,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 33,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "return"
+        },
+        {
+          "anchor": 275,
+          "context_switch": true,
+          "description": "join `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:12:20",
+          "from_state": 33,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 34,
+          "trans": 28,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "join"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 37,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 39,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 39,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 40,
+          "trans": 35,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 41,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 42,
+          "trans": 37,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 42,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 43,
+          "trans": 38,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 46,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 48,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 3,
+      "elided_noop_count": 11,
+      "lasso_loop_start": null,
+      "note": "Channel `Channel_0` shutdown hang at S48",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 232,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 24,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 248,
+          "context_switch": false,
+          "description": "clone sender for channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:6:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 25,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "chan_clone"
+        },
+        {
+          "anchor": 251,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:8:18",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 26,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 86,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:8:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 8,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 10,
+          "trans": 21,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 161,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:17",
+          "from_state": 10,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 12,
+          "trans": 22,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 16,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 18,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 115,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:9:35",
+          "from_state": 18,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 21,
+          "trans": 7,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 136,
+          "context_switch": false,
+          "description": "close channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:10:5",
+          "from_state": 27,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 30,
+          "trans": 14,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "close"
+        },
+        {
+          "anchor": 139,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:10:6",
+          "from_state": 32,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 33,
+          "trans": 16,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "return"
+        },
+        {
+          "anchor": 275,
+          "context_switch": true,
+          "description": "join `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:12:20",
+          "from_state": 33,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 34,
+          "trans": 28,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "join"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 37,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 39,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 39,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 40,
+          "trans": 35,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 41,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 42,
+          "trans": 37,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        },
+        {
+          "anchor": 325,
+          "context_switch": false,
+          "description": "recv from channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:38",
+          "from_state": 42,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 43,
+          "trans": 38,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "recv"
+        },
+        {
+          "anchor": 301,
+          "context_switch": false,
+          "description": "parked waiting on `Channel_0`",
+          "formatted_loc": "src\\main.rs:14:28",
+          "from_state": 46,
+          "is_loop_entry": false,
+          "step_no": 17,
+          "to_state": 48,
+          "trans": 34,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "wait"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": 0
+        }
+      ]
+    }
+  ]
+}

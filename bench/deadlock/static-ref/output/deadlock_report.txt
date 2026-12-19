@@ -1,0 +1,78 @@
+=== ConcBugDetector Report ===
+Crate: static-ref
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 2
+Confidence: High
+Verification stats: P-invariants=6, LP-pruned=0, check-time=0.82ms
+
+[PN001] Error: [#1] Deadlock detected (1 execution unit(s) permanently blocked at S22)
+    ╭─[ src\main.rs:12:17 ]
+    │
+ 12 │     let _tmp2 = GRAPH_ACQUIRE_LOCK.lock().unwrap();
+    │                 ─────────────────┬────────────────  
+    │                                  ╰────────────────── main (T3) blocked waiting for `_tmp#0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T3) holds [_tmp#0] and waits for `_tmp#0`
+────╯
+  Wait-For Graph:
+    T3 (main) ──waits(_tmp#0)──▶ T3 (main)
+  Execution Timeline (16 steps, 12 context switches, 6 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:11:16
+     2 | T1 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:145:17
+     3 | T2 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:143:21
+     4 | T0 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | src\main.rs:7:64
+     5 | T0 (<GRAPH_ACQUIRE_LO... |   return from execution unit     | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:138:58
+     6 | T2 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:144:18
+     7 | T1 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:146:14
+     8 | T3 (main)                | ⚡try write/excl lock `_tmp#0`    | src\main.rs:11:16
+     9 | T3 (main)                |   acquired `_tmp#0`              | src\main.rs:11:16
+    10 | T1 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:145:17
+    11 | T2 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:143:21
+    12 | T0 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | src\main.rs:7:64
+    13 | T0 (<GRAPH_ACQUIRE_LO... |   return from execution unit     | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:138:58
+    14 | T2 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:144:18
+    15 | T1 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:146:14
+    16 | T3 (main)                | ⚡try write/excl lock `_tmp#0`    | src\main.rs:12:17
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#2] Double-lock on `_tmp#0` in main (T3)
+    ╭─[ src\main.rs:12:17 ]
+    │
+ 12 │     let _tmp2 = GRAPH_ACQUIRE_LOCK.lock().unwrap();
+    │                 ─────────────────┬────────────────  
+    │                                  ╰────────────────── re-entrant lock attempt on `_tmp#0`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T3) attempts to re-acquire non-reentrant lock `_tmp#0` while already holding it.
+────╯
+  Execution Timeline (16 steps, 12 context switches, 6 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:11:16
+     2 | T1 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:145:17
+     3 | T2 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:143:21
+     4 | T0 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | src\main.rs:7:64
+     5 | T0 (<GRAPH_ACQUIRE_LO... |   return from execution unit     | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:138:58
+     6 | T2 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:144:18
+     7 | T1 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:146:14
+     8 | T3 (main)                | ⚡try write/excl lock `_tmp#0`    | src\main.rs:11:16
+     9 | T3 (main)                |   acquired `_tmp#0`              | src\main.rs:11:16
+    10 | T1 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:145:17
+    11 | T2 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:143:21
+    12 | T0 (<GRAPH_ACQUIRE_LO... | ⚡enter execution unit            | src\main.rs:7:64
+    13 | T0 (<GRAPH_ACQUIRE_LO... |   return from execution unit     | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:138:58
+    14 | T2 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:144:18
+    15 | T1 (<GRAPH_ACQUIRE_LO... | ⚡return from execution unit      | C:\Users\78680\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\lazy_static-1.5.1\src\lib.rs:146:14
+    16 | T3 (main)                | ⚡try write/excl lock `_tmp#0`    | src\main.rs:12:17
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

@@ -1,0 +1,137 @@
+=== ConcBugDetector Report ===
+Crate: async-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: Medium
+Verification stats: P-invariants=9, LP-pruned=0, check-time=1.96ms
+
+[PN001] Error: [#1] Deadlock detected (4 execution unit(s) permanently blocked at S443)
+    ╭─[ src\main.rs:24:5 ]
+    │
+  8 │     let _gb = b.lock();
+    │               ────┬───  
+    │                   ╰───── task1::{closure#0} (T2) blocked waiting for `_ga#1`
+    │ 
+ 14 │     let _gb = b.lock();
+    │               ────┬───  
+    │                   ╰───── task2::{closure#0} (T1) blocked waiting for `_gb#0`
+    │ 
+ 23 │     let _ = h1.await;
+    │                ──┬──  
+    │                  ╰──── main::{closure#0} (T3) blocked waiting for `blocked control point`
+ 24 │     let _ = h2.await;
+    │     ────────┬────────  
+    │             ╰────────── main (T0) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) blocked; task2::{closure#0} (T1) holds [_ga#1] and waits for `_gb#0`; task1::{closure#0} (T2) holds [_gb#0] and waits for `_ga#1`; main::{closure#0} (T3) blocked
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (task2::{closure#0}) ──waits(_gb#0)──▶ T2 (task1::{closure#0})
+    T2 (task1::{closure#0}) ──waits(_ga#1)──▶ T1 (task2::{closure#0})
+    T3 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (16 steps, 4 context switches, 7 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T3 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:17:1
+     3 | T3 (main::{closure#0})   |   spawn task `task1::{closure... | src\main.rs:21:14
+     4 | T2 (task1::{closure#0})  | ⚡enter execution unit            | src\main.rs:5:56
+     5 | T2 (task1::{closure#0})  |   try write/excl lock `_gb#0`    | src\main.rs:6:15
+     6 | T2 (task1::{closure#0})  |   acquired `_gb#0`               | src\main.rs:6:15
+     7 | T2 (task1::{closure#0})  |   wait for sleep (10ms)          | src\main.rs:7:62
+     8 | T2 (task1::{closure#0})  |   wake from sleep (10ms)         | src\main.rs:7:62
+     9 | T2 (task1::{closure#0})  |   try write/excl lock `_ga#1`    | src\main.rs:8:15
+    10 | T3 (main::{closure#0})   | ⚡spawn task `task2::{closure#... | src\main.rs:22:14
+    11 | T1 (task2::{closure#0})  | ⚡enter execution unit            | src\main.rs:11:56
+    12 | T1 (task2::{closure#0})  |   try write/excl lock `_ga#1`    | src\main.rs:12:15
+    13 | T1 (task2::{closure#0})  |   acquired `_ga#1`               | src\main.rs:12:15
+    14 | T1 (task2::{closure#0})  |   wait for sleep (10ms)          | src\main.rs:13:62
+    15 | T1 (task2::{closure#0})  |   wake from sleep (10ms)         | src\main.rs:13:62
+    16 | T1 (task2::{closure#0})  |   try write/excl lock `_gb#0`    | src\main.rs:14:15
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: task2::{closure#0} (T1) permanently blocked on `_gb#0`
+    ╭─[ src\main.rs:14:15 ]
+    │
+ 14 │     let _gb = b.lock();
+    │               ────┬───  
+    │                   ╰───── task2::{closure#0} (T1) becomes permanently stuck on `_gb#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S219, task2::{closure#0} (T1) cannot ever acquire `_gb#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (task2::{closure#0}) ──waits(_gb#0)──▶ T2 (task1::{closure#0})
+    T2 (task1::{closure#0}) ──blocked on(control)──▶ ⊗
+    T3 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (13 steps, 4 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T3 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:17:1
+     3 | T3 (main::{closure#0})   |   spawn task `task1::{closure... | src\main.rs:21:14
+     4 | T2 (task1::{closure#0})  | ⚡enter execution unit            | src\main.rs:5:56
+     5 | T2 (task1::{closure#0})  |   try write/excl lock `_gb#0`    | src\main.rs:6:15
+     6 | T2 (task1::{closure#0})  |   acquired `_gb#0`               | src\main.rs:6:15
+     7 | T3 (main::{closure#0})   | ⚡spawn task `task2::{closure#... | src\main.rs:22:14
+     8 | T1 (task2::{closure#0})  | ⚡enter execution unit            | src\main.rs:11:56
+     9 | T1 (task2::{closure#0})  |   try write/excl lock `_ga#1`    | src\main.rs:12:15
+    10 | T1 (task2::{closure#0})  |   acquired `_ga#1`               | src\main.rs:12:15
+    11 | T1 (task2::{closure#0})  |   wait for sleep (10ms)          | src\main.rs:13:62
+    12 | T1 (task2::{closure#0})  |   wake from sleep (10ms)         | src\main.rs:13:62
+    13 | T1 (task2::{closure#0})  |   try write/excl lock `_gb#0`    | src\main.rs:14:15
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: task1::{closure#0} (T2) permanently blocked on `_ga#1`
+   ╭─[ src\main.rs:8:15 ]
+   │
+ 8 │     let _gb = b.lock();
+   │               ────┬───  
+   │                   ╰───── task1::{closure#0} (T2) becomes permanently stuck on `_ga#1`
+   │ 
+   │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+   │ 
+   │ Note: From S200, task1::{closure#0} (T2) cannot ever acquire `_ga#1` along any future execution path, even while other tasks continue.
+───╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (task2::{closure#0}) ──blocked on(control)──▶ ⊗
+    T2 (task1::{closure#0}) ──waits(_ga#1)──▶ T1 (task2::{closure#0})
+    T3 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (13 steps, 4 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:24:5
+     2 | T3 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:17:1
+     3 | T3 (main::{closure#0})   |   spawn task `task1::{closure... | src\main.rs:21:14
+     4 | T2 (task1::{closure#0})  | ⚡enter execution unit            | src\main.rs:5:56
+     5 | T2 (task1::{closure#0})  |   try write/excl lock `_gb#0`    | src\main.rs:6:15
+     6 | T2 (task1::{closure#0})  |   acquired `_gb#0`               | src\main.rs:6:15
+     7 | T2 (task1::{closure#0})  |   wait for sleep (10ms)          | src\main.rs:7:62
+     8 | T2 (task1::{closure#0})  |   wake from sleep (10ms)         | src\main.rs:7:62
+     9 | T2 (task1::{closure#0})  |   try write/excl lock `_ga#1`    | src\main.rs:8:15
+    10 | T3 (main::{closure#0})   | ⚡spawn task `task2::{closure#... | src\main.rs:22:14
+    11 | T1 (task2::{closure#0})  | ⚡enter execution unit            | src\main.rs:11:56
+    12 | T1 (task2::{closure#0})  |   try write/excl lock `_ga#1`    | src\main.rs:12:15
+    13 | T1 (task2::{closure#0})  |   acquired `_ga#1`               | src\main.rs:12:15
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (9):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "task2::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::sleep" }
+  - CleanupPathSimplified { func_name: "task1::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }

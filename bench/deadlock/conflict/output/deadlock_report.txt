@@ -1,0 +1,205 @@
+=== ConcBugDetector Report ===
+Crate: conflict
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 4
+Confidence: Medium
+Verification stats: P-invariants=20, LP-pruned=0, check-time=3.58ms
+
+[PN001] Error: [#1] Deadlock detected (6 execution unit(s) permanently blocked at S1140)
+    ╭─[ src\main.rs:26:27 ]
+    │
+ 26 │                 let ret = self.rw1.read().unwrap();
+    │                           ────────────┬───────────  
+    │                                       ╰───────────── MyStruct::mu_rw1 (T0) blocked waiting for `ret#1`
+    │ 
+ 42 │         let ret = self.rw2.read().unwrap();
+    │                   ────────────┬───────────  
+    │                               ╰───────────── MyStruct::rw1_rw2 (T3) blocked waiting for `ret#2`
+    │ 
+ 54 │         let ret = self.mu.lock().unwrap();
+    │                   ───────────┬───────────  
+    │                              ╰───────────── MyStruct::rw2_mu (T4) blocked waiting for `mu#0`
+    │ 
+ 67 │         clone1.mu_rw1();
+    │         ───────┬───────  
+    │                ╰───────── main::{closure#0} (T6) blocked waiting for `blocked control point`
+    │ 
+ 70 │         clone2.rw1_rw2();
+    │         ────────┬───────  
+    │                 ╰───────── main::{closure#1} (T5) blocked waiting for `blocked control point`
+    │ 
+ 72 │     my_struct.rw2_mu();
+    │     ─────────┬────────  
+    │              ╰────────── main (T2) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: MyStruct::mu_rw1 (T0) holds [mu#0] and waits for `ret#1`; main (T2) blocked; MyStruct::rw1_rw2 (T3) holds [ret#1] and waits for `ret#2`; MyStruct::rw2_mu (T4) holds [ret#2] and waits for `mu#0`; main::{closure#1} (T5) blocked; main::{closure#0} (T6) blocked
+────╯
+  Wait-For Graph:
+    T0 (MyStruct::mu_rw1) ──waits(ret#1)──▶ T3 (MyStruct::rw1_rw2)
+    T2 (main) ──blocked on(control)──▶ ⊗
+    T3 (MyStruct::rw1_rw2) ──waits(ret#2)──▶ T4 (MyStruct::rw2_mu)
+    T4 (MyStruct::rw2_mu) ──waits(mu#0)──▶ T0 (MyStruct::mu_rw1)
+    T5 (main::{closure#1}) ──blocked on(control)──▶ ⊗
+    T6 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (22 steps, 7 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:63:30
+     2 | T1 (MyStruct::new)       | ⚡enter execution unit            | src\main.rs:14:17
+     3 | T1 (MyStruct::new)       |   return from execution unit     | src\main.rs:18:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:66:15
+     5 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:69:15
+     6 | T4 (MyStruct::rw2_mu)    | ⚡enter execution unit            | src\main.rs:50:23
+     7 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `ret#2`    | src\main.rs:50:23
+     8 | T4 (MyStruct::rw2_mu)    |   acquired `ret#2`               | src\main.rs:50:23
+     9 | T4 (MyStruct::rw2_mu)    |   blocking syscall `std::thre... | src\main.rs:52:9
+    10 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `mu#0`     | src\main.rs:54:19
+    11 | T5 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:70:9
+    12 | T3 (MyStruct::rw1_rw2)   | ⚡enter execution unit            | src\main.rs:38:23
+    13 | T3 (MyStruct::rw1_rw2)   |   try write/excl lock `ret#1`    | src\main.rs:38:23
+    14 | T3 (MyStruct::rw1_rw2)   |   acquired `ret#1`               | src\main.rs:38:23
+    15 | T3 (MyStruct::rw1_rw2)   |   blocking syscall `std::thre... | src\main.rs:40:9
+    16 | T3 (MyStruct::rw1_rw2)   |   try read lock `ret#2`          | src\main.rs:42:19
+    17 | T6 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:67:9
+    18 | T0 (MyStruct::mu_rw1)    | ⚡enter execution unit            | src\main.rs:21:18
+    19 | T0 (MyStruct::mu_rw1)    |   try write/excl lock `mu#0`     | src\main.rs:21:18
+    20 | T0 (MyStruct::mu_rw1)    |   acquired `mu#0`                | src\main.rs:21:18
+    21 | T0 (MyStruct::mu_rw1)    |   blocking syscall `std::thre... | src\main.rs:23:9
+    22 | T0 (MyStruct::mu_rw1)    |   try read lock `ret#1`          | src\main.rs:26:27
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: MyStruct::mu_rw1 (T0) permanently blocked on `ret#1`
+    ╭─[ src\main.rs:26:27 ]
+    │
+ 26 │                 let ret = self.rw1.read().unwrap();
+    │                           ────────────┬───────────  
+    │                                       ╰───────────── MyStruct::mu_rw1 (T0) becomes permanently stuck on `ret#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S479, MyStruct::mu_rw1 (T0) cannot ever acquire `ret#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (MyStruct::mu_rw1) ──blocked on(ret#1)──▶ ⊗
+    T2 (main) ──blocked on(control)──▶ ⊗
+    T3 (MyStruct::rw1_rw2) ──blocked on(ret#1)──▶ ⊗
+    T4 (MyStruct::rw2_mu) ──blocked on(ret#2)──▶ ⊗
+    T5 (main::{closure#1}) ──blocked on(control)──▶ ⊗
+    T6 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (16 steps, 7 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:63:30
+     2 | T1 (MyStruct::new)       | ⚡enter execution unit            | src\main.rs:14:17
+     3 | T1 (MyStruct::new)       |   return from execution unit     | src\main.rs:18:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:66:15
+     5 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:69:15
+     6 | T4 (MyStruct::rw2_mu)    | ⚡enter execution unit            | src\main.rs:50:23
+     7 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `ret#2`    | src\main.rs:50:23
+     8 | T5 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:70:9
+     9 | T3 (MyStruct::rw1_rw2)   | ⚡enter execution unit            | src\main.rs:38:23
+    10 | T3 (MyStruct::rw1_rw2)   |   try write/excl lock `ret#1`    | src\main.rs:38:23
+    11 | T6 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:67:9
+    12 | T0 (MyStruct::mu_rw1)    | ⚡enter execution unit            | src\main.rs:21:18
+    13 | T0 (MyStruct::mu_rw1)    |   try write/excl lock `mu#0`     | src\main.rs:21:18
+    14 | T0 (MyStruct::mu_rw1)    |   acquired `mu#0`                | src\main.rs:21:18
+    15 | T0 (MyStruct::mu_rw1)    |   blocking syscall `std::thre... | src\main.rs:23:9
+    16 | T0 (MyStruct::mu_rw1)    |   try read lock `ret#1`          | src\main.rs:26:27
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: MyStruct::rw1_rw2 (T3) permanently blocked on `ret#2`
+    ╭─[ src\main.rs:42:19 ]
+    │
+ 42 │         let ret = self.rw2.read().unwrap();
+    │                   ────────────┬───────────  
+    │                               ╰───────────── MyStruct::rw1_rw2 (T3) becomes permanently stuck on `ret#2`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S686, MyStruct::rw1_rw2 (T3) cannot ever acquire `ret#2` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (MyStruct::mu_rw1) ──waits(ret#1)──▶ T3 (MyStruct::rw1_rw2)
+    T2 (main) ──blocked on(control)──▶ ⊗
+    T3 (MyStruct::rw1_rw2) ──blocked on(ret#2)──▶ ⊗
+    T4 (MyStruct::rw2_mu) ──blocked on(ret#2)──▶ ⊗
+    T5 (main::{closure#1}) ──blocked on(control)──▶ ⊗
+    T6 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (18 steps, 7 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:63:30
+     2 | T1 (MyStruct::new)       | ⚡enter execution unit            | src\main.rs:14:17
+     3 | T1 (MyStruct::new)       |   return from execution unit     | src\main.rs:18:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:66:15
+     5 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:69:15
+     6 | T4 (MyStruct::rw2_mu)    | ⚡enter execution unit            | src\main.rs:50:23
+     7 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `ret#2`    | src\main.rs:50:23
+     8 | T5 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:70:9
+     9 | T3 (MyStruct::rw1_rw2)   | ⚡enter execution unit            | src\main.rs:38:23
+    10 | T3 (MyStruct::rw1_rw2)   |   try write/excl lock `ret#1`    | src\main.rs:38:23
+    11 | T3 (MyStruct::rw1_rw2)   |   acquired `ret#1`               | src\main.rs:38:23
+    12 | T3 (MyStruct::rw1_rw2)   |   blocking syscall `std::thre... | src\main.rs:40:9
+    13 | T3 (MyStruct::rw1_rw2)   |   try read lock `ret#2`          | src\main.rs:42:19
+    14 | T6 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:67:9
+    15 | T0 (MyStruct::mu_rw1)    | ⚡enter execution unit            | src\main.rs:21:18
+    16 | T0 (MyStruct::mu_rw1)    |   try write/excl lock `mu#0`     | src\main.rs:21:18
+    17 | T0 (MyStruct::mu_rw1)    |   acquired `mu#0`                | src\main.rs:21:18
+    18 | T0 (MyStruct::mu_rw1)    |   blocking syscall `std::thre... | src\main.rs:23:9
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#4] Partial deadlock: MyStruct::rw2_mu (T4) permanently blocked on `mu#0`
+    ╭─[ src\main.rs:54:19 ]
+    │
+ 54 │         let ret = self.mu.lock().unwrap();
+    │                   ───────────┬───────────  
+    │                              ╰───────────── MyStruct::rw2_mu (T4) becomes permanently stuck on `mu#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S658, MyStruct::rw2_mu (T4) cannot ever acquire `mu#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (MyStruct::mu_rw1) ──blocked on(ret#1)──▶ ⊗
+    T2 (main) ──blocked on(control)──▶ ⊗
+    T3 (MyStruct::rw1_rw2) ──blocked on(ret#1)──▶ ⊗
+    T4 (MyStruct::rw2_mu) ──waits(mu#0)──▶ T0 (MyStruct::mu_rw1)
+    T5 (main::{closure#1}) ──blocked on(control)──▶ ⊗
+    T6 (main::{closure#0}) ──blocked on(control)──▶ ⊗
+  Execution Timeline (18 steps, 7 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:63:30
+     2 | T1 (MyStruct::new)       | ⚡enter execution unit            | src\main.rs:14:17
+     3 | T1 (MyStruct::new)       |   return from execution unit     | src\main.rs:18:6
+     4 | T2 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:66:15
+     5 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:69:15
+     6 | T4 (MyStruct::rw2_mu)    | ⚡enter execution unit            | src\main.rs:50:23
+     7 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `ret#2`    | src\main.rs:50:23
+     8 | T4 (MyStruct::rw2_mu)    |   acquired `ret#2`               | src\main.rs:50:23
+     9 | T4 (MyStruct::rw2_mu)    |   blocking syscall `std::thre... | src\main.rs:52:9
+    10 | T4 (MyStruct::rw2_mu)    |   try write/excl lock `mu#0`     | src\main.rs:54:19
+    11 | T5 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:70:9
+    12 | T3 (MyStruct::rw1_rw2)   | ⚡enter execution unit            | src\main.rs:38:23
+    13 | T3 (MyStruct::rw1_rw2)   |   try write/excl lock `ret#1`    | src\main.rs:38:23
+    14 | T6 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:67:9
+    15 | T0 (MyStruct::mu_rw1)    | ⚡enter execution unit            | src\main.rs:21:18
+    16 | T0 (MyStruct::mu_rw1)    |   try write/excl lock `mu#0`     | src\main.rs:21:18
+    17 | T0 (MyStruct::mu_rw1)    |   acquired `mu#0`                | src\main.rs:21:18
+    18 | T0 (MyStruct::mu_rw1)    |   blocking syscall `std::thre... | src\main.rs:23:9
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (6):
+  - CleanupPathSimplified { func_name: "MyStruct::mu_rw1" }
+  - CleanupPathSimplified { func_name: "main" }
+  - CleanupPathSimplified { func_name: "MyStruct::rw1_rw2" }
+  - CleanupPathSimplified { func_name: "MyStruct::rw2_mu" }
+  - CleanupPathSimplified { func_name: "main::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }

@@ -1,0 +1,9 @@
+digraph MIR_<GRAPH_ACQUIRE_LOCK_as_std__ops__Deref>__deref____stability {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_1 = const \\\{alloc3: &lazy_static::lazy::Lazy\\\<std::sync::Arc\\\<std::sync::Mutex\\\<bool\\\>\\\>\\\>\\\}\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> return [label="return"];
+}

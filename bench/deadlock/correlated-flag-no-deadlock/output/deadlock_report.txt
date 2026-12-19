@@ -1,0 +1,12 @@
+=== ConcBugDetector Report ===
+Crate: correlated-flag-no-deadlock
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=6, LP-pruned=0, check-time=1.13ms
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "main" }
+  - CleanupPathSimplified { func_name: "main::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }

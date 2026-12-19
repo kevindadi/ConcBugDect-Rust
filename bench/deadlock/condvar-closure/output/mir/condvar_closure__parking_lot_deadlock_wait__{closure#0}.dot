@@ -1,0 +1,31 @@
+digraph MIR_parking_lot_deadlock_wait__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_4 = &(_1.0: std::sync::Arc\\\<parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, i32\\\>\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_8 = &(_1.1: std::sync::Arc\\\<(parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, bool\\\>, parking_lot::Condvar)\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_5 = &((*_7).0: parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, bool\\\>)\\n_6 = &((*_7).1: parking_lot::Condvar)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_12 = &_9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_10 = copy (*_11)\\n\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_14 = &mut _9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb15 [label="BB15\\n---\\ngoto BB4", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb16 [label="BB16\\n---\\ngoto BB4", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb15 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb7 [label="0"];
+    bb6 -> end_6 [label="drop(_9) -> [return: bb8, unwind: bb12]"];
+    bb7 -> bb16 [label="call"];
+    bb8 -> end_8 [label="drop(_2) -> [return: bb9, unwind: bb13]"];
+    bb9 -> end_9 [label="drop(_1) -> [return: bb10, unwind continue]"];
+    bb10 -> return [label="return"];
+    bb15 -> bb4;
+    bb16 -> bb4;
+}
