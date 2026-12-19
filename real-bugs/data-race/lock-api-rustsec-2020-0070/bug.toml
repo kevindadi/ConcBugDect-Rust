@@ -14,4 +14,4 @@ mode = "datarace"
 expected_rules = ["PN010"]
 expected_symbols = ["main"]
 upstream_expected_symbols = ["MappedMutexGuard"]
-summary = "Unsound Sync impl on MappedMutexGuard allows concurrent Cell data race in lock_api 0.4.1 (RUSTSEC-2020-0070)"
+summary = "Unsound Send impl on MappedMutexGuard allows concurrent Rc/Cell data race in lock_api 0.4.1 (RUSTSEC-2020-0070)"

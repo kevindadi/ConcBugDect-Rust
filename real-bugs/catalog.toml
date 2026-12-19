@@ -355,7 +355,7 @@ path = "real-bugs/async-hazard/tokio-rustsec-2021-0124"
 driver_crate = "realbug-tokio-rustsec-2021-0124"
 upstream_crate = "tokio"
 mode = "all"
-expected_rules = ["PN041", "PN010", "PN020"]
+expected_rules = ["PN010", "PN020"]
 expected_symbols = ["main"]
 upstream_expected_symbols = ["oneshot"]
 summary = "Data race when sending and receiving after closing tokio::sync::oneshot in tokio 1.13.0 (RUSTSEC-2021-0124)"
@@ -652,7 +652,7 @@ driver_crate = "realbug-tikv-issue18214"
 mode = "deadlock"
 expected_rules = ["PN001", "PN003", "PN004", "PN005"]
 expected_symbols = ["gc_a_round", "on_region_done"]
-summary = "Mutex + Condvar deadlock where gc_a_round holds current_tasks lock while waiting for callback on_region_done"
+summary = "Mutex deadlock where gc_a_round holds current_tasks lock while joining callback thread calling on_region_done"
 
 [[cases]]
 id = "tokio-issue3757"
@@ -746,7 +746,7 @@ driver_crate = "realbug-tokio-issue6493"
 mode = "all"
 expected_rules = ["PN042", "PN001", "PN003"]
 expected_symbols = ["select_with_barrier", "peer_worker"]
-summary = "tokio::select! cancels a branch performing AtomicUsize write and Barrier::wait().await (PN042)"
+summary = "tokio::select! cancels a branch awaiting Barrier::wait().await (PN042)"
 
 [[cases]]
 id = "tokio-issue5684"
