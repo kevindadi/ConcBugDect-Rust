@@ -263,94 +263,110 @@ impl PrimitiveModel for TokioAsyncModel {
                 anchor,
                 ..
             } if kind.is_async() => {
-                let Some((res_id, pool_place, resolved_kind)) = ctx
-                    .res
-                    .lock_guard_to_resource
-                    .get(guard_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, pn_ir::LockKind)> =
+                    if let Some(entry) = ctx.res.lock_guard_to_resource.get(guard_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                let effective_kind = if resolved_kind.is_rwlock() {
-                    *kind
-                } else {
-                    resolved_kind
-                };
-                let is_write = effective_kind.is_write_or_exclusive();
-                let weight = if effective_kind.is_rwlock() && is_write {
-                    ctx.opts.rwlock_capacity
-                } else {
-                    1
-                };
-                let enter_action = SemanticAction::AcquireEnter {
-                    unit: ctx.unit,
-                    res: res_id,
-                    is_write,
-                };
-                let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_async_lock"),
-                    bb_last,
-                    SemanticAction::AcquireTry {
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, pool_place, resolved_kind)) in candidates.into_iter().enumerate() {
+                    let effective_kind = if resolved_kind.is_rwlock() {
+                        *kind
+                    } else {
+                        resolved_kind
+                    };
+                    let is_write = effective_kind.is_write_or_exclusive();
+                    let weight = if effective_kind.is_rwlock() && is_write {
+                        ctx.opts.rwlock_capacity
+                    } else {
+                        1
+                    };
+                    let label = if multi {
+                        format!("{fn_name}_bb{bb}_async_lock_c{ci}")
+                    } else {
+                        format!("{fn_name}_bb{bb}_async_lock")
+                    };
+                    let enter_action = SemanticAction::AcquireEnter {
                         unit: ctx.unit,
                         res: res_id,
                         is_write,
-                    },
-                    enter_action.clone(),
-                    *anchor,
-                    None,
-                    Some(res_id),
-                );
-                ctx.net.add_input(pool_place, enter_t, weight);
-                let mut writer_waiting_in = None;
-                let mut writer_waiting_inhibitor = None;
-                if effective_kind.is_rwlock()
-                    && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
-                {
-                    if is_write {
-                        ctx.net.add_output(try_t, ww_p, 1);
-                        ctx.net.add_input(ww_p, enter_t, 1);
-                        if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
-                            ctx.net.add_output(try_t, pw.place, 1);
-                            ctx.net.add_input(pw.place, enter_t, 1);
+                    };
+                    let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
+                        &label,
+                        bb_last,
+                        SemanticAction::AcquireTry {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write,
+                        },
+                        enter_action.clone(),
+                        *anchor,
+                        None,
+                        Some(res_id),
+                    );
+                    ctx.net.add_input(pool_place, enter_t, weight);
+                    let mut writer_waiting_in = None;
+                    let mut writer_waiting_inhibitor = None;
+                    if effective_kind.is_rwlock()
+                        && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
+                    {
+                        if is_write {
+                            ctx.net.add_output(try_t, ww_p, 1);
+                            ctx.net.add_input(ww_p, enter_t, 1);
+                            if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                                ctx.net.add_output(try_t, pw.place, 1);
+                                ctx.net.add_input(pw.place, enter_t, 1);
+                            }
+                            writer_waiting_in = Some(ww_p);
+                        } else {
+                            ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
+                            writer_waiting_inhibitor = Some(ww_p);
                         }
-                        writer_waiting_in = Some(ww_p);
-                    } else {
-                        ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
-                        writer_waiting_inhibitor = Some(ww_p);
                     }
+                    let held_guard = ctx
+                        .res
+                        .held_guard_places
+                        .get(&(ctx.func.id, *guard_key))
+                        .map(|hg| {
+                            ctx.net.add_output(enter_t, hg.place, 1);
+                            hg.place
+                        });
+                    if ctx.opts.timer_ordering {
+                        ctx.pending_contend_yields.push(PendingContendYield {
+                            unit: ctx.unit,
+                            res: res_id,
+                            wait_p,
+                            pool_place,
+                            weight,
+                            enter_action,
+                            held_guard,
+                            target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                            anchor: *anchor,
+                            label,
+                            writer_waiting_in,
+                            writer_waiting_inhibitor,
+                        });
+                    }
+                    ctx.connect_to_target(enter_t, *target);
                 }
-                let held_guard = ctx
-                    .res
-                    .held_guard_places
-                    .get(&(ctx.func.id, *guard_key))
-                    .map(|hg| {
-                        ctx.net.add_output(enter_t, hg.place, 1);
-                        hg.place
-                    });
-                if ctx.opts.timer_ordering {
-                    ctx.pending_contend_yields.push(PendingContendYield {
-                        unit: ctx.unit,
-                        res: res_id,
-                        wait_p,
-                        pool_place,
-                        weight,
-                        enter_action,
-                        held_guard,
-                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
-                        anchor: *anchor,
-                        label: format!("{fn_name}_bb{bb}_async_lock"),
-                        writer_waiting_in,
-                        writer_waiting_inhibitor,
-                    });
-                }
-                ctx.connect_to_target(enter_t, *target);
                 true
             }
             CirTerminator::LockRelease {
@@ -457,65 +473,82 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, pool)) = ctx
-                    .res
-                    .semaphore_permit_to_resource
-                    .get(permit_key)
-                    .map(|(r, p, _)| (*r, *p))
-                    .or_else(|| {
-                        ctx.res
-                            .semaphore_lookup
-                            .find_matches(sem_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId)> = if let Some((r, p, _)) =
+                    ctx.res.semaphore_permit_to_resource.get(permit_key).copied()
+                {
+                    vec![(r, p)]
+                } else {
+                    let mut seen_res = rustc_hash::FxHashSet::default();
+                    let mut out = Vec::new();
+                    for m in ctx
+                        .res
+                        .semaphore_lookup
+                        .find_matches(sem_key, &ctx.prog.pts)
+                    {
+                        if seen_res.insert(m.0) {
+                            out.push(m);
+                            if out.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                };
+                if candidates.is_empty() {
                     return false;
-                };
-                let enter_action = SemanticAction::AcquireEnter {
-                    unit: ctx.unit,
-                    res: res_id,
-                    is_write: true,
-                };
-                let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_sem_acq"),
-                    bb_last,
-                    SemanticAction::AcquireTry {
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, pool)) in candidates.into_iter().enumerate() {
+                    let label = if multi {
+                        format!("{fn_name}_bb{bb}_sem_acq_c{ci}")
+                    } else {
+                        format!("{fn_name}_bb{bb}_sem_acq")
+                    };
+                    let enter_action = SemanticAction::AcquireEnter {
                         unit: ctx.unit,
                         res: res_id,
                         is_write: true,
-                    },
-                    enter_action.clone(),
-                    *anchor,
-                    None,
-                    Some(res_id),
-                );
-                ctx.net.add_input(pool, enter_t, *permits);
-                let held_guard = ctx
-                    .res
-                    .held_guard_places
-                    .get(&(ctx.func.id, *permit_key))
-                    .map(|hg| {
-                        ctx.net.add_output(enter_t, hg.place, 1);
-                        hg.place
-                    });
-                if ctx.opts.timer_ordering {
-                    ctx.pending_contend_yields.push(PendingContendYield {
-                        unit: ctx.unit,
-                        res: res_id,
-                        wait_p,
-                        pool_place: pool,
-                        weight: *permits,
-                        enter_action,
-                        held_guard,
-                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
-                        anchor: *anchor,
-                        label: format!("{fn_name}_bb{bb}_sem_acq"),
-                        writer_waiting_in: None,
-                        writer_waiting_inhibitor: None,
-                    });
+                    };
+                    let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
+                        &label,
+                        bb_last,
+                        SemanticAction::AcquireTry {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write: true,
+                        },
+                        enter_action.clone(),
+                        *anchor,
+                        None,
+                        Some(res_id),
+                    );
+                    ctx.net.add_input(pool, enter_t, *permits);
+                    let held_guard = ctx
+                        .res
+                        .held_guard_places
+                        .get(&(ctx.func.id, *permit_key))
+                        .map(|hg| {
+                            ctx.net.add_output(enter_t, hg.place, 1);
+                            hg.place
+                        });
+                    if ctx.opts.timer_ordering {
+                        ctx.pending_contend_yields.push(PendingContendYield {
+                            unit: ctx.unit,
+                            res: res_id,
+                            wait_p,
+                            pool_place: pool,
+                            weight: *permits,
+                            enter_action,
+                            held_guard,
+                            target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                            anchor: *anchor,
+                            label,
+                            writer_waiting_in: None,
+                            writer_waiting_inhibitor: None,
+                        });
+                    }
+                    ctx.connect_to_target(enter_t, *target);
                 }
-                ctx.connect_to_target(enter_t, *target);
                 true
             }
             CirTerminator::SemaphoreRelease {
@@ -554,66 +587,84 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, waiters_p, permit_p, woke_all_p)) = ctx
-                    .res
-                    .notify_to_resource
-                    .get(notify_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.notify_to_resource.get(notify_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .notify_lookup
                             .find_matches(notify_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                let (park_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_notified"),
-                    bb_last,
-                    SemanticAction::WaitPark {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    SemanticAction::WaitWake {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    *anchor,
-                    Some(res_id),
-                    None,
-                );
-                ctx.net.add_output(park_t, waiters_p, 1);
-                let pw_place = ctx
-                    .res
-                    .parked_waiter_places
-                    .get(&(ctx.func.id, bb))
-                    .map(|pw| pw.place);
-                if let Some(pwp) = pw_place {
-                    ctx.net.add_output(park_t, pwp, 1);
-                    ctx.net.add_input(pwp, wake_one_t, 1);
                 }
-                ctx.net.add_input(waiters_p, wake_one_t, 1);
-                ctx.net.add_input(permit_p, wake_one_t, 1);
-                ctx.connect_to_target(wake_one_t, *target);
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, waiters_p, permit_p, woke_all_p)) in
+                    candidates.into_iter().enumerate()
+                {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let (park_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_notified{suffix}"),
+                        bb_last,
+                        SemanticAction::WaitPark {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        SemanticAction::WaitWake {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        *anchor,
+                        Some(res_id),
+                        None,
+                    );
+                    ctx.net.add_output(park_t, waiters_p, 1);
+                    let pw_place = ctx
+                        .res
+                        .parked_waiter_places
+                        .get(&(ctx.func.id, bb))
+                        .map(|pw| pw.place);
+                    if let Some(pwp) = pw_place {
+                        ctx.net.add_output(park_t, pwp, 1);
+                        ctx.net.add_input(pwp, wake_one_t, 1);
+                    }
+                    ctx.net.add_input(waiters_p, wake_one_t, 1);
+                    ctx.net.add_input(permit_p, wake_one_t, 1);
+                    ctx.connect_to_target(wake_one_t, *target);
 
-                // Broadcast wake path via `notify_waiters()` (`BroadcastTo(woke_all_p)`).
-                let wake_all_t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_notified_bcast_wake"),
-                    Some(ctx.unit),
-                    SemanticAction::WaitWake {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(wait_p, wake_all_t, 1);
-                ctx.net.add_input(woke_all_p, wake_all_t, 1);
-                if let Some(pwp) = pw_place {
-                    ctx.net.add_input(pwp, wake_all_t, 1);
+                    // Broadcast wake path via `notify_waiters()` (`BroadcastTo(woke_all_p)`).
+                    let wake_all_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_notified{suffix}_bcast_wake"),
+                        Some(ctx.unit),
+                        SemanticAction::WaitWake {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(wait_p, wake_all_t, 1);
+                    ctx.net.add_input(woke_all_p, wake_all_t, 1);
+                    if let Some(pwp) = pw_place {
+                        ctx.net.add_input(pwp, wake_all_t, 1);
+                    }
+                    ctx.connect_to_target(wake_all_t, *target);
                 }
-                ctx.connect_to_target(wake_all_t, *target);
                 true
             }
             CirTerminator::TokioNotifySignal {
@@ -622,53 +673,71 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, waiters_p, permit_p, woke_all_p)) = ctx
-                    .res
-                    .notify_to_resource
-                    .get(notify_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.notify_to_resource.get(notify_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .notify_lookup
                             .find_matches(notify_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                if *notify_all {
-                    // `notify_waiters()` atomically moves all currently parked tokens from
-                    // `waiters_p` to `woke_all_p`; if none are parked (`waiters_p == 0`), 0 tokens move.
-                    let t_bcast = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_notify_waiters"),
-                        Some(ctx.unit),
-                        SemanticAction::Notify {
-                            unit: ctx.unit,
-                            res: res_id,
-                            notify_all: true,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_bcast, 1);
-                    ctx.net
-                        .add_arc(waiters_p, t_bcast, NetArcKind::BroadcastTo(woke_all_p));
-                    ctx.connect_to_target(t_bcast, *target);
-                } else {
-                    // `notify_one()` stores 1 permit in `permit_p` (saturating at 1).
-                    let t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_notify_one"),
-                        Some(ctx.unit),
-                        SemanticAction::Notify {
-                            unit: ctx.unit,
-                            res: res_id,
-                            notify_all: false,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t, 1);
-                    ctx.net.add_output(t, permit_p, 1);
-                    ctx.connect_to_target(t, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, waiters_p, permit_p, woke_all_p)) in
+                    candidates.into_iter().enumerate()
+                {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    if *notify_all {
+                        // `notify_waiters()` atomically moves all currently parked tokens from
+                        // `waiters_p` to `woke_all_p`; if none are parked (`waiters_p == 0`), 0 tokens move.
+                        let t_bcast = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_waiters{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: true,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_bcast, 1);
+                        ctx.net
+                            .add_arc(waiters_p, t_bcast, NetArcKind::BroadcastTo(woke_all_p));
+                        ctx.connect_to_target(t_bcast, *target);
+                    } else {
+                        // `notify_one()` stores 1 permit in `permit_p` (saturating at 1).
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_one{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.net.add_output(t, permit_p, 1);
+                        ctx.connect_to_target(t, *target);
+                    }
                 }
                 true
             }

@@ -140,92 +140,108 @@ impl PrimitiveModel for SyncLockModel {
                 anchor,
                 ..
             } if !kind.is_async() => {
-                let Some((res_id, pool_place, resolved_kind)) = ctx
-                    .res
-                    .lock_guard_to_resource
-                    .get(guard_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, LockKind)> =
+                    if let Some(entry) = ctx.res.lock_guard_to_resource.get(guard_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                let effective_kind = if resolved_kind.is_rwlock() {
-                    *kind
-                } else {
-                    resolved_kind
-                };
-                let is_write = effective_kind.is_write_or_exclusive();
-                let weight = if effective_kind.is_rwlock() && is_write {
-                    ctx.opts.rwlock_capacity
-                } else {
-                    1
-                };
-                // Model as two-step ContendWait -> AcquireEnter so starvation/deadlock formulas
-                // can distinguish "contending at lock" from "holding lock".
-                let enter_action = SemanticAction::AcquireEnter {
-                    unit: ctx.unit,
-                    res: res_id,
-                    is_write,
-                };
-                let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_lock"),
-                    bb_last,
-                    SemanticAction::AcquireTry {
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, pool_place, resolved_kind)) in candidates.into_iter().enumerate() {
+                    let effective_kind = if resolved_kind.is_rwlock() {
+                        *kind
+                    } else {
+                        resolved_kind
+                    };
+                    let is_write = effective_kind.is_write_or_exclusive();
+                    let weight = if effective_kind.is_rwlock() && is_write {
+                        ctx.opts.rwlock_capacity
+                    } else {
+                        1
+                    };
+                    let label = if multi {
+                        format!("{fn_name}_bb{bb}_lock_c{ci}")
+                    } else {
+                        format!("{fn_name}_bb{bb}_lock")
+                    };
+                    // Model as two-step ContendWait -> AcquireEnter so starvation/deadlock formulas
+                    // can distinguish "contending at lock" from "holding lock".
+                    let enter_action = SemanticAction::AcquireEnter {
                         unit: ctx.unit,
                         res: res_id,
                         is_write,
-                    },
-                    enter_action.clone(),
-                    *anchor,
-                    None,
-                    Some(res_id),
-                );
-                ctx.net.add_input(pool_place, enter_t, weight);
-                let mut writer_waiting_in = None;
-                let mut writer_waiting_inhibitor = None;
-                if effective_kind.is_rwlock()
-                    && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
-                {
-                    if is_write {
-                        ctx.net.add_output(try_t, ww_p, 1);
-                        ctx.net.add_input(ww_p, enter_t, 1);
-                        writer_waiting_in = Some(ww_p);
-                    } else {
-                        ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
-                        writer_waiting_inhibitor = Some(ww_p);
+                    };
+                    let (try_t, wait_p, enter_t) = ctx.add_wait_ret_subnet(
+                        &label,
+                        bb_last,
+                        SemanticAction::AcquireTry {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write,
+                        },
+                        enter_action.clone(),
+                        *anchor,
+                        None,
+                        Some(res_id),
+                    );
+                    ctx.net.add_input(pool_place, enter_t, weight);
+                    let mut writer_waiting_in = None;
+                    let mut writer_waiting_inhibitor = None;
+                    if effective_kind.is_rwlock()
+                        && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
+                    {
+                        if is_write {
+                            ctx.net.add_output(try_t, ww_p, 1);
+                            ctx.net.add_input(ww_p, enter_t, 1);
+                            writer_waiting_in = Some(ww_p);
+                        } else {
+                            ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
+                            writer_waiting_inhibitor = Some(ww_p);
+                        }
                     }
+                    let held_guard = ctx
+                        .res
+                        .held_guard_places
+                        .get(&(ctx.func.id, *guard_key))
+                        .map(|hg| {
+                            ctx.net.add_output(enter_t, hg.place, 1);
+                            hg.place
+                        });
+                    if ctx.opts.timer_ordering {
+                        ctx.pending_contend_yields.push(PendingContendYield {
+                            unit: ctx.unit,
+                            res: res_id,
+                            wait_p,
+                            pool_place,
+                            weight,
+                            enter_action,
+                            held_guard,
+                            target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
+                            anchor: *anchor,
+                            label,
+                            writer_waiting_in,
+                            writer_waiting_inhibitor,
+                        });
+                    }
+                    ctx.connect_to_target(enter_t, *target);
                 }
-                let held_guard = ctx
-                    .res
-                    .held_guard_places
-                    .get(&(ctx.func.id, *guard_key))
-                    .map(|hg| {
-                        ctx.net.add_output(enter_t, hg.place, 1);
-                        hg.place
-                    });
-                if ctx.opts.timer_ordering {
-                    ctx.pending_contend_yields.push(PendingContendYield {
-                        unit: ctx.unit,
-                        res: res_id,
-                        wait_p,
-                        pool_place,
-                        weight,
-                        enter_action,
-                        held_guard,
-                        target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
-                        anchor: *anchor,
-                        label: format!("{fn_name}_bb{bb}_lock"),
-                        writer_waiting_in,
-                        writer_waiting_inhibitor,
-                    });
-                }
-                ctx.connect_to_target(enter_t, *target);
                 true
             }
             CirTerminator::LockRelease {

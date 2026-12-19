@@ -210,39 +210,57 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, waiters_p, signal_p, woke_all_p)) = ctx
-                    .res
-                    .condvar_to_resource
-                    .get(condvar_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.condvar_to_resource.get(condvar_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .condvar_lookup
                             .find_matches(condvar_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                let t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_notify"),
-                    Some(ctx.unit),
-                    SemanticAction::Notify {
-                        unit: ctx.unit,
-                        res: res_id,
-                        notify_all: *notify_all,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t, 1);
-                if *notify_all {
-                    ctx.net
-                        .add_arc(waiters_p, t, NetArcKind::BroadcastTo(woke_all_p));
-                } else {
-                    ctx.net.add_output(t, signal_p, 1);
                 }
-                ctx.connect_to_target(t, *target);
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, waiters_p, signal_p, woke_all_p)) in
+                    candidates.into_iter().enumerate()
+                {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_notify{suffix}"),
+                        Some(ctx.unit),
+                        SemanticAction::Notify {
+                            unit: ctx.unit,
+                            res: res_id,
+                            notify_all: *notify_all,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    if *notify_all {
+                        ctx.net
+                            .add_arc(waiters_p, t, NetArcKind::BroadcastTo(woke_all_p));
+                    } else {
+                        ctx.net.add_output(t, signal_p, 1);
+                    }
+                    ctx.connect_to_target(t, *target);
+                }
                 true
             }
             CirTerminator::CondvarWait {
@@ -251,21 +269,29 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((cv_res_id, waiters_p, signal_p, woke_all_p)) = ctx
-                    .res
-                    .condvar_to_resource
-                    .get(condvar_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.condvar_to_resource.get(condvar_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .condvar_lookup
                             .find_matches(condvar_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
+                }
                 let Some((_, lock_place, lock_kind)) =
                     ctx.res.lock_guard_to_resource.get(guard_key).copied()
                 else {
@@ -276,42 +302,52 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 } else {
                     1
                 };
-                let (enter_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_cvar_wait"),
-                    bb_last,
-                    SemanticAction::WaitPark {
-                        unit: ctx.unit,
-                        res: cv_res_id,
-                    },
-                    SemanticAction::WaitWake {
-                        unit: ctx.unit,
-                        res: cv_res_id,
-                    },
-                    *anchor,
-                    Some(cv_res_id),
-                    None,
-                );
-                ctx.net.add_output(enter_t, lock_place, weight);
-                ctx.net.add_output(enter_t, waiters_p, 1);
+                let multi = candidates.len() > 1;
+                for (ci, (cv_res_id, waiters_p, signal_p, woke_all_p)) in
+                    candidates.into_iter().enumerate()
+                {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let (enter_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_cvar_wait{suffix}"),
+                        bb_last,
+                        SemanticAction::WaitPark {
+                            unit: ctx.unit,
+                            res: cv_res_id,
+                        },
+                        SemanticAction::WaitWake {
+                            unit: ctx.unit,
+                            res: cv_res_id,
+                        },
+                        *anchor,
+                        Some(cv_res_id),
+                        None,
+                    );
+                    ctx.net.add_output(enter_t, lock_place, weight);
+                    ctx.net.add_output(enter_t, waiters_p, 1);
 
-                ctx.net.add_input(waiters_p, wake_one_t, 1);
-                ctx.net.add_input(signal_p, wake_one_t, 1);
-                ctx.net.add_input(lock_place, wake_one_t, weight);
-                ctx.connect_to_target(wake_one_t, *target);
+                    ctx.net.add_input(waiters_p, wake_one_t, 1);
+                    ctx.net.add_input(signal_p, wake_one_t, 1);
+                    ctx.net.add_input(lock_place, wake_one_t, weight);
+                    ctx.connect_to_target(wake_one_t, *target);
 
-                let wake_all_t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_cvar_wait_bcast_wake"),
-                    Some(ctx.unit),
-                    SemanticAction::WaitWake {
-                        unit: ctx.unit,
-                        res: cv_res_id,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(wait_p, wake_all_t, 1);
-                ctx.net.add_input(woke_all_p, wake_all_t, 1);
-                ctx.net.add_input(lock_place, wake_all_t, weight);
-                ctx.connect_to_target(wake_all_t, *target);
+                    let wake_all_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_cvar_wait{suffix}_bcast_wake"),
+                        Some(ctx.unit),
+                        SemanticAction::WaitWake {
+                            unit: ctx.unit,
+                            res: cv_res_id,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(wait_p, wake_all_t, 1);
+                    ctx.net.add_input(woke_all_p, wake_all_t, 1);
+                    ctx.net.add_input(lock_place, wake_all_t, weight);
+                    ctx.connect_to_target(wake_all_t, *target);
+                }
                 true
             }
             CirTerminator::BarrierWait {
@@ -320,39 +356,55 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, b_place)) = ctx
-                    .res
-                    .barrier_to_resource
-                    .get(barrier_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.barrier_to_resource.get(barrier_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .barrier_lookup
                             .find_matches(barrier_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                let (arr_t, _, pass_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_barrier"),
-                    bb_last,
-                    SemanticAction::BarrierArrive {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    SemanticAction::WaitWake {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    *anchor,
-                    Some(res_id),
-                    None,
-                );
-                ctx.net.add_output(arr_t, b_place, 1);
-                ctx.net.add_arc(b_place, pass_t, NetArcKind::Read(*parties));
-                ctx.connect_to_target(pass_t, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, b_place)) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let (arr_t, _, pass_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_barrier{suffix}"),
+                        bb_last,
+                        SemanticAction::BarrierArrive {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        SemanticAction::WaitWake {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        *anchor,
+                        Some(res_id),
+                        None,
+                    );
+                    ctx.net.add_output(arr_t, b_place, 1);
+                    ctx.net.add_arc(b_place, pass_t, NetArcKind::Read(*parties));
+                    ctx.connect_to_target(pass_t, *target);
+                }
                 true
             }
             CirTerminator::OnceCall {
@@ -360,46 +412,62 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 target,
                 anchor,
             } => {
-                let Some((res_id, idle_p, done_p)) = ctx
-                    .res
-                    .once_to_resource
-                    .get(once_key)
-                    .copied()
-                    .or_else(|| {
-                        ctx.res
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId)> =
+                    if let Some(entry) = ctx.res.once_to_resource.get(once_key).copied() {
+                        vec![entry]
+                    } else {
+                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut out = Vec::new();
+                        for m in ctx
+                            .res
                             .once_lookup
                             .find_matches(once_key, &ctx.prog.pts)
-                            .into_iter()
-                            .next()
-                    })
-                else {
+                        {
+                            if seen_res.insert(m.0) {
+                                out.push(m);
+                                if out.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    };
+                if candidates.is_empty() {
                     return false;
-                };
-                // Branch 1: first caller claims `idle_p`, runs, and produces `done_p`.
-                let init_t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_once_init"),
-                    Some(ctx.unit),
-                    SemanticAction::OnceRun {
-                        unit: ctx.unit,
-                        res: res_id,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, init_t, 1);
-                ctx.net.add_input(idle_p, init_t, 1);
-                ctx.net.add_output(init_t, done_p, 1);
-                ctx.connect_to_target(init_t, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, (res_id, idle_p, done_p)) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    // Branch 1: first caller claims `idle_p`, runs, and produces `done_p`.
+                    let init_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_once_init{suffix}"),
+                        Some(ctx.unit),
+                        SemanticAction::OnceRun {
+                            unit: ctx.unit,
+                            res: res_id,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, init_t, 1);
+                    ctx.net.add_input(idle_p, init_t, 1);
+                    ctx.net.add_output(init_t, done_p, 1);
+                    ctx.connect_to_target(init_t, *target);
 
-                // Branch 2: subsequent callers see `done_p` via Read arc (blocks if init reentrant!).
-                let fast_t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_once_done"),
-                    Some(ctx.unit),
-                    SemanticAction::NoopControl,
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, fast_t, 1);
-                ctx.net.add_arc(done_p, fast_t, NetArcKind::Read(1));
-                ctx.connect_to_target(fast_t, *target);
+                    // Branch 2: subsequent callers see `done_p` via Read arc (blocks if init reentrant!).
+                    let fast_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_once_done{suffix}"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, fast_t, 1);
+                    ctx.net.add_arc(done_p, fast_t, NetArcKind::Read(1));
+                    ctx.connect_to_target(fast_t, *target);
+                }
                 true
             }
             _ => false,

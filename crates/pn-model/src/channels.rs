@@ -137,42 +137,51 @@ impl PrimitiveModel for ChannelModel {
                 target,
                 anchor,
             } => {
-                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                let candidates = resolve_channels(ctx, chan_key, *pair_key);
+                if candidates.is_empty() {
                     return false;
-                };
-                if let Some(slots) = ch.slots_free {
-                    let (_, _, enter_t) = ctx.add_wait_ret_subnet(
-                        &format!("{fn_name}_bb{bb}_send"),
-                        bb_last,
-                        SemanticAction::AcquireTry {
-                            unit: ctx.unit,
-                            res: ch.resource,
-                            is_write: true,
-                        },
-                        SemanticAction::ChannelSend {
-                            unit: ctx.unit,
-                            res: ch.resource,
-                        },
-                        *anchor,
-                        None,
-                        Some(ch.resource),
-                    );
-                    ctx.net.add_input(slots, enter_t, 1);
-                    ctx.net.add_output(enter_t, ch.items_ready, 1);
-                    ctx.connect_to_target(enter_t, *target);
-                } else {
-                    let t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_send"),
-                        Some(ctx.unit),
-                        SemanticAction::ChannelSend {
-                            unit: ctx.unit,
-                            res: ch.resource,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t, 1);
-                    ctx.net.add_output(t, ch.items_ready, 1);
-                    ctx.connect_to_target(t, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, ch) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    if let Some(slots) = ch.slots_free {
+                        let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                            &format!("{fn_name}_bb{bb}_send{suffix}"),
+                            bb_last,
+                            SemanticAction::AcquireTry {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                                is_write: true,
+                            },
+                            SemanticAction::ChannelSend {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                            None,
+                            Some(ch.resource),
+                        );
+                        ctx.net.add_input(slots, enter_t, 1);
+                        ctx.net.add_output(enter_t, ch.items_ready, 1);
+                        ctx.connect_to_target(enter_t, *target);
+                    } else {
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_send{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::ChannelSend {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.net.add_output(t, ch.items_ready, 1);
+                        ctx.connect_to_target(t, *target);
+                    }
                 }
                 true
             }
@@ -183,42 +192,51 @@ impl PrimitiveModel for ChannelModel {
                 eof_target,
                 anchor,
             } => {
-                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                let candidates = resolve_channels(ctx, chan_key, *pair_key);
+                if candidates.is_empty() {
                     return false;
-                };
-                let (_, wait_p, wake_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_recv"),
-                    bb_last,
-                    SemanticAction::WaitPark {
-                        unit: ctx.unit,
-                        res: ch.resource,
-                    },
-                    SemanticAction::ChannelRecv {
-                        unit: ctx.unit,
-                        res: ch.resource,
-                    },
-                    *anchor,
-                    Some(ch.resource),
-                    None,
-                );
-                ctx.net.add_input(ch.items_ready, wake_t, 1);
-                if let Some(slots) = ch.slots_free {
-                    ctx.net.add_output(wake_t, slots, 1);
                 }
-                ctx.connect_to_target(wake_t, *target);
+                let multi = candidates.len() > 1;
+                for (ci, ch) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let (_, wait_p, wake_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_recv{suffix}"),
+                        bb_last,
+                        SemanticAction::WaitPark {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        SemanticAction::ChannelRecv {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                        Some(ch.resource),
+                        None,
+                    );
+                    ctx.net.add_input(ch.items_ready, wake_t, 1);
+                    if let Some(slots) = ch.slots_free {
+                        ctx.net.add_output(wake_t, slots, 1);
+                    }
+                    ctx.connect_to_target(wake_t, *target);
 
-                if let Some(eof_bb) = *eof_target {
-                    if let Some(eof_dst) = ctx.bb_start_of(eof_bb) {
-                        let eof_t = ctx.net.add_transition(
-                            format!("{fn_name}_bb{bb}_recv_eof"),
-                            Some(ctx.unit),
-                            SemanticAction::NoopControl,
-                            *anchor,
-                        );
-                        ctx.net.add_input(wait_p, eof_t, 1);
-                        ctx.net.add_arc(ch.items_ready, eof_t, NetArcKind::Inhibitor(1));
-                        ctx.net.add_arc(ch.live_senders, eof_t, NetArcKind::Inhibitor(1));
-                        ctx.net.add_output(eof_t, eof_dst, 1);
+                    if let Some(eof_bb) = *eof_target {
+                        if let Some(eof_dst) = ctx.bb_start_of(eof_bb) {
+                            let eof_t = ctx.net.add_transition(
+                                format!("{fn_name}_bb{bb}_recv{suffix}_eof"),
+                                Some(ctx.unit),
+                                SemanticAction::NoopControl,
+                                *anchor,
+                            );
+                            ctx.net.add_input(wait_p, eof_t, 1);
+                            ctx.net.add_arc(ch.items_ready, eof_t, NetArcKind::Inhibitor(1));
+                            ctx.net.add_arc(ch.live_senders, eof_t, NetArcKind::Inhibitor(1));
+                            ctx.net.add_output(eof_t, eof_dst, 1);
+                        }
                     }
                 }
                 true
@@ -230,56 +248,65 @@ impl PrimitiveModel for ChannelModel {
                 target,
                 anchor,
             } => {
-                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                let candidates = resolve_channels(ctx, chan_key, *pair_key);
+                if candidates.is_empty() {
                     return false;
-                };
-                if *is_receiver {
-                    let t_set = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_chan_rx_close"),
-                        Some(ctx.unit),
-                        SemanticAction::ChannelClose {
-                            unit: ctx.unit,
-                            res: ch.resource,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_set, 1);
-                    ctx.net.add_arc(ch.closed_flag, t_set, NetArcKind::Inhibitor(1));
-                    ctx.net.add_output(t_set, ch.closed_flag, 1);
-                    ctx.connect_to_target(t_set, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, ch) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    if *is_receiver {
+                        let t_set = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_chan_rx_close{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::ChannelClose {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_set, 1);
+                        ctx.net.add_arc(ch.closed_flag, t_set, NetArcKind::Inhibitor(1));
+                        ctx.net.add_output(t_set, ch.closed_flag, 1);
+                        ctx.connect_to_target(t_set, *target);
 
-                    let t_already = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_chan_rx_close_noop"),
-                        Some(ctx.unit),
-                        SemanticAction::NoopControl,
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_already, 1);
-                    ctx.net.add_arc(ch.closed_flag, t_already, NetArcKind::Read(1));
-                    ctx.connect_to_target(t_already, *target);
-                } else {
-                    let t_dec = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_chan_close"),
-                        Some(ctx.unit),
-                        SemanticAction::ChannelClose {
-                            unit: ctx.unit,
-                            res: ch.resource,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_dec, 1);
-                    ctx.net.add_input(ch.live_senders, t_dec, 1);
-                    ctx.connect_to_target(t_dec, *target);
+                        let t_already = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_chan_rx_close_noop{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_already, 1);
+                        ctx.net.add_arc(ch.closed_flag, t_already, NetArcKind::Read(1));
+                        ctx.connect_to_target(t_already, *target);
+                    } else {
+                        let t_dec = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_chan_close{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::ChannelClose {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_dec, 1);
+                        ctx.net.add_input(ch.live_senders, t_dec, 1);
+                        ctx.connect_to_target(t_dec, *target);
 
-                    let t_zero = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_chan_close_noop"),
-                        Some(ctx.unit),
-                        SemanticAction::NoopControl,
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t_zero, 1);
-                    ctx.net.add_arc(ch.live_senders, t_zero, NetArcKind::Inhibitor(1));
-                    ctx.connect_to_target(t_zero, *target);
+                        let t_zero = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_chan_close_noop{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::NoopControl,
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_zero, 1);
+                        ctx.net.add_arc(ch.live_senders, t_zero, NetArcKind::Inhibitor(1));
+                        ctx.connect_to_target(t_zero, *target);
+                    }
                 }
                 true
             }
@@ -289,21 +316,30 @@ impl PrimitiveModel for ChannelModel {
                 target,
                 anchor,
             } => {
-                let Some(ch) = resolve_channel(ctx, chan_key, *pair_key) else {
+                let candidates = resolve_channels(ctx, chan_key, *pair_key);
+                if candidates.is_empty() {
                     return false;
-                };
-                let t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_chan_clone"),
-                    Some(ctx.unit),
-                    SemanticAction::ChannelClone {
-                        unit: ctx.unit,
-                        res: ch.resource,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t, 1);
-                ctx.net.add_output(t, ch.live_senders, 1);
-                ctx.connect_to_target(t, *target);
+                }
+                let multi = candidates.len() > 1;
+                for (ci, ch) in candidates.into_iter().enumerate() {
+                    let suffix = if multi {
+                        format!("_c{ci}")
+                    } else {
+                        String::new()
+                    };
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_chan_clone{suffix}"),
+                        Some(ctx.unit),
+                        SemanticAction::ChannelClone {
+                            unit: ctx.unit,
+                            res: ch.resource,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    ctx.net.add_output(t, ch.live_senders, 1);
+                    ctx.connect_to_target(t, *target);
+                }
                 true
             }
             _ => false,
@@ -311,19 +347,29 @@ impl PrimitiveModel for ChannelModel {
     }
 }
 
-fn resolve_channel(
+fn resolve_channels(
     ctx: &LoweringCtx<'_>,
     chan_key: &AliasKey,
     pair_key: Option<pn_ir::Spur>,
-) -> Option<ChannelPlaces> {
+) -> Vec<ChannelPlaces> {
     if let Some(pk) = pair_key {
         if let Some(ch) = ctx.res.channel_by_pair.get(&pk) {
-            return Some(ch.clone());
+            return vec![ch.clone()];
         }
     }
-    ctx.res
+    let mut seen_res = rustc_hash::FxHashSet::default();
+    let mut out = Vec::new();
+    for ch in ctx
+        .res
         .channel_lookup
         .find_matches(chan_key, &ctx.prog.pts)
-        .into_iter()
-        .next()
+    {
+        if seen_res.insert(ch.resource) {
+            out.push(ch);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
