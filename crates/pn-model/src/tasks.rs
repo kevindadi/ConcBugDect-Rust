@@ -67,10 +67,16 @@ impl PrimitiveModel for TaskControlModel {
                     }
                 }
                 if *kind == SpawnKind::ScopedThread {
-                    // Ensure scoped threads return before function return transition.
+                    // Ensure scoped threads return (normally or via clean panic unwind)
+                    // before function return transition.
                     if let Some((_, c_end, _)) = child_places {
+                        let done_p = ctx.merge_normal_and_unwind_end(
+                            &format!("{fn_name}_bb{bb}_scoped"),
+                            c_end,
+                            *anchor,
+                        );
                         let (_, ret_t) = ctx.ensure_return_exit(*anchor);
-                        ctx.net.add_input(c_end, ret_t, 1);
+                        ctx.net.add_input(done_p, ret_t, 1);
                     }
                 }
                 ctx.connect_to_target(t, *target);
@@ -187,10 +193,23 @@ impl PrimitiveModel for TaskControlModel {
                     None,
                 );
                 let fork_t = pn_ir::TransId(join_t.0 - 1);
-                for &fid in callees {
+                let mut seen_starts: Vec<PlaceId> = Vec::new();
+                let mut seen_done: Vec<PlaceId> = Vec::new();
+                for (ci, &fid) in callees.iter().enumerate() {
                     if let Some(&(cs, ce, _)) = ctx.res.func_places.get(&fid) {
-                        ctx.net.add_output(fork_t, cs, 1);
-                        ctx.net.add_input(ce, join_t, 1);
+                        if !seen_starts.contains(&cs) {
+                            ctx.net.add_output(fork_t, cs, 1);
+                            seen_starts.push(cs);
+                        }
+                        let done_p = ctx.merge_normal_and_unwind_end(
+                            &format!("{fn_name}_bb{bb}_rayon_c{ci}"),
+                            ce,
+                            *anchor,
+                        );
+                        if !seen_done.contains(&done_p) {
+                            ctx.net.add_input(done_p, join_t, 1);
+                            seen_done.push(done_p);
+                        }
                     }
                 }
                 ctx.connect_to_target(join_t, *target);

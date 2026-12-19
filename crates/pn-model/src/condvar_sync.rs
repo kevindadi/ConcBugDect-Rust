@@ -38,7 +38,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     Some(PrimitiveLocalTag::Barrier { parties }) => {
                         barriers.push((
                             AliasKey::new(func.id, local.idx),
-                            parties.unwrap_or(2),
+                            *parties,
                             local.var_name,
                             local.anchor,
                         ));
@@ -124,8 +124,13 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 });
             }
             for (bi, group) in groups.into_iter().enumerate() {
-                let (_, parties, first_sym, first_anchor) = barriers[group[0]];
-                let parties = parties.max(1);
+                let (_, _, first_sym, first_anchor) = barriers[group[0]];
+                let parties = group
+                    .iter()
+                    .filter_map(|&idx| barriers[idx].1)
+                    .max()
+                    .unwrap_or(2)
+                    .max(1);
                 let name = format!("Barrier_{bi}");
                 let res_id = db.add_resource(
                     name.clone(),

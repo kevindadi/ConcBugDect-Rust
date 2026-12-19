@@ -379,9 +379,16 @@ fn analyze_single_func(func: &CirFunc, classes: &AliasClassMap) -> FuncFacts {
                     facts.channel_pairs.insert(*pk);
                 }
             }
-            CirTerminator::OnceCall { once_key, .. } => {
+            CirTerminator::OnceCall {
+                once_key,
+                init_func,
+                ..
+            } => {
                 if let Some(cls) = classes.get(*once_key) {
                     facts.onces.insert(cls);
+                }
+                if let Some(c) = init_func {
+                    facts.callees.insert(*c);
                 }
             }
             CirTerminator::AtomicAccess { atomic_key, op, .. } => {
@@ -479,6 +486,14 @@ fn analyze_single_func(func: &CirFunc, classes: &AliasClassMap) -> FuncFacts {
                 }
                 CirTerminator::LockRelease { guard_key, .. } => {
                     if let Some(g_cls) = classes.get(*guard_key) {
+                        if let Some(l_cls) = guard_to_lock.get(&g_cls) {
+                            held.remove(l_cls);
+                        }
+                    }
+                }
+                CirTerminator::Drop { local, .. } => {
+                    let drop_ak = AliasKey::new(func.id, *local);
+                    if let Some(g_cls) = classes.get(drop_ak) {
                         if let Some(l_cls) = guard_to_lock.get(&g_cls) {
                             held.remove(l_cls);
                         }
@@ -928,6 +943,10 @@ fn collect_reachable_funcs(cir: &CirProgram, roots: &[u32]) -> BTreeSet<u32> {
                 }
                 | CirTerminator::AsyncTimeout {
                     inner_func: Some(callee_func),
+                    ..
+                }
+                | CirTerminator::OnceCall {
+                    init_func: Some(callee_func),
                     ..
                 } => {
                     if visited.insert(*callee_func) {

@@ -166,8 +166,8 @@ impl PrimitiveModel for ChannelModel {
                     if let Some(ack_p) = ch.rendezvous_ack {
                         // Zero-capacity rendezvous channel: sender posts its item
                         // and blocks until a matching receiver performs the handshake
-                        // and returns an ack token.
-                        let (enter_t, _, done_t) = ctx.add_wait_ret_subnet(
+                        // and returns an ack token (or the receiver closes/drops).
+                        let (enter_t, wait_p, done_t) = ctx.add_wait_ret_subnet(
                             &format!("{fn_name}_bb{bb}_send{suffix}"),
                             bb_last,
                             SemanticAction::AcquireTry {
@@ -186,8 +186,22 @@ impl PrimitiveModel for ChannelModel {
                         ctx.net.add_output(enter_t, ch.items_ready, 1);
                         ctx.net.add_input(ack_p, done_t, 1);
                         ctx.connect_to_target(done_t, *target);
+
+                        let closed_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_send{suffix}_closed"),
+                            Some(ctx.unit),
+                            SemanticAction::ChannelSend {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, closed_t, 1);
+                        ctx.net.add_arc(ch.closed_flag, closed_t, NetArcKind::Read(1));
+                        ctx.net.add_input(ch.items_ready, closed_t, 1);
+                        ctx.connect_to_target(closed_t, *target);
                     } else if let Some(slots) = ch.slots_free {
-                        let (_, _, enter_t) = ctx.add_wait_ret_subnet(
+                        let (_, wait_p, enter_t) = ctx.add_wait_ret_subnet(
                             &format!("{fn_name}_bb{bb}_send{suffix}"),
                             bb_last,
                             SemanticAction::AcquireTry {
@@ -206,6 +220,21 @@ impl PrimitiveModel for ChannelModel {
                         ctx.net.add_input(slots, enter_t, 1);
                         ctx.net.add_output(enter_t, ch.items_ready, 1);
                         ctx.connect_to_target(enter_t, *target);
+
+                        // In Rust, closing/dropping the receiver unblocks a waiting bounded sender
+                        // immediately with `Err(SendError)` instead of deadlocking.
+                        let closed_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_send{suffix}_closed"),
+                            Some(ctx.unit),
+                            SemanticAction::ChannelSend {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, closed_t, 1);
+                        ctx.net.add_arc(ch.closed_flag, closed_t, NetArcKind::Read(1));
+                        ctx.connect_to_target(closed_t, *target);
                     } else {
                         let t = ctx.net.add_transition(
                             format!("{fn_name}_bb{bb}_send{suffix}"),

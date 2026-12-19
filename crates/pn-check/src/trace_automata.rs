@@ -333,7 +333,34 @@ fn run_async_await_av_dfa(
                             trans: tid,
                             to_state: d,
                         });
-                        let (op1, op2) = extract_matched_ops(&steps, events, res, victim);
+                        let mut op1 = None;
+                        let mut saw_suspend = false;
+                        let mut op2 = None;
+                        for st in &steps {
+                            let act = &ctx.net.transitions[st.trans.index()].action;
+                            if let Some(ev) = events[st.trans.index()]
+                                && ev.res == res
+                            {
+                                if op1.is_none() && ev.unit == victim {
+                                    op1 = Some(st.trans);
+                                } else if saw_suspend
+                                    && op2.is_none()
+                                    && ev.unit != victim
+                                    && ev.kind == EvKind::Store
+                                {
+                                    op2 = Some(st.trans);
+                                }
+                            } else if op1.is_some()
+                                && matches!(
+                                    act,
+                                    SemanticAction::SuspendAwait { unit }
+                                        | SemanticAction::TimerWait { unit, .. }
+                                        if *unit == victim
+                                )
+                            {
+                                saw_suspend = true;
+                            }
+                        }
                         let intruder = op2.and_then(|t| events[t.index()].map(|e| e.unit)).unwrap_or(victim);
                         let op1_t = op1.unwrap_or(tid);
                         let op2_t = op2.unwrap_or(tid);

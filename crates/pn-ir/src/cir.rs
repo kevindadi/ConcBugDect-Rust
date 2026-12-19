@@ -73,7 +73,6 @@ impl PointsToIndex {
         if a.func_id == b.func_id && a.local == b.local {
             match (a.field, b.field) {
                 (Some(f1), Some(f2)) if f1 != f2 => return false,
-                (Some(_), Some(_)) => return true,
                 _ => {}
             }
             match (a.array_idx, b.array_idx) {
