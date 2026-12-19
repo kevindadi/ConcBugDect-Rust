@@ -105,7 +105,7 @@ pub fn type_compatible<'tcx>(left: Ty<'tcx>, right: Ty<'tcx>) -> bool {
     }
     match (left.kind(), right.kind()) {
         (TyKind::Adt(def_a, args_a), TyKind::Adt(def_b, args_b)) if def_a.did() == def_b.did() => {
-            generic_args_compatible(args_a, args_b)
+            generic_args_compatible(*args_a, *args_b)
         }
         (TyKind::Tuple(a), TyKind::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| type_compatible(x, y))
@@ -117,8 +117,8 @@ pub fn type_compatible<'tcx>(left: Ty<'tcx>, right: Ty<'tcx>) -> bool {
 }
 
 fn generic_args_compatible<'tcx>(
-    left: &'tcx rustc_middle::ty::List<rustc_middle::ty::GenericArg<'tcx>>,
-    right: &'tcx rustc_middle::ty::List<rustc_middle::ty::GenericArg<'tcx>>,
+    left: rustc_middle::ty::GenericArgs<'tcx>,
+    right: rustc_middle::ty::GenericArgs<'tcx>,
 ) -> bool {
     if left.len() != right.len() {
         return false;
@@ -148,7 +148,7 @@ pub(crate) fn normalized_local_ty<'tcx>(
     body: &rustc_middle::mir::Body<'tcx>,
     local: rustc_middle::mir::Local,
 ) -> Ty<'tcx> {
-    let typing_env = TypingEnv::post_analysis(tcx, instance.def_id());
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id());
     instance.instantiate_mir_and_normalize_erasing_regions(
         tcx,
         typing_env,

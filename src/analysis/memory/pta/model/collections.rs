@@ -6,7 +6,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 
 use super::{CallModel, CallNodes};
 use crate::analysis::memory::ownership;
@@ -45,7 +45,7 @@ impl CallModel for VecDerefModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 1 && ownership::is_vec_deref(def_id, substs, tcx)
@@ -72,7 +72,7 @@ impl CallModel for SliceIterModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        _substs: &'tcx List<GenericArg<'tcx>>,
+        _substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 1 && ownership::is_slice_iter(def_id, tcx)
@@ -122,7 +122,7 @@ impl CallModel for SliceIterFindModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 2 && ownership::is_slice_iter_find(def_id, substs, tcx)
@@ -182,7 +182,7 @@ impl CallModel for IndexElemModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        _substs: &'tcx List<GenericArg<'tcx>>,
+        _substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 2 && ownership::is_index(def_id, tcx)
@@ -215,7 +215,7 @@ impl CallModel for SliceGetModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        _substs: &'tcx List<GenericArg<'tcx>>,
+        _substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 2 && ownership::is_slice_get(def_id, tcx)

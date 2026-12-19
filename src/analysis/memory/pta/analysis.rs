@@ -297,7 +297,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // Use the caller's typing environment to resolve the callee instance.
             // For closures, substs contains captured upvars from the caller's scope,
             // so we resolve them in the caller's environment.
-            let typing_env = TypingEnv::post_analysis(self.tcx, caller.def_id());
+            let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
             let resolved = Instance::try_resolve(self.tcx, typing_env, def_id, substs)
                 .ok()
                 .flatten();
@@ -348,12 +348,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
     fn option_adapter_fn_item(
         tcx: TyCtxt<'tcx>,
         def_id: rustc_hir::def_id::DefId,
-        substs: rustc_middle::ty::GenericArgsRef<'tcx>,
+        substs: rustc_middle::ty::GenericArgs<'tcx>,
     ) -> Option<bool> {
         use rustc_middle::ty::{GenericArgKind, TyKind};
         let is_map_or = option_adapter_kind(&tcx.def_path_str(def_id))?;
         // `Option::<T>::map_or::<U, F>` has substs `[T, U, F]`; `F` is last.
-        let GenericArgKind::Type(f_ty) = substs.last()?.kind() else {
+        let GenericArgKind::Type(f_ty) = substs.into_iter().last()?.kind() else {
             return None;
         };
         matches!(*f_ty.kind(), TyKind::FnDef(..)).then_some(is_map_or)
@@ -365,17 +365,17 @@ impl<'tcx> PointerAnalysis<'tcx> {
         &self,
         tcx: TyCtxt<'tcx>,
         caller: Instance<'tcx>,
-        substs: rustc_middle::ty::GenericArgsRef<'tcx>,
+        substs: rustc_middle::ty::GenericArgs<'tcx>,
     ) -> Option<(Instance<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>)> {
         use rustc_middle::ty::{GenericArgKind, TyKind};
-        let GenericArgKind::Type(f_ty) = substs.last()?.kind() else {
+        let GenericArgKind::Type(f_ty) = substs.into_iter().last()?.kind() else {
             return None;
         };
         let TyKind::FnDef(fn_def_id, fn_args) = *f_ty.kind() else {
             return None;
         };
         let fn_args = crate::util::fn_def_args(tcx, fn_args);
-        let typing_env = TypingEnv::post_analysis(tcx, caller.def_id());
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
         let callee = Instance::try_resolve(tcx, typing_env, fn_def_id, fn_args)
             .ok()
             .flatten()?;
@@ -401,7 +401,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
     ) {
         let callee_func = self.funcs.intern(callee);
         let body = self.tcx.instance_mir(callee.def);
-        let typing_env = TypingEnv::post_analysis(self.tcx, callee.def_id());
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, callee.def_id());
         let empty = self.arena.empty_path();
 
         // return: dest ⊇ callee._0

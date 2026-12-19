@@ -6,7 +6,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 
 use super::{CallModel, CallNodes};
 use crate::analysis::memory::pta::constraint::{Constraint, ConstraintSet};
@@ -19,7 +19,7 @@ impl CallModel for UnknownModel {
         &self,
         _tcx: TyCtxt<'tcx>,
         _def_id: DefId,
-        _substs: &'tcx List<GenericArg<'tcx>>,
+        _substs: GenericArgs<'tcx>,
         _n_args: usize,
     ) -> bool {
         true

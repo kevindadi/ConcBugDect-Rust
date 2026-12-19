@@ -89,7 +89,13 @@ pub fn has_spn_attribute(tcx: TyCtxt<'_>, def_id: DefId, attr_stem: &str) -> boo
     def_id
         .get_attrs(&tcx)
         .iter()
-        .any(|attr| symbols.iter().any(|name| attr.has_name(*name)))
+        .any(|attr| match attr {
+            rustc_attr_ir::Attribute::Tool { item, .. }
+            | rustc_attr_ir::Attribute::DeriveHelper(item) => {
+                item.path.segments.len() == 1 && symbols.contains(&item.path.segments[0])
+            }
+            _ => false,
+        })
 }
 
 #[cfg(test)]
@@ -138,8 +144,8 @@ mod tests {
 /// without panicking (unlike `no_bound_vars`).
 pub fn fn_def_args<'tcx>(
     tcx: TyCtxt<'tcx>,
-    args: ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>,
-) -> ty::GenericArgsRef<'tcx> {
+    args: ty::Binder<'tcx, ty::GenericArgs<'tcx>>,
+) -> ty::GenericArgs<'tcx> {
     tcx.instantiate_bound_regions_with_erased(args)
 }
 

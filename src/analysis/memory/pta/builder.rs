@@ -16,7 +16,7 @@ use rustc_middle::mir::{
     AggregateKind, BinOp, Body, Const, ConstOperand, Local, LocalKind, Operand, Place, PlaceElem,
     ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgsRef, Instance, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypingEnv};
 use rustc_span::Spanned;
 
 use super::constraint::{Constraint, ConstraintSet};
@@ -32,7 +32,7 @@ use crate::analysis::memory::ownership;
 pub struct PendingCall<'tcx> {
     /// Monomorphized callee, if the call is a direct `FnDef`; `None` for
     /// indirect calls (fn pointers / dynamic dispatch).
-    pub callee: Option<(DefId, GenericArgsRef<'tcx>)>,
+    pub callee: Option<(DefId, GenericArgs<'tcx>)>,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
@@ -246,7 +246,7 @@ pub fn build_body<'a, 'tcx>(
     closure_env_paths: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
     param_consts: &rustc_data_structures::fx::FxHashMap<u32, u64>,
 ) -> Vec<PendingCall<'tcx>> {
-    let typing_env = TypingEnv::post_analysis(tcx, caller.def_id());
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
     let mut builder = ConstraintBuilder {
         tcx,
         body,

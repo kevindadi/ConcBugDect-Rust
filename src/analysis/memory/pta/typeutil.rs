@@ -4,7 +4,6 @@
 
 extern crate rustc_middle;
 
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{Ty, TyCtxt, TypingEnv};
 
 use super::loc::{FieldPath, LocArena, ProjElem};
@@ -66,7 +65,7 @@ fn flatten<'tcx>(
         TyKind::Adt(def, args) if def.is_struct() => {
             let variant = def.non_enum_variant();
             for (i, f) in variant.fields.iter().enumerate() {
-                let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, args));
+                let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, *args));
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, fty, p, depth + 1, arena, out);
             }
@@ -77,7 +76,7 @@ fn flatten<'tcx>(
             // on `Field(i)`).
             for variant in def.variants() {
                 for (i, f) in variant.fields.iter().enumerate() {
-                    let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, args));
+                    let fty = tcx.normalize_erasing_regions(env, f.ty(tcx, *args));
                     let p = arena.extend_path(path, ProjElem::Field(i as u32));
                     flatten(tcx, env, fty, p, depth + 1, arena, out);
                 }

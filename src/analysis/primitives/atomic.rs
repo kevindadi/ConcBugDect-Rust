@@ -10,7 +10,7 @@ use rustc_middle::mir::StatementKind;
 use rustc_middle::mir::{
     Body, Local, Location, Operand, PlaceElem, Terminator, TerminatorKind, visit::Visitor,
 };
-use rustc_middle::ty::{self, GenericArg, Instance, List, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TyKind};
 use serde_json::json;
 
 use crate::analysis::memory::pointsto::{AliasId, InstanceId};
@@ -40,7 +40,7 @@ static ATOMIC_PTR_STORE: Lazy<Regex> =
 
 pub fn is_atomic_ptr_store<'tcx>(
     def_id: DefId,
-    substs: &'tcx List<GenericArg<'tcx>>,
+    substs: rustc_middle::ty::GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let path = tcx.def_path_str_with_args(def_id, substs);

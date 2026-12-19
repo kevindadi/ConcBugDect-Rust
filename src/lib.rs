@@ -33,7 +33,7 @@ extern crate rustc_symbol_mangling;
 use callback::SpnCallbacks;
 use log::debug;
 use options::Options;
-use rustc_session::{EarlyDiagCtxt, config::ErrorOutputType};
+use rustc_session::{EarlyDiagCtxt, output::ErrorOutputType};
 use std::process::ExitCode;
 use std::sync::Mutex;
 

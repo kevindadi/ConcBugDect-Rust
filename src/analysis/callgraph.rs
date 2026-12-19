@@ -16,7 +16,7 @@ use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{
     Body, Local, LocalDecl, LocalKind, Location, Operand, Place, Terminator, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgsRef, Instance, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Spanned;
 
 pub use crate::analysis::memory::pointsto::InstanceId;
@@ -357,7 +357,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         key_api_regex: &'a KeyApiRegex,
     ) -> Self {
-        let typing_env = TypingEnv::post_analysis(tcx, caller.def_id());
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
         Self {
             caller,
             caller_idx,
@@ -376,7 +376,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     fn resolve_instance(
         &self,
         def_id: DefId,
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
         Instance::try_resolve(self.tcx, self.typing_env, def_id, substs)
             .ok()
@@ -386,7 +386,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     fn operand_closure_instance(
         &self,
         operand: &Operand<'tcx>,
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
         let closure_ty = match operand {
             Operand::Move(place) | Operand::Copy(place) => place.ty(self.body, self.tcx).ty,
@@ -407,7 +407,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         args: &[Spanned<Operand<'tcx>>],
         destination: Place<'tcx>,
         location: Location,
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
         kind: ThreadControlKind,
     ) -> bool {
         let alias_id = AliasId::from_place(self.caller_idx, destination.as_ref());
@@ -430,7 +430,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     fn handle_rayon_join(
         &mut self,
         args: &[Spanned<Operand<'tcx>>],
-        substs: GenericArgsRef<'tcx>,
+        substs: GenericArgs<'tcx>,
         location: Location,
     ) -> bool {
         let mut recorded = false;

@@ -2,11 +2,11 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{GenericArgs, Ty, TyCtxt, TyKind};
 
 pub fn is_arc_or_rc_clone<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let fn_name = tcx.def_path_str(def_id);
@@ -105,7 +105,7 @@ pub fn is_deref_method_name(method: &str) -> bool {
 #[inline]
 pub fn is_arc_rc_deref<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: rustc_middle::ty::GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let path = tcx.def_path_str(def_id);
@@ -139,7 +139,7 @@ pub fn is_index(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
 #[inline]
 pub fn is_vec_deref<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     let path = tcx.def_path_str(def_id);
@@ -172,7 +172,7 @@ pub fn is_slice_iter(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
 #[inline]
 pub fn is_slice_iter_find<'tcx>(
     def_id: DefId,
-    substs: &List<GenericArg<'tcx>>,
+    substs: GenericArgs<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> bool {
     if !tcx.def_path_str(def_id).ends_with("Iterator::find") {

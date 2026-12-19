@@ -5,7 +5,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, List, TyCtxt};
+use rustc_middle::ty::{GenericArgs, TyCtxt};
 
 use super::{CallModel, CallNodes};
 use crate::analysis::memory::pta::constraint::{Constraint, ConstraintSet};
@@ -19,7 +19,7 @@ impl CallModel for AtomicPtrStoreModel {
         &self,
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        substs: &'tcx List<GenericArg<'tcx>>,
+        substs: GenericArgs<'tcx>,
         n_args: usize,
     ) -> bool {
         n_args == 3 && is_atomic_ptr_store(def_id, substs, tcx)

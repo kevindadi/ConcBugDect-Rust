@@ -388,7 +388,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
 
     pub fn analyze(&mut self) {
         for (local, local_decl) in self.body.local_decls.iter_enumerated() {
-            let typing_env = TypingEnv::post_analysis(self.tcx, self.instance.def_id());
+            let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id());
             let local_ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 typing_env,

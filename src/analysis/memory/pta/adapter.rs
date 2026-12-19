@@ -157,13 +157,13 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         }
 
         // Types must match exactly
-        let typing_env_a = TypingEnv::post_analysis(self.pta.tcx(), a.def_id());
+        let typing_env_a = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), a.def_id());
         let ty_a = a.instantiate_mir_and_normalize_erasing_regions(
             self.pta.tcx(),
             typing_env_a,
             rustc_middle::ty::EarlyBinder::bind(self.pta.tcx(), body_a.local_decls[a_local].ty),
         );
-        let typing_env_b = TypingEnv::post_analysis(self.pta.tcx(), b.def_id());
+        let typing_env_b = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), b.def_id());
         let ty_b = b.instantiate_mir_and_normalize_erasing_regions(
             self.pta.tcx(),
             typing_env_b,
