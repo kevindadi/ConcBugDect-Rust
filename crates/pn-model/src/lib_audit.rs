@@ -755,7 +755,7 @@ pub fn screen_library_candidates(
         for j in i..cir.funcs.len() {
             let fa = &cir.funcs[i];
             let fb = &cir.funcs[j];
-            if fa.is_drop_impl || fb.is_drop_impl {
+            if fa.is_drop_impl || fb.is_drop_impl || fa.is_test_entry || fb.is_test_entry {
                 continue;
             }
             if !fa.is_public || !fb.is_public {
@@ -791,6 +791,99 @@ pub fn screen_library_candidates(
                 });
             }
         }
+    }
+
+    targets.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.reason.cmp(&b.reason)));
+    if max_targets > 0 && targets.len() > max_targets {
+        targets.truncate(max_targets);
+    }
+    stats.targets_selected = targets.len();
+    (targets, stats)
+}
+
+/// Screen discovered `#[test]` entry points (`func.is_test_entry == true`) and emit
+/// an isolated `SingleEntry` verification target for every test that transitively touches
+/// at least one concurrency primitive. Pure sequential tests are skipped.
+pub fn screen_test_candidates(
+    cir: &CirProgram,
+    db: &DiagnosticDb,
+    max_targets: usize,
+) -> (Vec<AuditTarget>, LibAuditScreenStats) {
+    let classes = AliasClassMap::build(cir);
+    let mut raw_table: FxHashMap<u32, FuncFacts> = FxHashMap::default();
+    for f in &cir.funcs {
+        raw_table.insert(f.id, analyze_single_func(f, &classes));
+    }
+    let facts = propagate_facts(raw_table);
+
+    let mut stats = LibAuditScreenStats {
+        total_funcs: cir.funcs.len(),
+        public_funcs: cir.funcs.iter().filter(|f| f.is_public).count(),
+        ..Default::default()
+    };
+
+    let mut targets: Vec<AuditTarget> = Vec::new();
+    for f in &cir.funcs {
+        if !f.is_test_entry {
+            continue;
+        }
+        let Some(eff) = facts.get(&f.id) else {
+            continue;
+        };
+        let touches_concurrency = !eff.locks_acquired.is_empty()
+            || !eff.atomics.is_empty()
+            || !eff.shared_mem.is_empty()
+            || !eff.condvars.is_empty()
+            || !eff.notifies.is_empty()
+            || !eff.semaphores.is_empty()
+            || !eff.onces.is_empty()
+            || !eff.channels.is_empty()
+            || !eff.channel_pairs.is_empty()
+            || eff.has_spawn
+            || eff.has_async_hazard
+            || eff.has_channel_hazard
+            || eff.self_reentrant;
+        if !touches_concurrency {
+            continue;
+        }
+
+        let mut prio = 0u32;
+        let mut reasons = Vec::new();
+        if eff.has_spawn {
+            prio = prio.max(105);
+            reasons.push("spawns tasks/threads");
+        }
+        if eff.self_reentrant {
+            prio = prio.max(100);
+            reasons.push("reentrant lock");
+        }
+        if eff.has_async_hazard {
+            prio = prio.max(100);
+            reasons.push("async hazard");
+        }
+        if !eff.locks_acquired.is_empty()
+            || eff.has_channel_hazard
+            || !eff.channels.is_empty()
+            || !eff.channel_pairs.is_empty()
+            || !eff.condvars.is_empty()
+            || !eff.notifies.is_empty()
+            || !eff.semaphores.is_empty()
+            || !eff.onces.is_empty()
+        {
+            prio = prio.max(90);
+            reasons.push("sync primitives");
+        }
+        if !eff.atomics.is_empty() || !eff.shared_mem.is_empty() {
+            prio = prio.max(80);
+            reasons.push("atomics/shared mem");
+        }
+
+        stats.single_entries += 1;
+        targets.push(AuditTarget {
+            kind: AuditTargetKind::SingleEntry { func_id: f.id },
+            priority: prio,
+            reason: format!("test {} ({})", db.resolve(f.def_path), reasons.join(", ")),
+        });
     }
 
     targets.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.reason.cmp(&b.reason)));
@@ -1113,6 +1206,7 @@ pub fn build_audit_slice(
                 receiver_mutability: ReceiverMutability::None,
                 receiver_type: None,
                 is_drop_impl: false,
+                is_test_entry: false,
                 locals: Vec::new(),
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
@@ -1201,6 +1295,7 @@ mod tests {
             receiver_mutability: recv_mut,
             receiver_type: recv_ty.map(|s| db.intern(s)),
             is_drop_impl: false,
+            is_test_entry: false,
             locals: vec![
                 CirLocal {
                     idx: first_lock.local,
@@ -1564,6 +1659,7 @@ mod tests {
             receiver_mutability: ReceiverMutability::None,
             receiver_type: None,
             is_drop_impl: false,
+            is_test_entry: false,
             locals: vec![],
             projected_guards: vec![],
             coroutine_drops: vec![],
@@ -1620,6 +1716,7 @@ mod tests {
             receiver_mutability: ReceiverMutability::SharedRef,
             receiver_type: Some(db.intern("State")),
             is_drop_impl: false,
+            is_test_entry: false,
             locals: vec![],
             projected_guards: vec![],
             coroutine_drops: vec![],
@@ -1734,6 +1831,7 @@ mod tests {
             receiver_mutability: ReceiverMutability::SharedRef,
             receiver_type: Some(db.intern("Counter")),
             is_drop_impl: false,
+            is_test_entry: false,
             locals: vec![],
             projected_guards: vec![],
             coroutine_drops: vec![],
@@ -1812,5 +1910,121 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(fork_outputs, 2);
+    }
+
+    #[test]
+    fn screen_test_candidates_selects_concurrent_tests_and_skips_pure_tests() {
+        let mut db = DiagnosticDb::new();
+        let file = db.register_file("src/lib.rs", None);
+        let anc = mk_anchor(&mut db, file, 1);
+
+        let pure_test = CirFunc {
+            id: 0,
+            def_path: db.intern("demo_lib::tests::pure_math"),
+            is_coroutine: false,
+            is_entry: false,
+            is_concurrent_root: false,
+            is_public: false,
+            receiver_mutability: ReceiverMutability::None,
+            receiver_type: None,
+            is_drop_impl: false,
+            is_test_entry: true,
+            locals: vec![],
+            projected_guards: vec![],
+            coroutine_drops: vec![],
+            predicates: vec![],
+            blocks: vec![CirBlock {
+                id: 0,
+                is_cleanup: false,
+                ops: vec![],
+                term: CirTerminator::Return {
+                    is_poll_pending: false,
+                    suspend_resume_bb: None,
+                    anchor: anc,
+                },
+                anchor: anc,
+            }],
+        };
+
+        let mut lock_test = mk_lock_fn(
+            1,
+            "demo_lib::tests::lock_test",
+            false,
+            ReceiverMutability::None,
+            None,
+            AliasKey::new(1, 1),
+            AliasKey::new(1, 2),
+            AliasKey::new(1, 3),
+            AliasKey::new(1, 4),
+            &mut db,
+            file,
+        );
+        lock_test.is_test_entry = true;
+
+        let cir = CirProgram {
+            crate_name: "demo_lib".into(),
+            entry_func: None,
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![pure_test, lock_test],
+        };
+
+        let (targets, stats) = screen_test_candidates(&cir, &db, 64);
+        assert_eq!(stats.targets_selected, 1);
+        assert_eq!(targets[0].kind, AuditTargetKind::SingleEntry { func_id: 1 });
+    }
+
+    #[test]
+    fn screen_library_candidates_excludes_test_entries_from_concurrent_pairs() {
+        let mut db = DiagnosticDb::new();
+        let file = db.register_file("src/lib.rs", None);
+
+        let mut pts = PointsToIndex::default();
+        pts.insert_type_param_group(AliasKey::new(0, 1), 10);
+        pts.insert_type_param_group(AliasKey::new(1, 3), 10);
+        pts.insert_type_param_group(AliasKey::new(0, 3), 20);
+        pts.insert_type_param_group(AliasKey::new(1, 1), 20);
+
+        let mut t0 = mk_lock_fn(
+            0,
+            "demo_lib::tests::t0",
+            true,
+            ReceiverMutability::None,
+            None,
+            AliasKey::new(0, 1),
+            AliasKey::new(0, 2),
+            AliasKey::new(0, 3),
+            AliasKey::new(0, 4),
+            &mut db,
+            file,
+        );
+        t0.is_test_entry = true;
+
+        let mut t1 = mk_lock_fn(
+            1,
+            "demo_lib::tests::t1",
+            true,
+            ReceiverMutability::None,
+            None,
+            AliasKey::new(1, 1),
+            AliasKey::new(1, 2),
+            AliasKey::new(1, 3),
+            AliasKey::new(1, 4),
+            &mut db,
+            file,
+        );
+        t1.is_test_entry = true;
+
+        let cir = CirProgram {
+            crate_name: "demo_lib".into(),
+            entry_func: None,
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![t0, t1],
+        };
+
+        let (_targets, stats) = screen_library_candidates(&cir, &db, 64);
+        assert_eq!(stats.lock_order_pairs, 0);
+        assert_eq!(stats.shared_resource_pairs, 0);
     }
 }

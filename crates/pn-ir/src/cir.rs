@@ -547,6 +547,9 @@ pub struct CirFunc {
     /// Whether this function is a `Drop::drop` implementation or compiler drop glue.
     #[serde(default)]
     pub is_drop_impl: bool,
+    /// Whether this function is a discovered `#[test]` harness entry point.
+    #[serde(default)]
+    pub is_test_entry: bool,
     pub locals: Vec<CirLocal>,
     pub projected_guards: Vec<CirLocal>,
     #[serde(default)]
