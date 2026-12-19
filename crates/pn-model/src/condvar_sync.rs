@@ -409,6 +409,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
             }
             CirTerminator::OnceCall {
                 once_key,
+                init_func,
                 target,
                 anchor,
             } => {
@@ -442,20 +443,62 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     } else {
                         String::new()
                     };
-                    // Branch 1: first caller claims `idle_p`, runs, and produces `done_p`.
-                    let init_t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_once_init{suffix}"),
-                        Some(ctx.unit),
-                        SemanticAction::OnceRun {
-                            unit: ctx.unit,
-                            res: res_id,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, init_t, 1);
-                    ctx.net.add_input(idle_p, init_t, 1);
-                    ctx.net.add_output(init_t, done_p, 1);
-                    ctx.connect_to_target(init_t, *target);
+                    // Branch 1: first caller claims `idle_p`, executes `init_func`
+                    // if resolved (holding the Once in-progress state so re-entrant
+                    // calls block on `done_p`), and only then produces `done_p`.
+                    if let Some(fid) = *init_func
+                        && let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&fid)
+                    {
+                        let (enter_t, wait_p, finish_t) = ctx.add_wait_ret_subnet(
+                            &format!("{fn_name}_bb{bb}_once_init{suffix}"),
+                            bb_last,
+                            SemanticAction::OnceRun {
+                                unit: ctx.unit,
+                                res: res_id,
+                            },
+                            SemanticAction::NoopControl,
+                            *anchor,
+                            None,
+                            Some(res_id),
+                        );
+                        ctx.net.add_input(idle_p, enter_t, 1);
+                        ctx.net.add_output(enter_t, c_start, 1);
+                        ctx.net.add_input(c_end, finish_t, 1);
+                        ctx.net.add_output(finish_t, done_p, 1);
+                        ctx.connect_to_target(finish_t, *target);
+                        if let Some(&c_unwind_end) = ctx.res.func_unwind_ends.get(&fid)
+                            && let Some(udst) = ctx
+                                .res
+                                .func_unwind_ends
+                                .get(&ctx.func.id)
+                                .copied()
+                                .or(ctx.res.unwind_sink)
+                        {
+                            let ut = ctx.net.add_transition(
+                                format!("{fn_name}_bb{bb}_once_init{suffix}_unwind"),
+                                Some(ctx.unit),
+                                SemanticAction::UnwindPanic { unit: ctx.unit },
+                                *anchor,
+                            );
+                            ctx.net.add_input(wait_p, ut, 1);
+                            ctx.net.add_input(c_unwind_end, ut, 1);
+                            ctx.net.add_output(ut, udst, 1);
+                        }
+                    } else {
+                        let init_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_once_init{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::OnceRun {
+                                unit: ctx.unit,
+                                res: res_id,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, init_t, 1);
+                        ctx.net.add_input(idle_p, init_t, 1);
+                        ctx.net.add_output(init_t, done_p, 1);
+                        ctx.connect_to_target(init_t, *target);
+                    }
 
                     // Branch 2: subsequent callers see `done_p` via Read arc (blocks if init reentrant!).
                     let fast_t = ctx.net.add_transition(

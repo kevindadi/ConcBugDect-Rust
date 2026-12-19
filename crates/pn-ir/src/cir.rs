@@ -409,6 +409,8 @@ pub enum CirTerminator {
     },
     OnceCall {
         once_key: AliasKey,
+        #[serde(default)]
+        init_func: Option<u32>,
         target: Option<u32>,
         anchor: SourceAnchorId,
     },

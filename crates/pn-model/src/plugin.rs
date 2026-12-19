@@ -424,6 +424,9 @@ pub fn compile_cir_to_net(
                 | CirTerminator::DropGlueCall { callee_funcs, .. } => {
                     callee_funcs.iter().any(|cid| can_unwind.contains(cid))
                 }
+                CirTerminator::OnceCall {
+                    init_func: Some(cid), ..
+                } => can_unwind.contains(cid),
                 _ => false,
             });
             if calls_unwind {
@@ -818,6 +821,11 @@ fn prepare_select_cancellable_resources(
                 CirTerminator::AsyncTimeout {
                     inner_func: Some(fid),
                     ..
+                } => {
+                    callees.push(*fid);
+                }
+                CirTerminator::OnceCall {
+                    init_func: Some(fid), ..
                 } => {
                     callees.push(*fid);
                 }

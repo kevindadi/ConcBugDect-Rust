@@ -549,7 +549,7 @@ fn extract_single_func<'tcx>(
         } else if is_barrier_ty(tcx, ty) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Barrier { parties: None });
-        } else if is_once_ty(tcx, ty) {
+        } else if is_once_ty(tcx, peel_refs(ty)) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::OnceCell);
         } else if is_atomic_ty(tcx, peel_refs(ty)) && !ty_debug.contains("Ordering") {
@@ -3300,9 +3300,40 @@ fn lower_mir_terminator<'tcx>(
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let ok = resolve_receiver_key(func_id, arg0, local_copy_source);
                     all_alias_keys.push(ok);
+                    let init_func = args
+                        .get(1)
+                        .and_then(|arg1| {
+                            let arg_ty = crate::util::safe_instantiate_mir_ty(
+                                tcx,
+                                *instance,
+                                call_typing_env,
+                                arg1.node.ty(body, tcx),
+                            );
+                            match *arg_ty.kind() {
+                                TyKind::Closure(cid, _) => func_id_by_def.get(&cid).copied(),
+                                TyKind::FnDef(fid, substs) => {
+                                    crate::util::safe_resolve_instance(
+                                        tcx,
+                                        call_typing_env,
+                                        fid,
+                                        substs.skip_binder(),
+                                    )
+                                    .and_then(|inst| func_id_by_def.get(&inst.def_id()).copied())
+                                    .or_else(|| func_id_by_def.get(&fid).copied())
+                                }
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            callgraph
+                                .get_indirect_callees(def_id, bb_idx)
+                                .iter()
+                                .find_map(|cd| func_id_by_def.get(cd).copied())
+                        });
                     *any_concurrent = true;
                     return CirTerminator::OnceCall {
                         once_key: ok,
+                        init_func,
                         target: target_bb,
                         anchor,
                     };
