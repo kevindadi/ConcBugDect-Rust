@@ -717,7 +717,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     // those destinations so e.g. a `Condvar::new()` result can
                     // be matched to the `&Condvar` reference inside a spawned
                     // closure that dereferences the shared `Arc`.
-                    if result.points_to(id).is_empty() {
+                    // Only fall back to `stored_into` when no calling context resolved
+                    // a real pointee; otherwise an empty `Context::empty()` stub leaks
+                    // value-flow into shared callees (e.g. `Mutex::lock`) and merges
+                    // distinct parameters.
+                    if base_pointees.is_empty() && result.points_to(id).is_empty() {
                         keys.extend(self.stored_into(id));
                     }
                 }
