@@ -65,7 +65,6 @@ pub fn run() -> ExitCode {
     }
 
     let mut rustc_command_line_arguments = args;
-    rustc_driver::install_ice_hook("petri net", |_| ());
 
     rustc_driver::catch_with_exit_code(|| {
         let print = "--print=";

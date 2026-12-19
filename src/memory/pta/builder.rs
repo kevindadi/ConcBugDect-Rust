@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
-    AggregateKind, Body, Const, LocalKind, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+    AggregateKind, Body, Const, Operand, Place, ProjectionElem, Rvalue, StatementKind,
     TerminatorKind,
 };
 use rustc_middle::ty::{self, GenericArgs, Instance, TyCtxt, TypeVisitableExt, TypingEnv};
@@ -274,7 +274,6 @@ pub fn build_body<'a, 'tcx>(
         pending: Vec::new(),
         call_counter: 0,
         next_temp: 1_000_000,
-        addr_taken: rustc_data_structures::fx::FxHashSet::default(),
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         for stmt in &data.statements {
@@ -296,10 +295,6 @@ pub fn build_body<'a, 'tcx>(
             builder.process_drop(bb.as_u32(), place);
         }
     }
-    // Address-taken seeding disabled until precision is improved: it still
-    // duplicates boxed/aggregate objects in several benchmarks. Arc-based
-    // deadlock cases rely on emit_boxed_value closure binding instead.
-    // builder.seed_addr_taken();
     builder.pending
 }
 
@@ -397,8 +392,6 @@ struct ConstraintBuilder<'a, 'tcx> {
     /// `PlaceWalk` so temps are distinct across all statements in this body.
     /// Based at `1_000_000` to stay clear of real (small-index) MIR locals.
     next_temp: u32,
-    /// Locals whose storage address is taken (`r = &local`).
-    addr_taken: rustc_data_structures::fx::FxHashSet<u32>,
 }
 
 impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
@@ -788,14 +781,6 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 }
             },
             Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) => {
-                if src.projection.is_empty() {
-                    match self.body.local_kind(src.local) {
-                        LocalKind::Arg | LocalKind::ReturnPointer => {}
-                        _ => {
-                            self.addr_taken.insert(src.local.as_u32());
-                        }
-                    }
-                }
                 let src_addr = {
                     let proj = self.place_proj_kinds(src);
                     let mut w = self.walk();
