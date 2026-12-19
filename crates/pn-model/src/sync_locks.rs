@@ -4,7 +4,7 @@ use pn_ir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::alias_unifier::unify_alias_keys_tracked;
+use crate::alias_unifier::{find_bridge_keys, unify_alias_keys_tracked};
 use crate::plugin::{LowerOptions, LoweringCtx, PendingContendYield, PrimitiveModel, ResourceTable};
 
 pub struct SyncLockModel;
@@ -52,8 +52,21 @@ impl PrimitiveModel for SyncLockModel {
         }
 
         let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-        let (groups, conservative_merges) =
-            unify_alias_keys_tracked(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+        let is_bridge = find_bridge_keys(&recv_keys, &prog.pts);
+        let mut non_bridge_indices: Vec<usize> = (0..guards.len())
+            .filter(|&i| !is_bridge[i])
+            .collect();
+        if non_bridge_indices.is_empty() {
+            non_bridge_indices = (0..guards.len()).collect();
+        }
+        let non_bridge_rks: Vec<AliasKey> =
+            non_bridge_indices.iter().map(|&i| guards[i].1).collect();
+        let (raw_groups, conservative_merges) =
+            unify_alias_keys_tracked(&non_bridge_rks, &prog.pts, opts.conservative_unknown_alias);
+        let groups: Vec<Vec<usize>> = raw_groups
+            .into_iter()
+            .map(|g| g.into_iter().map(|li| non_bridge_indices[li]).collect())
+            .collect();
         if conservative_merges > 0 {
             db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                 detail: format!(

@@ -7870,4 +7870,228 @@ use pn_ir::{
             "atomic store after the final .await must NOT emit UncommittedEffect"
         );
     }
+
+    #[test]
+    fn branch_may_alias_bridge_lock_does_not_collapse_disjoint_locks() {
+        use pn_ir::ResourceKind;
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let ty_guard = db.intern("std::sync::MutexGuard<'_, i32>");
+
+        let r_a = AliasKey::new(0, 1);
+        let g_a = AliasKey::new(0, 2);
+        let r_b = AliasKey::new(0, 3);
+        let g_b = AliasKey::new(0, 4);
+        let r_bridge = AliasKey::new(0, 5);
+        let g_bridge = AliasKey::new(0, 6);
+
+        let mut pts = PointsToIndex::default();
+        let mut bm_a = RoaringBitmap::new();
+        bm_a.insert(1);
+        let mut bm_b = RoaringBitmap::new();
+        bm_b.insert(2);
+        let mut bm_bridge = RoaringBitmap::new();
+        bm_bridge.insert(1);
+        bm_bridge.insert(2);
+        pts.insert_points_to(r_a, bm_a);
+        pts.insert_points_to(r_b, bm_b);
+        pts.insert_points_to(r_bridge, bm_bridge);
+
+        let prog = CirProgram {
+            crate_name: "bridge_lock_test".to_string(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: false,
+                is_public: true,
+                receiver_mutability: ReceiverMutability::None,
+                receiver_type: None,
+                is_drop_impl: false,
+                is_test_entry: false,
+                locals: vec![
+                    CirLocal {
+                        idx: 2,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(r_a),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 4,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(r_b),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    CirLocal {
+                        idx: 6,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_guard,
+                        tag: Some(PrimitiveLocalTag::LockGuard {
+                            kind: LockKind::StdMutex,
+                            receiver: Some(r_bridge),
+                            field: None,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                ],
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockAcquire {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_a,
+                            receiver_key: r_a,
+                            target: Some(1),
+                            unwind: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockRelease {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_a,
+                            target: Some(2),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 2,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockAcquire {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_b,
+                            receiver_key: r_b,
+                            target: Some(3),
+                            unwind: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 3,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockRelease {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_b,
+                            target: Some(4),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 4,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockAcquire {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_bridge,
+                            receiver_key: r_bridge,
+                            target: Some(5),
+                            unwind: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 5,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockRelease {
+                            kind: LockKind::StdMutex,
+                            guard_key: g_bridge,
+                            target: Some(6),
+                            is_cleanup: false,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 6,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let mutex_resources: Vec<_> = db
+            .resources()
+            .iter()
+            .filter(|r| matches!(r.kind, ResourceKind::SyncMutex))
+            .collect();
+        assert_eq!(
+            mutex_resources.len(),
+            2,
+            "bridge receiver with pts={{1,2}} must not collapse disjoint mutexes into 1 resource"
+        );
+        let bridge_enters: Vec<_> = net
+            .transitions
+            .iter()
+            .filter(|t| t.name.contains("bb4_lock_c"))
+            .collect();
+        assert_eq!(
+            bridge_enters.len(),
+            4,
+            "expected two-step AcquireTry/AcquireEnter pairs for both candidate mutexes at bb4"
+        );
+        let bridge_releases: Vec<_> = net
+            .transitions
+            .iter()
+            .filter(|t| t.name.contains("bb5_unlock_c"))
+            .collect();
+        assert_eq!(
+            bridge_releases.len(),
+            2,
+            "expected release transitions for both candidate mutexes at bb5"
+        );
+        let (states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(states > 0);
+        assert!(
+            !has_dl,
+            "sequential acquire/release of disjoint locks and bridge lock must not deadlock"
+        );
+    }
 }

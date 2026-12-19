@@ -19,6 +19,7 @@ use super::loc::LocId;
 pub mod arc_rc;
 pub mod atomic;
 pub mod index;
+pub mod std_sync;
 pub mod unknown;
 
 /// Resolved location ids at a call site. `args[i]` is `None` for non-place
@@ -69,6 +70,17 @@ impl ModelRegistry {
                 Box::new(index::IndexModel),
                 Box::new(atomic::AtomicPtrStoreModel),
                 Box::new(atomic::AtomicPtrLoadModel),
+                Box::new(std_sync::SyncContainerNewModel),
+                Box::new(std_sync::TransparentWrapperCopyModel),
+                Box::new(std_sync::PointerRefDerefModel),
+                Box::new(std_sync::SyncLockAndDerefModel),
+                Box::new(std_sync::CondvarWaitModel),
+                Box::new(std_sync::CellSetModel),
+                Box::new(std_sync::CellReplaceModel),
+                Box::new(std_sync::CellGetTakeModel),
+                Box::new(std_sync::CellSwapModel),
+                Box::new(std_sync::VecPushModel),
+                Box::new(std_sync::ContainerIterModel),
             ],
             fallback: unknown::UnknownModel,
         }

@@ -19,6 +19,53 @@ impl UnifyKey for CandKey {
     }
 }
 
+/// Identify may-alias bridge keys (e.g. a local initialized from an `if`/`else`
+/// selecting between two disjoint locks) whose points-to set has at least 2 allocations
+/// and intersects two mutually disjoint non-empty points-to sets `pa`, `pb` (`a != i`,
+/// `b != i`, `a < b`). Excluding bridge keys from Union-Find prevents transitive
+/// collapse of independent locks into a single resource pool.
+pub fn find_bridge_keys(keys: &[AliasKey], pts: &PointsToIndex) -> Vec<bool> {
+    let n = keys.len();
+    let mut is_bridge = vec![false; n];
+    if n > 256 {
+        return is_bridge;
+    }
+    let bms: Vec<_> = keys.iter().map(|k| pts.points_to.get(k)).collect();
+    for i in 0..n {
+        let Some(pi) = bms[i] else { continue };
+        if pi.len() < 2 {
+            continue;
+        }
+        let mut found = false;
+        'outer: for a in 0..n {
+            if a == i {
+                continue;
+            }
+            let Some(pa) = bms[a] else { continue };
+            if pa.is_empty() || pi.is_disjoint(pa) {
+                continue;
+            }
+            for b in (a + 1)..n {
+                if b == i {
+                    continue;
+                }
+                let Some(pb) = bms[b] else { continue };
+                if pb.is_empty() || pi.is_disjoint(pb) {
+                    continue;
+                }
+                if pa.is_disjoint(pb) {
+                    found = true;
+                    break 'outer;
+                }
+            }
+        }
+        if found {
+            is_bridge[i] = true;
+        }
+    }
+    is_bridge
+}
+
 /// Group `candidates` into equivalence classes using an inverted `AllocId -> candidates`
 /// map + `ena` path-compressed union-find in O(N * alpha(N)) time instead of O(N^2).
 pub fn unify_alias_keys(
