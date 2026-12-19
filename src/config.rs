@@ -103,6 +103,9 @@ pub struct PnConfig {
     /// Maximum Stage 2 verification slices run per library crate (0 = unlimited).
     #[serde(default = "default_lib_audit_max_targets")]
     pub lib_audit_max_targets: usize,
+    /// Supplement standalone library audits with uninstantiated polymorphic generic MIR (`tcx.mir_keys`).
+    #[serde(default = "default_true")]
+    pub enable_polymorphic_lib: bool,
 }
 
 /// Two-stage library audit mode for library crates without `main()`.
@@ -192,6 +195,7 @@ impl Default for PnConfig {
             expand_crates: Vec::new(),
             lib_audit: LibAuditMode::default(),
             lib_audit_max_targets: default_lib_audit_max_targets(),
+            enable_polymorphic_lib: true,
         }
     }
 }

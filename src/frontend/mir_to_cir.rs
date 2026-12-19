@@ -22,8 +22,7 @@ use rustc_middle::mir::{
     RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, UnOp, VarDebugInfoContents,
 };
 use rustc_middle::ty::{
-    self, EarlyBinder, Instance, InstanceKind, Mutability, TyCtxt, TyKind, TypeVisitableExt,
-    TypingEnv,
+    self, Instance, InstanceKind, Mutability, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::{BytePos, Span};
 
@@ -53,6 +52,32 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
     key_api_regex: &KeyApiRegex,
     expansion_policy: &CrateExpansionPolicy,
 ) -> (CirProgram, DiagnosticDb) {
+    let empty = FxHashSet::default();
+    extract_mir_cir_with_options(
+        tcx,
+        callgraph,
+        alias_engine,
+        options,
+        key_api_regex,
+        expansion_policy,
+        false,
+        &empty,
+    )
+}
+
+/// Extract `CirProgram` + `DiagnosticDb`, optionally including uninstantiated polymorphic
+/// generic MIR bodies (`allow_polymorphic`) and scoping reachability from `#[test]` entries.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_mir_cir_with_options<'analysis, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callgraph: &CallGraph<'tcx>,
+    alias_engine: &mut AliasEngine<'analysis, 'tcx>,
+    options: &Options,
+    key_api_regex: &KeyApiRegex,
+    expansion_policy: &CrateExpansionPolicy,
+    allow_polymorphic: bool,
+    test_entry_defs: &FxHashSet<DefId>,
+) -> (CirProgram, DiagnosticDb) {
     let mut db = DiagnosticDb::new();
 
     // Build lookup maps between InstanceId/DefId and numeric func_id (`InstanceId::index() as u32`).
@@ -61,8 +86,14 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
         inst_by_func_id.insert(idx.index() as u32, *node.instance());
     }
 
-    let reachable = compute_reachable_instances(tcx, callgraph, options);
-    let detected_mpsc_bound = detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), expansion_policy);
+    let reachable = compute_reachable_instances(tcx, callgraph, options, test_entry_defs);
+    let detected_mpsc_bound = detect_mpsc_bound(
+        tcx,
+        callgraph,
+        reachable.as_ref(),
+        expansion_policy,
+        allow_polymorphic,
+    );
 
     // Collect only functions that actually produce translated MIR bodies so external/WithoutBody
     // callees (e.g. `std::thread::scope`) do not mask higher-order closure arguments.
@@ -78,7 +109,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
         let instance = *node.instance();
         let def_id = instance.def_id();
         if !matches!(instance.def, InstanceKind::Item(_))
-            || instance.args.has_non_region_param()
+            || (!allow_polymorphic && instance.args.has_non_region_param())
             || !tcx.is_mir_available(def_id)
         {
             continue;
@@ -119,6 +150,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
         }
 
         let func_id = node_idx.index() as u32;
+        let is_test_entry = test_entry_defs.contains(&def_id);
         let cir_func = extract_single_func(
             tcx,
             callgraph,
@@ -128,6 +160,7 @@ pub fn extract_mir_cir<'analysis, 'tcx>(
             instance,
             body,
             entry_def_id == Some(def_id),
+            is_test_entry,
             detected_mpsc_bound,
             options.config.effective_cycle_policy(),
             key_api_regex,
@@ -166,12 +199,25 @@ fn compute_reachable_instances<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     options: &Options,
+    test_entry_defs: &FxHashSet<DefId>,
 ) -> Option<FxHashSet<InstanceId>> {
     if !options.config.entry_reachable {
         return None;
     }
-    let (main_func, _) = tcx.entry_fn(())?;
-    let mut reachable = callgraph.reachable_from_entry(tcx, main_func);
+    let mut reachable = if tcx.sess.opts.test && !test_entry_defs.is_empty() {
+        let test_roots = callgraph
+            .node_references_manual()
+            .into_iter()
+            .filter_map(|(inst_id, node)| {
+                test_entry_defs
+                    .contains(&node.instance().def_id())
+                    .then_some(inst_id)
+            });
+        callgraph.reachable_from_roots(test_roots)
+    } else {
+        let (main_func, _) = tcx.entry_fn(())?;
+        callgraph.reachable_from_entry(tcx, main_func)
+    };
 
     if options.config.translate_concurrent_roots {
         let mut roots = FxHashSet::default();
@@ -236,6 +282,7 @@ fn detect_mpsc_bound<'tcx>(
     callgraph: &CallGraph<'tcx>,
     reachable: Option<&FxHashSet<InstanceId>>,
     expansion_policy: &CrateExpansionPolicy,
+    allow_polymorphic: bool,
 ) -> Option<u16> {
     for (node_idx, node) in callgraph.node_references_manual() {
         if let Some(set) = reachable
@@ -246,7 +293,7 @@ fn detect_mpsc_bound<'tcx>(
         let inst = *node.instance();
         let def_id = inst.def_id();
         if !matches!(inst.def, InstanceKind::Item(_))
-            || inst.args.has_non_region_param()
+            || (!allow_polymorphic && inst.args.has_non_region_param())
             || !tcx.is_mir_available(def_id)
             || !expansion_policy.allows_def_for_cir(tcx, def_id)
         {
@@ -382,6 +429,7 @@ fn extract_single_func<'tcx>(
     instance: Instance<'tcx>,
     body: &'tcx Body<'tcx>,
     is_entry: bool,
+    is_test_entry: bool,
     detected_mpsc_bound: Option<u16>,
     cycle_policy: CycleRetentionPolicy,
     key_api_regex: &KeyApiRegex,
@@ -446,11 +494,7 @@ fn extract_single_func<'tcx>(
     let mut sem_permits: FxHashMap<(Local, Option<u32>), (u16, AliasKey)> = FxHashMap::default();
 
     for (local, decl) in body.local_decls.iter_enumerated() {
-        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            typing_env,
-            EarlyBinder::bind(tcx, decl.ty),
-        );
+        let ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, decl.ty);
         let ty_debug = format!("{ty:?}");
         let ty_str = db.intern(&ty_debug);
         let var_name = local_var_names.get(&local).copied();
@@ -580,11 +624,7 @@ fn extract_single_func<'tcx>(
 
     // Pre-scan local_decls and coroutine/statement places for Tokio guards & semaphore permits.
     for (local, decl) in body.local_decls.iter_enumerated() {
-        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            typing_env,
-            EarlyBinder::bind(tcx, decl.ty),
-        );
+        let ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, decl.ty);
         if is_tokio_guard_ty(tcx, ty) {
             known_tokio_guard_slots.insert((local, None));
         } else if is_tokio_semaphore_permit_ty(tcx, ty) {
@@ -600,11 +640,7 @@ fn extract_single_func<'tcx>(
                     .and_then(|cl| cl.resolve_place(&dest))
                 {
                     Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                    _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx,
-                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                        EarlyBinder::bind(tcx, dest.ty(body, tcx).ty),
-                    ),
+                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), dest.ty(body, tcx).ty),
                 };
                 let f = canonical_place_field(coro_layout.as_ref(), &dest);
                 if is_tokio_guard_ty(tcx, ty) {
@@ -622,11 +658,7 @@ fn extract_single_func<'tcx>(
                     .and_then(|cl| cl.resolve_place(&place))
                 {
                     Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                    _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx,
-                        TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                        EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
-                    ),
+                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), place.ty(body, tcx).ty),
                 };
                 let f = canonical_place_field(coro_layout.as_ref(), &place);
                 if is_tokio_guard_ty(tcx, ty) {
@@ -647,11 +679,7 @@ fn extract_single_func<'tcx>(
                         .and_then(|cl| cl.resolve_place(&p))
                     {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                            tcx,
-                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                            EarlyBinder::bind(tcx, p.ty(body, tcx).ty),
-                        ),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), p.ty(body, tcx).ty),
                     };
                     let f = canonical_place_field(coro_layout.as_ref(), &p);
                     if is_tokio_guard_ty(tcx, ty) {
@@ -981,11 +1009,7 @@ fn extract_single_func<'tcx>(
                                 });
                                 let inner_func = args.get(1).and_then(|a| {
                                     let raw_ty =
-                                        instance.instantiate_mir_and_normalize_erasing_regions(
-                                            tcx,
-                                            typing_env,
-                                            EarlyBinder::bind(tcx, a.node.ty(body, tcx)),
-                                        );
+                                        crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, a.node.ty(body, tcx));
                                     let inner = unwrap_combinator_future_ty(tcx, raw_ty);
                                     match *inner.kind() {
                                         TyKind::Coroutine(cid, _) => {
@@ -1041,13 +1065,9 @@ fn extract_single_func<'tcx>(
                                         channel_pair_by_local.get(&recv_p.local).copied();
                                     if pair_key.is_none() {
                                         let recv_ty =
-                                            instance.instantiate_mir_and_normalize_erasing_regions(
-                                                tcx,
-                                                TypingEnv::post_analysis_no_rigid_aliases(
+                                            crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(
                                                     tcx, def_id,
-                                                ),
-                                                EarlyBinder::bind(tcx, recv_p.ty(body, tcx).ty),
-                                            );
+                                                ), recv_p.ty(body, tcx).ty);
                                         let peeled = peel_refs(recv_ty);
                                         if let Some(PrimitiveLocalTag::ChannelEndpoint {
                                             pair_key: pk,
@@ -1430,6 +1450,7 @@ fn extract_single_func<'tcx>(
         receiver_mutability,
         receiver_type,
         is_drop_impl,
+        is_test_entry,
         locals: cir_locals,
         projected_guards,
         coroutine_drops,
@@ -2633,11 +2654,7 @@ fn lower_mir_terminator<'tcx>(
             let field = canonical_place_field(coro_layout, place);
             let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
                 Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                    EarlyBinder::bind(tcx, place.ty(body, tcx).ty),
-                ),
+                _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), place.ty(body, tcx).ty),
             };
             let gid = LockGuardId::with_field(instance_id, place.local, field);
             if (field.is_none() || LockGuardTy::from_local_ty(drop_ty, tcx).is_some())
@@ -2724,8 +2741,8 @@ fn lower_mir_terminator<'tcx>(
                 0,
                 &|did| func_id_by_def.contains_key(&did),
             ) {
-                if let Ok(Some(inst)) =
-                    Instance::try_resolve(tcx, drop_typing_env, dtor_did, dtor_substs)
+                if let Some(inst) =
+                    crate::util::safe_resolve_instance(tcx, drop_typing_env, dtor_did, dtor_substs)
                     && let Some(&fid) = func_id_by_def.get(&inst.def_id())
                 {
                     *any_concurrent = true;
@@ -2759,11 +2776,7 @@ fn lower_mir_terminator<'tcx>(
                 _ => None,
             };
             let call_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
-            let callee_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                tcx,
-                call_typing_env,
-                EarlyBinder::bind(tcx, func.ty(body, tcx)),
-            );
+            let callee_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, call_typing_env, func.ty(body, tcx));
             let (callee_def_id, resolved_callee_def_id, callee_substs) = match callee_ty.kind() {
                 TyKind::FnPtr(..) => {
                     let callee_funcs: Vec<u32> = callgraph
@@ -2784,10 +2797,9 @@ fn lower_mir_terminator<'tcx>(
                 }
                 TyKind::FnDef(id, substs) => {
                     let substs = substs.skip_binder();
-                    let resolved = Instance::try_resolve(tcx, call_typing_env, *id, substs)
-                        .ok()
-                        .flatten()
-                        .map(|inst| inst.def_id());
+                    let resolved =
+                        crate::util::safe_resolve_instance(tcx, call_typing_env, *id, substs)
+                            .map(|inst| inst.def_id());
                     (*id, resolved, Some(substs))
                 }
                 TyKind::Closure(id, _) => (*id, Some(*id), None),
@@ -2884,11 +2896,7 @@ fn lower_mir_terminator<'tcx>(
                     let f = canonical_place_field(coro_layout, &arg0);
                     let arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                            tcx,
-                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
-                        ),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
                     };
                     let gid = LockGuardId::with_field(instance_id, arg0.local, f);
                     if (f.is_none() || LockGuardTy::from_local_ty(arg_ty, tcx).is_some())
@@ -2955,11 +2963,7 @@ fn lower_mir_terminator<'tcx>(
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                            tcx,
-                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
-                        ),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
                     };
                     if let Some(PrimitiveLocalTag::ChannelEndpoint {
                         endpoint: ChannelEndpoint::Receiver,
@@ -2986,11 +2990,7 @@ fn lower_mir_terminator<'tcx>(
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => instance.instantiate_mir_and_normalize_erasing_regions(
-                            tcx,
-                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                            EarlyBinder::bind(tcx, arg0.ty(body, tcx).ty),
-                        ),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
                     };
                     if let Some(PrimitiveLocalTag::ChannelEndpoint {
                         endpoint: ChannelEndpoint::Sender,
@@ -3144,11 +3144,7 @@ fn lower_mir_terminator<'tcx>(
                     } else {
                         // Awaiting a non-primitive Future (e.g. user `async fn` / `async {}` block):
                         // only execute the coroutine when polled, not when constructed/wrapped.
-                        let raw_fut_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                            tcx,
-                            TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id),
-                            EarlyBinder::bind(tcx, fut_place.ty(body, tcx).ty),
-                        );
+                        let raw_fut_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), fut_place.ty(body, tcx).ty);
                         let inner_fut_ty = unwrap_combinator_future_ty(tcx, raw_fut_ty);
                         let coro_fid = match *inner_fut_ty.kind() {
                             TyKind::Coroutine(cid, _) => func_id_by_def.get(&cid).copied(),
@@ -4404,21 +4400,13 @@ fn extract_select_branches_from_poll_fn<'tcx>(
     is_select: bool,
     branch_durs: Option<&[Option<u64>]>,
 ) -> Option<Vec<CirSelectBranch>> {
-    let closure_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-        tcx,
-        TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()),
-        EarlyBinder::bind(tcx, closure_op.ty(body, tcx)),
-    );
+    let closure_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()), closure_op.ty(body, tcx));
     let TyKind::Closure(_, c_substs) = closure_ty.kind() else {
         return None;
     };
     let mut best_tuple = None;
     for uty in c_substs.as_closure().upvar_tys() {
-        let mut cur = instance.instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()),
-            EarlyBinder::bind(tcx, uty),
-        );
+        let mut cur = crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()), uty);
         for _ in 0..4 {
             match *cur.kind() {
                 TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) => cur = inner,
@@ -4502,9 +4490,14 @@ fn extract_duration_from_const<'tcx>(
     }
     let val = match c.const_ {
         Const::Val(cv, _) => Some(cv),
-        Const::Unevaluated(u, _) => tcx
-            .const_eval_resolve(typing_env, u, rustc_span::DUMMY_SP)
-            .ok(),
+        Const::Unevaluated(u, _) => {
+            if u.args.has_non_region_param() {
+                None
+            } else {
+                tcx.const_eval_resolve(typing_env, u, rustc_span::DUMMY_SP)
+                    .ok()
+            }
+        }
         _ => None,
     }?;
     match val {

@@ -136,10 +136,11 @@ impl<'tcx> CallGraph<'tcx> {
                 let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
                     continue;
                 };
-                let func_ty = caller.instantiate_mir_and_normalize_erasing_regions(
+                let func_ty = crate::util::safe_instantiate_mir_ty(
                     tcx,
+                    caller,
                     typing_env,
-                    ty::EarlyBinder::bind(tcx, func.ty(body, tcx)),
+                    func.ty(body, tcx),
                 );
                 let query_local = match *func_ty.kind() {
                     TyKind::FnPtr(..) => func.place().map(|p| p.local),
@@ -293,6 +294,17 @@ impl<'tcx> CallGraph<'tcx> {
         key_api_regex: &KeyApiRegex,
         expansion_policy: &CrateExpansionPolicy,
     ) {
+        self.analyze_with_mode(instances, tcx, key_api_regex, expansion_policy, false);
+    }
+
+    pub fn analyze_with_mode(
+        &mut self,
+        instances: Vec<Instance<'tcx>>,
+        tcx: TyCtxt<'tcx>,
+        key_api_regex: &KeyApiRegex,
+        expansion_policy: &CrateExpansionPolicy,
+        allow_polymorphic: bool,
+    ) {
         let mut scheduled = FxHashSet::default();
         let mut pending = instances
             .into_iter()
@@ -319,7 +331,7 @@ impl<'tcx> CallGraph<'tcx> {
             collector.visit_body(body);
             for (callee, location) in collector.finish() {
                 let expand_callee = matches!(callee.def, ty::InstanceKind::Item(_))
-                    && !callee.args.has_non_region_param()
+                    && (allow_polymorphic || !callee.args.has_non_region_param())
                     && expansion_policy.should_expand_def(tcx, callee.def_id(), key_api_regex);
                 let callee_idx = self.insert_instance(if expand_callee {
                     CallGraphNode::WithBody(callee)
@@ -446,9 +458,7 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     }
 
     fn resolve_instance(&self, def_id: DefId, substs: GenericArgs<'tcx>) -> Option<Instance<'tcx>> {
-        Instance::try_resolve(self.tcx, self.typing_env, def_id, substs)
-            .ok()
-            .flatten()
+        crate::util::safe_resolve_instance(self.tcx, self.typing_env, def_id, substs)
     }
 
     fn operand_closure_instance(
@@ -607,7 +617,7 @@ where
             }
             for variant in adt.variants() {
                 for field in &variant.fields {
-                    let fty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, args));
+                    let fty = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, args));
                     out.extend(collect_custom_drop_defs_matching(
                         tcx,
                         typing_env,
@@ -652,10 +662,11 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
             ..
         } = terminator.kind
         {
-            let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+            let func_ty = crate::util::safe_instantiate_mir_ty(
                 self.tcx,
+                self.caller,
                 self.typing_env,
-                ty::EarlyBinder::bind(self.tcx, func.ty(self.body, self.tcx)),
+                func.ty(self.body, self.tcx),
             );
 
             if let ty::FnDef(def_id, substs) = *func_ty.kind() {
@@ -719,10 +730,11 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                 }
             }
         } else if let TerminatorKind::Drop { place, .. } = terminator.kind {
-            let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+            let drop_ty = crate::util::safe_instantiate_mir_ty(
                 self.tcx,
+                self.caller,
                 self.typing_env,
-                ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
+                place.ty(self.body, self.tcx).ty,
             );
             for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
                 self.tcx,
@@ -741,10 +753,11 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
     }
 
     fn visit_local_decl(&mut self, local: Local, local_decl: &LocalDecl<'tcx>) {
-        let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
+        let func_ty = crate::util::safe_instantiate_mir_ty(
             self.tcx,
+            self.caller,
             self.typing_env,
-            ty::EarlyBinder::bind(self.tcx, local_decl.ty),
+            local_decl.ty,
         );
         match self.body.local_kind(local) {
             LocalKind::Arg | LocalKind::ReturnPointer => {}

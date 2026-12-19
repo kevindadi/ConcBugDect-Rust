@@ -498,11 +498,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     }
 
     fn fn_item_global(&mut self, raw_ty: ty::Ty<'tcx>) -> Option<LocId> {
-        let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            self.typing_env,
-            ty::EarlyBinder::bind(self.tcx, raw_ty),
-        );
+        let ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, raw_ty);
         let inst = match *ty.kind() {
             ty::TyKind::FnDef(did, substs) => {
                 if !self.expansion_policy.allows_closure_or_fn_target(self.tcx, did)
@@ -597,11 +593,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             return;
         }
         let ty = place.ty(self.body, self.tcx).ty;
-        let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            self.typing_env,
-            rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
-        );
+        let ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ty);
         if !matches!(
             ty.kind(),
             rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
@@ -863,11 +855,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             // pointer inside a `SharedPtr` that the closure dereferences.
             if let Some(place) = op.place() {
                 let ty = place.ty(self.body, self.tcx).ty;
-                let ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                    self.tcx,
-                    self.typing_env,
-                    rustc_middle::ty::EarlyBinder::bind(self.tcx, ty),
-                );
+                let ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ty);
                 if matches!(
                     ty.kind(),
                     rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
@@ -956,11 +944,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     }
 
     fn process_drop(&mut self, bb: u32, place: &Place<'tcx>) {
-        let drop_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            self.typing_env,
-            ty::EarlyBinder::bind(self.tcx, place.ty(self.body, self.tcx).ty),
-        );
+        let drop_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, place.ty(self.body, self.tcx).ty);
         let dtor_defs = crate::frontend::callgraph::collect_custom_drop_defs_matching(
             self.tcx,
             self.typing_env,
@@ -1045,11 +1029,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let mut mut_ref_args: SmallVec<[bool; 4]> = SmallVec::new();
         for a in args {
             arg_nodes.push(self.operand_value(&a.node));
-            let arg_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                self.tcx,
-                self.typing_env,
-                ty::EarlyBinder::bind(self.tcx, a.node.ty(self.body, self.tcx)),
-            );
+            let arg_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, a.node.ty(self.body, self.tcx));
             let is_mut = matches!(
                 arg_ty.kind(),
                 ty::Ref(_, _, rustc_middle::mir::Mutability::Mut)
@@ -1068,11 +1048,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             let Some(Some(clo_obj)) = arg_nodes.get(i).copied() else {
                 continue;
             };
-            let arg_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                self.tcx,
-                self.typing_env,
-                ty::EarlyBinder::bind(self.tcx, a.node.ty(self.body, self.tcx)),
-            );
+            let arg_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, a.node.ty(self.body, self.tcx));
             if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
                 self.call_counter += 1;
                 let empty = self.arena.empty_path();
@@ -1140,11 +1116,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
         // Monomorphize the callee type in the caller's context (mirrors the
         // call-graph construction) so generic calls resolve correctly.
-        let func_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            self.typing_env,
-            ty::EarlyBinder::bind(self.tcx, callee.ty(self.body, self.tcx)),
-        );
+        let func_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, callee.ty(self.body, self.tcx));
 
         if let ty::FnDef(def_id, substs) = *func_ty.kind() {
             let substs = substs.skip_binder();
@@ -1163,11 +1135,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // type at the heap to make the raw pointer resolve to the shared
                 // object.
                 let box_ty = self.body.local_decls[destination.local].ty;
-                let box_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                    self.tcx,
-                    self.typing_env,
-                    ty::EarlyBinder::bind(self.tcx, box_ty),
-                );
+                let box_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, box_ty);
                 let box_paths = leaf_field_paths(self.tcx, self.typing_env, box_ty, self.arena);
                 for p in box_paths {
                     let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
@@ -1183,11 +1151,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     }
                 }
                 if let Some(Some(value)) = arg_nodes.first().copied() {
-                    let boxed_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                        self.tcx,
-                        self.typing_env,
-                        ty::EarlyBinder::bind(self.tcx, args[0].node.ty(self.body, self.tcx)),
-                    );
+                    let boxed_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, args[0].node.ty(self.body, self.tcx));
                     let paths = leaf_field_paths(self.tcx, self.typing_env, boxed_ty, self.arena);
                     emit_boxed_value(
                         self.arena,
@@ -1229,11 +1193,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     src: arg0,
                 });
                 let ret_ty = self.body.local_decls[destination.local].ty;
-                let ret_ty = self.caller.instantiate_mir_and_normalize_erasing_regions(
-                    self.tcx,
-                    self.typing_env,
-                    ty::EarlyBinder::bind(self.tcx, ret_ty),
-                );
+                let ret_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ret_ty);
                 let paths = leaf_field_paths(self.tcx, self.typing_env, ret_ty, self.arena);
                 let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
                 let empty = self.arena.empty_path();

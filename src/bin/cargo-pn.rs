@@ -32,6 +32,10 @@ OPTIONS:
     --lib-audit                    Force two-stage CIR audit for library APIs (overrides auto)
     --no-lib-audit                 Disable two-stage CIR audit for standalone libraries
     --lib-audit-max-targets <N>    Maximum Stage 2 verification slices per library crate [default: 64]
+    --no-polymorphic-lib           Disable polymorphic generic MIR supplement for standalone libraries
+    --tests                        Analyze unit and integration tests (`cargo test --no-run`)
+    --examples                     Analyze all example targets (`cargo build --examples`)
+    --example <NAME>               Analyze a specific example target (`cargo build --example <NAME>`)
 
 VISUALIZATION OPTIONS:
         --viz-callgraph            Emit callgraph.dot
@@ -124,9 +128,31 @@ fn has_target_crate_flag(args: &[String]) -> bool {
         .any(|a| a == "-p" || a == "--pn-crate" || a.starts_with("--pn-crate=") || a.starts_with("-p="))
 }
 
+fn extract_target_mode(raw_flags: &[String]) -> (&'static str, Vec<String>) {
+    if raw_flags.iter().any(|a| a == "--tests") {
+        return ("test", vec!["--no-run".to_string()]);
+    }
+    let mut i = 0;
+    while i < raw_flags.len() {
+        let a = &raw_flags[i];
+        if let Some(name) = a.strip_prefix("--example=") {
+            return ("build", vec!["--example".to_string(), name.to_string()]);
+        }
+        if a == "--example"
+            && let Some(name) = raw_flags.get(i + 1)
+        {
+            return ("build", vec!["--example".to_string(), name.clone()]);
+        }
+        i += 1;
+    }
+    if raw_flags.iter().any(|a| a == "--examples") {
+        return ("build", vec!["--examples".to_string()]);
+    }
+    ("build", Vec::new())
+}
+
 fn in_cargo_pta() {
     let mut cmd = cargo();
-    cmd.arg("build");
     let pn_bin = env::var_os("PN_BIN").unwrap_or_else(|| OsString::from("pn"));
     cmd.env("RUSTC_WRAPPER", pn_bin);
     cmd.env("RUST_BACKTRACE", env::var("RUST_BACKTRACE").unwrap_or_else(|_| "1".to_string()));
@@ -142,6 +168,10 @@ fn in_cargo_pta() {
         eprintln!("Target crate is required (`-p <crate>` or `--pn-crate <crate>`).");
         std::process::exit(1);
     }
+
+    let (cargo_subcmd, extra_cargo_args) = extract_target_mode(&raw_flags);
+    cmd.arg(cargo_subcmd);
+    cmd.args(extra_cargo_args);
 
     let normalized = normalize_pn_flags(&raw_flags);
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();

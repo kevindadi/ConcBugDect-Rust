@@ -15,7 +15,7 @@ use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::mir::{
     Const, ConstValue, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{Instance, TyKind, TypingEnv};
+use rustc_middle::ty::{Instance, TyKind, TypeVisitableExt, TypingEnv};
 
 use super::analysis::PointerAnalysis;
 use super::result::PointsToResult;
@@ -134,16 +134,18 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
 
         // Types must match exactly
         let typing_env_a = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), a.def_id());
-        let ty_a = a.instantiate_mir_and_normalize_erasing_regions(
+        let ty_a = crate::util::safe_instantiate_mir_ty(
             self.pta.tcx(),
+            a,
             typing_env_a,
-            rustc_middle::ty::EarlyBinder::bind(self.pta.tcx(), body_a.local_decls[a_local].ty),
+            body_a.local_decls[a_local].ty,
         );
         let typing_env_b = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), b.def_id());
-        let ty_b = b.instantiate_mir_and_normalize_erasing_regions(
+        let ty_b = crate::util::safe_instantiate_mir_ty(
             self.pta.tcx(),
+            b,
             typing_env_b,
-            rustc_middle::ty::EarlyBinder::bind(self.pta.tcx(), body_b.local_decls[b_local].ty),
+            body_b.local_decls[b_local].ty,
         );
 
         ty_a == ty_b
@@ -322,12 +324,25 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                     let local = Local::from_u32(ak.local);
                     if let Some(pos) = body.args_iter().position(|l| l == local) {
                         let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
-                        let ty = inst.instantiate_mir_and_normalize_erasing_regions(
+                        let ty = crate::util::safe_instantiate_mir_ty(
                             tcx,
+                            inst,
                             typing_env,
-                            rustc_middle::ty::EarlyBinder::bind(tcx, body.local_decls[local].ty),
+                            body.local_decls[local].ty,
                         );
-                        let tp_key = format!("arg:{pos}:{ty:?}");
+                        let tp_key = if ty.has_non_region_param() {
+                            let inner_ty = match ty.kind() {
+                                TyKind::Ref(_, inner, _) => *inner,
+                                _ => ty,
+                            };
+                            let canon_ty = match inner_ty.kind() {
+                                TyKind::Adt(adt, _) => tcx.def_path_str(adt.did()),
+                                _ => format!("{:?}", tcx.erase_and_anonymize_regions(inner_ty)),
+                            };
+                            format!("arg:{pos}:poly:{canon_ty}")
+                        } else {
+                            format!("arg:{pos}:{ty:?}")
+                        };
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(tp_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
@@ -467,10 +482,11 @@ fn derive_indirect_resource_group_key<'tcx>(
         return None;
     }
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
-    let arg_ty = inst.instantiate_mir_and_normalize_erasing_regions(
+    let arg_ty = crate::util::safe_instantiate_mir_ty(
         tcx,
+        inst,
         typing_env,
-        rustc_middle::ty::EarlyBinder::bind(tcx, body.local_decls[cur].ty),
+        body.local_decls[cur].ty,
     );
     let inner_ty = match arg_ty.kind() {
         TyKind::Ref(_, inner, _) => *inner,

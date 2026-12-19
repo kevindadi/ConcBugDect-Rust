@@ -8,7 +8,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
     BasicBlock, Body, CoroutineLayout, CoroutineSavedLocal, Place, ProjectionElem, TerminatorKind,
 };
-use rustc_middle::ty::{EarlyBinder, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv};
 use rustc_span::{Span, Symbol};
 
 /// High-bit tag distinguishing a compiler-assigned `CoroutineSavedLocal` index
@@ -58,7 +58,7 @@ pub struct CoroutineLayoutResolver<'tcx> {
 impl<'tcx> CoroutineLayoutResolver<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, body: &Body<'tcx>) -> Option<Self> {
         let def_id = instance.def_id();
-        if !tcx.is_coroutine(def_id) {
+        if !tcx.is_coroutine(def_id) || instance.args.has_non_region_param() {
             return None;
         }
         let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
@@ -67,15 +67,14 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
         // peeling `Pin<T>` and `&`/`&mut`/raw pointers to reach `TyKind::Coroutine`.
         let mut coro_info = None;
         if let Some(arg1) = body.local_decls.get(rustc_middle::mir::Local::from_usize(1)) {
-            let norm_ty = instance.instantiate_mir_and_normalize_erasing_regions(
-                tcx,
-                typing_env,
-                EarlyBinder::bind(tcx, arg1.ty),
-            );
+            let norm_ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, arg1.ty);
             coro_info = peel_to_coroutine(tcx, norm_ty);
         }
 
         let (cid, coro_args) = coro_info.unwrap_or((def_id, instance.args));
+        if coro_args.has_non_region_param() {
+            return None;
+        }
         let layout = tcx
             .coroutine_layout(cid, coro_args)
             .ok()
@@ -86,13 +85,7 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                 .as_coroutine()
                 .upvar_tys()
                 .into_iter()
-                .map(|uty| {
-                    instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx,
-                        typing_env,
-                        EarlyBinder::bind(tcx, uty),
-                    )
-                })
+                .map(|uty| crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, uty))
                 .collect()
         } else {
             Vec::new()
@@ -127,10 +120,11 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                         let fields = self.layout.variant_fields.get(variant_idx)?;
                         let &saved_local = fields.get(f)?;
                         let saved_ty = self.layout.field_tys.get(saved_local)?;
-                        let norm_ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
+                        let norm_ty = crate::util::safe_instantiate_mir_ty(
                             self.tcx,
+                            self.instance,
                             self.typing_env,
-                            EarlyBinder::bind(self.tcx, saved_ty.ty),
+                            saved_ty.ty,
                         );
                         return Some(CoroutinePlaceSlot::SavedLocal {
                             saved_local,
@@ -178,10 +172,11 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
         saved_local: CoroutineSavedLocal,
     ) -> Option<(Ty<'tcx>, Option<Symbol>, Span)> {
         let entry = self.layout.field_tys.get(saved_local)?;
-        let ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
+        let ty = crate::util::safe_instantiate_mir_ty(
             self.tcx,
+            self.instance,
             self.typing_env,
-            EarlyBinder::bind(self.tcx, entry.ty),
+            entry.ty,
         );
         Some((ty, entry.debuginfo_name, entry.source_info.span))
     }
@@ -190,10 +185,11 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
         &self,
     ) -> impl Iterator<Item = (CoroutineSavedLocal, Ty<'tcx>, Option<Symbol>, Span)> + '_ {
         self.layout.field_tys.iter_enumerated().map(|(sl, entry)| {
-            let ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
+            let ty = crate::util::safe_instantiate_mir_ty(
                 self.tcx,
+                self.instance,
                 self.typing_env,
-                EarlyBinder::bind(self.tcx, entry.ty),
+                entry.ty,
             );
             (sl, ty, entry.debuginfo_name, entry.source_info.span)
         })

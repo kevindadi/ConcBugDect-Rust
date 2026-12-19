@@ -1,7 +1,7 @@
 extern crate rustc_data_structures;
 extern crate rustc_span;
 
-use rustc_middle::ty::{EarlyBinder, TyKind, TypingEnv};
+use rustc_middle::ty::{TyKind, TypingEnv};
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{Body, Local, Operand, Rvalue, StatementKind, TerminatorKind};
@@ -287,10 +287,11 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         for (local, local_decl) in self.body.local_decls.iter_enumerated() {
             let typing_env =
                 TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id());
-            let local_ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
+            let local_ty = crate::util::safe_instantiate_mir_ty(
                 self.tcx,
+                *self.instance,
                 typing_env,
-                EarlyBinder::bind(self.tcx, local_decl.ty),
+                local_decl.ty,
             );
             if let Some(lockguard_ty) = LockGuardTy::from_local_ty(local_ty, self.tcx) {
                 let lockguard_id = LockGuardId::new(self.instance_id, local);
@@ -542,10 +543,11 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             });
         let dest_ty = match &resolved_slot {
             Some(crate::frontend::coroutine_layout::CoroutinePlaceSlot::SavedLocal { ty, .. }) => *ty,
-            _ => self.instance.instantiate_mir_and_normalize_erasing_regions(
+            _ => crate::util::safe_instantiate_mir_ty(
                 self.tcx,
+                *self.instance,
                 TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id()),
-                EarlyBinder::bind(self.tcx, destination.ty(self.body, self.tcx).ty),
+                destination.ty(self.body, self.tcx).ty,
             ),
         };
         let Some(lockguard_ty) = LockGuardTy::from_local_ty(dest_ty, self.tcx) else {

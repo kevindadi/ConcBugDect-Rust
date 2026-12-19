@@ -249,10 +249,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // For closures, substs contains captured upvars from the caller's scope,
             // so we resolve them in the caller's environment.
             let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
-            let resolved = Instance::try_resolve(self.tcx, typing_env, def_id, substs)
-                .ok()
-                .flatten();
-            if let Some(callee) = resolved {
+            let resolved =
+                crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs);
+            if let Some(callee) = resolved
+                && (!callee.args.has_non_region_param()
+                    || self.expansion_policy.allows_def_for_cir(self.tcx, callee.def_id()))
+            {
                 if Self::is_user_item(self.tcx, callee) {
                     let body = self.tcx.instance_mir(callee.def);
                     if body.source.promoted.is_none() {
@@ -343,11 +345,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         self.constraints
             .add(Constraint::Copy { dst: pc.dest, src: ret });
         let ret_ty = body.local_decls[rustc_middle::mir::Local::from_usize(0)].ty;
-        let ret_ty = callee.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            typing_env,
-            rustc_middle::ty::EarlyBinder::bind(self.tcx, ret_ty),
-        );
+        let ret_ty = crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, ret_ty);
         let ret_paths = crate::memory::pta::typeutil::leaf_field_paths(
             self.tcx,
             typing_env,
@@ -394,11 +392,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // reference-to-local arg the two readings coincide, so this stays
             // sound for the shared-struct-field patterns too.
             let param_ty = body.local_decls[rustc_middle::mir::Local::from_usize(i)].ty;
-            let param_ty = callee.instantiate_mir_and_normalize_erasing_regions(
-                self.tcx,
-                typing_env,
-                rustc_middle::ty::EarlyBinder::bind(self.tcx, param_ty),
-            );
+            let param_ty =
+                crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, param_ty);
             let paths = crate::memory::pta::typeutil::leaf_field_paths(
                 self.tcx,
                 typing_env,

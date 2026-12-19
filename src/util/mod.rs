@@ -102,3 +102,82 @@ pub fn pretty_print_mir(tcx: TyCtxt<'_>, def_id: DefId) {
         let _ = stdout.flush();
     }
 }
+
+/// Safely instantiate and normalize a MIR type/const within `instance`'s `typing_env`.
+/// For uninstantiated polymorphic bodies (e.g. generic library functions with `T` or `N`),
+/// normalization can fail with `NormalizationError`; fall back to raw instantiated
+/// region-erased form instead of panicking.
+pub fn safe_instantiate_mir_ty<'tcx, T>(
+    tcx: TyCtxt<'tcx>,
+    instance: ty::Instance<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    value: T,
+) -> T
+where
+    T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy,
+{
+    let binder = ty::EarlyBinder::bind(tcx, value);
+    instance
+        .try_instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, binder)
+        .unwrap_or_else(|_| {
+            let instantiated = if matches!(instance.def, ty::InstanceKind::Item(_)) {
+                binder.instantiate(tcx, instance.args)
+            } else {
+                binder.instantiate_identity()
+            };
+            tcx.erase_and_anonymize_regions(instantiated.skip_normalization())
+        })
+}
+
+/// Safely normalize an unnormalized type/const under `typing_env`, falling back to region erasure
+/// when polymorphic projections cannot be normalized.
+pub fn safe_normalize_ty<'tcx, T>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    value: ty::Unnormalized<'tcx, T>,
+) -> T
+where
+    T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy,
+{
+    tcx.try_normalize_erasing_regions(typing_env, value)
+        .unwrap_or_else(|_| tcx.erase_and_anonymize_regions(value.skip_normalization()))
+}
+
+/// Safely resolve a call target `def_id` with `substs` in both monomorphized and polymorphic modes.
+///
+/// - When `substs` has no non-region generic params, delegates directly to `Instance::try_resolve`.
+/// - When `substs` still contains type/const params:
+///   - Intrinsics return `None`.
+///   - Trait associated items only resolve if normalization eliminates all non-region params.
+///   - Direct items (inherent/free functions, closures, coroutines) return a raw identity `Instance`.
+pub fn safe_resolve_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    def_id: DefId,
+    substs: ty::GenericArgs<'tcx>,
+) -> Option<ty::Instance<'tcx>> {
+    use ty::TypeVisitableExt;
+    if !substs.has_non_region_param() {
+        return ty::Instance::try_resolve(tcx, typing_env, def_id, substs)
+            .ok()
+            .flatten();
+    }
+    if tcx.intrinsic(def_id).is_some() {
+        return None;
+    }
+    if tcx.trait_of_assoc(def_id).is_some() {
+        if let Ok(norm) =
+            tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(substs))
+            && !norm.has_non_region_param()
+        {
+            return ty::Instance::try_resolve(tcx, typing_env, def_id, norm)
+                .ok()
+                .flatten();
+        }
+        return None;
+    }
+    Some(ty::Instance::new_raw(
+        def_id,
+        ty::GenericArgs::identity_for_item(tcx, def_id),
+    ))
+}
