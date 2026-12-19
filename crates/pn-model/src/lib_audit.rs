@@ -208,6 +208,9 @@ fn direct_term_targets(term: &CirTerminator) -> Vec<u32> {
         CirTerminator::Unwind {
             cleanup_target: Some(t),
             ..
+        }
+        | CirTerminator::Panic {
+            unwind: Some(t), ..
         } => vec![*t],
         CirTerminator::LockAcquire { target, unwind, .. } => {
             let mut v = Vec::new();

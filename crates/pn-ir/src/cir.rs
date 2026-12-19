@@ -317,6 +317,8 @@ pub enum CirTerminator {
         anchor: SourceAnchorId,
     },
     Panic {
+        #[serde(default)]
+        unwind: Option<u32>,
         anchor: SourceAnchorId,
     },
     LockAcquire {

@@ -263,6 +263,11 @@ fn collect_non_summarizable(prog: &CirProgram) -> FxHashSet<u32> {
                         }
                     }
                 }
+                CirTerminator::Panic {
+                    unwind: Some(_), ..
+                } => {
+                    non_sum.insert(func.id);
+                }
                 CirTerminator::Call { callee_funcs, .. } => {
                     if callee_funcs.len() > 1 {
                         for &c in callee_funcs {

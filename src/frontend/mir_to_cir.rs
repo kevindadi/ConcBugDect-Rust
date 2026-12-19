@@ -1669,10 +1669,21 @@ fn populate_bool_predicates<'tcx>(
         }
     }
 
+    let include_cleanup_bool_preds = blocks.iter().any(|b| {
+        matches!(b.term, CirTerminator::Panic { unwind: Some(_), .. })
+            || (b.is_cleanup
+                && matches!(
+                    b.term,
+                    CirTerminator::DropGlueCall { .. }
+                        | CirTerminator::LockAcquire { .. }
+                        | CirTerminator::LockRelease { .. }
+                ))
+    });
+
     let mut switch_counts: FxHashMap<Local, usize> = FxHashMap::default();
     let mut lazy_switch_counts: FxHashMap<(Local, Option<u32>), (usize, u8)> = FxHashMap::default();
     for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
-        if bb.is_cleanup || (is_coroutine && bb_idx.index() == 0) {
+        if (bb.is_cleanup && !include_cleanup_bool_preds) || (is_coroutine && bb_idx.index() == 0) {
             continue;
         }
         if let TerminatorKind::SwitchInt { discr, .. } = &bb.terminator.kind
@@ -1683,14 +1694,16 @@ fn populate_bool_predicates<'tcx>(
             if body.local_decls[root].ty.is_bool() {
                 let target_root = negated_bool_source.get(&root).copied().unwrap_or(root);
                 *switch_counts.entry(target_root).or_insert(0) += 1;
-            } else if let Some((slot, info)) = discr_source.get(&root) {
-                let entry = lazy_switch_counts
-                    .entry(*slot)
-                    .or_insert((0, info.num_variants));
-                entry.0 += 1;
-            } else if let Some(&slot) = coro_bool_source.get(&root) {
-                let entry = lazy_switch_counts.entry(slot).or_insert((0, 2));
-                entry.0 += 1;
+            } else if !bb.is_cleanup {
+                if let Some((slot, info)) = discr_source.get(&root) {
+                    let entry = lazy_switch_counts
+                        .entry(*slot)
+                        .or_insert((0, info.num_variants));
+                    entry.0 += 1;
+                } else if let Some(&slot) = coro_bool_source.get(&root) {
+                    let entry = lazy_switch_counts.entry(slot).or_insert((0, 2));
+                    entry.0 += 1;
+                }
             }
         }
     }
@@ -1698,12 +1711,15 @@ fn populate_bool_predicates<'tcx>(
     let mut const_assigned: FxHashSet<Local> = FxHashSet::default();
     let mut lazy_const_assigned: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
     for bb in body.basic_blocks.iter() {
-        if bb.is_cleanup {
+        if bb.is_cleanup && !include_cleanup_bool_preds {
             continue;
         }
         for stmt in &bb.statements {
             match &stmt.kind {
                 StatementKind::SetDiscriminant { place, .. } => {
+                    if bb.is_cleanup {
+                        continue;
+                    }
                     let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
                         Some(CoroutinePlaceSlot::SavedLocal {
                             saved_local, ty, ..
@@ -1725,6 +1741,8 @@ fn populate_bool_predicates<'tcx>(
                         && c.const_.try_to_scalar_int().is_some()
                     {
                         const_assigned.insert(dest.local);
+                    } else if bb.is_cleanup {
+                        continue;
                     } else if let Some(CoroutinePlaceSlot::SavedLocal {
                         saved_local, ty, ..
                     }) = coro_layout.and_then(|cl| cl.resolve_place(dest))
@@ -1802,7 +1820,7 @@ fn populate_bool_predicates<'tcx>(
     }
 
     for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
-        if bb.is_cleanup {
+        if bb.is_cleanup && !include_cleanup_bool_preds {
             continue;
         }
         let bb_id = bb_idx.index();
@@ -1812,6 +1830,9 @@ fn populate_bool_predicates<'tcx>(
                     place,
                     variant_index,
                 } => {
+                    if bb.is_cleanup {
+                        continue;
+                    }
                     let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
                         Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                             Some((place.local, Some(encode_saved_local(saved_local))))
@@ -1859,7 +1880,7 @@ fn populate_bool_predicates<'tcx>(
                                 anchor: cir_blk.anchor,
                             });
                         }
-                    } else {
+                    } else if !bb.is_cleanup {
                         let slot = match coro_layout.and_then(|cl| cl.resolve_place(dest)) {
                             Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                                 Some((dest.local, Some(encode_saved_local(saved_local))))
@@ -1928,7 +1949,7 @@ fn populate_bool_predicates<'tcx>(
                         anchor: tgt_blk.anchor,
                     },
                 );
-            } else {
+            } else if !bb.is_cleanup {
                 let slot = match coro_layout.and_then(|cl| cl.resolve_place(destination)) {
                     Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                         Some((destination.local, Some(encode_saved_local(saved_local))))
@@ -2001,7 +2022,8 @@ fn populate_bool_predicates<'tcx>(
                 if guards.iter().any(Option::is_some) {
                     *predicate_guard = Some((pred_id, guards));
                 }
-            } else if let Some((slot, info)) = discr_source.get(&root)
+            } else if !bb.is_cleanup
+                && let Some((slot, info)) = discr_source.get(&root)
                 && let Some(&(pred_id, nv)) = lazy_pred_id_by_slot.get(slot)
                 && let Some(cir_blk) = blocks.get_mut(bb_id)
                 && let CirTerminator::Switch {
@@ -2047,7 +2069,8 @@ fn populate_bool_predicates<'tcx>(
                 if guards.iter().any(Option::is_some) {
                     *predicate_guard = Some((pred_id, guards));
                 }
-            } else if let Some(&slot) = coro_bool_source.get(&root)
+            } else if !bb.is_cleanup
+                && let Some(&slot) = coro_bool_source.get(&root)
                 && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&slot)
                 && let Some(cir_blk) = blocks.get_mut(bb_id)
                 && let CirTerminator::Switch {
@@ -2258,6 +2281,7 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
         CirTerminator::Goto { target } => vec![*target],
         CirTerminator::Switch { targets, .. } => targets.clone(),
         CirTerminator::Unwind { cleanup_target, .. } => cleanup_target.into_iter().copied().collect(),
+        CirTerminator::Panic { unwind, .. } => unwind.into_iter().copied().collect(),
         CirTerminator::LockAcquire { target, unwind, .. }
         | CirTerminator::Call { target, unwind, .. }
         | CirTerminator::DropGlueCall { target, unwind, .. } => {
@@ -2290,7 +2314,6 @@ fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
         | CirTerminator::Drop { target, .. }
         | CirTerminator::Fallthrough { target, .. } => target.into_iter().copied().collect(),
         CirTerminator::Return { .. }
-        | CirTerminator::Panic { .. }
         | CirTerminator::CoroutineDrop { .. }
         | CirTerminator::Terminal { .. } => Vec::new(),
     }
@@ -2372,6 +2395,11 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
                 *cleanup_target = None;
             }
         }
+        CirTerminator::Panic { unwind, .. } => {
+            if *unwind == Some(head_bb) {
+                *unwind = None;
+            }
+        }
         CirTerminator::LockAcquire { target, unwind, .. }
         | CirTerminator::Call { target, unwind, .. }
         | CirTerminator::DropGlueCall { target, unwind, .. } => {
@@ -2421,7 +2449,6 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
         }
         CirTerminator::Goto { .. }
         | CirTerminator::Return { .. }
-        | CirTerminator::Panic { .. }
         | CirTerminator::CoroutineDrop { .. }
         | CirTerminator::Terminal { .. } => {}
     }
@@ -2632,7 +2659,10 @@ fn lower_mir_terminator<'tcx>(
             cleanup_target: None,
             anchor,
         },
-        TerminatorKind::UnwindTerminate(_) => CirTerminator::Panic { anchor },
+        TerminatorKind::UnwindTerminate(_) => CirTerminator::Panic {
+            unwind: None,
+            anchor,
+        },
         TerminatorKind::CoroutineDrop => CirTerminator::CoroutineDrop {
             releases: union_drop_releases.to_vec(),
             anchor,
@@ -2857,7 +2887,10 @@ fn lower_mir_terminator<'tcx>(
             );
 
             if callee_fmt.contains("core::panic") {
-                return CirTerminator::Panic { anchor };
+                return CirTerminator::Panic {
+                    unwind: unwind_bb,
+                    anchor,
+                };
             }
 
             // 1. Sync lock acquisition (including unwrap forwarding).

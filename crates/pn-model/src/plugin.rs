@@ -149,6 +149,9 @@ pub struct ResourceTable {
     pub parked_waiter_places: FxHashMap<(u32, u32), ParkedWaiterMeta>,
     pub timer_site_places: FxHashMap<(ExecUnitId, u32, Option<usize>), TimerEpochSite>,
     pub unit_leading_timer: FxHashMap<ExecUnitId, (u32, u64, PlaceId)>,
+    pub can_unwind_funcs: FxHashSet<u32>,
+    pub func_unwind_ends: FxHashMap<u32, PlaceId>,
+    pub func_end_to_unwind_end: FxHashMap<PlaceId, PlaceId>,
     pub unwind_sink: Option<PlaceId>,
 }
 
@@ -395,6 +398,60 @@ pub fn compile_cir_to_net(
         res.func_places.insert(func.id, (start, end, unit));
     }
 
+    // 1.5 Compute functions that can unwind (seeded from explicit `Panic`
+    // terminators and transitively closed upward through `Call`/`DropGlueCall`)
+    // and allocate dedicated clean unwind exit places so callers/`join()` do
+    // not hang forever in `unwind_sink`.
+    let mut can_unwind: FxHashSet<u32> = FxHashSet::default();
+    for func in &prog.funcs {
+        if func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, CirTerminator::Panic { .. }))
+        {
+            can_unwind.insert(func.id);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for func in &prog.funcs {
+            if can_unwind.contains(&func.id) {
+                continue;
+            }
+            let calls_unwind = func.blocks.iter().any(|b| match &b.term {
+                CirTerminator::Call { callee_funcs, .. }
+                | CirTerminator::DropGlueCall { callee_funcs, .. } => {
+                    callee_funcs.iter().any(|cid| can_unwind.contains(cid))
+                }
+                _ => false,
+            });
+            if calls_unwind {
+                can_unwind.insert(func.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for func in &prog.funcs {
+        if can_unwind.contains(&func.id)
+            && let Some(&(_, end_p, unit)) = res.func_places.get(&func.id)
+        {
+            let fn_name = db.resolve(func.def_path).to_string();
+            let unwind_end = net.add_place(
+                format!("{fn_name}_unwind_end"),
+                PlaceRoleKind::FuncEnd(unit),
+                0,
+                Some(1),
+                SourceAnchorId::NONE,
+            );
+            res.func_unwind_ends.insert(func.id, unwind_end);
+            res.func_end_to_unwind_end.insert(end_p, unwind_end);
+        }
+    }
+    res.can_unwind_funcs = can_unwind;
+
     // 2. Let every PrimitiveModel collect & unify resources.
     for model in &registry.models {
         model.register_resources(prog, db, &mut net, &mut res, opts);
@@ -499,7 +556,28 @@ pub fn compile_cir_to_net(
             }
         }
 
+        let has_panic_unwind = func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, CirTerminator::Panic { unwind: Some(_), .. }));
+        let calls_unwinding_callee = func.blocks.iter().any(|b| match &b.term {
+            CirTerminator::Call {
+                callee_funcs,
+                unwind: Some(_),
+                ..
+            }
+            | CirTerminator::DropGlueCall {
+                callee_funcs,
+                unwind: Some(_),
+                ..
+            } => callee_funcs
+                .iter()
+                .any(|cid| ctx.res.can_unwind_funcs.contains(cid)),
+            _ => false,
+        });
         let include_cleanup = opts.model_unwind_cleanup
+            || has_panic_unwind
+            || calls_unwinding_callee
             || func.blocks.iter().any(|b| {
                 b.is_cleanup
                     && matches!(
@@ -1520,8 +1598,8 @@ fn lower_default_terminator(
             callee_funcs,
             callee_name,
             target,
+            unwind,
             anchor,
-            ..
         } => {
             if callee_funcs.len() == 1
                 && let Some(summary) = ctx.res.func_summaries.get(&callee_funcs[0]).cloned()
@@ -1582,13 +1660,13 @@ fn lower_default_terminator(
                     }
                 }
             }
-            let resolved: Vec<(PlaceId, PlaceId)> = callee_funcs
+            let resolved: Vec<(u32, PlaceId, PlaceId)> = callee_funcs
                 .iter()
-                .filter_map(|fid| ctx.res.func_places.get(fid).map(|&(cs, ce, _)| (cs, ce)))
+                .filter_map(|&fid| ctx.res.func_places.get(&fid).map(|&(cs, ce, _)| (fid, cs, ce)))
                 .collect();
             if !resolved.is_empty() {
-                for (ci, (c_start, c_end)) in resolved.into_iter().enumerate() {
-                    let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                for (ci, (fid, c_start, c_end)) in resolved.into_iter().enumerate() {
+                    let (enter_t, wait_p, ret_t) = ctx.add_wait_ret_subnet(
                         &format!("{fn_name}_bb{bb}_call{ci}"),
                         bb_last,
                         SemanticAction::NoopControl,
@@ -1600,6 +1678,22 @@ fn lower_default_terminator(
                     ctx.net.add_output(enter_t, c_start, 1);
                     ctx.net.add_input(c_end, ret_t, 1);
                     ctx.connect_to_target(ret_t, *target);
+                    if let Some(&c_unwind_end) = ctx.res.func_unwind_ends.get(&fid)
+                        && let Some(udst) = unwind
+                            .and_then(|ub| ctx.bb_start_of(ub))
+                            .or_else(|| ctx.res.func_unwind_ends.get(&ctx.func.id).copied())
+                            .or(ctx.res.unwind_sink)
+                    {
+                        let ut = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_call{ci}_unwind"),
+                            Some(ctx.unit),
+                            SemanticAction::UnwindPanic { unit: ctx.unit },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, ut, 1);
+                        ctx.net.add_input(c_unwind_end, ut, 1);
+                        ctx.net.add_output(ut, udst, 1);
+                    }
                 }
                 return;
             }
@@ -1641,6 +1735,7 @@ fn lower_default_terminator(
         CirTerminator::DropGlueCall {
             callee_funcs,
             target,
+            unwind,
             anchor,
             ..
         } => {
@@ -1660,7 +1755,7 @@ fn lower_default_terminator(
                 let is_last = step + 1 == callee_funcs.len();
                 let step_t = if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&callee_func)
                 {
-                    let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                    let (enter_t, wait_p, ret_t) = ctx.add_wait_ret_subnet(
                         &format!("{fn_name}_bb{bb}_drop_glue_{step}"),
                         cur_place,
                         SemanticAction::NoopControl,
@@ -1671,6 +1766,22 @@ fn lower_default_terminator(
                     );
                     ctx.net.add_output(enter_t, c_start, 1);
                     ctx.net.add_input(c_end, ret_t, 1);
+                    if let Some(&c_unwind_end) = ctx.res.func_unwind_ends.get(&callee_func)
+                        && let Some(udst) = unwind
+                            .and_then(|ub| ctx.bb_start_of(ub))
+                            .or_else(|| ctx.res.func_unwind_ends.get(&ctx.func.id).copied())
+                            .or(ctx.res.unwind_sink)
+                    {
+                        let ut = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_drop_glue_{step}_unwind"),
+                            Some(ctx.unit),
+                            SemanticAction::UnwindPanic { unit: ctx.unit },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, ut, 1);
+                        ctx.net.add_input(c_unwind_end, ut, 1);
+                        ctx.net.add_output(ut, udst, 1);
+                    }
                     ret_t
                 } else {
                     let callee = ctx
@@ -1724,7 +1835,13 @@ fn lower_default_terminator(
                 );
                 ctx.net.add_input(bb_last, t, 1);
                 ctx.net.add_output(t, dst, 1);
-            } else if let Some(sink) = ctx.res.unwind_sink {
+            } else if let Some(sink) = ctx
+                .res
+                .func_unwind_ends
+                .get(&ctx.func.id)
+                .copied()
+                .or(ctx.res.unwind_sink)
+            {
                 let t = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_unwind"),
                     Some(ctx.unit),
@@ -1735,8 +1852,12 @@ fn lower_default_terminator(
                 ctx.net.add_output(t, sink, 1);
             }
         }
-        CirTerminator::Panic { anchor } => {
-            if let Some(sink) = ctx.res.unwind_sink {
+        CirTerminator::Panic { unwind, anchor } => {
+            if let Some(dst) = unwind
+                .and_then(|b| ctx.bb_start_of(b))
+                .or_else(|| ctx.res.func_unwind_ends.get(&ctx.func.id).copied())
+                .or(ctx.res.unwind_sink)
+            {
                 let t = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_term"),
                     Some(ctx.unit),
@@ -1744,7 +1865,7 @@ fn lower_default_terminator(
                     *anchor,
                 );
                 ctx.net.add_input(bb_last, t, 1);
-                ctx.net.add_output(t, sink, 1);
+                ctx.net.add_output(t, dst, 1);
             }
         }
         CirTerminator::Terminal { .. } => {}

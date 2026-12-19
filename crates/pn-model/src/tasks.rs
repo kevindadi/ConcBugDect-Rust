@@ -112,6 +112,21 @@ impl PrimitiveModel for TaskControlModel {
                         end_places.push((end_p, None));
                     }
                 }
+                let mut expanded_ends: Vec<(PlaceId, Option<pn_ir::ExecUnitId>)> =
+                    Vec::with_capacity(end_places.len());
+                let mut seen_ends: rustc_hash::FxHashSet<PlaceId> =
+                    rustc_hash::FxHashSet::default();
+                for (end_p, u) in end_places {
+                    if seen_ends.insert(end_p) {
+                        expanded_ends.push((end_p, u));
+                    }
+                    if let Some(&uend_p) = ctx.res.func_end_to_unwind_end.get(&end_p)
+                        && seen_ends.insert(uend_p)
+                    {
+                        expanded_ends.push((uend_p, u));
+                    }
+                }
+                let end_places = expanded_ends;
                 if end_places.is_empty() {
                     ctx.db
                         .push_warning(pn_ir::ApproximationWarning::UnresolvedJoinTarget {
