@@ -299,10 +299,14 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 self.lockguards.insert(lockguard_id, lockguard_info);
             }
 
-            if let TyKind::Adt(adt_def, _) = local_ty.kind() {
+            let mut peeled_ty = local_ty;
+            while let TyKind::Ref(_, inner, _) = peeled_ty.kind() {
+                peeled_ty = *inner;
+            }
+            if let TyKind::Adt(adt_def, _) = peeled_ty.kind() {
                 let def_id = adt_def.did();
                 if has_pn_attribute(self.tcx, def_id, "pn_condvar") {
-                    log::warn!(
+                    log::debug!(
                         "[condvar-detect] attr match: instance={:?} local={:?} ty={} path={} span={:?}",
                         self.instance.def_id(),
                         local,
@@ -316,9 +320,12 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                     );
                 } else {
                     let path = self.tcx.def_path_str(def_id);
-                    if path.starts_with("std::sync::Condvar") {
-                        log::warn!(
-                            "[condvar-detect] std match: instance={:?} local={:?} ty={} path={} span={:?}",
+                    if path.starts_with("std::sync::Condvar")
+                        || path.starts_with("parking_lot::Condvar")
+                        || path.starts_with("parking_lot::condvar::Condvar")
+                    {
+                        log::debug!(
+                            "[condvar-detect] std/parking_lot match: instance={:?} local={:?} ty={} path={} span={:?}",
                             self.instance.def_id(),
                             local,
                             local_ty,
@@ -375,6 +382,14 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 if let StatementKind::Assign(boxed) = &stmt.kind {
                     let (place, rvalue) = &**boxed;
                     if !place.projection.is_empty() {
+                        if let Rvalue::Use(Operand::Move(src) | Operand::Copy(src), _) = rvalue {
+                            pending_projected.push((
+                                *place,
+                                src.local,
+                                src.projection.to_vec(),
+                                stmt.source_info.span,
+                            ));
+                        }
                         continue;
                     }
                     if let Rvalue::Use(Operand::Move(src) | Operand::Copy(src), _) = rvalue {

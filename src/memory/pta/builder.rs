@@ -776,7 +776,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .upvar_tys()
                         .into_iter()
                         .collect();
+                    let coro_def = self.tcx.coroutine_for_closure(*def_id);
                     self.process_closure_aggregate(lhs_local, *def_id, None, &upvar_tys, fields);
+                    if let Some(heap) = self.closure_envs.get(def_id).and_then(|v| v.last()).copied()
+                    {
+                        self.closure_envs.entry(coro_def).or_default().push(heap);
+                    }
                 }
                 other => {
                     self.assign_aggregate(lhs_local, &lhs_proj, other, fields);
@@ -1109,12 +1114,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             mut_ref_args.push(is_mut);
         }
 
-        // Closures are interprocedural: any closure passed by value will be invoked
-        // with an environment heap that stores the captured upvars. For each closure arg:
-        // 1. Allocate a fresh heap object (clo_heap)
-        // 2. Store the captured value (clo_obj) into clo_heap._0
-        // 3. Point clo_dest at clo_heap via AddressOf
-        // 4. Queue the closure body for analysis with clo_dest as the destination
+        // Closures passed by value already capture their real environment via
+        // `AggregateKind::Closure` + `self.closure_envs`. Queue the closure body
+        // with its own fresh return node and `clo_obj` as the environment parameter.
         for (i, a) in args.iter().enumerate() {
             let Some(Some(clo_obj)) = arg_nodes.get(i).copied() else {
                 continue;
@@ -1123,7 +1125,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
                 self.call_counter += 1;
                 let empty = self.arena.empty_path();
-                let clo_heap = self.arena.heap(
+                let clo_ret =
+                    self.arena
+                        .var_ctx(self.ctx.clone(), self.func, u32::MAX - i as u32, empty);
+                let clo_fresh = self.arena.heap(
                     AllocSite {
                         func: self.func,
                         bb,
@@ -1131,42 +1136,15 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     },
                     empty,
                 );
-                let clo_dest =
-                    self.arena
-                        .var_ctx(self.ctx.clone(), self.func, u32::MAX - i as u32, empty);
-
-                // Field-level Copy: clo_heap.field_j ⊇ upvar_value_j
-                for (j, upvar_loc) in arg_nodes.iter().enumerate() {
-                    if let Some(upvar_loc) = upvar_loc {
-                        let field_path = self.arena.extend_path(empty, ProjElem::Field(j as u32));
-                        if let Some(dst) = self.arena.project(clo_heap, field_path) {
-                            self.constraints.add(Constraint::Copy {
-                                dst,
-                                src: *upvar_loc,
-                            });
-                        }
-                    }
-                }
-
-                // Point the closure destination at the heap
-                self.constraints.add(Constraint::AddressOf {
-                    dst: clo_dest,
-                    obj: clo_heap,
-                });
-
                 self.pending.push(PendingCall {
                     callee: Some((clo_def, clo_substs)),
                     callee_node: None,
                     is_fn_trait_call: false,
                     bb,
-                    dest: clo_dest,
-                    args: {
-                        let mut v: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
-                        v.push(Some(clo_obj));
-                        v
-                    },
+                    dest: clo_ret,
+                    args: smallvec::smallvec![Some(clo_obj)],
                     mut_ref_args: smallvec::smallvec![],
-                    fresh_heap: clo_heap,
+                    fresh_heap: clo_fresh,
                 });
             }
         }
@@ -1317,6 +1295,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 args: arg_nodes,
                 mut_ref_args: mut_ref_args.clone(),
                 fresh_heap,
+                fresh_ptr: None,
             };
             if ownership::is_index(def_id, self.tcx) {
                 self.summary_nodes.insert(nodes.dest);

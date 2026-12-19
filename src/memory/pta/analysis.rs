@@ -441,11 +441,17 @@ impl<'tcx> PointerAnalysis<'tcx> {
     }
 
     fn apply_unknown(&mut self, pc: PendingCall<'tcx>) {
+        let fresh_ptr = pc
+            .mut_ref_args
+            .iter()
+            .any(|&m| m)
+            .then(|| self.fresh_temp_loc());
         let nodes = CallNodes {
             dest: pc.dest,
             args: pc.args,
             mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,
+            fresh_ptr,
         };
         self.registry.apply_unknown(&nodes, &mut self.constraints);
     }

@@ -135,7 +135,7 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                             span: saved_ty.source_info.span,
                         });
                     }
-                    if seen_deref && place.local.as_usize() == 1 {
+                    if seen_deref && place.local.as_usize() == 1 && upvar_candidate.is_none() {
                         upvar_candidate = Some(f.as_u32());
                     }
                 }

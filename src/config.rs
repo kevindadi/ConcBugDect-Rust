@@ -295,7 +295,7 @@ fn default_scope_join() -> Vec<String> {
 
 fn default_async_spawn() -> Vec<String> {
     vec![
-        r"tokio[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
+        r"tokio[:a-zA-Z0-9_#\{\}]*::spawn(?:_local)?\b".to_string(),
         r"async_std[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
         r"smol[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
     ]
