@@ -1,4 +1,6 @@
 id = "qdrant-issue724"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "fixed post issue #724"
 driver_crate = "realbug-qdrant-issue724"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["search", "add_deleted_points_condition_to_filter", "mark_deleted"]
 summary = "Interprocedural parking_lot::RwLock double read-lock between search and add_deleted_points_condition_to_filter"

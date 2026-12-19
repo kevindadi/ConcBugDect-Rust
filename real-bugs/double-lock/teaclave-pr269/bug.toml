@@ -1,4 +1,6 @@
 id = "teaclave-pr269"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #269 merged fix"
 driver_crate = "realbug-teaclave-pr269"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["db_get", "db_put"]
 summary = "std::sync::RwLock double read-lock in Server::db_get interleaved with writer"

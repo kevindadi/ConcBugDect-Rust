@@ -1,4 +1,6 @@
 id = "grin-pr3340"
+tier = "core"
+fn_tag = ""
 category = "conflict-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #3340 merged fix"
 driver_crate = "realbug-grin-pr3340"
 mode = "deadlock"
 expected_rules = ["PN001", "PN002"]
+expected_symbols = ["remove_worker", "update_stats"]
 summary = "Conflicting lock order between workers_list and stratum_stats in WorkersList"

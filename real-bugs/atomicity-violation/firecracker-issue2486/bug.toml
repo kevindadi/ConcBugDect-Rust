@@ -1,4 +1,6 @@
 id = "firecracker-issue2486"
+tier = "core"
+fn_tag = ""
 category = "atomicity-violation"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "post issue #2486"
 driver_crate = "realbug-firecracker-issue2486"
 mode = "atomic"
 expected_rules = ["PN020"]
+expected_symbols = ["init", "MetricsLogger"]
 summary = "AtomicBool load-check-store atomicity violation in logger metrics initialization"

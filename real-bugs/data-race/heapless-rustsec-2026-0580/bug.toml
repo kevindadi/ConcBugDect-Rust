@@ -1,4 +1,6 @@
 id = "heapless-rustsec-2026-0580"
+tier = "stretch"
+fn_tag = ""
 category = "data-race"
 kind = "crate-dep"
 source = "rustsec"
@@ -10,4 +12,6 @@ driver_crate = "realbug-heapless-rustsec-2026-0580"
 upstream_crate = "heapless"
 mode = "all"
 expected_rules = ["PN010", "PN020"]
+expected_symbols = ["main"]
+upstream_expected_symbols = ["box_pool", "TreiberStack", "arc_pool"]
 summary = "Treiber stack pool race condition in heapless::box_pool 0.9.3 (RUSTSEC-2026-0580)"

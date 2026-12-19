@@ -1,4 +1,6 @@
 id = "lock-api-rustsec-2020-0070"
+tier = "stretch"
+fn_tag = ""
 category = "data-race"
 kind = "crate-dep"
 source = "rustsec"
@@ -10,4 +12,6 @@ driver_crate = "realbug-lock-api-rustsec-2020-0070"
 upstream_crate = "lock_api"
 mode = "datarace"
 expected_rules = ["PN010"]
+expected_symbols = ["main"]
+upstream_expected_symbols = ["MappedMutexGuard"]
 summary = "Unsound Sync impl on MappedMutexGuard allows concurrent Cell data race in lock_api 0.4.1 (RUSTSEC-2020-0070)"

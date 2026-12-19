@@ -1,4 +1,6 @@
 id = "solana-pr10466"
+tier = "core"
+fn_tag = ""
 category = "conflict-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #10466 merged fix"
 driver_crate = "realbug-solana-pr10466"
 mode = "deadlock"
 expected_rules = ["PN001", "PN002"]
+expected_symbols = ["compare_bank", "collect_rewards", "freeze"]
 summary = "std::sync::RwLock conflicting lock order between Bank::compare_bank and Bank::freeze"

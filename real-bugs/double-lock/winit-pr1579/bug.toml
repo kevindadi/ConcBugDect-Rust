@@ -1,4 +1,6 @@
 id = "winit-pr1579"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #1579 merged fix"
 driver_crate = "realbug-winit-pr1579"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["set_position_inner", "set_fullscreen_inner"]
 summary = "Interprocedural parking_lot::Mutex double-lock from set_fullscreen_inner into set_position_inner"

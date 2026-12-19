@@ -1,4 +1,6 @@
 id = "lighthouse-pr1241"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #1241 merged fix"
 driver_crate = "realbug-lighthouse-pr1241"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["eq", "PartialEq for OperationPool"]
 summary = "PartialEq::eq double read-lock when comparing OperationPool with self"

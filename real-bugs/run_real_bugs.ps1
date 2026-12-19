@@ -21,6 +21,7 @@ $ErrorActionPreference = "Continue"
 
 $OutDir = "tmp/real-bugs-results"
 $TimeoutSec = 120
+$TierFilter = "all"
 for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     if ($ExtraArgs[$i] -eq "--out-dir" -and ($i + 1) -lt $ExtraArgs.Count) {
         $i++
@@ -30,11 +31,20 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     } elseif ($ExtraArgs[$i] -eq "--timeout" -and ($i + 1) -lt $ExtraArgs.Count) {
         $i++
         $TimeoutSec = [int]$ExtraArgs[$i]
+    } elseif ($ExtraArgs[$i] -eq "--tier" -and ($i + 1) -lt $ExtraArgs.Count) {
+        $i++
+        $TierFilter = $ExtraArgs[$i].ToLowerInvariant()
+    } elseif ($ExtraArgs[$i] -like "--tier=*") {
+        $TierFilter = $ExtraArgs[$i].Substring("--tier=".Length).ToLowerInvariant()
     }
+}
+if ($TierFilter -notin @("all", "core", "stretch")) {
+    throw "Invalid --tier value '$TierFilter' (expected: all, core, stretch)"
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CatalogPath = Join-Path $PSScriptRoot "catalog.toml"
+$EvalScript = Join-Path $PSScriptRoot "eval_sarif.py"
 
 function Resolve-AbsForward {
     param([string]$P)
@@ -143,71 +153,36 @@ function Invoke-TargetRun {
     Remove-Item Env:\RUSTC_WRAPPER -ErrorAction SilentlyContinue
     Remove-Item Env:\PN_FLAGS -ErrorAction SilentlyContinue
 
-    $reportFile = Get-ChildItem -Path $AnalysisBase -Filter "report.txt" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    $summaryFile = Get-ChildItem -Path $AnalysisBase -Filter "summary.json" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-
-    $bugCount = $null
-    $rulesFound = @()
-    if ($reportFile) {
-        $txt = Get-Content $reportFile.FullName -Raw
-        if ($txt -match 'Bug count:\s*(\d+)') {
-            $bugCount = [int]$Matches[1]
-        }
-        $ruleMatches = [regex]::Matches($txt, '\[(PN\d{3})\]')
-        $rulesFound = @($ruleMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    $evalArgs = @(
+        $EvalScript, "eval",
+        "--catalog", $CatalogPath,
+        "--case-id", $CaseObj.id,
+        "--role", $Role,
+        "--target-crate", $TargetCrate,
+        "--analysis-dir", $AnalysisBase,
+        "--repo-root", $RepoRoot,
+        "--exit-code", "$exitCode",
+        "--elapsed-ms", "$([int]$sw.ElapsedMilliseconds)"
+    )
+    if ($timedOut) {
+        $evalArgs += "--timed-out"
     }
-
-    $metrics = $null
-    if ($summaryFile) {
-        try {
-            $metrics = (Get-Content $summaryFile.FullName -Raw | ConvertFrom-Json).metrics
-        } catch {}
+    $evalJson = python @evalArgs
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($evalJson)) {
+        throw "eval_sarif.py failed for $($CaseObj.id) ($Role)"
     }
-
-    $status = if ($timedOut) {
-        "TIMEOUT"
-    } elseif ($exitCode -ne 0 -and -not $reportFile) {
-        "BUILD_OR_PN_ERR"
-    } elseif (-not $reportFile) {
-        "NO_REPORT"
-    } elseif ($bugCount -eq 0) {
-        "MISSED"
-    } else {
-        $expectedSet = @($CaseObj.expected_rules)
-        $hitExpected = $false
-        foreach ($r in $rulesFound) {
-            if ($expectedSet -contains $r) { $hitExpected = $true; break }
-        }
-        if ($hitExpected) { "DETECTED_EXPECTED" } else { "DETECTED_OTHER" }
-    }
-
-    return [PSCustomObject]@{
-        id              = $CaseObj.id
-        category        = $CaseObj.category
-        kind            = $CaseObj.kind
-        source          = $CaseObj.source
-        role            = $Role
-        target_crate    = $TargetCrate
-        mode            = $CaseObj.mode
-        expected_rules  = @($CaseObj.expected_rules)
-        status          = $status
-        bug_count       = $bugCount
-        rules_found     = $rulesFound
-        places          = if ($metrics) { $metrics.places } else { $null }
-        transitions     = if ($metrics) { $metrics.transitions } else { $null }
-        state_classes   = if ($metrics) { $metrics.state_classes } else { $null }
-        truncated       = if ($metrics) { $metrics.truncated } else { $null }
-        confidence      = if ($metrics) { $metrics.confidence } else { $null }
-        exit_code       = $exitCode
-        elapsed_ms      = [int]$sw.ElapsedMilliseconds
-        report_path     = if ($reportFile) { $reportFile.FullName } else { $null }
-    }
+    return ($evalJson | ConvertFrom-Json)
 }
 
 $Results = [System.Collections.Generic.List[object]]::new()
 foreach ($c in $Catalog.cases) {
+    $caseTier = if ($c.PSObject.Properties["tier"] -and -not [string]::IsNullOrWhiteSpace($c.tier)) { $c.tier.ToLowerInvariant() } else { "core" }
+    if ($TierFilter -ne "all" -and $caseTier -ne $TierFilter) {
+        continue
+    }
     if (-not [string]::IsNullOrWhiteSpace($Filter)) {
-        if ($c.id -notlike "*$Filter*" -and $c.category -notlike "*$Filter*") {
+        $caseFnTag = if ($c.PSObject.Properties["fn_tag"]) { [string]$c.fn_tag } else { "" }
+        if ($c.id -notlike "*$Filter*" -and $c.category -notlike "*$Filter*" -and $caseFnTag -notlike "*$Filter*") {
             continue
         }
     }
@@ -221,9 +196,10 @@ foreach ($c in $Catalog.cases) {
 }
 
 $ResultsJsonPath = Join-Path $OutDirAbs "results.json"
-$Results | ConvertTo-Json -Depth 6 | Set-Content -Path $ResultsJsonPath -Encoding UTF8
+ConvertTo-Json -InputObject @($Results) -Depth 6 | Set-Content -Path $ResultsJsonPath -Encoding UTF8
 
 Write-Host ""
-Write-Host "=== Real-Bugs Experiment Summary ($($Results.Count) runs) ==="
-$Results | Select-Object id, category, role, mode, status, bug_count, @{N='rules';E={$_.rules_found -join ','}}, state_classes, truncated | Format-Table -AutoSize
+Write-Host "=== Real-Bugs Experiment Summary ($($Results.Count) runs, tier=$TierFilter) ==="
+$Results | Select-Object id, tier, fn_tag, role, mode, status, bug_count, @{N='rules';E={$_.rules_found -join ','}}, @{N='matched_syms';E={$_.matched_symbols -join ','}}, state_classes, truncated | Format-Table -AutoSize
+python $EvalScript summarize --results $ResultsJsonPath
 Write-Host "Saved JSON results to: $ResultsJsonPath"

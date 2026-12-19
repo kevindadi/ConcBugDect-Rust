@@ -1,4 +1,6 @@
 id = "grin-pr3337"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #3337 merged fix"
 driver_crate = "realbug-grin-pr3337"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["build_block_template", "update_state"]
 summary = "parking_lot::RwLock double read-lock inside JobTemplate struct literal"

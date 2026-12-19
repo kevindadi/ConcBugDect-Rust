@@ -4,6 +4,7 @@ set -euo pipefail
 FILTER=""
 OUT_DIR="tmp/real-bugs-results"
 TIMEOUT_SEC=120
+TIER_FILTER="all"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -13,13 +14,22 @@ while [[ $# -gt 0 ]]; do
       OUT_DIR="${1#--out-dir=}"; shift ;;
     --timeout)
       TIMEOUT_SEC="$2"; shift 2 ;;
+    --tier)
+      TIER_FILTER="$(echo "$2" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
+    --tier=*)
+      TIER_FILTER="$(echo "${1#--tier=}" | tr '[:upper:]' '[:lower:]')"; shift ;;
     -h|--help)
-      echo "Usage: $0 [category-or-id-filter] [--out-dir DIR] [--timeout SEC]"
+      echo "Usage: $0 [category-or-id-or-fn-tag-filter] [--tier all|core|stretch] [--out-dir DIR] [--timeout SEC]"
       exit 0 ;;
     *)
       FILTER="$1"; shift ;;
   esac
 done
+
+if [[ "$TIER_FILTER" != "all" && "$TIER_FILTER" != "core" && "$TIER_FILTER" != "stretch" ]]; then
+  echo "Invalid --tier value '$TIER_FILTER' (expected: all, core, stretch)" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -43,10 +53,12 @@ fi
 OUT_DIR_ABS="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$OUT_DIR")"
 mkdir -p "$OUT_DIR_ABS"
 
-python3 - "$SCRIPT_DIR/catalog.toml" "$FILTER" "$OUT_DIR_ABS" "$TIMEOUT_SEC" "$REPO_ROOT" <<'PY'
-import json, os, re, subprocess, sys, time, tomllib, glob
+python3 - "$SCRIPT_DIR/catalog.toml" "$FILTER" "$TIER_FILTER" "$OUT_DIR_ABS" "$TIMEOUT_SEC" "$REPO_ROOT" "$SCRIPT_DIR/eval_sarif.py" <<'PY'
+import json, os, subprocess, sys, time, tomllib
 
-catalog_path, flt, out_dir, timeout_sec, repo_root = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+catalog_path, flt, tier_flt, out_dir, timeout_sec, repo_root, eval_script = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7]
+)
 catalog = tomllib.load(open(catalog_path, "rb"))
 results = []
 
@@ -76,48 +88,27 @@ def run_target(case, role, crate, full, analysis_base):
     with open(os.path.join(analysis_base, f"{role}_stderr.log"), "w", encoding="utf-8") as f:
         f.write(stderr if isinstance(stderr, str) else stderr.decode(errors="replace"))
 
-    reports = glob.glob(os.path.join(analysis_base, "**", "report.txt"), recursive=True)
-    summaries = glob.glob(os.path.join(analysis_base, "**", "summary.json"), recursive=True)
-    report_path = reports[0] if reports else None
-    bug_count, rules = None, []
-    if report_path:
-        txt = open(report_path, encoding="utf-8", errors="replace").read()
-        m = re.search(r"Bug count:\s*(\d+)", txt)
-        if m: bug_count = int(m.group(1))
-        rules = list(dict.fromkeys(re.findall(r"\[(PN\d{3})\]", txt)))
-    metrics = {}
-    if summaries:
-        try:
-            metrics = json.load(open(summaries[0], encoding="utf-8")).get("metrics", {})
-        except Exception:
-            pass
-
+    eval_cmd = [
+        sys.executable, eval_script, "eval",
+        "--catalog", catalog_path,
+        "--case-id", case["id"],
+        "--role", role,
+        "--target-crate", crate,
+        "--analysis-dir", analysis_base,
+        "--repo-root", repo_root,
+        "--exit-code", str(code),
+        "--elapsed-ms", str(elapsed_ms),
+    ]
     if timed_out:
-        status = "TIMEOUT"
-    elif code != 0 and not report_path:
-        status = "BUILD_OR_PN_ERR"
-    elif not report_path:
-        status = "NO_REPORT"
-    elif bug_count == 0:
-        status = "MISSED"
-    elif any(r in case["expected_rules"] for r in rules):
-        status = "DETECTED_EXPECTED"
-    else:
-        status = "DETECTED_OTHER"
-
-    results.append({
-        "id": case["id"], "category": case["category"], "kind": case["kind"],
-        "source": case["source"], "role": role, "target_crate": crate,
-        "mode": case["mode"], "expected_rules": case["expected_rules"],
-        "status": status, "bug_count": bug_count, "rules_found": rules,
-        "places": metrics.get("places"), "transitions": metrics.get("transitions"),
-        "state_classes": metrics.get("state_classes"), "truncated": metrics.get("truncated"),
-        "confidence": metrics.get("confidence"), "exit_code": code, "elapsed_ms": elapsed_ms,
-        "report_path": report_path,
-    })
+        eval_cmd.append("--timed-out")
+    ev = subprocess.run(eval_cmd, check=True, capture_output=True, text=True)
+    results.append(json.loads(ev.stdout))
 
 for c in catalog["cases"]:
-    if flt and flt not in c["id"] and flt not in c["category"]:
+    ctier = str(c.get("tier", "core")).lower()
+    if tier_flt != "all" and ctier != tier_flt:
+        continue
+    if flt and flt not in c["id"] and flt not in c["category"] and flt not in str(c.get("fn_tag", "")):
         continue
     if c["kind"] == "crate-dep" and c.get("upstream_crate"):
         run_target(c, "driver", c["driver_crate"], False, os.path.join(out_dir, c["id"], "driver"))
@@ -127,7 +118,8 @@ for c in catalog["cases"]:
 
 out_json = os.path.join(out_dir, "results.json")
 json.dump(results, open(out_json, "w", encoding="utf-8"), indent=2)
-print(f"\nSaved {len(results)} run results to {out_json}")
+print(f"\nSaved {len(results)} run results to {out_json} (tier={tier_flt})")
 for r in results:
-    print(f"{r['id']:34s} | {r['role']:8s} | {r['status']:17s} | bugs={str(r['bug_count']):4s} | rules={','.join(r['rules_found'])}")
+    print(f"{r['id']:34s} | {r['tier']:7s} | {r.get('fn_tag') or '-':6s} | {r['role']:8s} | {r['status']:19s} | bugs={str(r['bug_count']):4s} | rules={','.join(r['rules_found'])} | syms={','.join(r.get('matched_symbols') or [])}")
+subprocess.run([sys.executable, eval_script, "summarize", "--results", out_json], check=True)
 PY

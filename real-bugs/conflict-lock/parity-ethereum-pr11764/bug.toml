@@ -1,4 +1,6 @@
 id = "parity-ethereum-pr11764"
+tier = "core"
+fn_tag = ""
 category = "conflict-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #11764 merged fix"
 driver_crate = "realbug-parity-ethereum-pr11764"
 mode = "deadlock"
 expected_rules = ["PN001", "PN002"]
+expected_symbols = ["add_request", "state_sync_completed"]
 summary = "Conflicting lock order between requests and syncing_hashes in PrivateStateStorage"

@@ -1,4 +1,6 @@
 id = "openethereum-pr289"
+tier = "core"
+fn_tag = ""
 category = "double-lock"
 kind = "extracted-repro"
 source = "lockbud"
@@ -9,4 +11,5 @@ patched_version = "PR #289 merged fix"
 driver_crate = "realbug-openethereum-pr289"
 mode = "deadlock"
 expected_rules = ["PN001", "PN004"]
+expected_symbols = ["feed_chunk"]
 summary = "parking_lot::Mutex double-lock in Service::feed_chunk error arm"
