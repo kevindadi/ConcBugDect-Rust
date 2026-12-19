@@ -56,22 +56,27 @@ impl PrimitiveModel for ChannelModel {
             let first_kind = endpoints[0].1;
             let first_sym = endpoints.iter().find_map(|e| e.3);
             let first_anchor = endpoints[0].4;
-            let (res_kind, bound_opt, cap) = match first_kind {
+            let (res_kind, bound_opt, is_rendezvous, cap) = match first_kind {
+                ChannelKind::StdSyncChannel { bound: 0 }
+                | ChannelKind::Crossbeam { bound: Some(0) } => {
+                    (ResourceKind::ChannelBounded { cap: 0 }, None, true, 16)
+                }
                 ChannelKind::StdSyncChannel { bound } => {
                     let cap = bound.max(1);
-                    (ResourceKind::ChannelBounded { cap }, Some(cap), cap)
+                    (ResourceKind::ChannelBounded { cap }, Some(cap), false, cap)
                 }
                 ChannelKind::TokioMpsc { bound: Some(b) }
                 | ChannelKind::Crossbeam { bound: Some(b) } => {
                     let cap = b.max(1);
-                    (ResourceKind::ChannelBounded { cap }, Some(cap), cap)
+                    (ResourceKind::ChannelBounded { cap }, Some(cap), false, cap)
                 }
-                ChannelKind::TokioOneshot => (ResourceKind::Oneshot, Some(1), 1),
+                ChannelKind::TokioOneshot => (ResourceKind::Oneshot, Some(1), false, 1),
                 ChannelKind::StdMpsc
                 | ChannelKind::TokioMpsc { bound: None }
                 | ChannelKind::Crossbeam { bound: None } => (
                     ResourceKind::ChannelUnbounded,
                     None,
+                    false,
                     opts.default_channel_capacity,
                 ),
             };
@@ -94,6 +99,15 @@ impl PrimitiveModel for ChannelModel {
                     first_anchor,
                 )
             });
+            let rendezvous_ack = is_rendezvous.then(|| {
+                net.add_place(
+                    format!("{name}_recv_ack"),
+                    PlaceRoleKind::ChannelSlotsFree(res_id),
+                    0,
+                    Some(cap),
+                    first_anchor,
+                )
+            });
             let closed_flag = net.add_place(
                 format!("{name}_closed"),
                 PlaceRoleKind::ChannelClosed(res_id),
@@ -112,6 +126,7 @@ impl PrimitiveModel for ChannelModel {
                 resource: res_id,
                 items_ready,
                 slots_free,
+                rendezvous_ack,
                 closed_flag,
                 live_senders,
             };
@@ -148,7 +163,30 @@ impl PrimitiveModel for ChannelModel {
                     } else {
                         String::new()
                     };
-                    if let Some(slots) = ch.slots_free {
+                    if let Some(ack_p) = ch.rendezvous_ack {
+                        // Zero-capacity rendezvous channel: sender posts its item
+                        // and blocks until a matching receiver performs the handshake
+                        // and returns an ack token.
+                        let (enter_t, _, done_t) = ctx.add_wait_ret_subnet(
+                            &format!("{fn_name}_bb{bb}_send{suffix}"),
+                            bb_last,
+                            SemanticAction::AcquireTry {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                                is_write: true,
+                            },
+                            SemanticAction::ChannelSend {
+                                unit: ctx.unit,
+                                res: ch.resource,
+                            },
+                            *anchor,
+                            None,
+                            Some(ch.resource),
+                        );
+                        ctx.net.add_output(enter_t, ch.items_ready, 1);
+                        ctx.net.add_input(ack_p, done_t, 1);
+                        ctx.connect_to_target(done_t, *target);
+                    } else if let Some(slots) = ch.slots_free {
                         let (_, _, enter_t) = ctx.add_wait_ret_subnet(
                             &format!("{fn_name}_bb{bb}_send{suffix}"),
                             bb_last,
@@ -219,7 +257,9 @@ impl PrimitiveModel for ChannelModel {
                         None,
                     );
                     ctx.net.add_input(ch.items_ready, wake_t, 1);
-                    if let Some(slots) = ch.slots_free {
+                    if let Some(ack_p) = ch.rendezvous_ack {
+                        ctx.net.add_output(wake_t, ack_p, 1);
+                    } else if let Some(slots) = ch.slots_free {
                         ctx.net.add_output(wake_t, slots, 1);
                     }
                     ctx.connect_to_target(wake_t, *target);

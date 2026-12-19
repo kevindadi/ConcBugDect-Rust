@@ -5978,4 +5978,317 @@ use pn_ir::{
             "multi-target may-alias receiver lookup must branch over all candidate locks including seg_b"
         );
     }
+
+    fn build_rendezvous_program(both_send_first: bool) -> (CirProgram, DiagnosticDb) {
+        use pn_ir::{ChannelEndpoint, ChannelKind};
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_t1 = db.intern("commit_tx");
+        let f_t2 = db.intern("flush_worker");
+        let ty_tx = db.intern("SyncSender<u32>");
+        let ty_rx = db.intern("Receiver<u32>");
+        let pk_req = db.intern("std_mpsc:req");
+        let pk_ack = db.intern("std_mpsc:ack");
+
+        let t1_blocks = vec![
+            CirBlock {
+                id: 0,
+                is_cleanup: false,
+                ops: Vec::new(),
+                anchor: SourceAnchorId::NONE,
+                term: CirTerminator::ChannelSend {
+                    chan_key: AliasKey::new(1, 1),
+                    pair_key: Some(pk_req),
+                    target: Some(1),
+                    anchor: SourceAnchorId::NONE,
+                },
+            },
+            CirBlock {
+                id: 1,
+                is_cleanup: false,
+                ops: Vec::new(),
+                anchor: SourceAnchorId::NONE,
+                term: CirTerminator::ChannelRecv {
+                    chan_key: AliasKey::new(1, 2),
+                    pair_key: Some(pk_ack),
+                    target: Some(2),
+                    eof_target: None,
+                    anchor: SourceAnchorId::NONE,
+                },
+            },
+            CirBlock {
+                id: 2,
+                is_cleanup: false,
+                ops: Vec::new(),
+                anchor: SourceAnchorId::NONE,
+                term: CirTerminator::Return {
+                    is_poll_pending: false,
+                    suspend_resume_bb: None,
+                    anchor: SourceAnchorId::NONE,
+                },
+            },
+        ];
+
+        let t2_blocks = if both_send_first {
+            vec![
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::ChannelSend {
+                        chan_key: AliasKey::new(2, 1),
+                        pair_key: Some(pk_ack),
+                        target: Some(1),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::ChannelRecv {
+                        chan_key: AliasKey::new(2, 2),
+                        pair_key: Some(pk_req),
+                        target: Some(2),
+                        eof_target: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+            ]
+        } else {
+            vec![
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::ChannelRecv {
+                        chan_key: AliasKey::new(2, 2),
+                        pair_key: Some(pk_req),
+                        target: Some(1),
+                        eof_target: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::ChannelSend {
+                        chan_key: AliasKey::new(2, 1),
+                        pair_key: Some(pk_ack),
+                        target: Some(2),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+            ]
+        };
+
+        let prog = CirProgram {
+            crate_name: "rendezvous_test".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: vec![
+                        CirLocal {
+                            idx: 1,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_tx,
+                            tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                channel_kind: ChannelKind::StdSyncChannel { bound: 0 },
+                                endpoint: ChannelEndpoint::Sender,
+                                pair_key: pk_req,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 2,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_rx,
+                            tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                channel_kind: ChannelKind::StdSyncChannel { bound: 0 },
+                                endpoint: ChannelEndpoint::Receiver,
+                                pair_key: pk_req,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_tx,
+                            tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                channel_kind: ChannelKind::StdSyncChannel { bound: 0 },
+                                endpoint: ChannelEndpoint::Sender,
+                                pair_key: pk_ack,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 4,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_rx,
+                            tag: Some(PrimitiveLocalTag::ChannelEndpoint {
+                                channel_kind: ChannelKind::StdSyncChannel { bound: 0 },
+                                endpoint: ChannelEndpoint::Receiver,
+                                pair_key: pk_ack,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(1),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(2),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_t1,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: t1_blocks,
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_t2,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: t2_blocks,
+                },
+            ],
+        };
+        (prog, db)
+    }
+
+    #[test]
+    fn rendezvous_zero_cap_channel_both_send_deadlocks() {
+        let (prog, mut db) = build_rendezvous_program(true);
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            has_dl,
+            "two threads blocking in send() before recv() on sync_channel(0) must deadlock"
+        );
+    }
+
+    #[test]
+    fn rendezvous_zero_cap_channel_send_recv_ok() {
+        let (prog, mut db) = build_rendezvous_program(false);
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            !has_dl,
+            "paired send/recv handshake on sync_channel(0) must complete without deadlock"
+        );
+    }
 }

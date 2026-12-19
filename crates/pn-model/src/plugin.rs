@@ -50,6 +50,7 @@ pub struct ChannelPlaces {
     pub resource: ResourceId,
     pub items_ready: PlaceId,
     pub slots_free: Option<PlaceId>,
+    pub rendezvous_ack: Option<PlaceId>,
     pub closed_flag: PlaceId,
     pub live_senders: PlaceId,
 }

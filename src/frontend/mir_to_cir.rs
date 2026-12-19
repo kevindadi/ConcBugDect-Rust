@@ -305,14 +305,22 @@ fn detect_mpsc_bound<'tcx>(
                 && let Some((cdef, _)) = func.const_fn_def()
             {
                 let p = tcx.def_path_str(cdef);
-                if (p.contains("tokio::sync::mpsc") && p.ends_with("::channel"))
-                    || p.starts_with("std::sync::mpsc::sync_channel")
-                {
+                let is_tokio_mpsc = p.contains("tokio::sync::mpsc") && p.ends_with("::channel");
+                let is_sync_or_crossbeam = p.starts_with("std::sync::mpsc::sync_channel")
+                    || (p.contains("crossbeam_channel") && p.ends_with("::bounded"));
+                if is_tokio_mpsc || is_sync_or_crossbeam {
                     if let Some(arg) = args.first()
                         && let Operand::Constant(c) = &arg.node
                         && let Some(s) = c.const_.try_to_scalar_int()
                     {
-                        let val = (s.to_bits(s.size()) as u16).max(1);
+                        let raw = s.to_bits(s.size()) as u16;
+                        // Preserve capacity 0 for synchronous rendezvous channels;
+                        // Tokio panics on capacity 0 so clamp only Tokio channels.
+                        let val = if is_sync_or_crossbeam {
+                            raw
+                        } else {
+                            raw.max(1)
+                        };
                         return Some(val);
                     }
                 }
