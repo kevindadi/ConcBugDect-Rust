@@ -2862,9 +2862,10 @@ fn lower_mir_terminator<'tcx>(
                 a.node
                     .place()
                     .map(|p| {
+                        let f = canonical_place_field(coro_layout, &p);
                         blocking
                             .lockguards
-                            .contains_key(&LockGuardId::new(instance_id, p.local))
+                            .contains_key(&LockGuardId::with_field(instance_id, p.local, f))
                     })
                     .unwrap_or(false)
             });
