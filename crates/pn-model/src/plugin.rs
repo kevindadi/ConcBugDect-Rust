@@ -20,10 +20,8 @@ pub struct LowerOptions {
     pub default_channel_capacity: u16,
     pub model_unwind_cleanup: bool,
     pub conservative_unknown_alias: bool,
-    pub emit_atomic_ordering_segments: bool,
     pub emit_shared_mem: bool,
     pub timer_ordering: bool,
-    pub model_weak_memory_store_buffer: bool,
     pub enable_modular_summaries: bool,
     pub active_lazy_predicates: FxHashSet<(u32, u32)>,
 }
@@ -35,10 +33,8 @@ impl Default for LowerOptions {
             default_channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             model_unwind_cleanup: false,
             conservative_unknown_alias: true,
-            emit_atomic_ordering_segments: false,
             emit_shared_mem: true,
             timer_ordering: false,
-            model_weak_memory_store_buffer: true,
             enable_modular_summaries: true,
             active_lazy_predicates: FxHashSet::default(),
         }
@@ -231,9 +227,6 @@ pub struct LoweringCtx<'a> {
     pub ordered_spawn_ends: VecDeque<PlaceId>,
     pub spawn_handle_end: FxHashMap<AliasKey, (PlaceId, Option<ExecUnitId>)>,
     pub vec_spawn_ends: FxHashMap<u32, VecDeque<(PlaceId, Option<ExecUnitId>)>>,
-    pub seg_index: u16,
-    pub seg_place: Option<PlaceId>,
-    pub seqcst_place: Option<PlaceId>,
     pub pending_shared_ops: Vec<SharedAccessEvent>,
     pub excluded_bbs: FxHashSet<u32>,
     pub pending_select_cancels: &'a mut Vec<PendingSelectCancel>,
@@ -502,25 +495,6 @@ pub fn compile_cir_to_net(
     let mut pending_timer_waits: Vec<PendingTimerWait> = Vec::new();
     let mut pending_contend_yields: Vec<PendingContendYield> = Vec::new();
 
-    // Create global SeqCst synchronization place if atomics exist and ordering segments are enabled.
-    let mut shared_seqcst_place = None;
-    if opts.emit_atomic_ordering_segments && !prog.funcs.is_empty() {
-        let has_atomic = prog.funcs.iter().any(|f| {
-            f.blocks
-                .iter()
-                .any(|b| matches!(b.term, CirTerminator::AtomicAccess { .. }))
-        });
-        if has_atomic {
-            shared_seqcst_place = Some(net.add_place(
-                "SeqCst_Global".to_string(),
-                PlaceRoleKind::SeqCstGlobal,
-                1,
-                Some(1),
-                SourceAnchorId::NONE,
-            ));
-        }
-    }
-
     // Pre-allocate multi-target tracking places before lowering so LockAcquire / LockRelease /
     // Drop / SemaphoreAcquire / SemaphoreRelease can run in any basic-block order.
     prepare_multi_target_held_places(prog, &mut net, &mut res, opts);
@@ -547,9 +521,6 @@ pub fn compile_cir_to_net(
             ordered_spawn_ends: VecDeque::new(),
             spawn_handle_end: FxHashMap::default(),
             vec_spawn_ends: FxHashMap::default(),
-            seg_index: 0,
-            seg_place: None,
-            seqcst_place: shared_seqcst_place,
             pending_shared_ops: Vec::new(),
             excluded_bbs: FxHashSet::default(),
             pending_select_cancels: &mut pending_select_cancels,
@@ -578,22 +549,6 @@ pub fn compile_cir_to_net(
                     SourceAnchorId::NONE,
                 );
                 ctx.predicate_places.insert((decl.id, v), p);
-            }
-        }
-
-        if opts.emit_atomic_ordering_segments {
-            let uses_atomics = func.blocks.iter().any(|b| {
-                matches!(b.term, CirTerminator::AtomicAccess { .. })
-            });
-            if uses_atomics {
-                let sp = ctx.net.add_place(
-                    format!("seg_u{}_0", unit.index()),
-                    PlaceRoleKind::OrderingSeg { unit, seg: 0 },
-                    1,
-                    Some(1),
-                    SourceAnchorId::NONE,
-                );
-                ctx.seg_place = Some(sp);
             }
         }
 
@@ -773,48 +728,7 @@ pub fn compile_cir_to_net(
         &pending_contend_yields,
     );
 
-    // 4c. Enforce StoreBuffer drainage before Release/AcqRel/SeqCst atomics & function returns.
-    finalize_store_buffer_barriers(&mut net, opts);
-
     net.build()
-}
-
-fn finalize_store_buffer_barriers(net: &mut NetBuilder, opts: &LowerOptions) {
-    if !opts.model_weak_memory_store_buffer {
-        return;
-    }
-    let mut by_unit: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
-    for p in net.places() {
-        if let PlaceRoleKind::StoreBuffer { unit, .. } = p.role {
-            by_unit.entry(unit).or_default().push(p.id);
-        }
-    }
-    if by_unit.is_empty() {
-        return;
-    }
-    let mut barriers: Vec<(PlaceId, TransId)> = Vec::new();
-    for t in net.transitions() {
-        let flush_unit = match t.action {
-            SemanticAction::AtomicStore { unit, ord, .. }
-            | SemanticAction::AtomicRmw { unit, ord, .. }
-                if ord.is_release_or_stronger() =>
-            {
-                Some(unit)
-            }
-            SemanticAction::FuncReturn { unit } => Some(unit),
-            _ => None,
-        };
-        if let Some(u) = flush_unit
-            && let Some(sb_places) = by_unit.get(&u)
-        {
-            for &sb_place in sb_places {
-                barriers.push((sb_place, t.id));
-            }
-        }
-    }
-    for (sb_place, tid) in barriers {
-        net.add_arc(sb_place, tid, NetArcKind::Inhibitor(1));
-    }
 }
 
 fn collect_transitive_callees(

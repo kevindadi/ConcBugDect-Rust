@@ -178,7 +178,6 @@ pub enum ExecUnitKind {
     ScopedThread,
     RayonTask,
     AsyncTask,
-    CombinatorBranch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

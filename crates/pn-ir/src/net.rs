@@ -53,11 +53,6 @@ pub enum PlaceRoleKind {
     ChannelLiveSenders(ResourceId),
     /// Barrier arrival counter or arrival phase.
     BarrierPhase(ResourceId),
-    /// Per-thread atomic memory-ordering segment place.
-    OrderingSeg {
-        unit: ExecUnitId,
-        seg: u16,
-    },
     /// Guard/permit ownership tracker token held across suspend points (for `select!` cancellation).
     HeldGuard {
         unit: ExecUnitId,
@@ -70,11 +65,6 @@ pub enum PlaceRoleKind {
     },
     /// Queued RwLock writers count (enforces write-preferring blocking of new readers).
     WriterWaiting(ResourceId),
-    /// Per-unit StoreBuffer for non-Release atomic stores (weak-memory over-approximation).
-    StoreBuffer {
-        unit: ExecUnitId,
-        res: ResourceId,
-    },
     /// Timer deadline-epoch urgency place for an execution unit (`--timer-order`).
     TimerEpoch(ExecUnitId),
     /// Complementary 1-safe path-feasibility predicate place (`R-001` sound refinement).
@@ -87,7 +77,6 @@ pub enum PlaceRoleKind {
         unit: ExecUnitId,
         site: u32,
     },
-    SeqCstGlobal,
 }
 
 impl PlaceRoleKind {
@@ -99,15 +88,12 @@ impl PlaceRoleKind {
                 | Self::ChannelClosed(_)
                 | Self::ChannelLiveSenders(_)
                 | Self::BarrierPhase(_)
-                | Self::OrderingSeg { .. }
                 | Self::HeldGuard { .. }
                 | Self::ParkedWaiter { .. }
                 | Self::WriterWaiting(_)
-                | Self::StoreBuffer { .. }
                 | Self::TimerEpoch(_)
                 | Self::PredicateFlag { .. }
                 | Self::UncommittedEffect { .. }
-                | Self::SeqCstGlobal
         )
     }
 
@@ -126,8 +112,7 @@ impl PlaceRoleKind {
             | Self::ChannelClosed(res)
             | Self::ChannelLiveSenders(res)
             | Self::BarrierPhase(res)
-            | Self::WriterWaiting(res)
-            | Self::StoreBuffer { res, .. } => Some(res),
+            | Self::WriterWaiting(res) => Some(res),
             _ => None,
         }
     }
@@ -142,8 +127,6 @@ impl PlaceRoleKind {
             | Self::HeldGuard { unit: u, .. }
             | Self::ParkedWaiter { unit: u, .. }
             | Self::TimerEpoch(u)
-            | Self::OrderingSeg { unit: u, .. }
-            | Self::StoreBuffer { unit: u, .. }
             | Self::UncommittedEffect { unit: u, .. } => Some(u),
             _ => None,
         }
@@ -204,7 +187,6 @@ pub enum SemanticAction {
     AtomicStore { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     AtomicRmw { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     BlockingSyscall { unit: ExecUnitId, api_name: Spur },
-    AtomicFlush { unit: ExecUnitId, res: ResourceId },
     SharedMem(Vec<SharedAccessEvent>),
     UnwindPanic { unit: ExecUnitId },
 }
@@ -242,7 +224,6 @@ impl SemanticAction {
             | Self::AtomicStore { unit, .. }
             | Self::AtomicRmw { unit, .. }
             | Self::BlockingSyscall { unit, .. }
-            | Self::AtomicFlush { unit, .. }
             | Self::UnwindPanic { unit } => Some(*unit),
         }
     }
@@ -263,8 +244,7 @@ impl SemanticAction {
             | Self::OnceRun { res, .. }
             | Self::AtomicLoad { res, .. }
             | Self::AtomicStore { res, .. }
-            | Self::AtomicRmw { res, .. }
-            | Self::AtomicFlush { res, .. } => Some(*res),
+            | Self::AtomicRmw { res, .. } => Some(*res),
             _ => None,
         }
     }
@@ -299,7 +279,6 @@ impl SemanticAction {
             Self::AtomicStore { .. } => "atomic_store",
             Self::AtomicRmw { .. } => "atomic_rmw",
             Self::BlockingSyscall { .. } => "blocking_syscall",
-            Self::AtomicFlush { .. } => "atomic_flush",
             Self::SharedMem(_) => "shared_mem",
             Self::UnwindPanic { .. } => "panic_unwind",
         }

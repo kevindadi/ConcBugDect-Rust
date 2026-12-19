@@ -1,5 +1,5 @@
 use pn_ir::{
-    AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb, NetArcKind,
+    AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb,
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 
@@ -116,12 +116,6 @@ impl PrimitiveModel for AtomicModel {
         ctx.net.add_input(bb_last, dispatch_t, 1);
         ctx.net.add_output(dispatch_t, intermediate, 1);
 
-        let seg_arcs = if ctx.opts.emit_atomic_ordering_segments {
-            advance_ordering_segments(ctx, *ord)
-        } else {
-            Vec::new()
-        };
-
         for (idx, (res_id, res_place, _)) in matches.into_iter().enumerate() {
             let action = match op {
                 AtomicOpKind::Load => SemanticAction::AtomicLoad {
@@ -149,72 +143,8 @@ impl PrimitiveModel for AtomicModel {
             ctx.net.add_input(intermediate, t, 1);
             ctx.net.add_input(res_place, t, 1);
             ctx.net.add_output(t, res_place, 1);
-            if ctx.opts.model_weak_memory_store_buffer
-                && matches!(op, AtomicOpKind::Store)
-                && !ord.is_release_or_stronger()
-            {
-                let sb_place = if let Some(existing) = ctx.net.places().iter().find_map(|p| {
-                    match p.role {
-                        PlaceRoleKind::StoreBuffer { unit, res }
-                            if unit == ctx.unit && res == res_id =>
-                        {
-                            Some(p.id)
-                        }
-                        _ => None,
-                    }
-                }) {
-                    existing
-                } else {
-                    let sb_p = ctx.net.add_place(
-                        format!("sb_u{}_r{}", ctx.unit.index(), res_id.index()),
-                        PlaceRoleKind::StoreBuffer {
-                            unit: ctx.unit,
-                            res: res_id,
-                        },
-                        0,
-                        Some(1),
-                        *anchor,
-                    );
-                    let t_flush = ctx.net.add_transition(
-                        format!("flush_u{}_r{}", ctx.unit.index(), res_id.index()),
-                        Some(ctx.unit),
-                        SemanticAction::AtomicFlush {
-                            unit: ctx.unit,
-                            res: res_id,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(sb_p, t_flush, 1);
-                    sb_p
-                };
-                ctx.net.add_arc(sb_place, t, NetArcKind::Inhibitor(1));
-                ctx.net.add_output(t, sb_place, 1);
-            }
-            for &(seg_p, is_in) in &seg_arcs {
-                if is_in {
-                    ctx.net.add_input(seg_p, t, 1);
-                } else {
-                    ctx.net.add_output(t, seg_p, 1);
-                }
-            }
             ctx.connect_to_target(t, *target);
         }
         true
     }
-}
-
-fn advance_ordering_segments(ctx: &mut LoweringCtx<'_>, ord: AtomicOrd) -> Vec<(PlaceId, bool)> {
-    let Some(cur_place) = ctx.seg_place else {
-        return Vec::new();
-    };
-    // Keep `seg_place` as a reusable self-loop rather than advancing monotonically
-    // (`seg_0 -> seg_1`) so branches and loops with Release/Acquire/SeqCst do not stall.
-    let mut arcs = vec![(cur_place, true), (cur_place, false)];
-    if matches!(ord, AtomicOrd::SeqCst)
-        && let Some(seqcst) = ctx.seqcst_place
-    {
-        arcs.push((seqcst, true));
-        arcs.push((seqcst, false));
-    }
-    arcs
 }

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use pn_ir::{ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction, SourceAnchorId, TransId};
+use pn_ir::{ExecUnitId, ResourceId, SemanticAction, SourceAnchorId, TransId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::{TraceStep, WitnessTrace};
@@ -16,7 +16,7 @@ pub enum AtomicityPattern {
     Av3LoadStoreLoad,
     /// Cross-`.await` suspension breaking an atomic read/write sequence in an async task.
     AsyncAwaitInterruption,
-    /// Weak-memory message-passing race (missing Release-Acquire synchronization or unflushed StoreBuffer).
+    /// Message-passing ordering hazard under SC interleaving (missing Release-Acquire synchronization).
     WeakMemoryMessagePassing,
 }
 
@@ -442,21 +442,11 @@ fn extract_matched_ops(
 
 /// Detect weak-memory Message-Passing (`WeakMP`) races where `producer` writes `data_res` and
 /// sets `flag_res`, and `consumer` observes `flag_res` and reads `data_res` without a matching
-/// Release-Acquire pair (or while `StoreBuffer(producer, data_res)` remains unflushed).
+/// Release-Acquire pair.
 fn run_weak_memory_mp_dfa(ctx: &EvalContext<'_>, num_states: usize) -> Vec<AtomicityWitness> {
     if num_states == 0 {
         return Vec::new();
     }
-
-    let store_buffer_place: FxHashMap<(ExecUnitId, ResourceId), PlaceId> = ctx
-        .net
-        .places
-        .iter()
-        .filter_map(|p| match p.role {
-            PlaceRoleKind::StoreBuffer { unit, res } => Some(((unit, res), p.id)),
-            _ => None,
-        })
-        .collect();
 
     let mut data_writers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
     let mut data_readers: FxHashMap<ResourceId, FxHashSet<ExecUnitId>> = FxHashMap::default();
@@ -533,7 +523,6 @@ fn run_weak_memory_mp_dfa(ctx: &EvalContext<'_>, num_states: usize) -> Vec<Atomi
                     }
                     if let Some(w) = run_single_weak_mp_bfs(
                         ctx,
-                        &store_buffer_place,
                         data_res,
                         flag_res,
                         producer,
@@ -582,7 +571,6 @@ fn trans_reads_resource(tm: &pn_ir::TransMeta, unit: ExecUnitId, res: ResourceId
 
 fn run_single_weak_mp_bfs(
     ctx: &EvalContext<'_>,
-    store_buffer_place: &FxHashMap<(ExecUnitId, ResourceId), PlaceId>,
     data_res: ResourceId,
     flag_res: ResourceId,
     producer: ExecUnitId,
@@ -599,8 +587,6 @@ fn run_single_weak_mp_bfs(
     let start_pid = ctx.graph.initial as usize * STRIDE;
     visited[start_pid] = true;
     q.push_back(start_pid);
-
-    let sb_place = store_buffer_place.get(&(producer, data_res)).copied();
 
     while let Some(pid) = q.pop_front() {
         let s = (pid / STRIDE) as u32;
@@ -621,15 +607,7 @@ fn run_single_weak_mp_bfs(
                         && unit == producer
                         && res == flag_res
                     {
-                        let sb_unflushed = sb_place.is_some_and(|p| {
-                            ctx.graph
-                                .state_tokens(d)
-                                .get(p.index())
-                                .copied()
-                                .unwrap_or(0)
-                                > 0
-                        });
-                        if sb_unflushed || !ord.is_release_or_stronger() {
+                        if !ord.is_release_or_stronger() {
                             next_stage = 2;
                         } else {
                             next_stage = 3;
@@ -775,8 +753,6 @@ mod tests {
 
     #[test]
     fn weak_memory_relaxed_mp_detects_unsynchronized_race() {
-        use pn_ir::NetArcKind;
-
         let build_and_check = |use_release_acquire: bool| {
             let mut db = DiagnosticDb::new();
             let s0 = db.intern("producer");
@@ -857,27 +833,6 @@ mod tests {
                 None,
                 SourceAnchorId::NONE,
             );
-            let sb_p = b.add_place(
-                "sb_u0_data".into(),
-                PlaceRoleKind::StoreBuffer {
-                    unit: u0,
-                    res: data_res,
-                },
-                0,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-
-            let t_flush = b.add_transition(
-                "flush_data".into(),
-                Some(u0),
-                SemanticAction::AtomicFlush {
-                    unit: u0,
-                    res: data_res,
-                },
-                SourceAnchorId::NONE,
-            );
-            b.add_input(sb_p, t_flush, 1);
 
             let t_data_store = b.add_transition(
                 "p_store_data".into(),
@@ -890,8 +845,6 @@ mod tests {
                 SourceAnchorId::NONE,
             );
             b.add_input(p0_0, t_data_store, 1);
-            b.add_arc(sb_p, t_data_store, NetArcKind::Inhibitor(1));
-            b.add_output(t_data_store, sb_p, 1);
             b.add_output(t_data_store, p0_1, 1);
 
             let flag_store_ord = if use_release_acquire {
@@ -910,9 +863,6 @@ mod tests {
                 SourceAnchorId::NONE,
             );
             b.add_input(p0_1, t_flag_store, 1);
-            if use_release_acquire {
-                b.add_arc(sb_p, t_flag_store, NetArcKind::Inhibitor(1));
-            }
             b.add_output(t_flag_store, p0_end, 1);
 
             let flag_load_ord = if use_release_acquire {
@@ -956,11 +906,11 @@ mod tests {
 
         assert!(
             build_and_check(false),
-            "Relaxed message passing with StoreBuffer must report WeakMP race"
+            "Relaxed message passing must report WeakMP ordering hazard"
         );
         assert!(
             !build_and_check(true),
-            "Release-Acquire synchronized message passing must clear StoreBuffer and report no WeakMP race"
+            "Release-Acquire synchronized message passing must report no WeakMP hazard"
         );
     }
 }

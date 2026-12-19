@@ -3308,7 +3308,7 @@ use pn_ir::{
         let (_states, has_deadlock) = simulate_net_reachable(&net, 10_000);
         assert!(
             !has_deadlock,
-            "Release/Acquire inside branches and loops must not deadlock on OrderingSeg"
+            "Release/Acquire inside branches and loops must not deadlock"
         );
     }
 

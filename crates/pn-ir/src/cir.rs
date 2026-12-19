@@ -162,7 +162,6 @@ impl LockKind {
 pub enum ChannelKind {
     StdMpsc,
     StdSyncChannel { bound: u16 },
-    Crossbeam { bound: Option<u16> },
     TokioMpsc { bound: Option<u16> },
     TokioOneshot,
 }
@@ -185,9 +184,7 @@ pub enum AtomicOpKind {
 pub enum SpawnKind {
     OsThread,
     ScopedThread,
-    Rayon,
     TokioTask,
-    TokioJoinSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,9 +196,6 @@ pub enum FutureAcquireKind {
     TokioNotified,
     TokioMpscSend,
     TokioMpscRecv,
-    TokioOneshotRecv,
-    JoinHandleAwait,
-    JoinSetJoinNext,
     TokioSleep,
     TokioIntervalTick,
     Timeout,

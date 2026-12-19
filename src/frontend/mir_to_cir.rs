@@ -3278,25 +3278,12 @@ fn lower_mir_terminator<'tcx>(
                                     anchor,
                                 };
                             }
-                            FutureAcquireKind::TokioMpscRecv
-                            | FutureAcquireKind::TokioOneshotRecv => {
+                            FutureAcquireKind::TokioMpscRecv => {
                                 return CirTerminator::ChannelRecv {
                                     chan_key: fo.receiver,
                                     pair_key: fo.pair_key,
                                     target: target_bb,
                                     eof_target: None,
-                                    anchor,
-                                };
-                            }
-                            FutureAcquireKind::JoinHandleAwait
-                            | FutureAcquireKind::JoinSetJoinNext => {
-                                return CirTerminator::Join {
-                                    kind: SpawnKind::TokioTask,
-                                    handle_key: Some(fo.receiver),
-                                    matching_callees: Vec::new(),
-                                    ordered_fallback: true,
-                                    vec_root_local: None,
-                                    target: target_bb,
                                     anchor,
                                 };
                             }
