@@ -360,6 +360,15 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             Vec<rustc_middle::mir::ProjectionElem<Local, rustc_middle::ty::Ty<'tcx>>>,
             Span,
         )> = Vec::new();
+        // Defer lock-acquire receiver tracing until after every basic block has
+        // contributed to `def_source`, so multi-branch receivers (`if c { &a }
+        // else { &b }`) see all defining branches regardless of block order.
+        let mut pending_lock_acquires: Vec<(
+            rustc_middle::mir::Place<'tcx>,
+            Local,
+            Option<u32>,
+            Span,
+        )> = Vec::new();
 
         for bb in self.body.basic_blocks.iter() {
             for stmt in &bb.statements {
@@ -414,44 +423,19 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                     let projection = arg_place.projection.to_vec();
                     // Check if this is a lock acquire call
                     if ownership::is_lock_acquire(def_id, self.tcx) {
-                        // For field accesses like `self.mu.lock()`, the call argument is
-                        // often a borrow temporary (`_4`) whose defining `Rvalue::Ref`
-                        // carries the actual base local/field. Normalize through that
-                        // local first, then fall back to the call-operand projection.
-                        let mut receiver_local = local;
-                        let mut receiver_field = projection.iter().rev().find_map(|elem| {
+                        let arg_field = projection.iter().rev().find_map(|elem| {
                             if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
                                 Some(f.as_u32())
                             } else {
                                 None
                             }
                         });
-                        if let Some((r_local, r_field)) =
-                            Self::trace_to_receiver(&def_source, receiver_local)
-                        {
-                            receiver_local = r_local;
-                            receiver_field = receiver_field.or(r_field);
-                        }
-                        if destination.projection.is_empty() {
-                            def_source.entry(destination.local).or_default().push(
-                                DefSource::LockAcquire {
-                                    local: receiver_local,
-                                    field: receiver_field,
-                                },
-                            );
-                        } else {
-                            // Guards held across a suspend point are stored in a
-                            // coroutine state field (e.g. `(*_state as variant#N).k`),
-                            // so the lock destination is a projection, not a plain
-                            // local. Register the guard directly with its field index
-                            // and receiver.
-                            self.register_projected_guard(
-                                &destination,
-                                receiver_local,
-                                receiver_field,
-                                term.source_info.span,
-                            );
-                        }
+                        pending_lock_acquires.push((
+                            *destination,
+                            local,
+                            arg_field,
+                            term.source_info.span,
+                        ));
                     } else if ownership::is_wrapper_extract(def_id, self.tcx)
                         || ownership::is_arc_rc_deref(def_id, substs, self.tcx)
                         || ownership::is_arc_or_rc_clone(def_id, substs, self.tcx)
@@ -512,6 +496,32 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                         }
                     }
                 }
+            }
+        }
+
+        // Resolve deferred lock-acquire receivers now that `def_source` covers
+        // every basic block in the body.
+        for (destination, arg_local, arg_field, span) in pending_lock_acquires {
+            let mut receiver_local = arg_local;
+            let mut receiver_field = arg_field;
+            if let Some((r_local, r_field)) = Self::trace_to_receiver(&def_source, receiver_local) {
+                receiver_local = r_local;
+                receiver_field = receiver_field.or(r_field);
+            }
+            if destination.projection.is_empty() {
+                def_source.entry(destination.local).or_default().push(
+                    DefSource::LockAcquire {
+                        local: receiver_local,
+                        field: receiver_field,
+                    },
+                );
+            } else {
+                self.register_projected_guard(
+                    &destination,
+                    receiver_local,
+                    receiver_field,
+                    span,
+                );
             }
         }
 
@@ -661,7 +671,9 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
     }
 
     /// Normalize a `lock()` receiver local back to its base lock object through
-    /// `&((*obj).field)` borrows and local alias/clone chains (single path, first definition).
+    /// `&((*obj).field)` borrows and local alias/clone chains. When a local has
+    /// multiple distinct definitions (e.g. `if c { &self.a } else { &self.b }`),
+    /// stop at that local so PTA provides the sound union of all branch targets.
     fn trace_to_receiver(
         def_source: &FxHashMap<Local, Vec<DefSource<'tcx>>>,
         start: Local,
@@ -673,10 +685,22 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             if !visited.insert(current) {
                 return last_borrow;
             }
-            let Some(first) = def_source.get(&current).and_then(|v| v.first()) else {
+            let Some(defs) = def_source.get(&current) else {
                 return last_borrow;
             };
-            match first {
+            let mut unique: Vec<&DefSource<'tcx>> = Vec::new();
+            for d in defs {
+                if !unique.contains(&d) {
+                    unique.push(d);
+                }
+            }
+            if unique.is_empty() {
+                return last_borrow;
+            }
+            if unique.len() > 1 {
+                return Some((current, None));
+            }
+            match unique[0] {
                 DefSource::LockAcquire { local, field } => return Some((*local, *field)),
                 DefSource::Borrow { base, field } => {
                     if field.is_some() {
