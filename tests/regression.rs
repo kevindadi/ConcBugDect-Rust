@@ -927,5 +927,173 @@ fn end_to_end_regression_suite() {
         "explicit `--lib-audit` on workspace lib `ws-store` should detect DualStore AB-BA deadlock"
     );
 
+    // 9. Polymorphic generic library MIR supplement + `--tests` / `--example` harness targets
+    let res_gen_poly_dl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/generic-lib",
+        "generic-lib",
+        "lib-audit-generic-poly-deadlock",
+        "deadlock",
+        "",
+    );
+    assert!(
+        res_gen_poly_dl.bug_count > 0,
+        "expected polymorphic GenericBank<T>/GenericBank<U> AB-BA deadlock, got 0"
+    );
+    let gen_dl_txt = std::fs::read_to_string(res_gen_poly_dl.report_dir.join("report.txt"))
+        .expect("read generic-lib deadlock report.txt");
+    assert!(
+        gen_dl_txt.contains("PN001") || gen_dl_txt.contains("PN002"),
+        "expected PN001/PN002 on GenericBank<T>:\n{gen_dl_txt}"
+    );
+
+    let res_gen_poly_atom = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/generic-lib",
+        "generic-lib",
+        "lib-audit-generic-poly-atomic",
+        "atomic",
+        "",
+    );
+    assert!(
+        res_gen_poly_atom.bug_count > 0,
+        "expected polymorphic GenericCounter<T> PN020 atomicity violation, got 0"
+    );
+    let gen_atom_txt = std::fs::read_to_string(res_gen_poly_atom.report_dir.join("report.txt"))
+        .expect("read generic-lib atomic report.txt");
+    assert!(
+        gen_atom_txt.contains("PN020"),
+        "expected PN020 on GenericCounter<T>:\n{gen_atom_txt}"
+    );
+
+    let res_gen_poly_off = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/lib-audit/generic-lib",
+        "generic-lib",
+        "lib-audit-generic-poly-disabled",
+        "deadlock",
+        "--no-polymorphic-lib",
+    );
+    assert_eq!(
+        res_gen_poly_off.bug_count, 0,
+        "expected 0 findings on pure generic library under `--no-polymorphic-lib`, got {}",
+        res_gen_poly_off.bug_count
+    );
+
+    // 9b. `--tests` unit & integration test harness verification
+    let gen_manifest = repo_root.join("bench/lib-audit/generic-lib/Cargo.toml");
+    let tests_out_base = out_root.join("lib-audit-generic-tests");
+    std::fs::create_dir_all(&tests_out_base).expect("create tests_out_base");
+    let _ = Command::new("cargo")
+        .args(["clean", "-p", "generic-lib", "--manifest-path"])
+        .arg(&gen_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("PATH", &path_env)
+        .output();
+    let tests_flags = format!(
+        "-p generic-lib --tests -m deadlock --pn-analysis-dir {}",
+        to_forward_slashes(&tests_out_base)
+    );
+    let tests_out = Command::new("cargo")
+        .args(["test", "--no-run", "--manifest-path"])
+        .arg(&gen_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("RUSTC_WRAPPER", &pn_bin)
+        .env("PN_FLAGS", &tests_flags)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run cargo test --no-run under pn");
+    assert!(
+        tests_out.status.success(),
+        "cargo test --no-run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&tests_out.stdout),
+        String::from_utf8_lossy(&tests_out.stderr)
+    );
+    let unit_test_txt =
+        std::fs::read_to_string(tests_out_base.join("generic-lib/report.txt")).unwrap_or_else(|e| {
+            panic!(
+                "missing unit-test report.txt: {e}\nstderr:\n{}",
+                String::from_utf8_lossy(&tests_out.stderr)
+            )
+        });
+    assert!(
+        unit_test_txt.contains("PN004"),
+        "expected PN004 from monomorphized closure unit test:\n{unit_test_txt}"
+    );
+    let it_test_txt =
+        std::fs::read_to_string(tests_out_base.join("it_generic/report.txt")).unwrap_or_else(|e| {
+            panic!(
+                "missing integration-test report.txt: {e}\nstderr:\n{}",
+                String::from_utf8_lossy(&tests_out.stderr)
+            )
+        });
+    assert!(
+        it_test_txt.contains("PN001") || it_test_txt.contains("PN002"),
+        "expected PN001/PN002 from integration test `it_generic`:\n{it_test_txt}"
+    );
+    eprintln!(
+        "[regression] {:<38} mode=deadlock -> Bug count: unit={} it={}",
+        "lib-audit-generic-tests",
+        parse_bug_count(&unit_test_txt).unwrap_or(0),
+        parse_bug_count(&it_test_txt).unwrap_or(0)
+    );
+
+    // 9c. `--example demo_deadlock` target verification
+    let ex_out_base = out_root.join("lib-audit-generic-example");
+    std::fs::create_dir_all(&ex_out_base).expect("create ex_out_base");
+    let _ = Command::new("cargo")
+        .args(["clean", "-p", "generic-lib", "--manifest-path"])
+        .arg(&gen_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("PATH", &path_env)
+        .output();
+    let ex_flags = format!(
+        "-p generic-lib --example demo_deadlock -m deadlock --pn-analysis-dir {}",
+        to_forward_slashes(&ex_out_base)
+    );
+    let ex_out = Command::new("cargo")
+        .args(["build", "--example", "demo_deadlock", "--manifest-path"])
+        .arg(&gen_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("RUSTC_WRAPPER", &pn_bin)
+        .env("PN_FLAGS", &ex_flags)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run cargo build --example demo_deadlock under pn");
+    assert!(
+        ex_out.status.success(),
+        "cargo build --example demo_deadlock failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ex_out.stdout),
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    let ex_txt =
+        std::fs::read_to_string(ex_out_base.join("demo_deadlock/report.txt")).unwrap_or_else(|e| {
+            panic!(
+                "missing example report.txt: {e}\nstderr:\n{}",
+                String::from_utf8_lossy(&ex_out.stderr)
+            )
+        });
+    assert!(
+        ex_txt.contains("PN001") || ex_txt.contains("PN002"),
+        "expected PN001/PN002 from example `demo_deadlock`:\n{ex_txt}"
+    );
+    eprintln!(
+        "[regression] {:<38} mode=deadlock -> Bug count: {}",
+        "lib-audit-generic-example",
+        parse_bug_count(&ex_txt).unwrap_or(0)
+    );
+
     let _ = std::fs::remove_dir_all(&out_root);
 }
