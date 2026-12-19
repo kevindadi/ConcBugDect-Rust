@@ -578,6 +578,7 @@ fn detect_partial_deadlocks(
 ) -> (Vec<CheckFinding>, usize) {
     let mut out = Vec::new();
     let mut pruned = 0;
+    let mut checked: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
 
     // Check each `ContendWait` place: if reachable state is NOT a global deadlock (out_degree > 0)
     // yet there exists NO path to release `ContendWait` (`AG(contends -> EF(!contends))` fails),
@@ -586,6 +587,9 @@ fn detect_partial_deadlocks(
         let PlaceRoleKind::ContendWait { unit, res } = p.role else {
             continue;
         };
+        if checked.contains(&(unit, res)) {
+            continue;
+        }
         if let Some(pr) = pruner
             && matches!(
                 pr.check_places_ge(&[(p.id, 1)]),
@@ -595,6 +599,7 @@ fn detect_partial_deadlocks(
             pruned += 1;
             continue;
         }
+        checked.insert((unit, res));
         let prop = CtlFormula::AG(Box::new(CtlFormula::Implies(
             Box::new(CtlFormula::Atom(AtomPred::Contends {
                 unit: UnitRef::Id(unit.0),
@@ -616,6 +621,16 @@ fn detect_partial_deadlocks(
             {
                 continue;
             }
+            let anchor = ctx
+                .net
+                .places
+                .iter()
+                .find(|cand| {
+                    matches!(cand.role, PlaceRoleKind::ContendWait { unit: u, res: r } if u == unit && r == res)
+                        && ctx.graph.states[fail_s as usize].tokens(&ctx.graph.layout, cand.id) > 0
+                })
+                .map(|cand| cand.anchor)
+                .unwrap_or(p.anchor);
             let uname = unit_label(ctx.db, unit);
             let rname = res_label(ctx.db, res);
             out.push(CheckFinding {
@@ -628,9 +643,9 @@ fn detect_partial_deadlocks(
                     "From S{fail_s}, {uname} cannot ever acquire `{rname}` along any future execution path, even while other tasks continue."
                 ),
                 hint: "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.".to_string(),
-                spans: if p.anchor.is_valid() {
+                spans: if anchor.is_valid() {
                     vec![SpanLabel {
-                        anchor: p.anchor,
+                        anchor,
                         label: format!("{uname} becomes permanently stuck on `{rname}`"),
                         primary: true,
                     }]
@@ -651,11 +666,15 @@ fn detect_lost_wakeups(
 ) -> (Vec<CheckFinding>, usize) {
     let mut out = Vec::new();
     let mut pruned = 0;
+    let mut checked: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
 
     for p in &ctx.net.places {
         let PlaceRoleKind::ParkWait { unit, res } = p.role else {
             continue;
         };
+        if checked.contains(&(unit, res)) {
+            continue;
+        }
         if let Some(pr) = pruner
             && matches!(
                 pr.check_places_ge(&[(p.id, 1)]),
@@ -665,6 +684,7 @@ fn detect_lost_wakeups(
             pruned += 1;
             continue;
         }
+        checked.insert((unit, res));
 
         // CTL formula: `AG(waiting(unit, res) -> EF(!waiting(unit, res)))`
         // Notice if another unit signals BEFORE `unit` reaches `ParkWait` (lost wakeup!),
@@ -683,6 +703,16 @@ fn detect_lost_wakeups(
             if ctx.graph.can_reach_truncated_frontier(fail_s) {
                 continue;
             }
+            let anchor = ctx
+                .net
+                .places
+                .iter()
+                .find(|cand| {
+                    matches!(cand.role, PlaceRoleKind::ParkWait { unit: u, res: r } if u == unit && r == res)
+                        && ctx.graph.states[fail_s as usize].tokens(&ctx.graph.layout, cand.id) > 0
+                })
+                .map(|cand| cand.anchor)
+                .unwrap_or(p.anchor);
             let uname = unit_label(ctx.db, unit);
             let rname = res_label(ctx.db, res);
             out.push(CheckFinding {
@@ -693,9 +723,9 @@ fn detect_lost_wakeups(
                     "Notification on `{rname}` can fire before {uname} enters wait, leaving {uname} parked forever with no remaining wakeup."
                 ),
                 hint: "Check condition state under a mutex before waiting, or call `.notified()` before releasing the state update / use `notify_one` carefully.".to_string(),
-                spans: if p.anchor.is_valid() {
+                spans: if anchor.is_valid() {
                     vec![SpanLabel {
-                        anchor: p.anchor,
+                        anchor,
                         label: format!("{uname} waits on `{rname}` without guaranteed subsequent wakeup"),
                         primary: true,
                     }]
@@ -720,11 +750,15 @@ fn detect_starvation(
 ) -> (Vec<CheckFinding>, usize) {
     let mut out = Vec::new();
     let mut pruned = 0;
+    let mut checked: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
 
     for p in &ctx.net.places {
         let PlaceRoleKind::ContendWait { unit, res } = p.role else {
             continue;
         };
+        if checked.contains(&(unit, res)) {
+            continue;
+        }
         if let Some(pr) = pruner
             && matches!(
                 pr.check_places_ge(&[(p.id, 1)]),
@@ -734,6 +768,7 @@ fn detect_starvation(
             pruned += 1;
             continue;
         }
+        checked.insert((unit, res));
 
         let contend_atom = CtlFormula::Atom(AtomPred::Contends {
             unit: UnitRef::Id(unit.0),
@@ -776,6 +811,17 @@ fn detect_starvation(
         )));
         let r = check_ctl(ctx, &af_escape, &weak_fair);
         if !r.holds {
+            let fail_s = r.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
+            let anchor = ctx
+                .net
+                .places
+                .iter()
+                .find(|cand| {
+                    matches!(cand.role, PlaceRoleKind::ContendWait { unit: u, res: r } if u == unit && r == res)
+                        && ctx.graph.states[fail_s as usize].tokens(&ctx.graph.layout, cand.id) > 0
+                })
+                .map(|cand| cand.anchor)
+                .unwrap_or(p.anchor);
             let uname = unit_label(ctx.db, unit);
             let rname = res_label(ctx.db, res);
             out.push(CheckFinding {
@@ -786,9 +832,9 @@ fn detect_starvation(
                     "An unfair execution cycle exists where {uname} keeps waiting for `{rname}` while sibling unit(s) repeatedly acquire and release it."
                 ),
                 hint: "Use a fair mutex/queue or avoid tight lock-reacquire loops in competing workers.".to_string(),
-                spans: if p.anchor.is_valid() {
+                spans: if anchor.is_valid() {
                     vec![SpanLabel {
-                        anchor: p.anchor,
+                        anchor,
                         label: format!("{uname} may be starved acquiring `{rname}`"),
                         primary: true,
                     }]
@@ -931,10 +977,30 @@ fn detect_atomicity(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
 }
 
 fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
+    #[derive(Hash, PartialEq, Eq)]
+    enum AsyncAwaitKey {
+        AnchoredSpan(ExecUnitId, ResourceId, pn_ir::FileId, u32, u32, u32, u32),
+        Unanchored(ExecUnitId, ResourceId, TransId),
+    }
+
     let mut out = Vec::new();
-    let mut seen: FxHashSet<(ExecUnitId, ResourceId, TransId)> = FxHashSet::default();
+    let mut seen: FxHashSet<AsyncAwaitKey> = FxHashSet::default();
     for ev in &ctx.sync_lock_await_events {
-        if !seen.insert((ev.unit, ev.res, ev.trans)) {
+        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
+        let key = if let Some(a) = ctx.db.anchor(anchor) {
+            AsyncAwaitKey::AnchoredSpan(
+                ev.unit,
+                ev.res,
+                a.file,
+                a.start_line,
+                a.start_col,
+                a.end_line,
+                a.end_col,
+            )
+        } else {
+            AsyncAwaitKey::Unanchored(ev.unit, ev.res, ev.trans)
+        };
+        if !seen.insert(key) {
             continue;
         }
         let raw = ctx.graph.shortest_trace_to(ev.state);
@@ -953,7 +1019,6 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
         });
         let uname = unit_label(ctx.db, ev.unit);
         let rname = res_label(ctx.db, ev.res);
-        let anchor = ctx.net.transitions[ev.trans.index()].anchor;
         out.push(CheckFinding {
             kind: FindingKind::SyncLockAcrossAwait {
                 unit: ev.unit,
@@ -2277,5 +2342,197 @@ mod tests {
                 .any(|f| matches!(f.kind, FindingKind::ChannelClosedSendOrDeadlock { .. })),
             "ChannelSend strictly before receiver close must not fire PN041"
         );
+    }
+
+    #[test]
+    fn pn003_deduplicates_multiple_contend_wait_places_per_unit_res() {
+        let mut db = DiagnosticDb::new();
+        let file = db.register_file("src/main.rs", None);
+        let f0 = db.intern("t0");
+        let f1 = db.intern("t1");
+        let a_unmarked = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 10,
+            start_col: 1,
+            end_line: 10,
+            end_col: 5,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let a_marked = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 20,
+            start_col: 1,
+            end_line: 20,
+            end_col: 5,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "t0".into(), f0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "t1".into(), f1, SourceAnchorId::NONE);
+        let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        let mut b = NetBuilder::new();
+        let p_mtx = b.add_place("mtx".into(), PlaceRoleKind::ResourcePool(mtx), 0, Some(1), SourceAnchorId::NONE);
+        // u0 starts with a token in the second ContendWait place (a_marked); the first (a_unmarked) is never marked.
+        let p_w0 = b.add_place("w0".into(), PlaceRoleKind::ContendWait { unit: u0, res: mtx }, 0, Some(1), a_unmarked);
+        let p_w1 = b.add_place("w1".into(), PlaceRoleKind::ContendWait { unit: u0, res: mtx }, 1, Some(1), a_marked);
+        let p_done = b.add_place("done".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_acq0 = b.add_transition("acq0".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true }, a_unmarked);
+        let t_acq1 = b.add_transition("acq1".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true }, a_marked);
+        b.add_input(p_w0, t_acq0, 1);
+        b.add_input(p_mtx, t_acq0, 1);
+        b.add_output(t_acq0, p_done, 1);
+        b.add_input(p_w1, t_acq1, 1);
+        b.add_input(p_mtx, t_acq1, 1);
+        b.add_output(t_acq1, p_done, 1);
+
+        // Keep u1 looping so the failing state is a partial deadlock rather than a global deadlock.
+        let p_u1 = b.add_place("u1".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let t_u1 = b.add_transition("u1_loop".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_u1, t_u1, 1);
+        b.add_output(t_u1, p_u1, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            enable_state_eq_pruning: false,
+            ..CheckConfig::default()
+        };
+        let findings: Vec<_> = run_checks(&net, &db, &graph, &cfg)
+            .findings
+            .into_iter()
+            .filter(|f| matches!(f.kind, FindingKind::PartialDeadlock { .. }))
+            .collect();
+        assert_eq!(findings.len(), 1, "expected 1 deduplicated PN003 finding, got {findings:?}");
+        assert_eq!(findings[0].spans[0].anchor, a_marked, "should report the anchor marked at fail_s");
+    }
+
+    #[test]
+    fn pn005_deduplicates_multiple_park_wait_places_per_unit_res() {
+        let mut db = DiagnosticDb::new();
+        let file = db.register_file("src/main.rs", None);
+        let f0 = db.intern("t0");
+        let a_unmarked = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 10,
+            start_col: 1,
+            end_line: 10,
+            end_col: 5,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let a_marked = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 20,
+            start_col: 1,
+            end_line: 20,
+            end_col: 5,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "t0".into(), f0, SourceAnchorId::NONE);
+        let cv = db.add_resource("cv".into(), None, pn_ir::ResourceKind::Condvar, SourceAnchorId::NONE, 0, 1);
+
+        let mut b = NetBuilder::new();
+        let p_sig = b.add_place("sig".into(), PlaceRoleKind::ResourcePool(cv), 0, Some(1), SourceAnchorId::NONE);
+        let p_w0 = b.add_place("w0".into(), PlaceRoleKind::ParkWait { unit: u0, res: cv }, 0, Some(1), a_unmarked);
+        let p_w1 = b.add_place("w1".into(), PlaceRoleKind::ParkWait { unit: u0, res: cv }, 1, Some(1), a_marked);
+        let p_done = b.add_place("done".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_w0 = b.add_transition("wake0".into(), Some(u0), SemanticAction::WaitWake { unit: u0, res: cv }, a_unmarked);
+        let t_w1 = b.add_transition("wake1".into(), Some(u0), SemanticAction::WaitWake { unit: u0, res: cv }, a_marked);
+        b.add_input(p_w0, t_w0, 1);
+        b.add_input(p_sig, t_w0, 1);
+        b.add_output(t_w0, p_done, 1);
+        b.add_input(p_w1, t_w1, 1);
+        b.add_input(p_sig, t_w1, 1);
+        b.add_output(t_w1, p_done, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            enable_state_eq_pruning: false,
+            ..CheckConfig::default()
+        };
+        let findings: Vec<_> = run_checks(&net, &db, &graph, &cfg)
+            .findings
+            .into_iter()
+            .filter(|f| matches!(f.kind, FindingKind::LostWakeup { .. }))
+            .collect();
+        assert_eq!(findings.len(), 1, "expected 1 deduplicated PN005 finding, got {findings:?}");
+        assert_eq!(findings[0].spans[0].anchor, a_marked, "should report the anchor marked at fail_s");
+    }
+
+    #[test]
+    fn pn040_deduplicates_same_anchor_keeps_distinct_anchors() {
+        let mut db = DiagnosticDb::new();
+        let file = db.register_file("src/main.rs", None);
+        let f0 = db.intern("task");
+        let a_same = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 13,
+            start_col: 1,
+            end_line: 13,
+            end_col: 20,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let a_same_dup = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 13,
+            start_col: 1,
+            end_line: 13,
+            end_col: 20,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let a_other = db.add_anchor(pn_ir::SourceAnchor {
+            file,
+            start_line: 20,
+            start_col: 1,
+            end_line: 20,
+            end_col: 20,
+            enclosing_fn: f0,
+            ..Default::default()
+        });
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "task".into(), f0, SourceAnchorId::NONE);
+        let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = b.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p3 = b.add_place("p3".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_mtx = b.add_place("mtx".into(), PlaceRoleKind::ResourcePool(mtx), 1, Some(1), SourceAnchorId::NONE);
+
+        let t_lock = b.add_transition("lock".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true }, SourceAnchorId::NONE);
+        let t_timer = b.add_transition("timer".into(), Some(u0), SemanticAction::TimerWait { unit: u0, duration_ns: Some(10), is_periodic: false }, a_same);
+        let t_await1 = b.add_transition("await1".into(), Some(u0), SemanticAction::SuspendAwait { unit: u0 }, a_same_dup);
+        let t_await2 = b.add_transition("await2".into(), Some(u0), SemanticAction::SuspendAwait { unit: u0 }, a_other);
+        b.add_input(p0, t_lock, 1);
+        b.add_input(p_mtx, t_lock, 1);
+        b.add_output(t_lock, p1, 1);
+        b.add_input(p1, t_timer, 1);
+        b.add_output(t_timer, p2, 1);
+        b.add_input(p2, t_await1, 1);
+        b.add_output(t_await1, p3, 1);
+        b.add_input(p3, t_await2, 1);
+        b.add_output(t_await2, p3, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Async],
+            enable_state_eq_pruning: false,
+            ..CheckConfig::default()
+        };
+        let findings: Vec<_> = run_checks(&net, &db, &graph, &cfg)
+            .findings
+            .into_iter()
+            .filter(|f| matches!(f.kind, FindingKind::SyncLockAcrossAwait { .. }))
+            .collect();
+        assert_eq!(findings.len(), 2, "same anchor should dedup while distinct anchor remains, got {findings:?}");
     }
 }
