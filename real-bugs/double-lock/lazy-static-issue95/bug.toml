@@ -1,0 +1,15 @@
+id = "lazy-static-issue95"
+tier = "core"
+fn_tag = "FN-M2"
+category = "double-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/rust-lang-nursery/lazy-static.rs/issues/95"
+crate_name = "lazy_static"
+vulnerable_version = "issue #95 (reentrant Once::call_once initialization)"
+patched_version = "documented hazard"
+driver_crate = "realbug-lazy-static-issue95"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+expected_symbols = ["get_config", "init_config"]
+summary = "Reentrant std::sync::Once::call_once deadlock when init closure calls get_config recursively (probes FN-M2)"

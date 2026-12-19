@@ -1,0 +1,15 @@
+id = "omicron-issue9259"
+tier = "core"
+fn_tag = "FN-M5"
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/oxidecomputer/omicron/issues/9259"
+crate_name = "omicron"
+vulnerable_version = "issue #9259 (RFD 609 Futurelock / select cancellation)"
+patched_version = "spawn/JoinSet guidance"
+driver_crate = "realbug-omicron-issue9259"
+mode = "all"
+expected_rules = ["PN042", "PN001", "PN003"]
+expected_symbols = ["process_request", "commit_step"]
+summary = "tokio::select! cancels commit_step across Mutex::lock().await + mpsc::send().await (probes FN-M5)"

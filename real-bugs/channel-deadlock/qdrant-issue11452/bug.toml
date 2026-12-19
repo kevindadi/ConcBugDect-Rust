@@ -1,0 +1,15 @@
+id = "qdrant-issue11452"
+tier = "core"
+fn_tag = ""
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/qdrant/qdrant/issues/11452"
+crate_name = "qdrant"
+vulnerable_version = "issue #11452 (full bounded update queue blocks filter writes)"
+patched_version = "post issue #11452"
+driver_crate = "realbug-qdrant-issue11452"
+mode = "all"
+expected_rules = ["PN001", "PN002", "PN003"]
+expected_symbols = ["append_and_dispatch", "drain_worker"]
+summary = "Lock + bounded tokio::sync::mpsc channel cycle between update_lock.read()+send and update_lock.write()+recv"

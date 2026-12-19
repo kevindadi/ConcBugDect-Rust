@@ -1,0 +1,8 @@
+[package]
+name = "realbug-lazy-static-issue95"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]

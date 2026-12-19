@@ -1,0 +1,15 @@
+id = "tokio-issue5684"
+tier = "core"
+fn_tag = "FN-M4"
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/5684"
+crate_name = "tokio"
+vulnerable_version = "issue #5684 (timeout / select cancellation on multi-step read)"
+patched_version = "documented cancel-safety caveat"
+driver_crate = "realbug-tokio-issue5684"
+mode = "async"
+expected_rules = ["PN042"]
+expected_symbols = ["read_framed_message", "handle_session"]
+summary = "tokio::time::timeout cancels read_framed_message between atomic mutation and mpsc::recv().await (probes FN-M4)"

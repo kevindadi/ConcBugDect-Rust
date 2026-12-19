@@ -1,0 +1,15 @@
+id = "vector-issue15952"
+tier = "core"
+fn_tag = ""
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/vectordotdev/vector/issues/15952"
+crate_name = "vector"
+vulnerable_version = "issue #15952 (config reload sink channel close)"
+patched_version = "post issue #15952"
+driver_crate = "realbug-vector-issue15952"
+mode = "all"
+expected_rules = ["PN041", "PN001", "PN003"]
+expected_symbols = ["reload_sink", "sink_loop"]
+summary = "Send on closed tokio::sync::mpsc channel after sink_loop drops Receiver during reload (PN041)"

@@ -1,0 +1,15 @@
+id = "servo-issue44778"
+tier = "core"
+fn_tag = "FN-F6"
+category = "double-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/servo/servo/issues/44778"
+crate_name = "servo"
+vulnerable_version = "pre-PR #44781 (MEDIA_STREAMS_REGISTRY eviction drop)"
+patched_version = "PR #44781"
+driver_crate = "realbug-servo-issue44778"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+expected_symbols = ["register_stream", "drop", "Drop for StreamHandle"]
+summary = "parking_lot::Mutex double-lock triggered by 2nd-field StreamHandle Drop during registry eviction (probes FN-F6)"

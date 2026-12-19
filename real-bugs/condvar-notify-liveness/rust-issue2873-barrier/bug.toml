@@ -1,0 +1,15 @@
+id = "rust-issue2873-barrier"
+tier = "core"
+fn_tag = "FN-M2"
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/rust-lang/rust/issues/2873"
+crate_name = "rust"
+vulnerable_version = "issue #2873 (two-phase Barrier hang on early exit)"
+patched_version = "test harness guidance"
+driver_crate = "realbug-rust-issue2873-barrier"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["phase_worker_a", "phase_worker_b"]
+summary = "Two-phase std::sync::Barrier deadlock when phase_worker_b exits before phase 2 wait (probes FN-M2)"

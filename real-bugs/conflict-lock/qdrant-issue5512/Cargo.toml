@@ -1,0 +1,9 @@
+[package]
+name = "realbug-qdrant-issue5512"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+parking_lot = "0.12"

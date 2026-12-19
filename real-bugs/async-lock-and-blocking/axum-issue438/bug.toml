@@ -1,0 +1,15 @@
+id = "axum-issue438"
+tier = "core"
+fn_tag = "FN-F1"
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/axum/issues/438"
+crate_name = "axum"
+vulnerable_version = "issue #438 (std::sync::Mutex::lock().unwrap() across .await)"
+patched_version = "documented lock scoping guidance"
+driver_crate = "realbug-axum-issue438"
+mode = "async"
+expected_rules = ["PN040"]
+expected_symbols = ["handle_request"]
+summary = "std::sync::Mutex::lock().unwrap() guard held across .await point (probes FN-F1)"

@@ -1,0 +1,15 @@
+id = "tokio-issue6493"
+tier = "core"
+fn_tag = ""
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/6493"
+crate_name = "tokio"
+vulnerable_version = "issue #6493 (tokio::select! with cancel-unsafe Barrier::wait)"
+patched_version = "documented cancel-safety caveat"
+driver_crate = "realbug-tokio-issue6493"
+mode = "all"
+expected_rules = ["PN042", "PN001", "PN003"]
+expected_symbols = ["select_with_barrier", "peer_worker"]
+summary = "tokio::select! cancels a branch performing AtomicUsize write and Barrier::wait().await (PN042)"

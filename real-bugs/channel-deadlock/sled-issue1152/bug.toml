@@ -1,0 +1,15 @@
+id = "sled-issue1152"
+tier = "core"
+fn_tag = "FN-M3"
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/spacejam/sled/issues/1152"
+crate_name = "sled"
+vulnerable_version = "issue #1152 (bounded SyncSender rendezvous stall)"
+patched_version = "post issue #1152"
+driver_crate = "realbug-sled-issue1152"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["commit_tx", "flush_worker"]
+summary = "Rendezvous sync_channel(0) cyclic send-before-recv deadlock (probes FN-M3)"

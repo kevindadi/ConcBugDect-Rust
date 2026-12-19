@@ -1,0 +1,15 @@
+id = "tokio-issue4246"
+tier = "core"
+fn_tag = ""
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/4246"
+crate_name = "tokio"
+vulnerable_version = "issue #4246 (writer-preferring RwLock double read-lock deadlock)"
+patched_version = "post issue #4246"
+driver_crate = "realbug-tokio-issue4246"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003", "PN004"]
+expected_symbols = ["watch_reader", "watch_sender"]
+summary = "tokio::sync::RwLock writer-preferring double read-lock deadlock interleaved with writer"

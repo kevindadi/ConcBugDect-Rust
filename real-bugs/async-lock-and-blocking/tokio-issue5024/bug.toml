@@ -1,0 +1,15 @@
+id = "tokio-issue5024"
+tier = "core"
+fn_tag = ""
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/5024"
+crate_name = "tokio"
+vulnerable_version = "issue #5024 (holding parking_lot::Mutex guard across .await)"
+patched_version = "documented async vs sync mutex guidance"
+driver_crate = "realbug-tokio-issue5024"
+mode = "async"
+expected_rules = ["PN040"]
+expected_symbols = ["update_cache"]
+summary = "parking_lot::Mutex guard held across tokio::time::sleep().await inside spawned task (PN040)"

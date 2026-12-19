@@ -1,0 +1,15 @@
+id = "tokio-issue6450"
+tier = "core"
+fn_tag = ""
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/6450"
+crate_name = "tokio"
+vulnerable_version = "issue #6450 (fair Semaphore permit deadlock)"
+patched_version = "documented fair FIFO Semaphore semantics"
+driver_crate = "realbug-tokio-issue6450"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["worker_a", "worker_b"]
+summary = "Two distinct async tasks each acquire 2 permits from a 2-permit tokio::sync::Semaphore and deadlock"

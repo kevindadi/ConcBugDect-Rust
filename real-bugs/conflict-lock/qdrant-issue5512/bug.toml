@@ -1,0 +1,15 @@
+id = "qdrant-issue5512"
+tier = "core"
+fn_tag = "FN-M1"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/qdrant/qdrant/issues/5512"
+crate_name = "qdrant"
+vulnerable_version = "issue #5512 (optimizer vs segment lock ordering)"
+patched_version = "post issue #5512"
+driver_crate = "realbug-qdrant-issue5512"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002", "PN003"]
+expected_symbols = ["optimize_segment", "delete_by_filter"]
+summary = "Conflicting lock order between conditional may-alias segment lock (seg_a/seg_b) and holder_lock (probes FN-M1)"

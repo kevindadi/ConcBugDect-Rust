@@ -399,3 +399,369 @@ expected_rules = ["PN010"]
 expected_symbols = ["main"]
 upstream_expected_symbols = ["GenericMutexGuard"]
 summary = "GenericMutexGuard implements Sync without T: Sync in futures-intrusive 0.3.1 (RUSTSEC-2020-0072 / CVE-2020-35915)"
+
+# ==============================================================================
+# Double-Lock FN-Stress Additions (3 core cases)
+# ==============================================================================
+
+[[cases]]
+id = "servo-issue44778"
+tier = "core"
+fn_tag = "FN-F6"
+category = "double-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/servo/servo/issues/44778"
+crate_name = "servo"
+vulnerable_version = "pre-PR #44781 (MEDIA_STREAMS_REGISTRY eviction drop)"
+patched_version = "PR #44781"
+path = "real-bugs/double-lock/servo-issue44778"
+driver_crate = "realbug-servo-issue44778"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+expected_symbols = ["register_stream", "drop", "Drop for StreamHandle"]
+summary = "parking_lot::Mutex double-lock triggered by 2nd-field StreamHandle Drop during registry eviction (probes FN-F6)"
+
+[[cases]]
+id = "lazy-static-issue95"
+tier = "core"
+fn_tag = "FN-M2"
+category = "double-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/rust-lang-nursery/lazy-static.rs/issues/95"
+crate_name = "lazy_static"
+vulnerable_version = "issue #95 (reentrant Once::call_once initialization)"
+patched_version = "documented hazard"
+path = "real-bugs/double-lock/lazy-static-issue95"
+driver_crate = "realbug-lazy-static-issue95"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+expected_symbols = ["get_config", "init_config"]
+summary = "Reentrant std::sync::Once::call_once deadlock when init closure calls get_config recursively (probes FN-M2)"
+
+[[cases]]
+id = "tikv-issue4686"
+tier = "core"
+fn_tag = "FN-F2"
+category = "double-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tikv/tikv/issues/4686"
+crate_name = "tikv"
+vulnerable_version = "issue #4686 (panic-time unwind cleanup reentrancy)"
+patched_version = "post issue #4686"
+path = "real-bugs/double-lock/tikv-issue4686"
+driver_crate = "realbug-tikv-issue4686"
+mode = "deadlock"
+expected_rules = ["PN001", "PN004"]
+expected_symbols = ["flush_with_guard", "drop", "Drop for UnwindFlusher"]
+summary = "Mutex double-lock occurring exclusively on panic unwind cleanup Drop path (probes FN-F2)"
+
+# ==============================================================================
+# Conflict-Lock FN-Stress Addition (1 core case)
+# ==============================================================================
+
+[[cases]]
+id = "qdrant-issue5512"
+tier = "core"
+fn_tag = "FN-M1"
+category = "conflict-lock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/qdrant/qdrant/issues/5512"
+crate_name = "qdrant"
+vulnerable_version = "issue #5512 (optimizer vs segment lock ordering)"
+patched_version = "post issue #5512"
+path = "real-bugs/conflict-lock/qdrant-issue5512"
+driver_crate = "realbug-qdrant-issue5512"
+mode = "deadlock"
+expected_rules = ["PN001", "PN002", "PN003"]
+expected_symbols = ["optimize_segment", "delete_by_filter"]
+summary = "Conflicting lock order between conditional may-alias segment lock (seg_a/seg_b) and holder_lock (probes FN-M1)"
+
+# ==============================================================================
+# Channel Deadlock (4 core cases)
+# ==============================================================================
+
+[[cases]]
+id = "qdrant-issue11452"
+tier = "core"
+fn_tag = ""
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/qdrant/qdrant/issues/11452"
+crate_name = "qdrant"
+vulnerable_version = "issue #11452 (full bounded update queue blocks filter writes)"
+patched_version = "post issue #11452"
+path = "real-bugs/channel-deadlock/qdrant-issue11452"
+driver_crate = "realbug-qdrant-issue11452"
+mode = "all"
+expected_rules = ["PN001", "PN002", "PN003"]
+expected_symbols = ["append_and_dispatch", "drain_worker"]
+summary = "Lock + bounded tokio::sync::mpsc channel cycle between update_lock.read()+send and update_lock.write()+recv"
+
+[[cases]]
+id = "tokio-issue5585"
+tier = "core"
+fn_tag = ""
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/5585"
+crate_name = "tokio"
+vulnerable_version = "issue #5585 (mpsc sender shutdown pattern hang)"
+patched_version = "documented CancellationToken guidance"
+path = "real-bugs/channel-deadlock/tokio-issue5585"
+driver_crate = "realbug-tokio-issue5585"
+mode = "all"
+expected_rules = ["PN044", "PN001", "PN003"]
+expected_symbols = ["wait_for_shutdown", "run_worker"]
+summary = "Orphan tokio::sync::mpsc::Sender left alive causes receiver shutdown hang (PN044)"
+
+[[cases]]
+id = "sled-issue1152"
+tier = "core"
+fn_tag = "FN-M3"
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/spacejam/sled/issues/1152"
+crate_name = "sled"
+vulnerable_version = "issue #1152 (bounded SyncSender rendezvous stall)"
+patched_version = "post issue #1152"
+path = "real-bugs/channel-deadlock/sled-issue1152"
+driver_crate = "realbug-sled-issue1152"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["commit_tx", "flush_worker"]
+summary = "Rendezvous sync_channel(0) cyclic send-before-recv deadlock (probes FN-M3)"
+
+[[cases]]
+id = "vector-issue15952"
+tier = "core"
+fn_tag = ""
+category = "channel-deadlock"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/vectordotdev/vector/issues/15952"
+crate_name = "vector"
+vulnerable_version = "issue #15952 (config reload sink channel close)"
+patched_version = "post issue #15952"
+path = "real-bugs/channel-deadlock/vector-issue15952"
+driver_crate = "realbug-vector-issue15952"
+mode = "all"
+expected_rules = ["PN041", "PN001", "PN003"]
+expected_symbols = ["reload_sink", "sink_loop"]
+summary = "Send on closed tokio::sync::mpsc channel after sink_loop drops Receiver during reload (PN041)"
+
+# ==============================================================================
+# Async Lock and Blocking (4 core cases)
+# ==============================================================================
+
+[[cases]]
+id = "axum-issue438"
+tier = "core"
+fn_tag = "FN-F1"
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/axum/issues/438"
+crate_name = "axum"
+vulnerable_version = "issue #438 (std::sync::Mutex::lock().unwrap() across .await)"
+patched_version = "documented lock scoping guidance"
+path = "real-bugs/async-lock-and-blocking/axum-issue438"
+driver_crate = "realbug-axum-issue438"
+mode = "async"
+expected_rules = ["PN040"]
+expected_symbols = ["handle_request"]
+summary = "std::sync::Mutex::lock().unwrap() guard held across .await point (probes FN-F1)"
+
+[[cases]]
+id = "tokio-issue5024"
+tier = "core"
+fn_tag = ""
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/5024"
+crate_name = "tokio"
+vulnerable_version = "issue #5024 (holding parking_lot::Mutex guard across .await)"
+patched_version = "documented async vs sync mutex guidance"
+path = "real-bugs/async-lock-and-blocking/tokio-issue5024"
+driver_crate = "realbug-tokio-issue5024"
+mode = "async"
+expected_rules = ["PN040"]
+expected_symbols = ["update_cache"]
+summary = "parking_lot::Mutex guard held across tokio::time::sleep().await inside spawned task (PN040)"
+
+[[cases]]
+id = "tokio-issue7892"
+tier = "core"
+fn_tag = ""
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/7892"
+crate_name = "tokio"
+vulnerable_version = "issue #7892 (blocking async worker thread)"
+patched_version = "documented spawn_blocking guidance"
+path = "real-bugs/async-lock-and-blocking/tokio-issue7892"
+driver_crate = "realbug-tokio-issue7892"
+mode = "async"
+expected_rules = ["PN043"]
+expected_symbols = ["run_async_job"]
+summary = "Blocking std::thread::sleep invoked directly inside a tokio::spawn async task (PN043)"
+
+[[cases]]
+id = "tokio-issue4246"
+tier = "core"
+fn_tag = ""
+category = "async-lock-and-blocking"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/4246"
+crate_name = "tokio"
+vulnerable_version = "issue #4246 (writer-preferring RwLock double read-lock deadlock)"
+patched_version = "post issue #4246"
+path = "real-bugs/async-lock-and-blocking/tokio-issue4246"
+driver_crate = "realbug-tokio-issue4246"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003", "PN004"]
+expected_symbols = ["watch_reader", "watch_sender"]
+summary = "tokio::sync::RwLock writer-preferring double read-lock deadlock interleaved with writer"
+
+# ==============================================================================
+# Condvar / Notify / Semaphore / Barrier Liveness (4 core cases)
+# ==============================================================================
+
+[[cases]]
+id = "tikv-issue18214"
+tier = "core"
+fn_tag = ""
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tikv/tikv/issues/18214"
+crate_name = "tikv"
+vulnerable_version = "issue #18214 (gc_worker deadlock in gc_a_round)"
+patched_version = "v6.5.12 / v7.5.6 / v8.5.2"
+path = "real-bugs/condvar-notify-liveness/tikv-issue18214"
+driver_crate = "realbug-tikv-issue18214"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003", "PN004", "PN005"]
+expected_symbols = ["gc_a_round", "on_region_done"]
+summary = "Mutex + Condvar deadlock where gc_a_round holds current_tasks lock while waiting for callback on_region_done"
+
+[[cases]]
+id = "tokio-issue3757"
+tier = "core"
+fn_tag = ""
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/3757"
+crate_name = "tokio"
+vulnerable_version = "issue #3757 (Notify::notify_waiters missed wakeup)"
+patched_version = "documented watch::subscribe guidance"
+path = "real-bugs/condvar-notify-liveness/tokio-issue3757"
+driver_crate = "realbug-tokio-issue3757"
+mode = "deadlock"
+expected_rules = ["PN005", "PN001", "PN003"]
+expected_symbols = ["wait_for_change", "broadcast_change"]
+summary = "tokio::sync::Notify::notify_waiters fires before waiter registers, causing lost wakeup (PN005)"
+
+[[cases]]
+id = "tokio-issue6450"
+tier = "core"
+fn_tag = ""
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/6450"
+crate_name = "tokio"
+vulnerable_version = "issue #6450 (fair Semaphore permit deadlock)"
+patched_version = "documented fair FIFO Semaphore semantics"
+path = "real-bugs/condvar-notify-liveness/tokio-issue6450"
+driver_crate = "realbug-tokio-issue6450"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["worker_a", "worker_b"]
+summary = "Two distinct async tasks each acquire 2 permits from a 2-permit tokio::sync::Semaphore and deadlock"
+
+[[cases]]
+id = "rust-issue2873-barrier"
+tier = "core"
+fn_tag = "FN-M2"
+category = "condvar-notify-liveness"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/rust-lang/rust/issues/2873"
+crate_name = "rust"
+vulnerable_version = "issue #2873 (two-phase Barrier hang on early exit)"
+patched_version = "test harness guidance"
+path = "real-bugs/condvar-notify-liveness/rust-issue2873-barrier"
+driver_crate = "realbug-rust-issue2873-barrier"
+mode = "deadlock"
+expected_rules = ["PN001", "PN003"]
+expected_symbols = ["phase_worker_a", "phase_worker_b"]
+summary = "Two-phase std::sync::Barrier deadlock when phase_worker_b exits before phase 2 wait (probes FN-M2)"
+
+# ==============================================================================
+# Cancel Safety (3 core cases)
+# ==============================================================================
+
+[[cases]]
+id = "omicron-issue9259"
+tier = "core"
+fn_tag = "FN-M5"
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/oxidecomputer/omicron/issues/9259"
+crate_name = "omicron"
+vulnerable_version = "issue #9259 (RFD 609 Futurelock / select cancellation)"
+patched_version = "spawn/JoinSet guidance"
+path = "real-bugs/cancel-safety/omicron-issue9259"
+driver_crate = "realbug-omicron-issue9259"
+mode = "all"
+expected_rules = ["PN042", "PN001", "PN003"]
+expected_symbols = ["process_request", "commit_step"]
+summary = "tokio::select! cancels commit_step across Mutex::lock().await + mpsc::send().await (probes FN-M5)"
+
+[[cases]]
+id = "tokio-issue6493"
+tier = "core"
+fn_tag = ""
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/6493"
+crate_name = "tokio"
+vulnerable_version = "issue #6493 (tokio::select! with cancel-unsafe Barrier::wait)"
+patched_version = "documented cancel-safety caveat"
+path = "real-bugs/cancel-safety/tokio-issue6493"
+driver_crate = "realbug-tokio-issue6493"
+mode = "all"
+expected_rules = ["PN042", "PN001", "PN003"]
+expected_symbols = ["select_with_barrier", "peer_worker"]
+summary = "tokio::select! cancels a branch performing AtomicUsize write and Barrier::wait().await (PN042)"
+
+[[cases]]
+id = "tokio-issue5684"
+tier = "core"
+fn_tag = "FN-M4"
+category = "cancel-safety"
+kind = "extracted-repro"
+source = "github"
+reference = "https://github.com/tokio-rs/tokio/issues/5684"
+crate_name = "tokio"
+vulnerable_version = "issue #5684 (timeout / select cancellation on multi-step read)"
+patched_version = "documented cancel-safety caveat"
+path = "real-bugs/cancel-safety/tokio-issue5684"
+driver_crate = "realbug-tokio-issue5684"
+mode = "async"
+expected_rules = ["PN042"]
+expected_symbols = ["read_framed_message", "handle_session"]
+summary = "tokio::time::timeout cancels read_framed_message between atomic mutation and mpsc::recv().await (probes FN-M4)"
