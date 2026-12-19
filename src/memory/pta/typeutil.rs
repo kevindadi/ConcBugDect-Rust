@@ -4,6 +4,7 @@
 
 extern crate rustc_middle;
 
+use rustc_data_structures::fx::FxHashSet;
 use rustc_middle::ty::{Ty, TyCtxt, TypingEnv};
 
 use super::loc::{FieldPath, LocArena, ProjElem};
@@ -11,6 +12,10 @@ use super::loc::{FieldPath, LocArena, ProjElem};
 /// Maximum nesting depth explored when flattening an aggregate value into leaf
 /// field paths. Mirrors the spirit of `FIELD_DEPTH_CAP`.
 const FLATTEN_DEPTH: usize = 6;
+
+/// Upper bound on flattened leaf paths emitted for a single type to prevent
+/// combinatorial blowup on large structs/enums.
+const MAX_LEAF_PATHS: usize = 64;
 
 /// Append to `out` the interned field paths of every immediate-or-nested
 /// *aggregate leaf* of `ty`. A "leaf" is a non-aggregate field (pointer,
@@ -30,13 +35,8 @@ pub fn leaf_field_paths<'tcx>(
     if out.is_empty() {
         out.push(empty);
     } else {
-        let mut seen = Vec::with_capacity(out.len());
-        for p in out.drain(..) {
-            if !seen.contains(&p) {
-                seen.push(p);
-            }
-        }
-        out = seen;
+        let mut seen = FxHashSet::default();
+        out.retain(|&p| seen.insert(p));
     }
     out
 }
@@ -51,6 +51,9 @@ fn flatten<'tcx>(
     out: &mut Vec<FieldPath>,
 ) {
     use rustc_middle::ty::TyKind;
+    if out.len() >= MAX_LEAF_PATHS {
+        return;
+    }
     if depth >= FLATTEN_DEPTH {
         out.push(path);
         return;
@@ -58,6 +61,9 @@ fn flatten<'tcx>(
     match ty.kind() {
         TyKind::Tuple(elems) => {
             for (i, e) in elems.iter().enumerate() {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, e, p, depth + 1, arena, out);
             }
@@ -65,6 +71,9 @@ fn flatten<'tcx>(
         TyKind::Adt(def, args) if def.is_struct() => {
             let variant = def.non_enum_variant();
             for (i, f) in variant.fields.iter().enumerate() {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
                 let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, fty, p, depth + 1, arena, out);
@@ -73,19 +82,28 @@ fn flatten<'tcx>(
         TyKind::Adt(def, args) if def.is_enum() => {
             let mut has_fields = false;
             for variant in def.variants() {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
                 for (i, f) in variant.fields.iter().enumerate() {
+                    if out.len() >= MAX_LEAF_PATHS {
+                        break;
+                    }
                     has_fields = true;
                     let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
                     let p = arena.extend_path(path, ProjElem::Field(i as u32));
                     flatten(tcx, env, fty, p, depth + 1, arena, out);
                 }
             }
-            if !has_fields {
+            if !has_fields && out.len() < MAX_LEAF_PATHS {
                 out.push(path);
             }
         }
         TyKind::Closure(_, args) => {
             for (i, uty) in args.as_closure().upvar_tys().iter().enumerate() {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, uty, p, depth + 1, arena, out);
             }

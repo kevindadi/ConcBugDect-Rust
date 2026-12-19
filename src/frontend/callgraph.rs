@@ -585,6 +585,14 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropProjStep {
+    Field(u32),
+    Index,
+}
+
+const MAX_CUSTOM_DROP_DEPTH: usize = 8;
+
 pub fn collect_local_custom_drop_defs<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -604,52 +612,105 @@ pub fn collect_custom_drop_defs_matching<'tcx, F>(
 where
     F: Fn(DefId) -> bool,
 {
-    let mut out = Vec::new();
-    if depth > 3 || !ty.needs_drop(tcx, typing_env) {
-        return out;
-    }
-    match *ty.kind() {
-        TyKind::Adt(adt, args) => {
-            if let Some(dtor) = adt.destructor(tcx)
-                && allow_dtor(dtor.did)
-            {
-                out.push((dtor.did, args));
-            }
-            for variant in adt.variants() {
-                for field in &variant.fields {
-                    let fty = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, args));
-                    out.extend(collect_custom_drop_defs_matching(
-                        tcx,
-                        typing_env,
-                        fty,
-                        depth + 1,
-                        allow_dtor,
-                    ));
+    collect_custom_drop_defs_with_paths(tcx, typing_env, ty, depth, allow_dtor)
+        .into_iter()
+        .map(|(did, args, _)| (did, args))
+        .collect()
+}
+
+pub fn collect_custom_drop_defs_with_paths<'tcx, F>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: ty::Ty<'tcx>,
+    depth: usize,
+    allow_dtor: &F,
+) -> Vec<(DefId, GenericArgs<'tcx>, Vec<DropProjStep>)>
+where
+    F: Fn(DefId) -> bool,
+{
+    fn walk<'tcx, F>(
+        tcx: TyCtxt<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        ty: ty::Ty<'tcx>,
+        depth: usize,
+        allow_dtor: &F,
+        cur_path: &mut Vec<DropProjStep>,
+        active_tys: &mut FxHashSet<ty::Ty<'tcx>>,
+        out: &mut Vec<(DefId, GenericArgs<'tcx>, Vec<DropProjStep>)>,
+    ) where
+        F: Fn(DefId) -> bool,
+    {
+        if depth > MAX_CUSTOM_DROP_DEPTH
+            || !ty.needs_drop(tcx, typing_env)
+            || !active_tys.insert(ty)
+        {
+            return;
+        }
+        match *ty.kind() {
+            TyKind::Adt(adt, args) => {
+                if let Some(dtor) = adt.destructor(tcx)
+                    && allow_dtor(dtor.did)
+                {
+                    out.push((dtor.did, args, cur_path.clone()));
+                }
+                for variant in adt.variants() {
+                    for (idx, field) in variant.fields.iter().enumerate() {
+                        let fty =
+                            crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, args));
+                        cur_path.push(DropProjStep::Field(idx as u32));
+                        walk(tcx, typing_env, fty, depth + 1, allow_dtor, cur_path, active_tys, out);
+                        cur_path.pop();
+                    }
                 }
             }
-        }
-        TyKind::Tuple(elems) => {
-            for elem in elems {
-                out.extend(collect_custom_drop_defs_matching(
+            TyKind::Tuple(elems) => {
+                for (idx, elem) in elems.iter().enumerate() {
+                    cur_path.push(DropProjStep::Field(idx as u32));
+                    walk(
+                        tcx,
+                        typing_env,
+                        elem,
+                        depth + 1,
+                        allow_dtor,
+                        cur_path,
+                        active_tys,
+                        out,
+                    );
+                    cur_path.pop();
+                }
+            }
+            TyKind::Array(elem, _) => {
+                cur_path.push(DropProjStep::Index);
+                walk(
                     tcx,
                     typing_env,
                     elem,
                     depth + 1,
                     allow_dtor,
-                ));
+                    cur_path,
+                    active_tys,
+                    out,
+                );
+                cur_path.pop();
             }
+            _ => {}
         }
-        TyKind::Array(elem, _) => {
-            out.extend(collect_custom_drop_defs_matching(
-                tcx,
-                typing_env,
-                elem,
-                depth + 1,
-                allow_dtor,
-            ));
-        }
-        _ => {}
+        active_tys.remove(&ty);
     }
+
+    let mut out = Vec::new();
+    let mut cur_path = Vec::new();
+    let mut active_tys = FxHashSet::default();
+    walk(
+        tcx,
+        typing_env,
+        ty,
+        depth,
+        allow_dtor,
+        &mut cur_path,
+        &mut active_tys,
+        &mut out,
+    );
     out
 }
 

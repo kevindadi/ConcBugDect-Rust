@@ -430,8 +430,8 @@ fn analyze_single_func(func: &CirFunc, classes: &AliasClassMap) -> FuncFacts {
             CirTerminator::Call { callee_funcs, .. } => {
                 facts.callees.extend(callee_funcs.iter().copied());
             }
-            CirTerminator::DropGlueCall { callee_func, .. } => {
-                facts.callees.insert(*callee_func);
+            CirTerminator::DropGlueCall { callee_funcs, .. } => {
+                facts.callees.extend(callee_funcs.iter().copied());
             }
             _ => {}
         }
@@ -499,9 +499,11 @@ fn analyze_single_func(func: &CirFunc, classes: &AliasClassMap) -> FuncFacts {
                         }
                     }
                 }
-                CirTerminator::DropGlueCall { callee_func, .. } => {
+                CirTerminator::DropGlueCall { callee_funcs, .. } => {
                     if !held.is_empty() {
-                        facts.call_sites_with_held.push((*callee_func, held.clone()));
+                        for &cf in callee_funcs {
+                            facts.call_sites_with_held.push((cf, held.clone()));
+                        }
                     }
                 }
                 _ => {}
@@ -909,15 +911,15 @@ fn collect_reachable_funcs(cir: &CirProgram, roots: &[u32]) -> BTreeSet<u32> {
         };
         for blk in &f.blocks {
             match &blk.term {
-                CirTerminator::Call { callee_funcs, .. } => {
+                CirTerminator::Call { callee_funcs, .. }
+                | CirTerminator::DropGlueCall { callee_funcs, .. } => {
                     for &c in callee_funcs {
                         if visited.insert(c) {
                             queue.push_back(c);
                         }
                     }
                 }
-                CirTerminator::DropGlueCall { callee_func, .. }
-                | CirTerminator::Spawn {
+                CirTerminator::Spawn {
                     callee_func: Some(callee_func),
                     ..
                 }
