@@ -789,27 +789,124 @@ impl PrimitiveModel for TokioAsyncModel {
             }
             CirTerminator::AsyncTimeout {
                 inner_func,
-                duration_ns: _,
+                duration_ns,
                 target,
                 anchor,
             } => {
-                // Non-deterministic Ok (run inner) vs Err (timeout without inner).
-                if let Some(fid) = inner_func {
-                    if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(fid) {
-                        let (_, _, ret_t) = ctx.add_wait_ret_subnet(
-                            &format!("{fn_name}_bb{bb}_timeout_ok"),
-                            bb_last,
-                            SemanticAction::NoopControl,
-                            SemanticAction::NoopControl,
-                            *anchor,
-                            None,
-                            None,
-                        );
-                        let enter_t = pn_ir::TransId(ret_t.0 - 1);
-                        ctx.net.add_output(enter_t, c_start, 1);
-                        ctx.net.add_input(c_end, ret_t, 1);
-                        ctx.connect_to_target(ret_t, *target);
+                // Race `inner_func` against a synthetic timeout timer so mid-flight
+                // cancellation resets `inner_func`, fires `SelectWinCancel` (PN042),
+                // and releases held guards deterministically via Pass 4.
+                if let Some(fid) = inner_func
+                    && let Some(&(c_start, c_end, c_unit)) = ctx.res.func_places.get(fid)
+                {
+                    let fork_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_timeout_fork"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, fork_t, 1);
+
+                    let wait_p = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_timeout_wait"),
+                        *anchor,
+                    );
+                    ctx.net.add_output(fork_t, wait_p, 1);
+                    ctx.net.add_output(fork_t, c_start, 1);
+                    if ctx.opts.timer_ordering
+                        && let Some(&(_, _, lead_place)) = ctx.res.unit_leading_timer.get(&c_unit)
+                    {
+                        ctx.net.add_output(fork_t, lead_place, 1);
                     }
+
+                    let timer_start = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_timeout_timer_start"),
+                        *anchor,
+                    );
+                    let timer_wait = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_timeout_timer_wait"),
+                        *anchor,
+                    );
+                    let timer_end = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_timeout_timer_end"),
+                        *anchor,
+                    );
+                    let wait_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_timeout_timer_wait"),
+                        Some(ctx.unit),
+                        SemanticAction::TimerWait {
+                            unit: ctx.unit,
+                            duration_ns: *duration_ns,
+                            is_periodic: false,
+                        },
+                        *anchor,
+                    );
+                    let wake_t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_timeout_timer_wake"),
+                        Some(ctx.unit),
+                        SemanticAction::TimerWake {
+                            unit: ctx.unit,
+                            duration_ns: *duration_ns,
+                            is_periodic: false,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_output(fork_t, timer_start, 1);
+                    ctx.net.add_input(timer_start, wait_t, 1);
+                    ctx.net.add_output(wait_t, timer_wait, 1);
+                    ctx.net.add_input(timer_wait, wake_t, 1);
+                    ctx.net.add_output(wake_t, timer_end, 1);
+
+                    let target_bb_start = target.and_then(|t| ctx.bb_start_of(t));
+
+                    // Outcome 1: inner future finishes before timeout elapses.
+                    let ok_label = format!("{fn_name}_bb{bb}_timeout_ok");
+                    let win_ok_t = ctx.net.add_transition(
+                        ok_label.clone(),
+                        Some(ctx.unit),
+                        SemanticAction::SelectWinCancel {
+                            unit: c_unit,
+                            cancelled_units: Vec::new(),
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(wait_p, win_ok_t, 1);
+                    ctx.net.add_input(c_end, win_ok_t, 1);
+                    ctx.pending_select_cancels.push(PendingSelectCancel {
+                        parent_unit: ctx.unit,
+                        win_t: win_ok_t,
+                        win_unit: Some(c_unit),
+                        cancelled_funcs: Vec::new(),
+                        cancelled_synthetic_places: vec![timer_start, timer_wait, timer_end],
+                        target_bb_start,
+                        anchor: *anchor,
+                        label: ok_label,
+                    });
+
+                    // Outcome 2: timeout elapses mid-flight, cancelling `inner_func`.
+                    let err_label = format!("{fn_name}_bb{bb}_timeout_elapsed");
+                    let win_err_t = ctx.net.add_transition(
+                        err_label.clone(),
+                        Some(ctx.unit),
+                        SemanticAction::SelectWinCancel {
+                            unit: ctx.unit,
+                            cancelled_units: vec![c_unit],
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(wait_p, win_err_t, 1);
+                    ctx.net.add_input(timer_end, win_err_t, 1);
+                    ctx.pending_select_cancels.push(PendingSelectCancel {
+                        parent_unit: ctx.unit,
+                        win_t: win_err_t,
+                        win_unit: None,
+                        cancelled_funcs: vec![*fid],
+                        cancelled_synthetic_places: Vec::new(),
+                        target_bb_start,
+                        anchor: *anchor,
+                        label: err_label,
+                    });
+                    return true;
                 }
                 let t_err = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_timeout_elapsed"),
