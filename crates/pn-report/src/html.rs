@@ -246,17 +246,27 @@ fn build_net_slice_json(net: &CompiledNet, trace: Option<&RefinedTrace>) -> Valu
         .arcs
         .iter()
         .filter(|a| trans_set.contains(&a.trans) && place_set.contains(&a.place))
-        .filter_map(|a| match a.kind {
-            NetArcKind::Input(_) | NetArcKind::Read(_) | NetArcKind::Inhibitor(_) => Some(json!({
+        .flat_map(|a| match a.kind {
+            NetArcKind::Input(_) | NetArcKind::Read(_) | NetArcKind::Inhibitor(_) => vec![json!({
                 "fromKind": "p", "from": a.place.0, "toKind": "t", "to": a.trans.0, "style": format!("{:?}", a.kind)
-            })),
-            NetArcKind::Output(_) => Some(json!({
+            })],
+            NetArcKind::Output(_) => vec![json!({
                 "fromKind": "t", "from": a.trans.0, "toKind": "p", "to": a.place.0, "style": "Output"
-            })),
-            NetArcKind::BroadcastTo(dst) => Some(json!({
-                "fromKind": "t", "from": a.trans.0, "toKind": "p", "to": dst.0, "style": "Broadcast"
-            })),
-            NetArcKind::Reset => None,
+            })],
+            NetArcKind::BroadcastTo(dst) => {
+                let mut v = vec![json!({
+                    "fromKind": "p", "from": a.place.0, "toKind": "t", "to": a.trans.0, "style": "bcast_in"
+                })];
+                if place_set.contains(&dst) {
+                    v.push(json!({
+                        "fromKind": "t", "from": a.trans.0, "toKind": "p", "to": dst.0, "style": "bcast_out"
+                    }));
+                }
+                v
+            }
+            NetArcKind::Reset => vec![json!({
+                "fromKind": "p", "from": a.place.0, "toKind": "t", "to": a.trans.0, "style": "reset"
+            })],
         })
         .collect();
 

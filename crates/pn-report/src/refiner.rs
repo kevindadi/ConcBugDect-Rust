@@ -10,7 +10,7 @@ use crate::model::{RefinedStep, RefinedTrace, WaitForEdge};
 pub fn refine_finding_trace(
     net: &CompiledNet,
     db: &DiagnosticDb,
-    _graph: &CsrStateGraph,
+    graph: &CsrStateGraph,
     por: &StaticPor,
     finding: &CheckFinding,
 ) -> Option<RefinedTrace> {
@@ -26,9 +26,9 @@ pub fn refine_finding_trace(
     // Commute independent adjacent steps within stem and loop independently so lasso structure stays valid.
     let mut stem = raw_steps[..stem_len].to_vec();
     let mut loop_tail = raw_steps[stem_len..].to_vec();
-    commute_for_min_switches(net, por, &mut stem);
+    commute_for_min_switches(net, graph, por, &mut stem);
     if !loop_tail.is_empty() {
-        commute_for_min_switches(net, por, &mut loop_tail);
+        commute_for_min_switches(net, graph, por, &mut loop_tail);
     }
 
     let mut elided_noop_count = 0usize;
@@ -124,8 +124,13 @@ pub fn refine_finding_trace(
 
 /// Adjacent-independent Foata bubble commutation: greedily moves steps belonging to the current
 /// active `ExecUnitId` forward across independent transitions from other units, minimizing context switches
-/// without changing the final reachable marking or dependency partial order.
-fn commute_for_min_switches(net: &CompiledNet, por: &StaticPor, steps: &mut [TraceStep]) {
+/// without changing the final reachable marking, reordering visible events, or corrupting state IDs.
+fn commute_for_min_switches(
+    net: &CompiledNet,
+    graph: &CsrStateGraph,
+    por: &StaticPor,
+    steps: &mut [TraceStep],
+) {
     if steps.len() < 3 {
         return;
     }
@@ -139,17 +144,49 @@ fn commute_for_min_switches(net: &CompiledNet, por: &StaticPor, steps: &mut [Tra
         let cur_unit = unit_of(&steps[i]);
         if let Some(cu) = cur_unit {
             // Find the earliest `j > i` with the same unit that can bubble back to `i + 1`
-            // without crossing any dependent transition.
+            // without crossing any dependent or mutually visible transition.
             if unit_of(&steps[i + 1]) != Some(cu) {
                 for j in (i + 2)..steps.len() {
                     if unit_of(&steps[j]) == Some(cu) {
-                        let can_bubble = (i + 1..j)
-                            .all(|k| por.are_independent(steps[k].trans, steps[j].trans));
+                        let tj = steps[j].trans;
+                        let can_bubble = (i + 1..j).all(|k| {
+                            let tk = steps[k].trans;
+                            por.are_independent(tk, tj)
+                                && !(por.is_visible(tk) && por.is_visible(tj))
+                        });
                         if can_bubble {
-                            for k in (i + 1..j).rev() {
-                                steps.swap(k, k + 1);
+                            // Verify reordered path exists on `graph` and reaches the original `steps[j].to_state`.
+                            let start_s = steps[i + 1].from_state;
+                            let end_s = steps[j].to_state;
+                            let mut reordered_trans = Vec::with_capacity(j - i);
+                            reordered_trans.push(tj);
+                            for k in (i + 1)..j {
+                                reordered_trans.push(steps[k].trans);
                             }
-                            break;
+                            let mut cur_s = start_s;
+                            let mut replayed = Vec::with_capacity(reordered_trans.len());
+                            let mut ok = true;
+                            for tid in reordered_trans {
+                                if let Some((next_s, _)) =
+                                    graph.out_edges(cur_s).find(|&(_, t)| t == tid)
+                                {
+                                    replayed.push(TraceStep {
+                                        from_state: cur_s,
+                                        trans: tid,
+                                        to_state: next_s,
+                                    });
+                                    cur_s = next_s;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && cur_s == end_s {
+                                for (offset, st) in replayed.into_iter().enumerate() {
+                                    steps[i + 1 + offset] = st;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -316,5 +353,128 @@ fn format_duration_ns(duration_ns: Option<u64>) -> String {
         format!("{}us", ns / 1_000)
     } else {
         format!("{ns}ns")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_check::{CheckFinding, FindingKind, Severity, WitnessTrace};
+    use pn_engine::{ExploreConfig, explore};
+    use pn_ir::{ExecUnitKind, NetBuilder, PlaceRoleKind, SharedAccessEvent, SourceAnchorId};
+
+    #[test]
+    fn commute_preserves_state_chain_and_never_reorders_conflicting_shared_mem() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("u0");
+        let s1 = db.intern("u1");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "u0".into(), s0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "u1".into(), s1, SourceAnchorId::NONE);
+        let r = db.add_resource(
+            "cell".into(),
+            None,
+            pn_ir::ResourceKind::SharedMemLoc { is_static_mut: false },
+            SourceAnchorId::NONE,
+            0,
+            0,
+        );
+
+        let mut b = NetBuilder::new();
+        let p0a = b.add_place("p0a".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0b = b.add_place("p0b".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0e = b.add_place("p0e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1a = b.add_place("p1a".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p1e = b.add_place("p1e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t0_1 = b.add_transition("t0_1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0a, t0_1, 1);
+        b.add_output(t0_1, p0b, 1);
+        let t0_2 = b.add_transition("t0_2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0b, t0_2, 1);
+        b.add_output(t0_2, p0e, 1);
+        let t1_1 = b.add_transition("t1_1".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1a, t1_1, 1);
+        b.add_output(t1_1, p1e, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let por = StaticPor::build(&net, &[]);
+        let s_1 = graph.out_edges(graph.initial).find(|&(_, t)| t == t0_1).unwrap().0;
+        let s_2 = graph.out_edges(s_1).find(|&(_, t)| t == t1_1).unwrap().0;
+        let s_3 = graph.out_edges(s_2).find(|&(_, t)| t == t0_2).unwrap().0;
+        let mut steps = vec![
+            TraceStep { from_state: graph.initial, trans: t0_1, to_state: s_1 },
+            TraceStep { from_state: s_1, trans: t1_1, to_state: s_2 },
+            TraceStep { from_state: s_2, trans: t0_2, to_state: s_3 },
+        ];
+        commute_for_min_switches(&net, &graph, &por, &mut steps);
+        assert_eq!(steps[0].trans, t0_1);
+        assert_eq!(steps[1].trans, t0_2);
+        assert_eq!(steps[2].trans, t1_1);
+        for w in steps.windows(2) {
+            assert_eq!(w[0].to_state, w[1].from_state);
+        }
+
+        // Now verify conflicting SharedMem transitions are NOT reordered.
+        let mut b2 = NetBuilder::new();
+        let p0a = b2.add_place("p0a".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0b = b2.add_place("p0b".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0e = b2.add_place("p0e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1a = b2.add_place("p1a".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p1e = b2.add_place("p1e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let tw0 = b2.add_transition(
+            "tw0".into(),
+            Some(u0),
+            SemanticAction::SharedMem(vec![SharedAccessEvent { res: r, is_write: true, bb: 0, anchor: SourceAnchorId::NONE }]),
+            SourceAnchorId::NONE,
+        );
+        b2.add_input(p0a, tw0, 1);
+        b2.add_output(tw0, p0b, 1);
+        let tr0 = b2.add_transition(
+            "tr0".into(),
+            Some(u0),
+            SemanticAction::SharedMem(vec![SharedAccessEvent { res: r, is_write: false, bb: 0, anchor: SourceAnchorId::NONE }]),
+            SourceAnchorId::NONE,
+        );
+        b2.add_input(p0b, tr0, 1);
+        b2.add_output(tr0, p0e, 1);
+        let tw1 = b2.add_transition(
+            "tw1".into(),
+            Some(u1),
+            SemanticAction::SharedMem(vec![SharedAccessEvent { res: r, is_write: true, bb: 0, anchor: SourceAnchorId::NONE }]),
+            SourceAnchorId::NONE,
+        );
+        b2.add_input(p1a, tw1, 1);
+        b2.add_output(tw1, p1e, 1);
+
+        let net2 = b2.build();
+        let graph2 = explore(&net2, &ExploreConfig::default(), &[]);
+        let por2 = StaticPor::build(&net2, &[]);
+        let m1 = graph2.out_edges(graph2.initial).find(|&(_, t)| t == tw0).unwrap().0;
+        let m2 = graph2.out_edges(m1).find(|&(_, t)| t == tw1).unwrap().0;
+        let m3 = graph2.out_edges(m2).find(|&(_, t)| t == tr0).unwrap().0;
+        let finding = CheckFinding {
+            kind: FindingKind::GlobalDeadlock,
+            severity: Severity::Error,
+            title: "test".into(),
+            summary: "test".into(),
+            hint: "test".into(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                vec![
+                    TraceStep { from_state: graph2.initial, trans: tw0, to_state: m1 },
+                    TraceStep { from_state: m1, trans: tw1, to_state: m2 },
+                    TraceStep { from_state: m2, trans: tr0, to_state: m3 },
+                ],
+                m3,
+                "test",
+            )),
+        };
+        let refined = refine_finding_trace(&net2, &db, &graph2, &por2, &finding).unwrap();
+        assert_eq!(refined.steps[0].trans, tw0);
+        assert_eq!(refined.steps[1].trans, tw1);
+        assert_eq!(refined.steps[2].trans, tr0);
     }
 }
