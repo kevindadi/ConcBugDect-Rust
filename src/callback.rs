@@ -235,11 +235,24 @@ impl PTACallbacks {
                     .as_ref()
                     .and_then(|p| p.parent().map(Path::to_path_buf))
             });
-        let expansion_policy = CrateExpansionPolicy::from_options(
+        let mut expansion_policy = CrateExpansionPolicy::from_options(
             &current_crate_name,
             &self.options,
             manifest_dir.as_deref(),
         );
+        // When analyzing integration tests (`tests/*.rs`) or examples (`examples/*.rs`),
+        // automatically allow expanding the package's own library crate (`CARGO_PKG_NAME`).
+        if !matches!(self.options.target_kind, crate::options::TargetKindFilter::Default)
+            && !expansion_policy.whitelist_only
+            && let Some(ref pkg) = pkg_name
+        {
+            let norm_pkg = pkg.replace('-', "_");
+            if norm_pkg != expansion_policy.local_crate
+                && !expansion_policy.blacklist.contains(&norm_pkg)
+            {
+                expansion_policy.explicit_crates.insert(norm_pkg);
+            }
+        }
         let ws_info = manifest_dir
             .as_deref()
             .map(discover_workspace_info)
@@ -1197,7 +1210,8 @@ fn collect_polymorphic_lib_instances<'tcx>(
 }
 
 /// Discover `#[test]` entry functions synthesized by the Rust test harness by matching
-/// closure bodies nested under `const` items typed as `TestDescAndFn`.
+/// local wrapper closures that invoke `test::assert_test_result` (or live under a
+/// `const` typed as `TestDescAndFn`).
 fn discover_test_entry_defs<'tcx>(
     tcx: TyCtxt<'tcx>,
     instances: &[Instance<'tcx>],
@@ -1212,30 +1226,32 @@ fn discover_test_entry_defs<'tcx>(
             continue;
         }
         let parent = tcx.parent(def_id);
-        if tcx.def_kind(parent) != DefKind::Const {
-            continue;
-        }
-        let parent_ty_str = format!("{:?}", tcx.type_of(parent).instantiate_identity());
-        if !parent_ty_str.contains("TestDescAndFn") {
-            continue;
-        }
+        let is_test_const_closure = tcx.def_kind(parent) == DefKind::Const
+            && format!("{:?}", tcx.type_of(parent).instantiate_identity())
+                .contains("TestDescAndFn");
+        let mut calls_assert_test_result = false;
         let mut found_fn = None;
         if tcx.is_mir_available(def_id) {
             let body = tcx.instance_mir(inst.def);
             for bb in body.basic_blocks.iter() {
                 if let TerminatorKind::Call { func, .. } = &bb.terminator.kind
                     && let Some((callee_did, _)) = func.const_fn_def()
-                    && callee_did.is_local()
                 {
                     let callee_path = tcx.def_path_str(callee_did);
-                    if !callee_path.contains("assert_test_result") {
+                    let callee_crate = tcx.crate_name(callee_did.krate);
+                    if callee_crate.as_str() == "test"
+                        && callee_path.ends_with("assert_test_result")
+                    {
+                        calls_assert_test_result = true;
+                    } else if callee_did.is_local() && found_fn.is_none() {
                         found_fn = Some(callee_did);
-                        break;
                     }
                 }
             }
         }
-        entries.insert(found_fn.unwrap_or(def_id));
+        if calls_assert_test_result || is_test_const_closure {
+            entries.insert(found_fn.unwrap_or(def_id));
+        }
     }
     entries
 }

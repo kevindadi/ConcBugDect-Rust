@@ -36,7 +36,7 @@ use crate::frontend::callgraph::{
 use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
 };
-use crate::frontend::crate_scope::{CrateExpansionPolicy, should_ignore_function};
+use crate::frontend::crate_scope::{CrateExpansionPolicy, should_ignore_function_in_mode};
 use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, rvalue_read_places};
 use crate::memory::alias_engine::AliasEngine;
 use crate::memory::pointsto::AliasId;
@@ -116,7 +116,7 @@ pub fn extract_mir_cir_with_options<'analysis, 'tcx>(
         }
         let fn_name_fmt = format_name(def_id);
         if !expansion_policy.allows_def_for_cir(tcx, def_id)
-            || should_ignore_function(&fn_name_fmt)
+            || should_ignore_function_in_mode(&fn_name_fmt, tcx.sess.opts.test)
         {
             continue;
         }
@@ -3246,8 +3246,9 @@ fn lower_mir_terminator<'tcx>(
                     };
                 }
             }
-            if callee_def_path.contains("Once::call_once")
-                || callee_def_path.contains("OnceLock::get_or_init")
+            if (callee_def_path.contains("::Once::call_once")
+                || callee_def_path.contains("::OnceLock::get_or_init"))
+                && !callee_def_path.contains("FnOnce::call_once")
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let ok = resolve_receiver_key(func_id, arg0, local_copy_source);

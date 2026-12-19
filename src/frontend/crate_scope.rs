@@ -78,6 +78,12 @@ pub fn normalize_crate_name(name: &str) -> String {
 /// Filter out serialization, formatting, and test boilerplate functions that carry
 /// no relevant concurrency semantics and inflate CallGraph / CIR size.
 pub(crate) fn should_ignore_function(func_name: &str) -> bool {
+    should_ignore_function_in_mode(func_name, false)
+}
+
+/// Like [`should_ignore_function`], but keeps `::tests::` / `::test::` functions when
+/// `include_tests` is `true` (e.g. during `--tests` harness verification).
+pub(crate) fn should_ignore_function_in_mode(func_name: &str, include_tests: bool) -> bool {
     const IGNORED: &[&str] = &[
         "::serialize",
         "::serialize_",
@@ -99,11 +105,15 @@ pub(crate) fn should_ignore_function(func_name: &str) -> bool {
         "::Debug::fmt",
         "::core::fmt",
         "::alloc::fmt",
-        "::tests::",
-        "::test::",
         "::bench",
     ];
-    IGNORED.iter().any(|pat| func_name.contains(pat))
+    if IGNORED.iter().any(|pat| func_name.contains(pat)) {
+        return true;
+    }
+    if !include_tests && (func_name.contains("::tests::") || func_name.contains("::test::")) {
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
