@@ -87,7 +87,7 @@ pub fn extract_mir_cir_with_options<'analysis, 'tcx>(
     }
 
     let reachable = compute_reachable_instances(tcx, callgraph, options, test_entry_defs);
-    let detected_mpsc_bound = detect_mpsc_bound(
+    let detected_channel_bounds = detect_mpsc_bound(
         tcx,
         callgraph,
         reachable.as_ref(),
@@ -161,7 +161,7 @@ pub fn extract_mir_cir_with_options<'analysis, 'tcx>(
             body,
             entry_def_id == Some(def_id),
             is_test_entry,
-            detected_mpsc_bound,
+            detected_channel_bounds,
             options.config.effective_cycle_policy(),
             key_api_regex,
             &mut db,
@@ -277,13 +277,21 @@ fn body_uses_concurrency_apis<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> boo
     false
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DetectedChannelBounds {
+    tokio_mpsc: Option<u16>,
+    std_sync: Option<u16>,
+    has_std_unbounded: bool,
+}
+
 fn detect_mpsc_bound<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     reachable: Option<&FxHashSet<InstanceId>>,
     expansion_policy: &CrateExpansionPolicy,
     allow_polymorphic: bool,
-) -> Option<u16> {
+) -> DetectedChannelBounds {
+    let mut bounds = DetectedChannelBounds::default();
     for (node_idx, node) in callgraph.node_references_manual() {
         if let Some(set) = reachable
             && !set.contains(&node_idx)
@@ -306,28 +314,30 @@ fn detect_mpsc_bound<'tcx>(
             {
                 let p = tcx.def_path_str(cdef);
                 let is_tokio_mpsc = p.contains("tokio::sync::mpsc") && p.ends_with("::channel");
-                let is_sync_or_crossbeam = p.starts_with("std::sync::mpsc::sync_channel")
-                    || (p.contains("crossbeam_channel") && p.ends_with("::bounded"));
-                if is_tokio_mpsc || is_sync_or_crossbeam {
+                let is_std_sync = p.starts_with("std::sync::mpsc::sync_channel");
+                let is_std_unbounded = p.starts_with("std::sync::mpsc::channel");
+                if is_std_unbounded {
+                    bounds.has_std_unbounded = true;
+                }
+                if is_tokio_mpsc || is_std_sync {
                     if let Some(arg) = args.first()
                         && let Operand::Constant(c) = &arg.node
                         && let Some(s) = c.const_.try_to_scalar_int()
                     {
-                        let raw = s.to_bits(s.size()) as u16;
-                        // Preserve capacity 0 for synchronous rendezvous channels;
-                        // Tokio panics on capacity 0 so clamp only Tokio channels.
-                        let val = if is_sync_or_crossbeam {
-                            raw
+                        let raw = u16::try_from(s.to_bits(s.size())).unwrap_or(u16::MAX);
+                        if is_std_sync {
+                            // Preserve capacity 0 for synchronous rendezvous channels.
+                            bounds.std_sync.get_or_insert(raw);
                         } else {
-                            raw.max(1)
-                        };
-                        return Some(val);
+                            // Tokio panics on capacity 0 so clamp only Tokio channels.
+                            bounds.tokio_mpsc.get_or_insert(raw.max(1));
+                        }
                     }
                 }
             }
         }
     }
-    None
+    bounds
 }
 
 fn intern_span<'tcx>(
@@ -438,7 +448,7 @@ fn extract_single_func<'tcx>(
     body: &'tcx Body<'tcx>,
     is_entry: bool,
     is_test_entry: bool,
-    detected_mpsc_bound: Option<u16>,
+    detected_channel_bounds: DetectedChannelBounds,
     cycle_policy: CycleRetentionPolicy,
     key_api_regex: &KeyApiRegex,
     db: &mut DiagnosticDb,
@@ -472,6 +482,8 @@ fn extract_single_func<'tcx>(
     let mut future_origins: FxHashMap<PlaceSlot, FutureState> = FxHashMap::default();
     let mut local_u64_const: FxHashMap<Local, u64> = FxHashMap::default();
     let mut semaphore_init_permits: FxHashMap<Local, u16> = FxHashMap::default();
+    let mut barrier_init_parties: FxHashMap<Local, u16> = FxHashMap::default();
+    let mut condvar_wait_results: FxHashSet<Local> = FxHashSet::default();
     let mut local_duration_ns: FxHashMap<Local, u64> = FxHashMap::default();
     let mut interval_period_ns: FxHashMap<PlaceSlot, u64> = FxHashMap::default();
     let mut interval_ticks_seen: FxHashMap<PlaceSlot, u32> = FxHashMap::default();
@@ -532,7 +544,7 @@ fn extract_single_func<'tcx>(
         {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Condvar);
-        } else if let Some(ch_tag) = classify_channel_local(tcx, db, peel_refs(ty), detected_mpsc_bound) {
+        } else if let Some(ch_tag) = classify_channel_local(tcx, db, peel_refs(ty), detected_channel_bounds) {
             if let PrimitiveLocalTag::ChannelEndpoint { pair_key, .. } = &ch_tag {
                 channel_pair_by_local.insert(local, *pair_key);
             }
@@ -719,6 +731,9 @@ fn extract_single_func<'tcx>(
                             local_ref_source.insert(dest.local, p.local);
                             local_ref_place_slot.insert(dest.local, p_slot);
                             local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
+                                condvar_wait_results.insert(dest.local);
+                            }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
@@ -821,6 +836,15 @@ fn extract_single_func<'tcx>(
                             if let Some(&sp) = semaphore_init_permits.get(&p.local) {
                                 semaphore_init_permits.insert(dest.local, sp);
                             }
+                            if let Some(&bp) = barrier_init_parties.get(&p.local) {
+                                barrier_init_parties.insert(dest.local, bp);
+                            }
+                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
+                                condvar_wait_results.insert(dest.local);
+                            }
+                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
+                                condvar_wait_results.insert(dest.local);
+                            }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
@@ -902,13 +926,33 @@ fn extract_single_func<'tcx>(
                             .and_then(|a| extract_u64_operand(&a.node, &local_u64_const))
                     {
                         semaphore_init_permits
+                            .insert(destination.local, n.min(u16::MAX as u64) as u16);
+                    }
+                    if (callee_path.contains("std::sync::Barrier")
+                        || callee_path.contains("tokio::sync::barrier::Barrier")
+                        || callee_path.contains("tokio::sync::Barrier"))
+                        && callee_path.ends_with("::new")
+                        && let Some(n) = args
+                            .first()
+                            .and_then(|a| extract_u64_operand(&a.node, &local_u64_const))
+                    {
+                        barrier_init_parties
                             .insert(destination.local, n.clamp(1, u16::MAX as u64) as u16);
                     }
                     if (callee_path.ends_with("::new") || callee_path.ends_with("::clone"))
                         && let Some(arg0) = args.first().and_then(|a| a.node.place())
-                        && let Some(&sp) = semaphore_init_permits.get(&arg0.local)
                     {
-                        semaphore_init_permits.insert(destination.local, sp);
+                        if let Some(&sp) = semaphore_init_permits.get(&arg0.local) {
+                            semaphore_init_permits.insert(destination.local, sp);
+                        }
+                        if let Some(&bp) = barrier_init_parties.get(&arg0.local) {
+                            barrier_init_parties.insert(destination.local, bp);
+                        }
+                    }
+                    if has_pn_attribute(tcx, callee_def, "pn_condvar_wait")
+                        || key_api_regex.condvar_wait.is_match(&format_name(callee_def))
+                    {
+                        condvar_wait_results.insert(destination.local);
                     }
                     if callee_path.contains("::push") {
                         if let (Some(vec_ref), Some(handle_arg)) = (
@@ -1084,7 +1128,7 @@ fn extract_single_func<'tcx>(
                                             tcx,
                                             db,
                                             peeled,
-                                            detected_mpsc_bound,
+                                            detected_channel_bounds,
                                         ) {
                                             pair_key = Some(pk);
                                         }
@@ -1123,6 +1167,10 @@ fn extract_single_func<'tcx>(
             && let Some(&n) = semaphore_init_permits.get(&Local::from_usize(cl.idx as usize))
         {
             *initial_permits = Some(n);
+        } else if let Some(PrimitiveLocalTag::Barrier { parties }) = &mut cl.tag
+            && let Some(&n) = barrier_init_parties.get(&Local::from_usize(cl.idx as usize))
+        {
+            *parties = Some(n);
         }
     }
 
@@ -1341,6 +1389,8 @@ fn extract_single_func<'tcx>(
                 &poll_dest_to_guards,
                 &guard_canonical_slot,
                 &channel_pair_by_local,
+                &barrier_init_parties,
+                &condvar_wait_results,
                 &mut tokio_guards,
                 &mut sem_permits,
                 &union_drop_releases,
@@ -2146,6 +2196,16 @@ fn populate_channel_recv_eof_targets<'tcx>(
             continue;
         };
 
+        let mut tracked_locals: FxHashSet<Local> = FxHashSet::default();
+        if let Some(recv_bb) = body.basic_blocks.get(BasicBlock::from_usize(recv_idx))
+            && let TerminatorKind::Call { destination, .. } = &recv_bb.terminator.kind
+        {
+            tracked_locals.insert(destination.local);
+        }
+        if tracked_locals.is_empty() {
+            continue;
+        }
+
         let mut visited = FxHashSet::default();
         for _hop in 0..8 {
             if !visited.insert(cur_bb) {
@@ -2159,11 +2219,31 @@ fn populate_channel_recv_eof_targets<'tcx>(
                 break;
             }
 
+            for stmt in &mir_bb.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (dest, rv) = &**assign;
+                    let src_local = match rv {
+                        Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _)
+                        | Rvalue::Ref(_, _, p)
+                        | Rvalue::CopyForDeref(p)
+                        | Rvalue::Cast(_, Operand::Move(p) | Operand::Copy(p), _) => Some(p.local),
+                        _ => None,
+                    };
+                    if let Some(sl) = src_local
+                        && tracked_locals.contains(&sl)
+                    {
+                        tracked_locals.insert(dest.local);
+                    }
+                }
+            }
+
             if let TerminatorKind::SwitchInt { discr, targets } = &mir_bb.terminator.kind
                 && let Some(discr_p) = discr.place()
             {
-                // Determine whether `discr_p` inspects an `Option` vs `Poll` discriminant.
+                // Determine whether `discr_p` inspects an `Option`, `Result`, or `Poll` discriminant
+                // derived from this `ChannelRecv` destination.
                 let mut is_option_discr = false;
+                let mut is_result_discr = false;
                 let mut is_poll_discr = false;
                 for stmt in &mir_bb.statements {
                     if let StatementKind::Assign(assign) = &stmt.kind
@@ -2173,12 +2253,18 @@ fn populate_channel_recv_eof_targets<'tcx>(
                         let adt_ty = format!("{:?}", adt_p.ty(body, tcx).ty);
                         if adt_ty.contains("task::poll::Poll") || adt_ty.contains("Poll<") {
                             is_poll_discr = true;
-                        } else if adt_ty.contains("option::Option") || adt_ty.contains("Option<") {
+                        } else if tracked_locals.contains(&adt_p.local)
+                            && (adt_ty.contains("option::Option") || adt_ty.contains("Option<"))
+                        {
                             is_option_discr = true;
+                        } else if tracked_locals.contains(&adt_p.local)
+                            && (adt_ty.contains("result::Result") || adt_ty.contains("Result<"))
+                        {
+                            is_result_discr = true;
                         }
                     }
                 }
-                if !is_option_discr && !is_poll_discr {
+                if !is_option_discr && !is_result_discr && !is_poll_discr {
                     for b in targets.all_targets() {
                         if let Some(CirTerminator::Return {
                             is_poll_pending: true,
@@ -2213,6 +2299,25 @@ fn populate_channel_recv_eof_targets<'tcx>(
                             }
                         });
                     if let Some(eof_bb) = none_bb {
+                        updates.push((recv_idx, eof_bb, cur_usize, eof_bb));
+                    }
+                    break;
+                }
+                if is_result_discr {
+                    // Result::Ok is discriminant 0, Result::Err is discriminant 1.
+                    let err_bb = targets
+                        .iter()
+                        .find(|(v, _)| *v == 1)
+                        .map(|(_, b)| b.as_u32())
+                        .or_else(|| {
+                            let explicit: Vec<_> = targets.iter().collect();
+                            if explicit.len() == 1 && explicit[0].0 == 0 {
+                                Some(targets.otherwise().as_u32())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(eof_bb) = err_bb {
                         updates.push((recv_idx, eof_bb, cur_usize, eof_bb));
                     }
                     break;
@@ -2566,6 +2671,8 @@ fn lower_mir_terminator<'tcx>(
     poll_dest_to_guards: &FxHashMap<Local, Vec<(Local, Option<u32>)>>,
     guard_canonical_slot: &FxHashMap<(Local, Option<u32>), (Local, Option<u32>)>,
     channel_pair_by_local: &FxHashMap<Local, Spur>,
+    barrier_init_parties: &FxHashMap<Local, u16>,
+    condvar_wait_results: &FxHashSet<Local>,
     tokio_guards: &mut FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)>,
     sem_permits: &mut FxHashMap<(Local, Option<u32>), (u16, AliasKey)>,
     union_drop_releases: &[CirDropRelease],
@@ -2744,7 +2851,7 @@ fn lower_mir_terminator<'tcx>(
                     endpoint,
                     pair_key,
                     ..
-                }) = classify_channel_local(tcx, db, drop_ty, None)
+                }) = classify_channel_local(tcx, db, drop_ty, DetectedChannelBounds::default())
             {
                 *any_concurrent = true;
                 return CirTerminator::ChannelClose {
@@ -2894,7 +3001,10 @@ fn lower_mir_terminator<'tcx>(
                 handle_vec_source,
             );
 
-            if callee_fmt.contains("core::panic") {
+            if callee_fmt.contains("core::panic")
+                || callee_fmt.contains("std::panicking::begin_panic")
+                || callee_fmt.contains("std::rt::begin_panic")
+            {
                 return CirTerminator::Panic {
                     unwind: unwind_bb,
                     anchor,
@@ -2909,9 +3019,10 @@ fn lower_mir_terminator<'tcx>(
                     .place()
                     .map(|p| {
                         let f = canonical_place_field(coro_layout, &p);
-                        blocking
-                            .lockguards
-                            .contains_key(&LockGuardId::with_field(instance_id, p.local, f))
+                        condvar_wait_results.contains(&p.local)
+                            || blocking
+                                .lockguards
+                                .contains_key(&LockGuardId::with_field(instance_id, p.local, f))
                     })
                     .unwrap_or(false)
             });
@@ -2991,7 +3102,7 @@ fn lower_mir_terminator<'tcx>(
                         endpoint,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, arg_ty, None)
+                    }) = classify_channel_local(tcx, db, arg_ty, DetectedChannelBounds::default())
                     {
                         *any_concurrent = true;
                         return CirTerminator::ChannelClose {
@@ -3001,6 +3112,39 @@ fn lower_mir_terminator<'tcx>(
                             target: target_bb,
                             anchor,
                         };
+                    }
+                    if callee_def_path == "core::mem::drop" || callee_def_path == "std::mem::drop" {
+                        let drop_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+                        let mut callee_funcs: Vec<u32> = Vec::new();
+                        for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
+                            tcx,
+                            drop_typing_env,
+                            arg_ty,
+                            0,
+                            &|did| func_id_by_def.contains_key(&did),
+                        ) {
+                            if let Some(inst) = crate::util::safe_resolve_instance(
+                                tcx,
+                                drop_typing_env,
+                                dtor_did,
+                                dtor_substs,
+                            ) && let Some(&fid) = func_id_by_def.get(&inst.def_id())
+                                && !callee_funcs.contains(&fid)
+                            {
+                                callee_funcs.push(fid);
+                            }
+                        }
+                        if !callee_funcs.is_empty() {
+                            *any_concurrent = true;
+                            return CirTerminator::DropGlueCall {
+                                callee_funcs,
+                                local: arg0.local.as_u32(),
+                                is_cleanup: false,
+                                target: target_bb,
+                                unwind: unwind_bb,
+                                anchor,
+                            };
+                        }
                     }
                 }
             }
@@ -3016,7 +3160,7 @@ fn lower_mir_terminator<'tcx>(
                         endpoint: ChannelEndpoint::Receiver,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), None)
+                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
                     {
                         let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
                         all_alias_keys.push(ck);
@@ -3043,7 +3187,7 @@ fn lower_mir_terminator<'tcx>(
                         endpoint: ChannelEndpoint::Sender,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), None)
+                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
                     {
                         let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
                         all_alias_keys.push(ck);
@@ -3284,10 +3428,25 @@ fn lower_mir_terminator<'tcx>(
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let bk = resolve_receiver_key(func_id, arg0, local_copy_source);
                     all_alias_keys.push(bk);
+                    let mut cur = arg0.local;
+                    let mut parties = barrier_init_parties.get(&cur).copied();
+                    for _ in 0..8 {
+                        if parties.is_some() {
+                            break;
+                        }
+                        if let Some(&src) = local_ref_source.get(&cur) {
+                            cur = src;
+                        } else if let Some(&(src, _)) = local_copy_source.get(&cur) {
+                            cur = src;
+                        } else {
+                            break;
+                        }
+                        parties = barrier_init_parties.get(&cur).copied();
+                    }
                     *any_concurrent = true;
                     return CirTerminator::BarrierWait {
                         barrier_key: bk,
-                        parties: 2,
+                        parties: parties.unwrap_or(2),
                         target: target_bb,
                         anchor,
                     };
@@ -3384,13 +3543,21 @@ fn lower_mir_terminator<'tcx>(
             } else {
                 String::new()
             };
-            let span_dbg = if is_poll_fn {
-                format!("{:?}", term.source_info.span)
-            } else {
-                String::new()
-            };
+            let is_select_macro = is_poll_fn
+                && term
+                    .source_info
+                    .span
+                    .ctxt()
+                    .outer_expn_data()
+                    .macro_def_id
+                    .is_some_and(|mid| {
+                        let mp = tcx.def_path_str(mid);
+                        mp.ends_with("::select") || mp.contains("select!")
+                    });
             let is_select = is_poll_fn
-                && (dest_ty_dbg.contains("__tokio_select_util") || span_dbg.contains("select"));
+                && (dest_ty_dbg.contains("__tokio_select_util")
+                    || callee_def_path.contains("select")
+                    || is_select_macro);
             let extracted = if is_poll_fn {
                 args.first().and_then(|a| {
                     let branch_durs = a
@@ -3588,33 +3755,50 @@ fn lower_mir_terminator<'tcx>(
             // 10. Atomics
             if let Some(api) = atomic_api_from_name(&callee_fmt) {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let ak = AliasKey::new(func_id, arg0.local.as_u32());
-                    all_alias_keys.push(ak);
-                    *any_concurrent = true;
-                    let ord_idx = match api {
-                        AtomicApi::Read => 1,
-                        AtomicApi::Write => 2,
-                        AtomicApi::ReadWrite => args.len().saturating_sub(1),
-                    };
-                    let ord = extract_atomic_ordering(body, args.get(ord_idx));
-                    let op = match api {
-                        AtomicApi::Read => AtomicOpKind::Load,
-                        AtomicApi::Write => AtomicOpKind::Store,
-                        AtomicApi::ReadWrite => {
-                            if callee_fmt.contains("compare_exchange") {
-                                AtomicOpKind::CmpXchg
-                            } else {
-                                AtomicOpKind::Rmw
+                    let arg0_ty = peel_refs(crate::util::safe_instantiate_mir_ty(
+                        tcx,
+                        *instance,
+                        call_typing_env,
+                        arg0.ty(body, tcx).ty,
+                    ));
+                    if callee_def_path.contains("::atomic::")
+                        || callee_fmt.contains("::atomic::")
+                        || is_atomic_ty(tcx, arg0_ty)
+                    {
+                        let ak = AliasKey::new(func_id, arg0.local.as_u32());
+                        all_alias_keys.push(ak);
+                        *any_concurrent = true;
+                        let ord_idx = match api {
+                            AtomicApi::Read => 1,
+                            AtomicApi::Write => 2,
+                            AtomicApi::ReadWrite => {
+                                if callee_fmt.contains("compare_exchange") && args.len() >= 5 {
+                                    3
+                                } else {
+                                    args.len().saturating_sub(1)
+                                }
                             }
-                        }
-                    };
-                    return CirTerminator::AtomicAccess {
-                        atomic_key: ak,
-                        op,
-                        ord,
-                        target: target_bb,
-                        anchor,
-                    };
+                        };
+                        let ord = extract_atomic_ordering(body, args.get(ord_idx));
+                        let op = match api {
+                            AtomicApi::Read => AtomicOpKind::Load,
+                            AtomicApi::Write => AtomicOpKind::Store,
+                            AtomicApi::ReadWrite => {
+                                if callee_fmt.contains("compare_exchange") {
+                                    AtomicOpKind::CmpXchg
+                                } else {
+                                    AtomicOpKind::Rmw
+                                }
+                            }
+                        };
+                        return CirTerminator::AtomicAccess {
+                            atomic_key: ak,
+                            op,
+                            ord,
+                            target: target_bb,
+                            anchor,
+                        };
+                    }
                 }
             }
 
@@ -3974,7 +4158,7 @@ fn classify_channel_local<'tcx>(
     tcx: TyCtxt<'tcx>,
     db: &mut DiagnosticDb,
     ty: ty::Ty<'tcx>,
-    detected_bound: Option<u16>,
+    detected_bounds: DetectedChannelBounds,
 ) -> Option<PrimitiveLocalTag> {
     let TyKind::Adt(adt, substs) = ty.kind() else {
         return None;
@@ -3997,16 +4181,16 @@ fn classify_channel_local<'tcx>(
         let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
         Some(PrimitiveLocalTag::ChannelEndpoint {
             channel_kind: ChannelKind::StdSyncChannel {
-                bound: detected_bound.unwrap_or(1),
+                bound: detected_bounds.std_sync.unwrap_or(1),
             },
             endpoint: ChannelEndpoint::Sender,
             pair_key,
         })
     } else if path.starts_with("std::sync::mpsc::Receiver") {
         let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
-        let channel_kind = match detected_bound {
-            Some(b) => ChannelKind::StdSyncChannel { bound: b },
-            None => ChannelKind::StdMpsc,
+        let channel_kind = match detected_bounds.std_sync {
+            Some(b) if !detected_bounds.has_std_unbounded => ChannelKind::StdSyncChannel { bound: b },
+            _ => ChannelKind::StdMpsc,
         };
         Some(PrimitiveLocalTag::ChannelEndpoint {
             channel_kind,
@@ -4031,7 +4215,7 @@ fn classify_channel_local<'tcx>(
         let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
         Some(PrimitiveLocalTag::ChannelEndpoint {
             channel_kind: ChannelKind::TokioMpsc {
-                bound: Some(detected_bound.unwrap_or(4)),
+                bound: Some(detected_bounds.tokio_mpsc.unwrap_or(4)),
             },
             endpoint: ChannelEndpoint::Sender,
             pair_key,
@@ -4040,7 +4224,7 @@ fn classify_channel_local<'tcx>(
         let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
         Some(PrimitiveLocalTag::ChannelEndpoint {
             channel_kind: ChannelKind::TokioMpsc {
-                bound: Some(detected_bound.unwrap_or(4)),
+                bound: Some(detected_bounds.tokio_mpsc.unwrap_or(4)),
             },
             endpoint: ChannelEndpoint::Receiver,
             pair_key,

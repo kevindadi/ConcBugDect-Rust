@@ -441,11 +441,17 @@ impl<'tcx> PointerAnalysis<'tcx> {
     }
 
     fn apply_unknown(&mut self, pc: PendingCall<'tcx>) {
+        let fresh_ptr = pc
+            .mut_ref_args
+            .iter()
+            .any(|&m| m)
+            .then(|| self.fresh_temp_loc());
         let nodes = CallNodes {
             dest: pc.dest,
             args: pc.args,
             mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,
+            fresh_ptr,
         };
         self.registry.apply_unknown(&nodes, &mut self.constraints);
     }
@@ -711,7 +717,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     // those destinations so e.g. a `Condvar::new()` result can
                     // be matched to the `&Condvar` reference inside a spawned
                     // closure that dereferences the shared `Arc`.
-                    if result.points_to(id).is_empty() {
+                    // Only fall back to `stored_into` when no calling context resolved
+                    // a real pointee; otherwise an empty `Context::empty()` stub leaks
+                    // value-flow into shared callees (e.g. `Mutex::lock`) and merges
+                    // distinct parameters.
+                    if base_pointees.is_empty() && result.points_to(id).is_empty() {
                         keys.extend(self.stored_into(id));
                     }
                 }

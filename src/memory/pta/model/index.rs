@@ -49,6 +49,7 @@ mod tests {
             args: smallvec![Some(2u32), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap: 9,
+            fresh_ptr: None,
         };
         let mut cs = ConstraintSet::default();
         model.emit(&nodes, &mut cs);

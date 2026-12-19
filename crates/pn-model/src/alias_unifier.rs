@@ -71,11 +71,24 @@ pub fn unify_alias_keys_tracked(
     }
 
     for group in by_local.values() {
+        let mut distinct_fields: SmallVec<[u32; 4]> = SmallVec::new();
+        for &idx in group {
+            if let Some(f) = candidates[idx].field
+                && !distinct_fields.contains(&f)
+            {
+                distinct_fields.push(f);
+            }
+        }
+        let multi_field = distinct_fields.len() >= 2;
         for i in 0..group.len() {
             for j in (i + 1)..group.len() {
                 let a = &candidates[group[i]];
                 let b = &candidates[group[j]];
-                let field_conflict = matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
+                let field_conflict = if multi_field {
+                    a.field != b.field
+                } else {
+                    matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2)
+                };
                 let arr_conflict =
                     matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
                 if !field_conflict && !arr_conflict {
@@ -91,7 +104,9 @@ pub fn unify_alias_keys_tracked(
                 let a = &candidates[group[i]];
                 let b = &candidates[group[j]];
                 let field_conflict = matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
-                if !field_conflict {
+                let arr_conflict =
+                    matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
+                if !field_conflict && !arr_conflict {
                     uf.union(keys[group[i]], keys[group[j]]);
                 }
             }

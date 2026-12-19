@@ -109,6 +109,7 @@ mod tests {
             args: smallvec![Some(3u32), Some(4u32), None],
             mut_ref_args: smallvec![false, true, false],
             fresh_heap: 9,
+            fresh_ptr: None,
         };
         let mut cs = ConstraintSet::default();
         model.emit(&nodes, &mut cs);
@@ -149,6 +150,7 @@ mod tests {
             args: smallvec![Some(atomic_ref), Some(stored_ptr), None],
             mut_ref_args: smallvec![false, true, false],
             fresh_heap,
+            fresh_ptr: None,
         };
         AtomicPtrStoreModel.emit(&store_nodes, &mut cs);
 
@@ -157,6 +159,7 @@ mod tests {
             args: smallvec![Some(atomic_ref), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap,
+            fresh_ptr: None,
         };
         AtomicPtrLoadModel.emit(&load_nodes, &mut cs);
 

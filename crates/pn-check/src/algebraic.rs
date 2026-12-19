@@ -251,7 +251,6 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
                     continue;
                 }
 
-                normalize_row(&mut ny);
                 let mut dg = 0i128;
                 for &v in &ny {
                     if v != 0 {
@@ -336,7 +335,6 @@ pub struct StateEquationPruner<'a> {
     net: &'a CompiledNet,
     conservative_net: bool,
     trans_effects: Vec<Vec<(usize, i64)>>,
-    has_cap_clamping_risk: bool,
 }
 
 impl<'a> StateEquationPruner<'a> {
@@ -347,21 +345,21 @@ impl<'a> StateEquationPruner<'a> {
                 NetArcKind::Reset | NetArcKind::BroadcastTo(_)
             )
         });
-        let has_cap_clamping_risk = net.places.iter().any(|p| p.capacity.is_some());
         let trans_effects = net_trans_effects(net);
         Self {
             net,
             conservative_net: !has_reset_or_broadcast,
             trans_effects,
-            has_cap_clamping_risk,
         }
     }
 
     /// Checks whether a conjunctive target marking constraint `M[p] >= min_tokens` for every
-    /// `(p, min_tokens)` pair is feasible under the state equation `M_0 + C^T x = M`, `x >= 0`.
+    /// `(p, min_tokens)` pair is feasible under the state equation `M_0 + C^T x - drain = M`,
+    /// `x >= 0`, `drain >= 0`.
     ///
-    /// Returns `PruneVerdict::VerifiedUnreachable` **only** when the net has no `Reset` /
-    /// `BroadcastTo` arcs and no capacity clamping risk, and `microlp` proves infeasibility.
+    /// Bounded places (`capacity: Some(cap)`) include a nonnegative `drain` slack variable so
+    /// capacity clamping remains soundly over-approximated. Returns `PruneVerdict::VerifiedUnreachable`
+    /// only when the net has no `Reset` / `BroadcastTo` arcs and `microlp` proves infeasibility.
     pub fn check_places_ge(&self, targets: &[(PlaceId, u16)]) -> PruneVerdict {
         if targets.is_empty() {
             return PruneVerdict::ReachableRelaxation;
@@ -370,31 +368,6 @@ impl<'a> StateEquationPruner<'a> {
             return PruneVerdict::SkippedNonConservative {
                 reason: "net contains Reset or BroadcastTo non-linear arcs".to_string(),
             };
-        }
-        if self.has_cap_clamping_risk {
-            //Wait: only skip if a capped place might actually overflow and lose tokens;
-            //Wait: in Petri nets in this tool, Mutex/RwLock/Channel pools start at capacity and
-            //always consume before releasing unless bug causes over-release. Still, capacity
-            //guards could silently clamp excess outputs. To stay sound unless place has no cap,
-            //wait: let's check if ANY place has more output weight capacity than its initial/pool!
-            //Actually, capacity clamping ONLY reduces tokens, so if an LP with `M[p] <= cap`
-            //or without upper cap is infeasible... wait: clamping *drops* tokens (equivalent to
-            //a sink transition!), which means an extra transition exists! So if `capacity.is_some()`
-            //cannot be exceeded (1-safe lock pool with matching acquire/release), or if we stay
-            //conservative on capacity, let's check: only mark places with `capacity.is_some()` as
-            //allowing an implicit drain variable? Even better: in `StateEquationPruner`, we only
-            //trust infeasibility when we don't clamp, OR we allow drain slack variables on capped
-            //places that aren't Wait/Control places? Wait: even simpler! Only Control/Wait places
-            //ever have `capacity: None` in our compiler (actually let's check: wait, `Control` places
-            //have `capacity: None`, `ResourcePool` places have `capacity: Some(cap)`).
-            //If `ResourcePool` only clamps on overflow (which increases/drops tokens), wait: if we
-            //just check `!has_reset_or_broadcast` vs `has_cap_clamping_risk`: if all targets are
-            //unchecked `capacity: None` AND no capped place can help? Wait: if a resource pool
-            //clamps excess tokens, that can only REDUCE resource tokens (which could unblock an
-            //inhibitor arc or shrink pool). Wait: `StateEquationPruner` ignores inhibitor arcs anyway,
-            //and adding a nonnegative drain slack `s_p >= 0` for each capped place models capacity
-            //overflow loss (`M = M_0 + C^T x - s`) soundly! That way, even with capped resource
-            //pools, LP infeasibility remains 100% mathematically sound!
         }
 
         let n_places = self.net.places.len();
@@ -526,5 +499,57 @@ mod tests {
             pruner.check_places_ge(&[(p_impossible, 1)]),
             PruneVerdict::VerifiedUnreachable { .. }
         ));
+    }
+
+    #[test]
+    fn farkas_p_semiflows_preserve_incidence_with_weighted_arcs() {
+        let mut b = NetBuilder::new();
+        let u = pn_ir::ExecUnitId(0);
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u), 6, None, SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u), 0, None, SourceAnchorId::NONE);
+        let p2 = b.add_place("p2".into(), PlaceRoleKind::Control(u), 0, None, SourceAnchorId::NONE);
+        let p3 = b.add_place("p3".into(), PlaceRoleKind::Control(u), 0, None, SourceAnchorId::NONE);
+
+        // t0: 2*p0 -> 2*p1 + 3*p2  (delta: p0=-2, p1=+2, p2=+3)
+        // Eliminating col t0 combines rows with gcd(ny)=2 that does not divide nd(p2)=3.
+        let t0 = b.add_transition("t0".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t0, 2);
+        b.add_output(t0, p1, 2);
+        b.add_output(t0, p2, 3);
+
+        // t1: 2*p1 + 3*p2 -> 2*p0 + 1*p3
+        let t1 = b.add_transition("t1".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t1, 2);
+        b.add_input(p2, t1, 3);
+        b.add_output(t1, p0, 2);
+        b.add_output(t1, p3, 1);
+
+        // t2: 1*p3 -> 1*p2 (makes p3 non-trivial while keeping weighted incidence)
+        let t2 = b.add_transition("t2".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p3, t2, 1);
+        b.add_output(t2, p2, 1);
+
+        // t3: 2*p2 -> 2*p0
+        let t3 = b.add_transition("t3".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p2, t3, 2);
+        b.add_output(t3, p0, 2);
+
+        let net = b.build();
+        let invs = p_semiflows(&net);
+        let effs = net_trans_effects(&net);
+        for inv in &invs {
+            for (ti, eff) in effs.iter().enumerate() {
+                let mut dot = 0i128;
+                for &(p, w) in &inv.weights {
+                    if let Some(&(_, d)) = eff.iter().find(|&&(ep, _)| ep == p.index()) {
+                        dot += w * i128::from(d);
+                    }
+                }
+                assert_eq!(
+                    dot, 0,
+                    "P-semiflow {inv:?} violates y^T C == 0 at transition {ti}: dot={dot}"
+                );
+            }
+        }
     }
 }

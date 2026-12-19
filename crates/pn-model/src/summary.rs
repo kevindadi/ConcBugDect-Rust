@@ -239,6 +239,7 @@ fn collect_non_summarizable(prog: &CirProgram) -> FxHashSet<u32> {
                 } => {
                     non_sum.insert(*c);
                     callees.push(*c);
+                    select_roots.insert(*c);
                 }
                 CirTerminator::OnceCall {
                     init_func: Some(c), ..

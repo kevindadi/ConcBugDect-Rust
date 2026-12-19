@@ -12,4 +12,4 @@ driver_crate = "realbug-tokio-issue6493"
 mode = "all"
 expected_rules = ["PN042", "PN001", "PN003"]
 expected_symbols = ["select_with_barrier", "peer_worker"]
-summary = "tokio::select! cancels a branch performing AtomicUsize write and Barrier::wait().await (PN042)"
+summary = "tokio::select! cancels a branch awaiting Barrier::wait().await (PN042)"

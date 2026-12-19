@@ -1097,3 +1097,184 @@ fn end_to_end_regression_suite() {
 
     let _ = std::fs::remove_dir_all(&out_root);
 }
+
+fn write_temp_crate(root: &Path, name: &str, deps: &str, main_rs: &str) -> PathBuf {
+    let dir = root.join(name);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("create temp crate src dir");
+    let cargo_toml = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\n{deps}\n"
+    );
+    std::fs::write(dir.join("Cargo.toml"), cargo_toml).expect("write temp Cargo.toml");
+    std::fs::write(src.join("main.rs"), main_rs).expect("write temp main.rs");
+    dir
+}
+
+#[test]
+fn precision_negative_regression_suite() {
+    let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
+    let path_env = augmented_path();
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_regression_target");
+    let src_root = std::env::temp_dir().join("conc_bug_dect_precision_src");
+    let out_root = std::env::temp_dir().join("conc_bug_dect_precision_out");
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+    std::fs::create_dir_all(&shared_target).expect("create shared target dir");
+    std::fs::create_dir_all(&src_root).expect("create temp src root");
+    std::fs::create_dir_all(&out_root).expect("create temp out root");
+
+    let cases: [(&str, &str, &str, &str); 4] = [
+        (
+            "disjoint-arg0-mutexes-ok",
+            "",
+            "deadlock",
+            r#"use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn lock_pair(a: &Mutex<i32>, b: &Mutex<i32>) {
+    let _g1 = a.lock().unwrap();
+    let _g2 = b.lock().unwrap();
+}
+
+fn main() {
+    let a = Arc::new(Mutex::new(0));
+    let b = Arc::new(Mutex::new(0));
+    let c = Arc::new(Mutex::new(0));
+    let d = Arc::new(Mutex::new(0));
+    let (a1, b1) = (Arc::clone(&a), Arc::clone(&b));
+    let (c1, d1) = (Arc::clone(&c), Arc::clone(&d));
+    let t1 = thread::spawn(move || lock_pair(&a1, &b1));
+    let t2 = thread::spawn(move || lock_pair(&d1, &c1));
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+        ),
+        (
+            "tokio-spawn-blocking-ok",
+            "tokio = { version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"sync\", \"time\"] }",
+            "async",
+            r#"#[tokio::main]
+async fn main() {
+    let h = tokio::task::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    });
+    let _ = h.await;
+}
+"#,
+        ),
+        (
+            "condvar-wait-unwrap-ok",
+            "",
+            "deadlock",
+            r#"use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let p2 = Arc::clone(&pair);
+    let t = thread::spawn(move || {
+        let (lock, cvar) = &*p2;
+        let mut started = lock.lock().unwrap();
+        *started = true;
+        cvar.notify_one();
+    });
+    let (lock, cvar) = &*pair;
+    let mut started = lock.lock().unwrap();
+    while !*started {
+        started = cvar.wait(started).unwrap();
+    }
+    drop(started);
+    let _ = t.join();
+}
+"#,
+        ),
+        (
+            "custom-load-not-atomic-ok",
+            "",
+            "atomic",
+            r#"use std::sync::Arc;
+use std::thread;
+
+struct Custom(usize);
+impl Custom {
+    fn load(&self, x: usize) -> usize {
+        self.0 + x
+    }
+    fn store(&self, _x: usize, _y: usize) {}
+}
+
+fn main() {
+    let c = Arc::new(Custom(1));
+    let c2 = Arc::clone(&c);
+    let t = thread::spawn(move || {
+        let _ = c2.load(0);
+        c2.store(1, 0);
+    });
+    let _ = c.load(0);
+    c.store(2, 0);
+    let _ = t.join();
+}
+"#,
+        ),
+    ];
+
+    for (name, deps, mode, src) in cases {
+        let crate_dir = write_temp_crate(&src_root, name, deps, src);
+        let manifest = crate_dir.join("Cargo.toml");
+        let report_dir = out_root.join(name);
+        std::fs::create_dir_all(&report_dir).expect("create report dir");
+        let pn_flags = format!(
+            "-m {mode} -p {name} --pn-analysis-dir {}",
+            to_forward_slashes(&out_root)
+        );
+        let output = Command::new("cargo")
+            .args(["build", "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .env("RUSTC_WRAPPER", &pn_bin)
+            .env("PN_FLAGS", &pn_flags)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run cargo build for {name}: {e}"));
+        assert!(
+            output.status.success(),
+            "cargo build failed for `{name}`:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report_path = out_root.join(name).join("report.txt");
+        let report_txt = std::fs::read_to_string(&report_path).unwrap_or_else(|e| {
+            panic!("missing report.txt for `{name}`: {e}")
+        });
+        let bug_count = parse_bug_count(&report_txt)
+            .unwrap_or_else(|| panic!("missing Bug count in report for `{name}`:\n{report_txt}"));
+        eprintln!("[precision] {name:<32} mode={mode:<8} -> Bug count: {bug_count}");
+        if name == "tokio-spawn-blocking-ok" {
+            assert!(
+                !report_txt.contains("PN043"),
+                "expected no PN043 for `{name}`, got:\n{report_txt}"
+            );
+            assert_eq!(
+                bug_count, 0,
+                "expected 0 bugs for `{name}`, got {bug_count}:\n{report_txt}"
+            );
+        } else if name == "condvar-wait-unwrap-ok" {
+            // `while !*started` intentionally over-approximates mutex-guarded data
+            // conditions (so `PN005`/`PN001` may fire), while `cvar.wait(started).unwrap()`
+            // must never emit a spurious `PN004` double-lock.
+            assert!(
+                !report_txt.contains("PN004") && !report_txt.contains("Double-lock"),
+                "expected no PN004 double-lock for `{name}`, got:\n{report_txt}"
+            );
+        } else {
+            assert_eq!(
+                bug_count, 0,
+                "expected 0 bugs for `{name}`, got {bug_count}:\n{report_txt}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+}

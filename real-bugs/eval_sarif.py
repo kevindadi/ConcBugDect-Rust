@@ -150,26 +150,39 @@ def evaluate_run(args: argparse.Namespace) -> dict:
             if not target_symbols:
                 symbol_matched = True
                 continue
-            parts: list[str] = []
+            sym_parts: list[str] = []
+            uri_parts: list[str] = []
             msg_text = res.get("message", {}).get("text", "")
             if msg_text:
-                parts.append(norm_slashes(msg_text))
+                sym_parts.append(norm_slashes(msg_text))
             for loc in res.get("locations", []) or []:
                 lmsg = loc.get("message", {}).get("text", "")
                 if lmsg:
-                    parts.append(norm_slashes(lmsg))
+                    sym_parts.append(norm_slashes(lmsg))
                 phys = loc.get("physicalLocation", {}) or {}
                 uri = phys.get("artifactLocation", {}).get("uri", "")
                 if uri:
-                    parts.append(norm_slashes(uri))
+                    uri_parts.append(norm_slashes(uri))
                 start_line = (phys.get("region", {}) or {}).get("startLine")
                 if uri and start_line:
                     resolved = uri if os.path.isabs(uri) else os.path.join(case_dir, uri)
                     ctx = enclosing_context(resolved, start_line)
-                    parts.extend(ctx)
-            haystack = "\n".join(parts)
+                    sym_parts.extend(ctx)
+            sym_haystack = "\n".join(sym_parts)
+            uri_haystack = "\n".join(uri_parts)
             for sym in target_symbols:
-                if norm_slashes(sym) in haystack:
+                norm_sym = norm_slashes(sym)
+                if "/" in norm_sym or norm_sym.endswith(".rs"):
+                    hit = norm_sym in uri_haystack or norm_sym in sym_haystack
+                else:
+                    hit = (
+                        re.search(
+                            rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])",
+                            sym_haystack,
+                        )
+                        is not None
+                    )
+                if hit:
                     symbol_matched = True
                     if sym not in matched_sym_set:
                         matched_sym_set.add(sym)
@@ -193,6 +206,8 @@ def evaluate_run(args: argparse.Namespace) -> dict:
     else:
         status = "DETECTED_OTHER"
 
+    unexpected_rules = sorted(r for r in rules_found if r not in expected_set)
+
     return {
         "id": case["id"],
         "tier": case.get("tier", "core"),
@@ -209,6 +224,7 @@ def evaluate_run(args: argparse.Namespace) -> dict:
         "status": status,
         "bug_count": bug_count,
         "rules_found": rules_found,
+        "unexpected_rules": unexpected_rules,
         "places": metrics.get("places"),
         "transitions": metrics.get("transitions"),
         "state_classes": metrics.get("state_classes"),
@@ -252,6 +268,17 @@ def summarize_results(args: argparse.Namespace) -> None:
             f"  {label:18s} ({len(rows):2d}): "
             + ", ".join(summary_parts)
         )
+
+    unexpected_rows = [r for r in data if r.get("unexpected_rules")]
+    if unexpected_rows:
+        print("")
+        print(f"=== Runs With Unexpected Rules ({len(unexpected_rows)}) ===")
+        for r in unexpected_rows:
+            print(
+                f"  {r['id']:28s} | {r['role']:8s} | tier={r.get('tier', 'core'):7s} "
+                f"| unexpected={','.join(r.get('unexpected_rules') or [])} "
+                f"| expected={','.join(r.get('expected_rules') or [])}"
+            )
 
     backlog = [
         r

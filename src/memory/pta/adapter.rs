@@ -317,7 +317,9 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
             let is_empty_bm = bm.is_empty();
             out.insert_points_to(ak, bm);
 
-            if self.pta.tcx().is_mir_available(inst.def_id()) {
+            if (is_empty_bm || !self.pta.local_has_resolved_pointee(result, inst, ak.local))
+                && self.pta.tcx().is_mir_available(inst.def_id())
+            {
                 let tcx = self.pta.tcx();
                 let body = tcx.instance_mir(inst.def);
                 if body.source.promoted.is_none() {
@@ -336,7 +338,26 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                                 _ => ty,
                             };
                             let canon_ty = match inner_ty.kind() {
-                                TyKind::Adt(adt, _) => tcx.def_path_str(adt.did()),
+                                TyKind::Adt(adt, args) => {
+                                    let outer = tcx.def_path_str(adt.did());
+                                    let is_wrapper = matches!(
+                                        outer.as_str(),
+                                        "alloc::sync::Arc"
+                                            | "std::sync::Arc"
+                                            | "alloc::rc::Rc"
+                                            | "std::rc::Rc"
+                                            | "alloc::boxed::Box"
+                                            | "std::boxed::Box"
+                                    );
+                                    if is_wrapper
+                                        && let Some(first_ty) = args.types().next()
+                                        && let TyKind::Adt(inner_adt, _) = first_ty.kind()
+                                    {
+                                        format!("{outer}<{}>", tcx.def_path_str(inner_adt.did()))
+                                    } else {
+                                        outer
+                                    }
+                                }
                                 _ => format!("{:?}", tcx.erase_and_anonymize_regions(inner_ty)),
                             };
                             format!("arg:{pos}:poly:{canon_ty}")
@@ -346,16 +367,12 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(tp_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
-                    } else if is_empty_bm
-                        || !self.pta.local_has_resolved_pointee(result, inst, ak.local)
+                    } else if let Some(proj_key) =
+                        derive_indirect_resource_group_key(tcx, inst, body, local, ak.field)
                     {
-                        if let Some(proj_key) =
-                            derive_indirect_resource_group_key(tcx, inst, body, local, ak.field)
-                        {
-                            let next_tp = tparam_intern.len() as u32;
-                            let gid = *tparam_intern.entry(proj_key).or_insert(next_tp);
-                            out.insert_type_param_group(ak, gid);
-                        }
+                        let next_tp = tparam_intern.len() as u32;
+                        let gid = *tparam_intern.entry(proj_key).or_insert(next_tp);
+                        out.insert_type_param_group(ak, gid);
                     }
                 }
             }

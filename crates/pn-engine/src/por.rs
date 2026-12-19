@@ -1,5 +1,5 @@
 use fixedbitset::FixedBitSet;
-use pn_ir::{CompiledNet, ExecUnitId, NetArcKind, PlaceId, PlaceRoleKind, TransId};
+use pn_ir::{CompiledNet, ExecUnitId, NetArcKind, PlaceId, PlaceRoleKind, ResourceId, SemanticAction, TransId};
 use rustc_hash::FxHashMap;
 
 /// Partial-order reduction mode tailored to the checked property class.
@@ -92,17 +92,42 @@ impl StaticPor {
             }
         };
 
+        let mut shm_by_res: FxHashMap<ResourceId, Vec<(TransId, bool /*is_write*/)>> =
+            FxHashMap::default();
         for t in &net.transitions {
+            if let SemanticAction::SharedMem(evs) = &t.action {
+                for ev in evs {
+                    shm_by_res
+                        .entry(ev.res)
+                        .or_default()
+                        .push((t.id, ev.is_write));
+                }
+            }
             for arc in net.arcs_of_trans(t.id) {
                 let mutates = !matches!(arc.kind, NetArcKind::Read(_));
                 by_place.entry(arc.place).or_default().push((t.id, mutates));
                 record_touch(arc.place, t.unit);
-                if matches!(arc.kind, NetArcKind::Input(_)) {
+                if matches!(
+                    arc.kind,
+                    NetArcKind::Input(_) | NetArcKind::Read(_) | NetArcKind::Inhibitor(_)
+                ) {
                     by_input_place.entry(arc.place).or_default().push(t.id);
                 }
                 if let NetArcKind::BroadcastTo(target) = arc.kind {
                     by_place.entry(target).or_default().push((t.id, true));
                     record_touch(target, t.unit);
+                }
+            }
+        }
+
+        for list in shm_by_res.values() {
+            for i in 0..list.len() {
+                let (t1, w1) = list[i];
+                for &(t2, w2) in &list[(i + 1)..] {
+                    if t1 != t2 && (w1 || w2) {
+                        dependent[t1.index()].insert(t2.index());
+                        dependent[t2.index()].insert(t1.index());
+                    }
                 }
             }
         }
@@ -360,5 +385,99 @@ trait TransIdExt {
 impl TransIdExt for TransId {
     fn id_u(self) -> usize {
         self.index()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_ir::{NetBuilder, SharedAccessEvent, SourceAnchorId};
+
+    #[test]
+    fn shared_mem_conflicting_transitions_are_dependent() {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let u1 = ExecUnitId(1);
+        let r = ResourceId(7);
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0e = b.add_place("p0e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p1e = b.add_place("p1e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let tw = b.add_transition(
+            "tw".into(),
+            Some(u0),
+            SemanticAction::SharedMem(vec![SharedAccessEvent {
+                res: r,
+                is_write: true,
+                bb: 0,
+                anchor: SourceAnchorId::NONE,
+            }]),
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p0, tw, 1);
+        b.add_output(tw, p0e, 1);
+
+        let tr = b.add_transition(
+            "tr".into(),
+            Some(u1),
+            SemanticAction::SharedMem(vec![SharedAccessEvent {
+                res: r,
+                is_write: false,
+                bb: 0,
+                anchor: SourceAnchorId::NONE,
+            }]),
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p1, tr, 1);
+        b.add_output(tr, p1e, 1);
+
+        let net = b.build();
+        let por = StaticPor::build(&net, &[]);
+        assert!(!por.are_independent(tw, tr));
+    }
+
+    #[test]
+    fn path_a_tracks_read_arc_conflict() {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p2 = b.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p3 = b.add_place("p3".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let r = b.add_place("r".into(), PlaceRoleKind::ResourcePool(ResourceId(0)), 0, Some(1), SourceAnchorId::NONE);
+        let u1 = ExecUnitId(1);
+        let u1_p = b.add_place("u1_p".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let u1_e = b.add_place("u1_e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t1 = b.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t1, 1);
+        b.add_output(t1, p2, 1);
+
+        // Visible transition guarding on Read(p1) + unavailable r.
+        let t_obs = b.add_transition(
+            "t_obs".into(),
+            Some(u0),
+            SemanticAction::AcquireEnter {
+                unit: u0,
+                res: ResourceId(0),
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_arc(p1, t_obs, NetArcKind::Read(1));
+        b.add_input(r, t_obs, 1);
+        b.add_output(t_obs, p3, 1);
+
+        let t_other = b.add_transition("t_other".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(u1_p, t_other, 1);
+        b.add_output(t_other, u1_e, 1);
+
+        let net = b.build();
+        let por = StaticPor::build(&net, &[]);
+        let ample = por.select_ample_for_mode(&[t1, t_other], &net, PorMode::Safety);
+        assert!(
+            !ample.contains(&t1) || ample.len() == 2,
+            "Path A must not select singleton {{t1}} when t_obs reads p1 and is disabled, got {ample:?}"
+        );
     }
 }

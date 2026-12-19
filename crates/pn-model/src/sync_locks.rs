@@ -220,9 +220,15 @@ impl PrimitiveModel for SyncLockModel {
                         .res
                         .held_guard_places
                         .get(&(ctx.func.id, *guard_key))
-                        .map(|hg| {
-                            ctx.net.add_output(enter_t, hg.place, 1);
-                            hg.place
+                        .map(|hg| hg.place)
+                        .or_else(|| {
+                            ctx.res
+                                .multi_guard_held
+                                .get(&(ctx.func.id, *guard_key))
+                                .and_then(|v| v.iter().find(|e| e.0 == res_id).map(|e| e.2))
+                        })
+                        .inspect(|&hp| {
+                            ctx.net.add_output(enter_t, hp, 1);
                         });
                     if ctx.opts.timer_ordering {
                         ctx.pending_contend_yields.push(PendingContendYield {
@@ -251,80 +257,149 @@ impl PrimitiveModel for SyncLockModel {
                 is_cleanup,
                 anchor,
             } if !kind.is_async() => {
-                let Some((res_id, pool_place, resolved_kind)) =
+                if let Some((res_id, pool_place, resolved_kind)) =
                     ctx.res.lock_guard_to_resource.get(guard_key).copied()
-                else {
-                    return false;
-                };
-                let effective_kind = if resolved_kind.is_rwlock() {
-                    *kind
+                {
+                    let effective_kind = if resolved_kind.is_rwlock() {
+                        *kind
+                    } else {
+                        resolved_kind
+                    };
+                    let is_write = effective_kind.is_write_or_exclusive();
+                    let weight = if effective_kind.is_rwlock() && is_write {
+                        ctx.opts.rwlock_capacity
+                    } else {
+                        1
+                    };
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_unlock"),
+                        Some(ctx.unit),
+                        SemanticAction::Release {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write,
+                            is_cleanup: *is_cleanup,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
+                        ctx.net.add_input(hg.place, t, 1);
+                    }
+                    ctx.net.add_output(t, pool_place, weight);
+                    ctx.connect_to_target(t, *target);
+                    true
+                } else if let Some(entries) =
+                    ctx.res.multi_guard_held.get(&(ctx.func.id, *guard_key))
+                {
+                    for (ci, &(res_id, pool_place, held_p, resolved_kind)) in
+                        entries.iter().enumerate()
+                    {
+                        if resolved_kind.is_async() {
+                            continue;
+                        }
+                        let effective_kind = if resolved_kind.is_rwlock() {
+                            *kind
+                        } else {
+                            resolved_kind
+                        };
+                        let is_write = effective_kind.is_write_or_exclusive();
+                        let weight = if effective_kind.is_rwlock() && is_write {
+                            ctx.opts.rwlock_capacity
+                        } else {
+                            1
+                        };
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_unlock_c{ci}"),
+                            Some(ctx.unit),
+                            SemanticAction::Release {
+                                unit: ctx.unit,
+                                res: res_id,
+                                is_write,
+                                is_cleanup: *is_cleanup,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.net.add_input(held_p, t, 1);
+                        ctx.net.add_output(t, pool_place, weight);
+                        ctx.connect_to_target(t, *target);
+                    }
+                    true
                 } else {
-                    resolved_kind
-                };
-                let is_write = effective_kind.is_write_or_exclusive();
-                let weight = if effective_kind.is_rwlock() && is_write {
-                    ctx.opts.rwlock_capacity
-                } else {
-                    1
-                };
-                let t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_unlock"),
-                    Some(ctx.unit),
-                    SemanticAction::Release {
-                        unit: ctx.unit,
-                        res: res_id,
-                        is_write,
-                        is_cleanup: *is_cleanup,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t, 1);
-                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *guard_key)) {
-                    ctx.net.add_input(hg.place, t, 1);
+                    false
                 }
-                ctx.net.add_output(t, pool_place, weight);
-                ctx.connect_to_target(t, *target);
-                true
             }
             CirTerminator::Drop {
                 local,
                 target,
                 anchor,
             } => {
-                // Check if dropped local is a plain sync guard.
+                // Check if dropped local is a plain sync guard (single or multi-target may-alias).
                 let gk = AliasKey::new(ctx.func.id, *local);
-                let Some((res_id, pool_place, kind)) =
+                if let Some((res_id, pool_place, kind)) =
                     ctx.res.lock_guard_to_resource.get(&gk).copied()
-                else {
-                    return false;
-                };
-                if kind.is_async() {
-                    return false;
-                }
-                let is_write = kind.is_write_or_exclusive();
-                let weight = if kind.is_rwlock() && is_write {
-                    ctx.opts.rwlock_capacity
+                {
+                    if kind.is_async() {
+                        return false;
+                    }
+                    let is_write = kind.is_write_or_exclusive();
+                    let weight = if kind.is_rwlock() && is_write {
+                        ctx.opts.rwlock_capacity
+                    } else {
+                        1
+                    };
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_drop_unlock"),
+                        Some(ctx.unit),
+                        SemanticAction::Release {
+                            unit: ctx.unit,
+                            res: res_id,
+                            is_write,
+                            is_cleanup: false,
+                        },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, t, 1);
+                    if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, gk)) {
+                        ctx.net.add_input(hg.place, t, 1);
+                    }
+                    ctx.net.add_output(t, pool_place, weight);
+                    ctx.connect_to_target(t, *target);
+                    true
+                } else if let Some(entries) = ctx.res.multi_guard_held.get(&(ctx.func.id, gk)) {
+                    let mut any_sync = false;
+                    for (ci, &(res_id, pool_place, held_p, kind)) in entries.iter().enumerate() {
+                        if kind.is_async() {
+                            continue;
+                        }
+                        any_sync = true;
+                        let is_write = kind.is_write_or_exclusive();
+                        let weight = if kind.is_rwlock() && is_write {
+                            ctx.opts.rwlock_capacity
+                        } else {
+                            1
+                        };
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_drop_unlock_c{ci}"),
+                            Some(ctx.unit),
+                            SemanticAction::Release {
+                                unit: ctx.unit,
+                                res: res_id,
+                                is_write,
+                                is_cleanup: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
+                        ctx.net.add_input(held_p, t, 1);
+                        ctx.net.add_output(t, pool_place, weight);
+                        ctx.connect_to_target(t, *target);
+                    }
+                    any_sync
                 } else {
-                    1
-                };
-                let t = ctx.net.add_transition(
-                    format!("{fn_name}_bb{bb}_drop_unlock"),
-                    Some(ctx.unit),
-                    SemanticAction::Release {
-                        unit: ctx.unit,
-                        res: res_id,
-                        is_write,
-                        is_cleanup: false,
-                    },
-                    *anchor,
-                );
-                ctx.net.add_input(bb_last, t, 1);
-                if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, gk)) {
-                    ctx.net.add_input(hg.place, t, 1);
+                    false
                 }
-                ctx.net.add_output(t, pool_place, weight);
-                ctx.connect_to_target(t, *target);
-                true
             }
             _ => false,
         }

@@ -120,6 +120,7 @@ mod tests {
             args: SmallVec::from_vec(vec![Some(arg_ptr)]),
             mut_ref_args: SmallVec::from_vec(vec![false]),
             fresh_heap: heap,
+            fresh_ptr: None,
         };
         registry.apply_unknown(&nodes, &mut cand_cs);
         let candidate = solve(&cand_cs, 4);

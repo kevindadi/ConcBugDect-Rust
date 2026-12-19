@@ -29,6 +29,10 @@ pub struct CallNodes {
     pub mut_ref_args: SmallVec<[bool; 4]>,
     /// A fresh allocation object available to conservative models.
     pub fresh_heap: LocId,
+    /// Optional dedicated pointer-variable node initialized solely to point at
+    /// `fresh_heap` so `UnknownModel` can emit `Store { dst: *mut_dst, src: fp }`
+    /// without feeding `nodes.dest` / `args` back into `*mut_dst`.
+    pub fresh_ptr: Option<LocId>,
 }
 
 /// A library/language call-semantics plugin.

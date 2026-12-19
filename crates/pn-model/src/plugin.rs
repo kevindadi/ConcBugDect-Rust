@@ -35,7 +35,7 @@ impl Default for LowerOptions {
             default_channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             model_unwind_cleanup: false,
             conservative_unknown_alias: true,
-            emit_atomic_ordering_segments: true,
+            emit_atomic_ordering_segments: false,
             emit_shared_mem: true,
             timer_ordering: false,
             model_weak_memory_store_buffer: true,
@@ -147,6 +147,8 @@ pub struct ResourceTable {
     pub func_summaries: FxHashMap<u32, FuncSummary>,
     pub cancellable_funcs: FxHashSet<u32>,
     pub held_guard_places: FxHashMap<(u32, AliasKey), HeldGuardMeta>,
+    pub multi_guard_held: FxHashMap<(u32, AliasKey), Vec<(ResourceId, PlaceId, PlaceId, LockKind)>>,
+    pub multi_permit_held: FxHashMap<(u32, AliasKey), Vec<(ResourceId, PlaceId, PlaceId, u16)>>,
     pub parked_waiter_places: FxHashMap<(u32, u32), ParkedWaiterMeta>,
     pub timer_site_places: FxHashMap<(ExecUnitId, u32, Option<usize>), TimerEpochSite>,
     pub unit_leading_timer: FxHashMap<ExecUnitId, (u32, u64, PlaceId)>,
@@ -333,6 +335,37 @@ impl<'a> LoweringCtx<'a> {
         self.return_trans = Some(ret_t);
         (join_p, ret_t)
     }
+
+    /// Returns a 1-safe place marked when either normal `c_end` or its paired panic
+    /// `unwind_end` is reached. If the callee cannot unwind, returns `c_end` directly.
+    pub fn merge_normal_and_unwind_end(
+        &mut self,
+        label: &str,
+        c_end: PlaceId,
+        anchor: SourceAnchorId,
+    ) -> PlaceId {
+        let Some(&u_end) = self.res.func_end_to_unwind_end.get(&c_end) else {
+            return c_end;
+        };
+        let done_p = self.add_control_place(format!("{label}_done"), anchor);
+        let t_ok = self.net.add_transition(
+            format!("{label}_norm"),
+            Some(self.unit),
+            SemanticAction::NoopControl,
+            anchor,
+        );
+        self.net.add_input(c_end, t_ok, 1);
+        self.net.add_output(t_ok, done_p, 1);
+        let t_unw = self.net.add_transition(
+            format!("{label}_unw"),
+            Some(self.unit),
+            SemanticAction::NoopControl,
+            anchor,
+        );
+        self.net.add_input(u_end, t_unw, 1);
+        self.net.add_output(t_unw, done_p, 1);
+        done_p
+    }
 }
 
 pub fn compile_cir_to_net(
@@ -487,6 +520,10 @@ pub fn compile_cir_to_net(
             ));
         }
     }
+
+    // Pre-allocate multi-target tracking places before lowering so LockAcquire / LockRelease /
+    // Drop / SemaphoreAcquire / SemaphoreRelease can run in any basic-block order.
+    prepare_multi_target_held_places(prog, &mut net, &mut res, opts);
 
     // 3. Lower each function's basic blocks.
     for func in &prog.funcs {
@@ -660,19 +697,21 @@ pub fn compile_cir_to_net(
                             SourceAnchorId::NONE,
                         )
                     };
-                    let p0 = ctx.predicate_places[&(decl.id, 0)];
-                    for v in 0..decl.num_variants {
-                        let pv = ctx.predicate_places[&(decl.id, v)];
-                        let ht = ctx.net.add_transition(
-                            format!("{fn_name}_pred{}_init_{v}", decl.id),
-                            Some(unit),
-                            SemanticAction::NoopControl,
-                            SourceAnchorId::NONE,
-                        );
-                        ctx.net.add_input(cur_pc, ht, 1);
-                        ctx.net.add_input(p0, ht, 1);
-                        ctx.net.add_output(ht, next_pc, 1);
-                        ctx.net.add_output(ht, pv, 1);
+                    for from_v in 0..decl.num_variants {
+                        let p_from = ctx.predicate_places[&(decl.id, from_v)];
+                        for to_v in 0..decl.num_variants {
+                            let p_to = ctx.predicate_places[&(decl.id, to_v)];
+                            let ht = ctx.net.add_transition(
+                                format!("{fn_name}_pred{}_init_{from_v}_to_{to_v}", decl.id),
+                                Some(unit),
+                                SemanticAction::NoopControl,
+                                SourceAnchorId::NONE,
+                            );
+                            ctx.net.add_input(cur_pc, ht, 1);
+                            ctx.net.add_input(p_from, ht, 1);
+                            ctx.net.add_output(ht, next_pc, 1);
+                            ctx.net.add_output(ht, p_to, 1);
+                        }
                     }
                     cur_pc = next_pc;
                 }
@@ -716,7 +755,7 @@ pub fn compile_cir_to_net(
         // contains an await/park suspension point, mark those side-effect transitions with a
         // 1-safe `UncommittedEffect` place cleared on normal `FuncReturn` (`D-001` `PN042`).
         if res.cancellable_funcs.contains(&func.id) {
-            attach_uncommitted_effects_for_unit(&mut net, unit, &fn_name);
+            attach_uncommitted_effects_for_unit(&mut net, db, unit, &fn_name);
         }
     }
 
@@ -880,20 +919,12 @@ fn prepare_select_cancellable_resources(
                 CirTerminator::LockAcquire {
                     kind,
                     guard_key,
-                    receiver_key,
+                    receiver_key: _,
                     anchor,
                     ..
                 } => {
-                    if let Some((res_id, pool_place, resolved_kind)) = res
-                        .lock_guard_to_resource
-                        .get(guard_key)
-                        .copied()
-                        .or_else(|| {
-                            res.lock_receiver_lookup
-                                .find_matches(receiver_key, &prog.pts)
-                                .into_iter()
-                                .next()
-                        })
+                    if let Some((res_id, pool_place, resolved_kind)) =
+                        res.lock_guard_to_resource.get(guard_key).copied()
                     {
                         let eff = if resolved_kind.is_rwlock() {
                             *kind
@@ -966,7 +997,7 @@ fn prepare_select_cancellable_resources(
                     }
                 }
                 CirTerminator::SemaphoreAcquire {
-                    sem_key,
+                    sem_key: _,
                     permit_key,
                     permits,
                     anchor,
@@ -976,12 +1007,6 @@ fn prepare_select_cancellable_resources(
                         .semaphore_permit_to_resource
                         .get(permit_key)
                         .map(|(r, p, _)| (*r, *p))
-                        .or_else(|| {
-                            res.semaphore_lookup
-                                .find_matches(sem_key, &prog.pts)
-                                .into_iter()
-                                .next()
-                        })
                     {
                         res.held_guard_places
                             .entry((func.id, *permit_key))
@@ -1069,8 +1094,53 @@ fn finalize_select_cancellations(
         return;
     }
 
-    // Collect HeldGuard and ParkedWaiter items sorted deterministically.
+    // Collect HeldGuard (including multi-target may-alias candidates) and ParkedWaiter items sorted deterministically.
     let mut all_held: Vec<HeldGuardMeta> = res.held_guard_places.values().cloned().collect();
+    for (&(fid, gk), entries) in &res.multi_guard_held {
+        if let Some(&(_, _, u)) = res.func_places.get(&fid)
+            && res.cancellable_funcs.contains(&fid)
+        {
+            for &(res_id, pool, held_p, kind) in entries {
+                let is_write = kind.is_write_or_exclusive();
+                let weight = if kind.is_rwlock() && is_write {
+                    net.places()
+                        .get(pool.index())
+                        .and_then(|p| p.capacity)
+                        .unwrap_or(DEFAULT_RWLOCK_CAPACITY)
+                } else {
+                    1
+                };
+                all_held.push(HeldGuardMeta {
+                    func_id: fid,
+                    guard_key: gk,
+                    place: held_p,
+                    unit: u,
+                    res: res_id,
+                    pool,
+                    weight,
+                    is_write,
+                });
+            }
+        }
+    }
+    for (&(fid, pk), entries) in &res.multi_permit_held {
+        if let Some(&(_, _, u)) = res.func_places.get(&fid)
+            && res.cancellable_funcs.contains(&fid)
+        {
+            for &(res_id, pool, held_p, permits) in entries {
+                all_held.push(HeldGuardMeta {
+                    func_id: fid,
+                    guard_key: pk,
+                    place: held_p,
+                    unit: u,
+                    res: res_id,
+                    pool,
+                    weight: permits,
+                    is_write: true,
+                });
+            }
+        }
+    }
     all_held.sort_unstable_by_key(|h| h.place.0);
 
     let mut all_parked: Vec<ParkedWaiterMeta> = res.parked_waiter_places.values().cloned().collect();
@@ -2352,13 +2422,17 @@ fn lower_inline_graph(
 
 fn attach_uncommitted_effects_for_unit(
     net: &mut NetBuilder,
+    db: &DiagnosticDb,
     unit: ExecUnitId,
     fn_name: &str,
 ) {
-    let mut has_suspend = false;
     let mut effect_trans: Vec<(TransId, SourceAnchorId)> = Vec::new();
     let mut return_trans: Vec<TransId> = Vec::new();
+    let mut suspend_trans: FxHashSet<TransId> = FxHashSet::default();
+    let mut place_to_unit_trans: FxHashMap<PlaceId, Vec<TransId>> = FxHashMap::default();
+    let mut trans_out_places: FxHashMap<TransId, Vec<PlaceId>> = FxHashMap::default();
 
+    let mut unit_ret_trans: FxHashSet<TransId> = FxHashSet::default();
     for t in net.transitions() {
         if t.unit != Some(unit) {
             continue;
@@ -2367,7 +2441,20 @@ fn attach_uncommitted_effects_for_unit(
             SemanticAction::SuspendAwait { .. }
             | SemanticAction::TimerWait { .. }
             | SemanticAction::WaitPark { .. } => {
-                has_suspend = true;
+                suspend_trans.insert(t.id);
+            }
+            SemanticAction::AcquireTry { res, .. } => {
+                if db.resource(*res).is_some_and(|r| {
+                    matches!(
+                        r.kind,
+                        pn_ir::ResourceKind::AsyncMutex
+                            | pn_ir::ResourceKind::AsyncRwLock { .. }
+                            | pn_ir::ResourceKind::Semaphore { .. }
+                            | pn_ir::ResourceKind::ChannelBounded { .. }
+                    )
+                }) {
+                    suspend_trans.insert(t.id);
+                }
             }
             SemanticAction::AtomicStore { .. }
             | SemanticAction::AtomicRmw { .. }
@@ -2380,16 +2467,84 @@ fn attach_uncommitted_effects_for_unit(
             }
             SemanticAction::FuncReturn { .. } => {
                 return_trans.push(t.id);
+                unit_ret_trans.insert(t.id);
             }
             _ => {}
         }
     }
 
-    if !has_suspend || effect_trans.is_empty() {
+    if suspend_trans.is_empty() || effect_trans.is_empty() {
         return;
     }
 
+    let unit_trans: FxHashSet<TransId> = net
+        .transitions()
+        .iter()
+        .filter(|t| t.unit == Some(unit) && !unit_ret_trans.contains(&t.id))
+        .map(|t| t.id)
+        .collect();
+    for arc in net.arcs() {
+        if !unit_trans.contains(&arc.trans) {
+            continue;
+        }
+        match arc.kind {
+            NetArcKind::Input(_) => {
+                place_to_unit_trans.entry(arc.place).or_default().push(arc.trans);
+            }
+            NetArcKind::Output(_) => {
+                if let Some(pm) = net.places().get(arc.place.index())
+                    && matches!(
+                        pm.role,
+                        PlaceRoleKind::Control(u)
+                            | PlaceRoleKind::ContendWait { unit: u, .. }
+                            | PlaceRoleKind::ParkWait { unit: u, .. }
+                            if u == unit
+                    )
+                {
+                    trans_out_places.entry(arc.trans).or_default().push(arc.place);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Attach `UncommittedEffect` only when a suspend point is actually reachable
+    // strictly after the side-effect transition (so mutations after the final `.await`
+    // remain cancel-safe).
     for (tid, anchor) in effect_trans {
+        let mut visited_places: FxHashSet<PlaceId> = FxHashSet::default();
+        let mut visited_trans: FxHashSet<TransId> = FxHashSet::default();
+        let mut q: VecDeque<PlaceId> = VecDeque::new();
+        if let Some(outs) = trans_out_places.get(&tid) {
+            for &p in outs {
+                if visited_places.insert(p) {
+                    q.push_back(p);
+                }
+            }
+        }
+        let mut reaches_suspend = false;
+        'bfs: while let Some(p) = q.pop_front() {
+            if let Some(ts) = place_to_unit_trans.get(&p) {
+                for &next_t in ts {
+                    if suspend_trans.contains(&next_t) {
+                        reaches_suspend = true;
+                        break 'bfs;
+                    }
+                    if visited_trans.insert(next_t)
+                        && let Some(outs) = trans_out_places.get(&next_t)
+                    {
+                        for &np in outs {
+                            if visited_places.insert(np) {
+                                q.push_back(np);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !reaches_suspend {
+            continue;
+        }
         let eff_p = net.add_place(
             format!("{fn_name}_eff_t{}", tid.0),
             PlaceRoleKind::UncommittedEffect { unit, site: tid.0 },
@@ -2400,6 +2555,114 @@ fn attach_uncommitted_effects_for_unit(
         net.add_output(tid, eff_p, 1);
         for &rt in &return_trans {
             net.add_arc(eff_p, rt, NetArcKind::Reset);
+        }
+    }
+}
+
+fn prepare_multi_target_held_places(
+    prog: &CirProgram,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    _opts: &LowerOptions,
+) {
+    for func in &prog.funcs {
+        let Some(&(_, _, unit)) = res.func_places.get(&func.id) else {
+            continue;
+        };
+        for block in &func.blocks {
+            match &block.term {
+                CirTerminator::LockAcquire {
+                    kind,
+                    guard_key,
+                    receiver_key,
+                    anchor,
+                    ..
+                } if !res.lock_guard_to_resource.contains_key(guard_key) => {
+                    let mut seen_res = FxHashSet::default();
+                    let mut cands = Vec::new();
+                    for m in res.lock_receiver_lookup.find_matches(receiver_key, &prog.pts) {
+                        if seen_res.insert(m.0) {
+                            cands.push(m);
+                            if cands.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    if !cands.is_empty() {
+                        let entry = res
+                            .multi_guard_held
+                            .entry((func.id, *guard_key))
+                            .or_default();
+                        for (res_id, pool_place, resolved_kind) in cands {
+                            if entry.iter().any(|e| e.0 == res_id) {
+                                continue;
+                            }
+                            let eff = if resolved_kind.is_rwlock() {
+                                *kind
+                            } else {
+                                resolved_kind
+                            };
+                            let held_p = net.add_place(
+                                format!(
+                                    "multi_held_u{}_r{}_l{}_{}",
+                                    unit.index(),
+                                    res_id.index(),
+                                    guard_key.local,
+                                    guard_key.field.unwrap_or(0)
+                                ),
+                                PlaceRoleKind::HeldGuard { unit, res: res_id },
+                                0,
+                                Some(1),
+                                *anchor,
+                            );
+                            entry.push((res_id, pool_place, held_p, eff));
+                        }
+                    }
+                }
+                CirTerminator::SemaphoreAcquire {
+                    sem_key,
+                    permit_key,
+                    permits,
+                    anchor,
+                    ..
+                } if !res.semaphore_permit_to_resource.contains_key(permit_key) => {
+                    let mut seen_res = FxHashSet::default();
+                    let mut cands = Vec::new();
+                    for m in res.semaphore_lookup.find_matches(sem_key, &prog.pts) {
+                        if seen_res.insert(m.0) {
+                            cands.push(m);
+                            if cands.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    if !cands.is_empty() {
+                        let entry = res
+                            .multi_permit_held
+                            .entry((func.id, *permit_key))
+                            .or_default();
+                        for (res_id, pool_place) in cands {
+                            if entry.iter().any(|e| e.0 == res_id) {
+                                continue;
+                            }
+                            let held_p = net.add_place(
+                                format!(
+                                    "multi_sem_held_u{}_r{}_l{}",
+                                    unit.index(),
+                                    res_id.index(),
+                                    permit_key.local
+                                ),
+                                PlaceRoleKind::HeldGuard { unit, res: res_id },
+                                0,
+                                Some(1),
+                                *anchor,
+                            );
+                            entry.push((res_id, pool_place, held_p, *permits));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

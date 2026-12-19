@@ -39,14 +39,29 @@ impl CallModel for UnknownModel {
                 });
             }
         }
+        let has_mut_ref = nodes
+            .args
+            .iter()
+            .enumerate()
+            .any(|(i, arg)| arg.is_some() && nodes.mut_ref_args.get(i) == Some(&true));
+        if has_mut_ref
+            && let Some(fp) = nodes.fresh_ptr
+        {
+            out.add(Constraint::AddressOf {
+                dst: fp,
+                obj: nodes.fresh_heap,
+            });
+        }
         for (i, arg) in nodes.args.iter().enumerate() {
             if nodes.mut_ref_args.get(i) == Some(&true)
                 && let Some(mut_dst) = arg
             {
-                out.add(Constraint::Store {
-                    dst: *mut_dst,
-                    src: nodes.fresh_heap,
-                });
+                if let Some(fp) = nodes.fresh_ptr {
+                    out.add(Constraint::Store {
+                        dst: *mut_dst,
+                        src: fp,
+                    });
+                }
                 for (j, other) in nodes.args.iter().enumerate() {
                     if j != i
                         && let Some(other_arg) = other
@@ -79,6 +94,7 @@ mod tests {
             args: smallvec![Some(1u32), None, Some(2u32)],
             mut_ref_args: smallvec![false, false, false],
             fresh_heap: 9,
+            fresh_ptr: None,
         };
         let mut cs = ConstraintSet::default();
         model.emit(&nodes, &mut cs);
@@ -119,6 +135,7 @@ mod tests {
             args: smallvec![Some(out_ref), Some(src_ptr)],
             mut_ref_args: smallvec![true, false],
             fresh_heap,
+            fresh_ptr: None,
         };
         model.emit(&nodes, &mut cs);
         cs.add(Constraint::Load {
@@ -129,5 +146,37 @@ mod tests {
         let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
         assert!(pts.points_to(out_slot).contains(&target_obj));
         assert!(pts.points_to(loaded_out).contains(&target_obj));
+    }
+
+    #[test]
+    fn unknown_writes_fresh_heap_into_single_mut_ref_slot() {
+        let model = UnknownModel;
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let ctx = Context::empty();
+        let dest = arena.var_ctx(ctx.clone(), 0, 0, empty);
+        let out_ref = arena.var_ctx(ctx.clone(), 0, 1, empty);
+        let out_slot = arena.var_ctx(ctx.clone(), 0, 2, empty);
+        let fresh_heap = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let fresh_ptr = arena.var_ctx(ctx, 0, 4, empty);
+
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf {
+            dst: out_ref,
+            obj: out_slot,
+        });
+        let nodes = CallNodes {
+            dest,
+            args: smallvec![Some(out_ref)],
+            mut_ref_args: smallvec![true],
+            fresh_heap,
+            fresh_ptr: Some(fresh_ptr),
+        };
+        model.emit(&nodes, &mut cs);
+        let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
+        assert!(
+            pts.points_to(out_slot).contains(&fresh_heap),
+            "1-arg &mut *mut T unknown call must write fresh_heap into *out"
+        );
     }
 }

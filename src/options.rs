@@ -2,9 +2,7 @@ use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 
-use crate::config::{
-    AliasUnknownPolicy, CrateExpandScope, LibAuditMode, PnConfig, ReportLevel,
-};
+use crate::config::{AliasUnknownPolicy, CrateExpandScope, LibAuditMode, PnConfig};
 use clap::{Arg, ArgGroup, Command};
 use rustc_session::EarlyDiagCtxt;
 
@@ -96,7 +94,6 @@ fn make_options_parser() -> clap::Command {
                     "dump_callgraph",
                     "dump_petrinet",
                     "dump_stategraph",
-                    "dump_unsafe",
                     "dump_points_to",
                     "dump_mir",
                 ])
@@ -121,12 +118,6 @@ fn make_options_parser() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
-            Arg::new("dump_unsafe")
-                .long("viz-unsafe")
-                .help("Generate unsafe operations report")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
             Arg::new("dump_points_to")
                 .long("viz-pointsto")
                 .help("Generate points-to relations report")
@@ -141,7 +132,7 @@ fn make_options_parser() -> clap::Command {
         .arg(
             Arg::new("dump_cir")
                 .long("viz-cir")
-                .help("Write cir.yaml (concurrency intermediate representation)")
+                .help("Write CIR debug dump (cir.txt)")
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
@@ -221,13 +212,6 @@ fn make_options_parser() -> clap::Command {
                 .value_name("POLICY")
                 .help("When alias analysis returns Unknown: conservative (treat as Possibly, sound) or optimistic (treat as Unlikely)")
                 .value_parser(["conservative", "optimistic"]),
-        )
-        .arg(
-            Arg::new("report_level")
-                .long("report-level")
-                .value_name("LEVEL")
-                .help("Report audience: developer (default, concise) or research (internal diagnostics)")
-                .value_parser(["developer", "research"]),
         )
         .arg(
             Arg::new("pta_k")
@@ -392,10 +376,9 @@ pub struct DumpOptions {
     pub dump_call_graph: bool,
     pub dump_petri_net: bool,
     pub dump_state_graph: bool,
-    pub dump_unsafe_info: bool,
     pub dump_points_to: bool,
     pub dump_mir: bool,
-    /// Emit `cir.yaml` (concurrency IR) alongside analysis outputs.
+    /// Emit `cir.txt` (concurrency IR debug dump) alongside analysis outputs.
     pub dump_cir: bool,
 }
 
@@ -416,7 +399,6 @@ impl Default for DumpOptions {
             dump_call_graph: false,
             dump_petri_net: false,
             dump_state_graph: false,
-            dump_unsafe_info: false,
             dump_points_to: false,
             dump_mir: false,
             dump_cir: false,
@@ -445,11 +427,12 @@ impl Options {
                 ErrorKind::DisplayHelp => {
                     e.exit();
                 }
-                // Unknown arguments are rustc flags — skip them and parse what remains.
+                // Unknown arguments are rustc flags — keep recognized PN flags and their values.
                 ErrorKind::UnknownArgument => {
                     log::debug!("Unknown PN arg (skipping, likely rustc arg): {}", e);
-                    make_options_parser()
-                        .get_matches_from(pn_args.iter().filter(|s| !s.starts_with('-')))
+                    let parser = make_options_parser();
+                    let kept = strip_unknown_flags(&parser, pn_args);
+                    parser.get_matches_from(kept)
                 }
                 _ => {
                     log::debug!("{e}");
@@ -517,7 +500,6 @@ impl Options {
             dump_call_graph: matches.get_flag("dump_callgraph"),
             dump_petri_net: matches.get_flag("dump_petrinet"),
             dump_state_graph: matches.get_flag("dump_stategraph"),
-            dump_unsafe_info: matches.get_flag("dump_unsafe"),
             dump_points_to: matches.get_flag("dump_points_to"),
             dump_mir: matches.get_flag("dump_mir"),
             dump_cir: matches.get_flag("dump_cir"),
@@ -580,12 +562,6 @@ impl Options {
             self.config.alias_unknown_policy = match policy.as_str() {
                 "optimistic" => AliasUnknownPolicy::Optimistic,
                 _ => AliasUnknownPolicy::Conservative,
-            };
-        }
-        if let Some(level) = matches.get_one::<String>("report_level") {
-            self.config.report_level = match level.as_str() {
-                "research" => ReportLevel::Research,
-                _ => ReportLevel::Developer,
             };
         }
         if let Some(&k) = matches.get_one::<usize>("pta_k") {
@@ -689,44 +665,66 @@ impl Options {
             base.join(current_crate_name)
         }
     }
+}
 
-    /// Infer crate name from rustc arguments when neither `-p` nor `-f` is set.
-    pub fn infer_crate_name_from_rustc_args(&mut self, rustc_args: &[String]) {
-        if !self.crate_name.is_empty() && self.crate_name != "main" {
-            return;
-        }
-        // Look for `--crate-name`.
-        if let Some(pos) = rustc_args.iter().position(|a| a == "--crate-name") {
-            if let Some(name) = rustc_args.get(pos + 1) {
-                self.crate_name = name.clone();
-                return;
+/// Filter `args` down to flags recognized by `cmd` (and their associated values)
+/// so unknown rustc flags do not strip valid PN flags during fallback parsing.
+fn strip_unknown_flags(cmd: &clap::Command, args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if let Some(rest) = tok.strip_prefix("--") {
+            let (name, has_inline_val) = match rest.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (rest, false),
+            };
+            if let Some(arg) = cmd.get_arguments().find(|a| a.get_long() == Some(name)) {
+                kept.push(tok.clone());
+                let takes_val = matches!(
+                    arg.get_action(),
+                    clap::ArgAction::Set | clap::ArgAction::Append
+                );
+                if takes_val && !has_inline_val && i + 1 < args.len() {
+                    i += 1;
+                    kept.push(args[i].clone());
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix('-')
+            && let Some(ch) = rest.chars().next()
+            && let Some(arg) = cmd.get_arguments().find(|a| a.get_short() == Some(ch))
+        {
+            kept.push(tok.clone());
+            let takes_val = matches!(
+                arg.get_action(),
+                clap::ArgAction::Set | clap::ArgAction::Append
+            );
+            if takes_val && rest.len() == ch.len_utf8() && i + 1 < args.len() {
+                i += 1;
+                kept.push(args[i].clone());
             }
         }
-        // Fall back to first `.rs` input path.
-        for arg in rustc_args {
-            if arg.ends_with(".rs") {
-                self.crate_name = std::path::Path::new(arg)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("main")
-                    .to_string();
-                return;
-            }
-        }
+        i += 1;
     }
+    kept
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ReportLevel;
 
     #[test]
-    fn parses_report_level_research_flag() {
+    fn unknown_flag_preserves_known_pn_flags() {
         let mut options = Options::default();
-        options.parse_from_args(&["--report-level".to_string(), "research".to_string()]);
+        options.parse_from_args(&[
+            "-m".to_string(),
+            "all".to_string(),
+            "--unknown-rustc-flag".to_string(),
+            "--por".to_string(),
+        ]);
 
-        assert_eq!(options.config.report_level, ReportLevel::Research);
+        assert_eq!(options.detector_kind, DetectorKind::All);
+        assert!(options.config.por_enabled);
     }
 
     #[test]

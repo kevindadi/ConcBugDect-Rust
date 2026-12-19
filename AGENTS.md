@@ -19,7 +19,7 @@ The codebase is strictly split across two boundaries:
 
 ## 2. Exact Codebase Terminology (Anti-Hallucination Reference)
 
-Do not assume names from older notes or comments (`src/frontend/mod.rs` still mentions `MirCir` in a doc comment). Always use the actual Rust symbols in the current workspace:
+Do not assume names from older notes or comments. Always use the actual Rust symbols in the current workspace:
 
 | Concept | Actual Symbol & Location | Common Misconception / Trap |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ Do not assume names from older notes or comments (`src/frontend/mod.rs` still me
 | `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | **Wired** in `condvar_sync.rs`, `tokio_async.rs`, `channels.rs`, & `explore.rs` |
 | `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `unify_alias_keys_tracked` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
 | Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Currently defaults to `false`; emits `CleanupPathSimplified` warnings when cleanup blocks/unwind edges are skipped |
-| Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-model/src/summary.rs`), `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) | Pure/InlineLeaf helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
+| Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-model/src/summary.rs`), `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) | `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
 | Structural & symbolic check | `analyze_deadlock_structurally`, `SymbolicBmc` (`crates/pn-check/src/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) and k-step `microlp` BMC |
 
 ---

@@ -619,6 +619,11 @@ fn apply_lock_action(
                 }
             }
         }
+        SemanticAction::SelectWinCancel {
+            cancelled_units, ..
+        } => {
+            next.retain(|e| !cancelled_units.contains(&e.unit));
+        }
         _ => {}
     }
     next

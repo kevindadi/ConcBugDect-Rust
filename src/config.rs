@@ -4,14 +4,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ReportLevel {
-    #[default]
-    Developer,
-    Research,
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PnConfig {
     /// State-space exploration cap. `None` means unbounded (risk of OOM on large crates).
@@ -68,8 +60,6 @@ pub struct PnConfig {
     /// `0` = context-insensitive; `1` (default) keeps the last call site.
     #[serde(default = "default_pta_k")]
     pub pta_k: usize,
-    #[serde(default)]
-    pub report_level: ReportLevel,
     /// Number of parallel worker threads for state-space exploration (`1` = sequential).
     #[serde(default = "default_threads")]
     pub threads: usize,
@@ -183,7 +173,6 @@ impl Default for PnConfig {
             blocking_syscall: default_blocking_syscall(),
             alias_unknown_policy: default_alias_unknown_policy(),
             pta_k: default_pta_k(),
-            report_level: ReportLevel::Developer,
             threads: default_threads(),
             state_eq_prune: true,
             timer_ordering: false,
@@ -295,7 +284,7 @@ fn default_scope_join() -> Vec<String> {
 
 fn default_async_spawn() -> Vec<String> {
     vec![
-        r"tokio[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
+        r"tokio[:a-zA-Z0-9_#\{\}]*::spawn(?:_local)?\b".to_string(),
         r"async_std[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
         r"smol[:a-zA-Z0-9_#\{\}]*::spawn".to_string(),
     ]

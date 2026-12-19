@@ -21,9 +21,6 @@ alias_unknown_policy = "conservative"
 # Call-site sensitivity depth (k-CFA) for the pointer-analysis engine; 0 = context-insensitive, 1 = default.
 pta_k = 1
 
-# ===== Report =====
-report_level = "developer"   # developer / research
-
 # ===== Concurrency API identification (regex lists) =====
 # Note: regexes contain `\{` / `\}` escapes which are invalid in TOML basic
 # strings, so they must be written as single-quoted literal strings.

@@ -146,14 +146,33 @@ impl PropertyPreservingReducer {
             if !has_special && !ins.is_empty() {
                 ins.sort_by_key(|x| x.0 .0);
                 outs.sort_by_key(|x| x.0 .0);
-                let has_alt_out = ins.iter().all(|&(p, _)| {
+                let has_alt_out = ins.iter().all(|&(p, w_self)| {
                     net.arcs_of_place(p).any(|a| {
-                        a.trans != t.id
-                            && !drop_trans.contains(&a.trans)
-                            && matches!(
+                        if a.trans == t.id
+                            || drop_trans.contains(&a.trans)
+                            || !matches!(
                                 a.kind,
                                 NetArcKind::Input(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_)
                             )
+                        {
+                            return false;
+                        }
+                        let mut alt_p_req = 0u16;
+                        for alt_arc in net.arcs_of_trans(a.trans) {
+                            match alt_arc.kind {
+                                NetArcKind::Inhibitor(_) => return false,
+                                NetArcKind::Input(w) | NetArcKind::Read(w) => {
+                                    if alt_arc.place != p {
+                                        return false;
+                                    }
+                                    alt_p_req = alt_p_req.max(w);
+                                }
+                                NetArcKind::Output(_)
+                                | NetArcKind::Reset
+                                | NetArcKind::BroadcastTo(_) => {}
+                            }
+                        }
+                        alt_p_req <= w_self
                     })
                 });
                 if ins == outs && has_alt_out {
@@ -438,5 +457,65 @@ impl PropertyPreservingReducer {
             ),
             new_vis,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_ir::{ExecUnitId, NetBuilder, SemanticAction, SourceAnchorId};
+
+    #[test]
+    fn remove_pure_self_loops_preserves_guarded_spin_wait() {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let p_spin = b.add_place(
+            "p_spin".into(),
+            PlaceRoleKind::Control(u0),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_ready = b.add_place(
+            "p_ready".into(),
+            PlaceRoleKind::Control(ExecUnitId(1)),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let p_end = b.add_place(
+            "p_end".into(),
+            PlaceRoleKind::FuncEnd(u0),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+
+        let t_spin = b.add_transition(
+            "t_spin".into(),
+            Some(u0),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_spin, t_spin, 1);
+        b.add_output(t_spin, p_spin, 1);
+
+        let t_exit = b.add_transition(
+            "t_exit".into(),
+            Some(u0),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_spin, t_exit, 1);
+        b.add_input(p_ready, t_exit, 1);
+        b.add_output(t_exit, p_end, 1);
+
+        let net = b.build();
+        let vis = VisibleSet::from_net(&net, &[], &[]);
+        let res = PropertyPreservingReducer::reduce(&net, &vis, false);
+        assert!(
+            res.net.transitions.iter().any(|t| t.name == "t_spin"),
+            "guarded spin-wait self-loop must not be removed when alt exit depends on another place"
+        );
     }
 }

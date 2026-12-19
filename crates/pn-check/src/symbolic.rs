@@ -230,14 +230,25 @@ fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet25
 
     let mut effects: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total_trans];
     let mut place_effects: Vec<Vec<(usize, f64)>> = vec![Vec::new(); net.places.len()];
+    let mut place_raw_outputs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); net.places.len()];
 
     for ti in 0..n_real_trans {
         let mut delta_by_p: Vec<(usize, i32)> = Vec::new();
+        let mut raw_out_by_p: Vec<(usize, u32)> = Vec::new();
         for arc in net.arcs_of_trans(pn_ir::TransId(ti as u32)) {
             let pi = arc.place.index();
             let d = match arc.kind {
                 NetArcKind::Input(w) => -(w as i32),
-                NetArcKind::Output(w) => w as i32,
+                NetArcKind::Output(w) => {
+                    if w > 0 {
+                        if let Some(entry) = raw_out_by_p.iter_mut().find(|(p, _)| *p == pi) {
+                            entry.1 += u32::from(w);
+                        } else {
+                            raw_out_by_p.push((pi, u32::from(w)));
+                        }
+                    }
+                    w as i32
+                }
                 NetArcKind::Read(_) => 0,
                 NetArcKind::Inhibitor(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_) => 0,
             };
@@ -255,6 +266,9 @@ fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet25
                 place_effects[pi].push((ti, d as f64));
             }
         }
+        for (pi, out_w) in raw_out_by_p {
+            place_raw_outputs[pi].push((ti, out_w as f64));
+        }
     }
 
     if let Some((ref inputs, es)) = st.restart_transition {
@@ -269,6 +283,7 @@ fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet25
         if !inputs.contains(&es) {
             effects[ti].push((es, 1.0));
             place_effects[es].push((ti, 1.0));
+            place_raw_outputs[es].push((ti, 1.0));
         }
     }
 
@@ -290,11 +305,26 @@ fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet25
         let m0 = f64::from(place.initial);
         let in_siphon = siphon.contains(pi);
 
-        // Only add capacity-clamping drain slack for places outside the siphon;
-        // capacity clamping (>= 1) cannot empty a place to 0.
-        if place.capacity.is_some() && !in_siphon {
-            let drain = problem.add_var(0.0, (0.0, f64::INFINITY));
-            terms.push((drain, -1.0));
+        // Model saturating capacity clamping soundly via a nonnegative drain slack.
+        // Inside a siphon, clamping can only discard tokens when a producing transition
+        // actually outputs into `pi`, so bound `drain <= sum_t raw_out(pi, t) * x_t`.
+        if place.capacity.is_some() {
+            if !in_siphon {
+                let drain = problem.add_var(0.0, (0.0, f64::INFINITY));
+                terms.push((drain, -1.0));
+            } else {
+                let out_terms: Vec<(Variable, f64)> = place_raw_outputs[pi]
+                    .iter()
+                    .filter_map(|&(ti, w)| x_vars[ti].map(|v| (v, -w)))
+                    .collect();
+                if !out_terms.is_empty() {
+                    let drain = problem.add_var(0.0, (0.0, f64::INFINITY));
+                    terms.push((drain, -1.0));
+                    let mut bound_terms = out_terms;
+                    bound_terms.push((drain, 1.0));
+                    problem.add_constraint(&bound_terms, ComparisonOp::Le, 0.0);
+                }
+            }
         }
 
         if terms.is_empty() {
@@ -340,9 +370,31 @@ pub fn analyze_deadlock_structurally(
         };
     }
 
+    for p in &net.places {
+        if p.capacity == Some(0) {
+            return SymbolicDeadlockVerdict::Inconclusive {
+                reason: format!("place '{}' has zero capacity", p.name),
+            };
+        }
+        if matches!(p.role, PlaceRoleKind::UnwindSink)
+            && net
+                .arcs_of_place(p.id)
+                .any(|a| matches!(a.kind, NetArcKind::Output(_)))
+        {
+            return SymbolicDeadlockVerdict::Inconclusive {
+                reason: "net contains unwind sink".to_string(),
+            };
+        }
+    }
+
     for arc in &net.arcs {
         match arc.kind {
             NetArcKind::Input(w) | NetArcKind::Read(w) if w == 1 => {}
+            NetArcKind::Output(0) => {
+                return SymbolicDeadlockVerdict::Inconclusive {
+                    reason: "zero-weight output arc".to_string(),
+                };
+            }
             NetArcKind::Output(_) => {}
             NetArcKind::Input(w) | NetArcKind::Read(w) => {
                 return SymbolicDeadlockVerdict::Inconclusive {
@@ -535,16 +587,17 @@ impl SymbolicBmc {
         let mut delta_of_place: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
 
         for (ti, t) in net.transitions.iter().enumerate() {
-            let mut pre_acc: Vec<(usize, u16)> = Vec::new();
+            let mut input_acc: Vec<(usize, u16)> = Vec::new();
+            let mut read_acc: Vec<(usize, u16)> = Vec::new();
             let mut delta_acc: Vec<(usize, i32)> = Vec::new();
             for arc in net.arcs_of_trans(t.id) {
                 let pi = arc.place.index();
                 match arc.kind {
                     NetArcKind::Input(w) => {
-                        if let Some(e) = pre_acc.iter_mut().find(|(p, _)| *p == pi) {
+                        if let Some(e) = input_acc.iter_mut().find(|(p, _)| *p == pi) {
                             e.1 = e.1.saturating_add(w);
                         } else {
-                            pre_acc.push((pi, w));
+                            input_acc.push((pi, w));
                         }
                         if let Some(e) = delta_acc.iter_mut().find(|(p, _)| *p == pi) {
                             e.1 -= i32::from(w);
@@ -553,10 +606,10 @@ impl SymbolicBmc {
                         }
                     }
                     NetArcKind::Read(w) => {
-                        if let Some(e) = pre_acc.iter_mut().find(|(p, _)| *p == pi) {
+                        if let Some(e) = read_acc.iter_mut().find(|(p, _)| *p == pi) {
                             e.1 = e.1.max(w);
                         } else {
-                            pre_acc.push((pi, w));
+                            read_acc.push((pi, w));
                         }
                     }
                     NetArcKind::Output(w) => {
@@ -567,6 +620,14 @@ impl SymbolicBmc {
                         }
                     }
                     NetArcKind::Inhibitor(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {}
+                }
+            }
+            let mut pre_acc: Vec<(usize, u16)> = input_acc;
+            for (pi, rw) in read_acc {
+                if let Some(e) = pre_acc.iter_mut().find(|(p, _)| *p == pi) {
+                    e.1 = e.1.max(rw);
+                } else {
+                    pre_acc.push((pi, rw));
                 }
             }
             for (pi, w) in pre_acc {
@@ -925,6 +986,65 @@ mod tests {
             SymbolicBmc::check_reachable_within_k(&net_reach, &[(goal_reach, 1)], 4),
             PruneVerdict::ReachableRelaxation,
             "genuinely reachable target (p_a=1) must remain ReachableRelaxation"
+        );
+    }
+
+    #[test]
+    fn siphon_trap_does_not_prove_deadlock_free_under_capacity_clamping() {
+        let db = DiagnosticDb::new();
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let es = b.add_place("es".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = b.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let r = b.add_place("r".into(), PlaceRoleKind::ResourcePool(ResourceId(0)), 1, Some(1), SourceAnchorId::NONE);
+        let ee = b.add_place("ee".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        b.entry_start = Some(es);
+        b.entry_end = Some(ee);
+
+        // t1 clamps r: 1 + 1 -> 1.
+        let t1 = b.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(es, t1, 1);
+        b.add_output(t1, p1, 1);
+        b.add_output(t1, r, 1);
+
+        // t2 consumes r -> 0.
+        let t2 = b.add_transition("t2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t2, 1);
+        b.add_input(r, t2, 1);
+        b.add_output(t2, p2, 1);
+
+        // t3 deadlocks because r == 0.
+        let t3 = b.add_transition("t3".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p2, t3, 1);
+        b.add_input(r, t3, 1);
+        b.add_output(t3, ee, 1);
+        b.add_output(t3, r, 1);
+
+        let net = b.build();
+        let verdict = analyze_deadlock_structurally(&net, &db);
+        assert!(
+            !matches!(verdict, SymbolicDeadlockVerdict::ProvenDeadlockFree { .. }),
+            "deadlocking net with capacity clamping must NOT be proven deadlock-free, got {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn symbolic_bmc_handles_read_plus_input_on_same_place() {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let p_in = b.add_place("p_in".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_goal = b.add_place("p_goal".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t = b.add_transition("t".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        // Place Read(1) before Input(1) to verify max(1, 1) == 1 (not 1 + 1 == 2).
+        b.add_arc(p_in, t, NetArcKind::Read(1));
+        b.add_input(p_in, t, 1);
+        b.add_output(t, p_goal, 1);
+        let net = b.build();
+        assert_eq!(
+            SymbolicBmc::check_reachable_within_k(&net, &[(p_goal, 1)], 1),
+            PruneVerdict::ReachableRelaxation,
+            "Read(1)+Input(1) on place with 1 token must remain enabled in SymbolicBmc"
         );
     }
 }

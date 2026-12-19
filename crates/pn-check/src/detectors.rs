@@ -1273,6 +1273,66 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
                 }
             }
         }
+
+        // Also detect partial channel shutdown hangs when an unrelated background loop keeps
+        // `deadlock_states` empty (`AG(waiting(u, res) -> EF(!waiting(u, res)))` fails).
+        for p in &ctx.net.places {
+            let PlaceRoleKind::ParkWait { unit, res } = p.role else {
+                continue;
+            };
+            if seen_hang.contains(&(unit, res)) || !live_senders_place.contains_key(&res) {
+                continue;
+            }
+            let wait_atom = CtlFormula::Atom(AtomPred::Waiting {
+                unit: UnitRef::Id(unit.0),
+                res: ResRef::Id(res.0),
+            });
+            let prop = CtlFormula::AG(Box::new(CtlFormula::Implies(
+                Box::new(wait_atom.clone()),
+                Box::new(CtlFormula::EF(Box::new(CtlFormula::Not(Box::new(wait_atom))))),
+            )));
+            let r = check_ctl(ctx, &prop, &[]);
+            if !r.holds {
+                let fail_s = r.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
+                if ctx.graph.can_reach_truncated_frontier(fail_s) {
+                    continue;
+                }
+                let toks = ctx.graph.state_tokens(fail_s);
+                let ls_p = live_senders_place[&res];
+                let items_empty = items_ready_place
+                    .get(&res)
+                    .is_none_or(|&ip| toks.get(ip.index()).copied().unwrap_or(0) == 0);
+                if toks.get(ls_p.index()).copied().unwrap_or(0) > 0
+                    && items_empty
+                    && seen_hang.insert((unit, res))
+                {
+                    let uname = unit_label(ctx.db, unit);
+                    let rname = res_label(ctx.db, res);
+                    out.push(CheckFinding {
+                        kind: FindingKind::ChannelShutdownHang { unit, res },
+                        severity: Severity::Error,
+                        title: format!(
+                            "Channel `{rname}` receiver hang in {uname} due to live `Sender`"
+                        ),
+                        summary: format!(
+                            "{uname} waits indefinitely for `{rname}` EOF because at least one `Sender` clone remains alive in a blocked/parent scope."
+                        ),
+                        hint: "Drop all unused `Sender` handles before awaiting receiver loop termination (`while let Some(_) = rx.recv().await`).".to_string(),
+                        spans: if p.anchor.is_valid() {
+                            vec![SpanLabel {
+                                anchor: p.anchor,
+                                label: format!("{uname} parked awaiting `{rname}` while `Sender` ref-count > 0"),
+                                primary: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        blocked_units: collect_blocked_snapshot(ctx, fail_s),
+                        trace: r.witness,
+                    });
+                }
+            }
+        }
     }
     out
 }

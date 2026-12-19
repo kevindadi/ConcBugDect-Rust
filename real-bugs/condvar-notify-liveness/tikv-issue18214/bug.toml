@@ -12,4 +12,4 @@ driver_crate = "realbug-tikv-issue18214"
 mode = "deadlock"
 expected_rules = ["PN001", "PN003", "PN004", "PN005"]
 expected_symbols = ["gc_a_round", "on_region_done"]
-summary = "Mutex + Condvar deadlock where gc_a_round holds current_tasks lock while waiting for callback on_region_done"
+summary = "Mutex deadlock where gc_a_round holds current_tasks lock while joining callback thread calling on_region_done"

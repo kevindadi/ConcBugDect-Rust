@@ -2,17 +2,17 @@
 
 > **Core Design Principle**: An untimed Place/Transition (P/T) net models execution speeds and scheduler delays as unconstrained non-deterministic interleavings (`[0, +∞)`), which is naturally a **sound over-approximation** for safety concurrency bugs—**provided every concurrency-relevant MIR construct is faithfully translated into the net**.
 >
-> This roadmap closes the remaining **under-approximation (False Negative / Unsoundness)** gaps in `MIR → MirCir → CompiledNet` without introducing any timed upper-bound assumptions.
+> This roadmap closes the remaining **under-approximation (False Negative / Unsoundness)** gaps in `MIR → CirProgram → CompiledNet` without introducing any timed upper-bound assumptions.
 
 ## Capability Checklist (Auto-Checked via CI Probes)
 
 > Items below carry machine-verifiable probes (`<!-- probe: ... -->`) evaluated automatically by [`scripts/sync_roadmap_checklist.py`](../scripts/sync_roadmap_checklist.py) and [`.github/workflows/roadmap-auto-check.yml`](../.github/workflows/roadmap-auto-check.yml) whenever implementation commits land on `roadmap/**` or `main`.
 
-- [x] **[S-001] Write-Preferring `RwLock` Sandwich Deadlock（写者优先 `RwLock` 读-写-读夹心死锁建模）** <!-- probe: id=S-001; all=symbol:crates/pn-ir/src/net.rs:WriterWaiting,test:crates/pn-model/src/lib.rs:rwlock_writer_preference_sandwich_deadlock -->
-- [x] **[S-002] Custom `Drop::drop` Glue Inlining & Unwind Cleanup Net（自定义 `Drop::drop` 胶水内联与 Panic 栈展开入网）** <!-- probe: id=S-002; all=symbol:crates/pn-ir/src/cir.rs:DropGlueCall,test:crates/pn-model/src/lib.rs:custom_drop_glue_lock_deadlock -->
-- [x] **[S-003] PTA-Driven Indirect Call & Escaped Closure Expansion（基于 PTA 指向集的动态分发/函数指针/逃逸闭包过近似展开）** <!-- probe: id=S-003; all=symbol:src/frontend/callgraph.rs:resolve_indirect_callees_via_pta,test:crates/pn-model/src/lib.rs:indirect_call_fanout_preserves_deadlock -->
-- [x] **[S-004] Bounded-Resource CFG Back-Edge Retention（有界资源循环回边与多轮迭代的 Sound 保留）** <!-- probe: id=S-004; all=symbol:src/config.rs:CycleRetentionPolicy,test:crates/pn-model/src/lib.rs:loop_backedge_detects_second_iteration_channel_deadlock -->
-- [x] **[S-005] Weak Memory (`Relaxed` / `Release-Acquire`) Store-Buffer Over-Approximation（弱内存序有界写缓冲过近似补齐）** <!-- probe: id=S-005; all=symbol:crates/pn-ir/src/net.rs:StoreBuffer,test:crates/pn-check/src/trace_automata.rs:weak_memory_relaxed_mp_detects_unsynchronized_race -->
+- [x] **[S-001] Write-Preferring `RwLock` Sandwich Deadlock** <!-- probe: id=S-001; all=symbol:crates/pn-ir/src/net.rs:WriterWaiting,test:crates/pn-model/src/lib.rs:rwlock_writer_preference_sandwich_deadlock -->
+- [x] **[S-002] Custom `Drop::drop` Glue Inlining & Unwind Cleanup Net** <!-- probe: id=S-002; all=symbol:crates/pn-ir/src/cir.rs:DropGlueCall,test:crates/pn-model/src/lib.rs:custom_drop_glue_lock_deadlock -->
+- [x] **[S-003] PTA-Driven Indirect Call & Escaped Closure Expansion** <!-- probe: id=S-003; all=symbol:src/frontend/callgraph.rs:resolve_indirect_callees_via_pta,test:crates/pn-model/src/lib.rs:indirect_call_fanout_preserves_deadlock -->
+- [x] **[S-004] Bounded-Resource CFG Back-Edge Retention** <!-- probe: id=S-004; all=symbol:src/config.rs:CycleRetentionPolicy,test:crates/pn-model/src/lib.rs:loop_backedge_detects_second_iteration_channel_deadlock -->
+- [x] **[S-005] Weak Memory (`Relaxed` / `Release-Acquire`) Store-Buffer Over-Approximation** (gated to `Atomic` / `All` / `Check` modes; `emit_atomic_ordering_segments` defaults to `false`) <!-- probe: id=S-005; all=symbol:crates/pn-ir/src/net.rs:StoreBuffer,test:crates/pn-check/src/trace_automata.rs:weak_memory_relaxed_mp_detects_unsynchronized_race -->
 
 ---
 

@@ -314,19 +314,14 @@ impl CompiledEngineNet {
     pub fn fire_enabled(&self, m: &CompactMarking, tid: TransId) -> CompactMarking {
         let ft = &self.transitions[tid.index()];
         let mut next = m.clone();
+        // 1. Consume inputs.
         for i in 0..self.layout.num_words {
-            next.bits[i] = (next.bits[i] & !ft.clr_words[i]) | ft.set_words[i];
+            next.bits[i] &= !ft.clr_words[i];
         }
         for op in &ft.multi_in {
             next.counts[op.slot] -= op.weight;
         }
-        for op in &ft.multi_out {
-            let sum = next.counts[op.slot].saturating_add(op.weight);
-            next.counts[op.slot] = match op.cap {
-                Some(c) => sum.min(c),
-                None => sum,
-            };
-        }
+        // 2. Apply resets and broadcasts to pre-output tokens.
         for &p in &ft.resets {
             next.set_tokens(&self.layout, p, 0);
         }
@@ -341,6 +336,17 @@ impl CompiledEngineNet {
                 }
                 next.set_tokens(&self.layout, b.dst, next_val);
             }
+        }
+        // 3. Produce outputs (clamped to place capacity).
+        for i in 0..self.layout.num_words {
+            next.bits[i] |= ft.set_words[i];
+        }
+        for op in &ft.multi_out {
+            let sum = next.counts[op.slot].saturating_add(op.weight);
+            next.counts[op.slot] = match op.cap {
+                Some(c) => sum.min(c),
+                None => sum,
+            };
         }
         next
     }
@@ -393,6 +399,8 @@ fn explore_sequential(
     let mut queue: VecDeque<(u32, FixedBitSet)> = VecDeque::from([(0u32, init_bs)]);
     let mut sleep_sets: HashMap<u32, HashSet<TransId>, FixedState> =
         HashMap::with_hasher(FixedState::default());
+    let mut emitted_edges: HashSet<(u32, u32, TransId), FixedState> =
+        HashSet::with_hasher(FixedState::default());
     if use_sleep_sets {
         sleep_sets.insert(0, HashSet::new());
     }
@@ -436,7 +444,9 @@ fn explore_sequential(
                     queue.push_back((id, next_bs));
                     id
                 };
-                edges.push((src_idx, target_idx, tid));
+                if !use_sleep_sets || emitted_edges.insert((src_idx, target_idx, tid)) {
+                    edges.push((src_idx, target_idx, tid));
+                }
             }
         } else {
             // Ample-set selection tailored to `por_mode`, plus strong C3 cycle proviso for
@@ -449,28 +459,26 @@ fn explore_sequential(
                 HashSet::new()
             };
 
-            let cycle_hit = if matches!(por_mode, PorMode::Branching | PorMode::Liveness) {
-                ample.len() < enabled.len()
-                    && ample.iter().any(|&tid| {
-                        let next_m = engine.fire_enabled(&current_marking, tid);
-                        seen.contains_key(&next_m)
-                    })
-            } else {
-                ample.len() < enabled.len()
-                    && ample.iter().all(|&tid| {
-                        let next_m = engine.fire_enabled(&current_marking, tid);
-                        seen.contains_key(&next_m)
-                    })
-            };
+            let cycle_hit = ample.len() < enabled.len()
+                && ample.iter().any(|&tid| {
+                    let next_m = engine.fire_enabled(&current_marking, tid);
+                    seen.contains_key(&next_m)
+                });
             if cycle_hit {
                 ample = enabled.clone();
             }
 
             let to_fire: Vec<TransId> = if use_sleep_sets {
-                ample
-                    .into_iter()
+                let filtered: Vec<TransId> = ample
+                    .iter()
+                    .copied()
                     .filter(|t| !sleep.contains(t))
-                    .collect()
+                    .collect();
+                if filtered.is_empty() && !ample.is_empty() {
+                    ample
+                } else {
+                    filtered
+                }
             } else {
                 ample
             };
@@ -518,7 +526,9 @@ fn explore_sequential(
                     queue.push_back((id, next_bs));
                     id
                 };
-                edges.push((src_idx, target_idx, tid));
+                if !use_sleep_sets || emitted_edges.insert((src_idx, target_idx, tid)) {
+                    edges.push((src_idx, target_idx, tid));
+                }
                 if use_sleep_sets {
                     sleep.insert(tid);
                 }
