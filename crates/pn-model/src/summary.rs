@@ -227,9 +227,11 @@ fn collect_non_summarizable(prog: &CirProgram) -> FxHashSet<u32> {
                         non_sum.insert(c);
                     }
                 }
-                CirTerminator::DropGlueCall { callee_func, .. } => {
-                    non_sum.insert(*callee_func);
-                    callees.push(*callee_func);
+                CirTerminator::DropGlueCall { callee_funcs, .. } => {
+                    for &cf in callee_funcs {
+                        non_sum.insert(cf);
+                        callees.push(cf);
+                    }
                 }
                 CirTerminator::AsyncTimeout {
                     inner_func: Some(c),

@@ -488,7 +488,7 @@ pub enum CirTerminator {
         anchor: SourceAnchorId,
     },
     DropGlueCall {
-        callee_func: u32,
+        callee_funcs: Vec<u32>,
         local: u32,
         is_cleanup: bool,
         target: Option<u32>,

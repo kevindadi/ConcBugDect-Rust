@@ -733,8 +733,8 @@ fn prepare_select_cancellable_resources(
                 CirTerminator::Call { callee_funcs, .. } => {
                     callees.extend(callee_funcs.iter().copied());
                 }
-                CirTerminator::DropGlueCall { callee_func, .. } => {
-                    callees.push(*callee_func);
+                CirTerminator::DropGlueCall { callee_funcs, .. } => {
+                    callees.extend(callee_funcs.iter().copied());
                 }
                 CirTerminator::AsyncTimeout {
                     inner_func: Some(fid),
@@ -1639,41 +1639,67 @@ fn lower_default_terminator(
             ctx.connect_to_target(t, *target);
         }
         CirTerminator::DropGlueCall {
-            callee_func,
+            callee_funcs,
             target,
             anchor,
             ..
         } => {
-            if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(callee_func) {
-                let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
-                    &format!("{fn_name}_bb{bb}_drop_glue"),
-                    bb_last,
-                    SemanticAction::NoopControl,
+            if callee_funcs.is_empty() {
+                let t = ctx.net.add_transition(
+                    format!("{fn_name}_bb{bb}_drop_glue_empty"),
+                    Some(ctx.unit),
                     SemanticAction::NoopControl,
                     *anchor,
-                    None,
-                    None,
                 );
-                ctx.net.add_output(enter_t, c_start, 1);
-                ctx.net.add_input(c_end, ret_t, 1);
-                ctx.connect_to_target(ret_t, *target);
+                ctx.net.add_input(bb_last, t, 1);
+                ctx.connect_to_target(t, *target);
                 return;
             }
-            let callee = ctx
-                .prog
-                .func(*callee_func)
-                .map(|f| ctx.db.resolve(f.def_path).to_string())
-                .unwrap_or_else(|| format!("func#{callee_func}"));
-            ctx.db
-                .push_warning(pn_ir::ApproximationWarning::OpaqueCalleeSkipped { callee });
-            let t = ctx.net.add_transition(
-                format!("{fn_name}_bb{bb}_drop_glue_opaque"),
-                Some(ctx.unit),
-                SemanticAction::NoopControl,
-                *anchor,
-            );
-            ctx.net.add_input(bb_last, t, 1);
-            ctx.connect_to_target(t, *target);
+            let mut cur_place = bb_last;
+            for (step, &callee_func) in callee_funcs.iter().enumerate() {
+                let is_last = step + 1 == callee_funcs.len();
+                let step_t = if let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&callee_func)
+                {
+                    let (enter_t, _, ret_t) = ctx.add_wait_ret_subnet(
+                        &format!("{fn_name}_bb{bb}_drop_glue_{step}"),
+                        cur_place,
+                        SemanticAction::NoopControl,
+                        SemanticAction::NoopControl,
+                        *anchor,
+                        None,
+                        None,
+                    );
+                    ctx.net.add_output(enter_t, c_start, 1);
+                    ctx.net.add_input(c_end, ret_t, 1);
+                    ret_t
+                } else {
+                    let callee = ctx
+                        .prog
+                        .func(callee_func)
+                        .map(|f| ctx.db.resolve(f.def_path).to_string())
+                        .unwrap_or_else(|| format!("func#{callee_func}"));
+                    ctx.db
+                        .push_warning(pn_ir::ApproximationWarning::OpaqueCalleeSkipped { callee });
+                    let t = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_drop_glue_opaque_{step}"),
+                        Some(ctx.unit),
+                        SemanticAction::NoopControl,
+                        *anchor,
+                    );
+                    ctx.net.add_input(cur_place, t, 1);
+                    t
+                };
+                if is_last {
+                    ctx.connect_to_target(step_t, *target);
+                } else {
+                    let next_p = ctx.add_control_place(
+                        format!("{fn_name}_bb{bb}_drop_glue_step{step}"),
+                        *anchor,
+                    );
+                    ctx.net.add_output(step_t, next_p, 1);
+                    cur_place = next_p;
+                }
+            }
         }
         CirTerminator::Fallthrough { target, label } => {
             let t = ctx.net.add_transition(

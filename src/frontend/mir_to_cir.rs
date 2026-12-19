@@ -2734,6 +2734,7 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
             let drop_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+            let mut callee_funcs: Vec<u32> = Vec::new();
             for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
                 tcx,
                 drop_typing_env,
@@ -2744,17 +2745,21 @@ fn lower_mir_terminator<'tcx>(
                 if let Some(inst) =
                     crate::util::safe_resolve_instance(tcx, drop_typing_env, dtor_did, dtor_substs)
                     && let Some(&fid) = func_id_by_def.get(&inst.def_id())
+                    && !callee_funcs.contains(&fid)
                 {
-                    *any_concurrent = true;
-                    return CirTerminator::DropGlueCall {
-                        callee_func: fid,
-                        local: place.local.as_u32(),
-                        is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
-                        target: Some(target.as_u32()),
-                        unwind: unwind_bb,
-                        anchor,
-                    };
+                    callee_funcs.push(fid);
                 }
+            }
+            if !callee_funcs.is_empty() {
+                *any_concurrent = true;
+                return CirTerminator::DropGlueCall {
+                    callee_funcs,
+                    local: place.local.as_u32(),
+                    is_cleanup: body.basic_blocks[bb_idx].is_cleanup,
+                    target: Some(target.as_u32()),
+                    unwind: unwind_bb,
+                    anchor,
+                };
             }
             CirTerminator::Drop {
                 local: place.local.as_u32(),
