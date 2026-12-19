@@ -1,0 +1,342 @@
+{
+  "bug_count": 2,
+  "crate_name": "tikv-wrapper",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 65,
+          "holding": [
+            0
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 65,
+          "label": "main (T1) blocked waiting for `RwLock_0`",
+          "primary": true
+        }
+      ],
+      "summary": "main (T1) holds [RwLock_0] and waits for `RwLock_0`",
+      "title": "Deadlock detected (1 execution unit(s) permanently blocked at S9)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S9",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 2
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 1
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 4
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 5
+          },
+          {
+            "from_state": 6,
+            "to_state": 7,
+            "trans": 6
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 8
+          }
+        ],
+        "terminal_state": 9
+      }
+    },
+    {
+      "blocked_units": [],
+      "hint": "Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.",
+      "kind": {
+        "DoubleLock": {
+          "res": 0,
+          "unit": 1
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 65,
+          "label": "re-entrant lock attempt on `RwLock_0`",
+          "primary": true
+        }
+      ],
+      "summary": "main (T1) attempts to re-acquire non-reentrant lock `RwLock_0` while already holding it.",
+      "title": "Double-lock on `RwLock_0` in main (T1)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Double-lock trigger step",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 2
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 1
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 4
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 5
+          },
+          {
+            "from_state": 6,
+            "to_state": 7,
+            "trans": 6
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 8
+          }
+        ],
+        "terminal_state": 9
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 2,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S9",
+      "steps": [
+        {
+          "anchor": 21,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:29:13",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 8,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:13:29",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (Foo::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 14,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:16:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (Foo::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 55,
+          "context_switch": true,
+          "description": "try read lock `RwLock_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 55,
+          "context_switch": false,
+          "description": "read-acquired `RwLock_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 5,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "read_lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": false,
+          "description": "try write/excl lock `RwLock_0`",
+          "formatted_loc": "src\\main.rs:19:19",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 9,
+          "trans": 8,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T1 (main)",
+          "holder_unit": 1,
+          "resource_name": "RwLock_0",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 2,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "Double-lock trigger step",
+      "steps": [
+        {
+          "anchor": 21,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:29:13",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 8,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:13:29",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (Foo::new)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 14,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:16:6",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (Foo::new)",
+          "verb": "return"
+        },
+        {
+          "anchor": 55,
+          "context_switch": true,
+          "description": "try read lock `RwLock_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 55,
+          "context_switch": false,
+          "description": "read-acquired `RwLock_0`",
+          "formatted_loc": "src\\main.rs:18:16",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 5,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "read_lock"
+        },
+        {
+          "anchor": 65,
+          "context_switch": false,
+          "description": "try write/excl lock `RwLock_0`",
+          "formatted_loc": "src\\main.rs:19:19",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 9,
+          "trans": 8,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

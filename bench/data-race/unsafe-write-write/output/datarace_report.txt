@@ -1,0 +1,36 @@
+=== ConcBugDetector Report ===
+Crate: unsafe-write-write
+Mode: DataRace
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=4, LP-pruned=0, check-time=0.64ms
+
+[PN010] Error: [#1] Data race on `shared#0` (write vs write)
+    ╭─[ src\main.rs:21:9 ]
+    │
+ 21 │         *ptr = 1;
+    │         ────┬───  
+    │             ╰───── concurrent write to `shared#0` by main::{closure#0} (T1)
+    │ 
+ 27 │         *ptr = 2;
+    │         ────┬───  
+    │             ╰───── conflicting write to `shared#0` by main::{closure#1} (T2)
+    │ 
+    │ Help: Protect shared accesses with a `Mutex`/`RwLock` or replace raw shared mutation with atomic operations.
+    │ 
+    │ Note: main::{closure#0} (T1) (write) and main::{closure#1} (T2) (write) can concurrently access shared location `shared#0` without mutual exclusion in reachable state S9.
+────╯
+  Execution Timeline (5 steps, 2 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:15:32
+     2 | T0 (main)                |   spawn task `main::{closure#... | src\main.rs:19:20
+     3 | T0 (main)                |   spawn task `main::{closure#... | src\main.rs:25:20
+     4 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:20:19
+     5 | T2 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:26:19
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

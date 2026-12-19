@@ -1,0 +1,25 @@
+digraph MIR_main {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_6 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_9 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_7 = DropLocker \\\{ m: move _8 \\\}\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> end_6 [label="drop(_7) -> [return: bb7, unwind: bb10]"];
+    bb7 -> end_7 [label="drop(_3) -> [return: bb8, unwind: bb11]"];
+    bb8 -> end_8 [label="drop(_1) -> [return: bb9, unwind continue]"];
+    bb9 -> return [label="return"];
+}

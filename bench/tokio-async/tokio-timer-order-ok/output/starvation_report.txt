@@ -1,0 +1,19 @@
+=== ConcBugDetector Report ===
+Crate: tokio-timer-order-ok
+Mode: Starvation
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=11, LP-pruned=0, check-time=2.07ms
+
+Approximation / Coverage Warnings (10):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::time::sleep" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::lock" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }

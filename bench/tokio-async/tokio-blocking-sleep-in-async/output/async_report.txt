@@ -1,0 +1,34 @@
+=== ConcBugDetector Report ===
+Crate: tokio-blocking-sleep-in-async
+Mode: AsyncHazard
+Result: BUG FOUND
+Bug count: 1
+Confidence: Medium
+Verification stats: P-invariants=4, LP-pruned=0, check-time=0.66ms
+
+[PN043] Error: [#1] Blocking call `std::thread::sleep` inside async context main::{closure#0} (T1)
+   ╭─[ src\main.rs:5:5 ]
+   │
+ 5 │     std::thread::sleep(Duration::from_millis(10));
+   │     ──────────────────────┬──────────────────────  
+   │                           ╰──────────────────────── synchronous blocking call `std::thread::sleep` inside async task
+   │ 
+   │ Help: Move blocking I/O or `std::thread::sleep` into `tokio::task::spawn_blocking` or replace with an async equivalent (`tokio::time::sleep`, `tokio::fs`, `tokio::net`).
+   │ 
+   │ Note: Async execution unit main::{closure#0} (T1) invokes synchronous blocking operation `std::thread::sleep`, risking executor worker starvation or runtime deadlock.
+───╯
+  Execution Timeline (3 steps, 1 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:5:5
+     2 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:3:1
+     3 | T1 (main::{closure#0})   |   blocking syscall `std::thre... | src\main.rs:5:5
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (5):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }

@@ -1,0 +1,188 @@
+{
+  "bug_count": 1,
+  "crate_name": "tokio-sync-lock-across-await",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Drop the `std::sync`/`parking_lot` guard before `.await`, or switch to `tokio::sync::Mutex`/`RwLock`.",
+      "kind": {
+        "SyncLockAcrossAwait": {
+          "res": 0,
+          "unit": 2
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 291,
+          "label": "`.await` point reached while holding sync lock `guard#0`",
+          "primary": true
+        }
+      ],
+      "summary": "Async task main::{closure#0}::{closure#0} (T2) suspends at `.await` while holding blocking synchronization lock `guard#0`, risking executor thread starvation or deadlock.",
+      "title": "Blocking lock `guard#0` held across `.await` in main::{closure#0}::{closure#0} (T2)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "`.await` suspension with sync guard held",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 3
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 4
+          },
+          {
+            "from_state": 3,
+            "to_state": 5,
+            "trans": 16
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 17
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 18
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 19
+          },
+          {
+            "from_state": 11,
+            "to_state": 14,
+            "trans": 21
+          },
+          {
+            "from_state": 14,
+            "to_state": 18,
+            "trans": 22
+          }
+        ],
+        "terminal_state": 18
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 2,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "`.await` suspension with sync guard held",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 99,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:4:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 117,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T2)",
+          "formatted_loc": "src\\main.rs:8:13",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 238,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:8:26",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 16,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 245,
+          "context_switch": false,
+          "description": "try write/excl lock `guard#0`",
+          "formatted_loc": "src\\main.rs:9:25",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 7,
+          "trans": 17,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 245,
+          "context_switch": false,
+          "description": "acquired `guard#0`",
+          "formatted_loc": "src\\main.rs:9:25",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 9,
+          "trans": 18,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 291,
+          "context_switch": false,
+          "description": "suspend at `.await`",
+          "formatted_loc": "src\\main.rs:11:34",
+          "from_state": 14,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 18,
+          "trans": 22,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#0})",
+          "verb": "await_suspend"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

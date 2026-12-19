@@ -1,0 +1,29 @@
+digraph MIR_main {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_18 = const false\\n_17 = const false\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_3 = SharedPtr(copy _1)\\n_5 = \\\{closure@src\\\\main.rs:19:34: 19:41\\\} \\\{ writer_a_shared: copy _3 \\\}\\n_18 = const true\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_7 = \\\{closure@src\\\\main.rs:25:34: 25:41\\\} \\\{ writer_b_shared: copy _3 \\\}\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_17 = const true\\n_18 = const false\\n_10 = move _4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_17 = const false\\n_13 = move _6\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n_0 = const ()\\n_17 = const false\\n_18 = const false\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="call"];
+    bb8 -> bb9 [label="call"];
+    bb9 -> bb10 [label="call"];
+    bb10 -> bb11 [label="call"];
+    bb11 -> return [label="return"];
+}

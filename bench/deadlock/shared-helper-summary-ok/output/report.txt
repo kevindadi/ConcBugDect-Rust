@@ -1,0 +1,12 @@
+=== ConcBugDetector Report ===
+Crate: shared-helper-summary-ok
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=5, LP-pruned=0, check-time=0.71ms
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "main::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }

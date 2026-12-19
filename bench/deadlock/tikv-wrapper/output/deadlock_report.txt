@@ -1,0 +1,58 @@
+=== ConcBugDetector Report ===
+Crate: tikv-wrapper
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 2
+Confidence: High
+Verification stats: P-invariants=9, LP-pruned=2, check-time=0.87ms
+
+[PN001] Error: [#1] Deadlock detected (1 execution unit(s) permanently blocked at S9)
+    ╭─[ src\main.rs:19:19 ]
+    │
+ 19 │             1 => *self.inner.wl() += 1,
+    │                   ───────┬───────  
+    │                          ╰───────── main (T1) blocked waiting for `RwLock_0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T1) holds [RwLock_0] and waits for `RwLock_0`
+────╯
+  Wait-For Graph:
+    T1 (main) ──waits(RwLock_0)──▶ T1 (main)
+  Execution Timeline (6 steps, 2 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:29:13
+     2 | T0 (Foo::new)            | ⚡enter execution unit            | src\main.rs:13:29
+     3 | T0 (Foo::new)            |   return from execution unit     | src\main.rs:16:6
+     4 | T1 (main)                | ⚡try read lock `RwLock_0`        | src\main.rs:18:16
+     5 | T1 (main)                |   read-acquired `RwLock_0`       | src\main.rs:18:16
+     6 | T1 (main)                |   try write/excl lock `RwLock_0` | src\main.rs:19:19
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#2] Double-lock on `RwLock_0` in main (T1)
+    ╭─[ src\main.rs:19:19 ]
+    │
+ 19 │             1 => *self.inner.wl() += 1,
+    │                   ───────┬───────  
+    │                          ╰───────── re-entrant lock attempt on `RwLock_0`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T1) attempts to re-acquire non-reentrant lock `RwLock_0` while already holding it.
+────╯
+  Execution Timeline (6 steps, 2 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:29:13
+     2 | T0 (Foo::new)            | ⚡enter execution unit            | src\main.rs:13:29
+     3 | T0 (Foo::new)            |   return from execution unit     | src\main.rs:16:6
+     4 | T1 (main)                | ⚡try read lock `RwLock_0`        | src\main.rs:18:16
+     5 | T1 (main)                |   read-acquired `RwLock_0`       | src\main.rs:18:16
+     6 | T1 (main)                |   try write/excl lock `RwLock_0` | src\main.rs:19:19
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

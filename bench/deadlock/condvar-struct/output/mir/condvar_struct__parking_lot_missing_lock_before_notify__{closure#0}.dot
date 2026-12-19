@@ -1,0 +1,13 @@
+digraph MIR_parking_lot_missing_lock_before_notify__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_4 = &(_1.0: std::sync::Arc\\\<parking_lot_missing_lock_before_notify::CondPair\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> end_2 [label="drop(_1) -> [return: bb3, unwind continue]"];
+    bb3 -> return [label="return"];
+}

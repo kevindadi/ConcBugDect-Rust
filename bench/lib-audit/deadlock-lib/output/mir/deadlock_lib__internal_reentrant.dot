@@ -1,0 +1,25 @@
+digraph MIR_internal_reentrant {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_8 = &_2\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_6 = copy (*_7)\\n_11 = &_4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_9 = copy (*_10)\\n_12 = AddWithOverflow(copy _6, copy _9)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_0 = move (_12.0: u32)\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="assert"];
+    bb7 -> end_7 [label="drop(_4) -> [return: bb8, unwind: bb11]"];
+    bb8 -> end_8 [label="drop(_2) -> [return: bb9, unwind continue]"];
+    bb9 -> return [label="return"];
+}

@@ -949,8 +949,9 @@ fn extract_single_func<'tcx>(
                             barrier_init_parties.insert(destination.local, bp);
                         }
                     }
-                    if has_pn_attribute(tcx, callee_def, "pn_condvar_wait")
-                        || key_api_regex.condvar_wait.is_match(&format_name(callee_def))
+                    if (has_pn_attribute(tcx, callee_def, "pn_condvar_wait")
+                        || key_api_regex.condvar_wait.is_match(&format_name(callee_def)))
+                        && !body.local_decls[destination.local].ty.is_unit()
                     {
                         condvar_wait_results.insert(destination.local);
                     }
@@ -3397,7 +3398,29 @@ fn lower_mir_terminator<'tcx>(
                     args.get(1).and_then(|a| a.node.place()),
                 ) {
                     let ck = AliasKey::new(func_id, cv.local.as_u32());
-                    let gk = AliasKey::new(func_id, gd.local.as_u32());
+                    // `std::sync::Condvar::wait` takes `guard` by value, whereas
+                    // `parking_lot::Condvar::wait` takes `&mut guard` (a MIR ref temp).
+                    // Peel copy/ref chains to recover the registered LockGuard local.
+                    let mut guard_local = gd.local;
+                    let mut guard_field = canonical_place_field(coro_layout, &gd);
+                    for _ in 0..8 {
+                        if blocking.lockguards.contains_key(&LockGuardId::with_field(
+                            instance_id,
+                            guard_local,
+                            guard_field,
+                        )) {
+                            break;
+                        }
+                        if let Some(&(src, f)) = local_copy_source.get(&guard_local) {
+                            guard_local = src;
+                            guard_field = guard_field.or(f);
+                        } else if let Some(&src) = local_ref_source.get(&guard_local) {
+                            guard_local = src;
+                        } else {
+                            break;
+                        }
+                    }
+                    let gk = AliasKey::with_field(func_id, guard_local.as_u32(), guard_field);
                     all_alias_keys.push(ck);
                     all_alias_keys.push(gk);
                     *any_concurrent = true;

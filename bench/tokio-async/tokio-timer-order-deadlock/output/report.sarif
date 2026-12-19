@@ -1,0 +1,1296 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "results": [
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 8,
+                            "endLine": 33,
+                            "startColumn": 5,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 5,
+                            "startColumn": 1,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T3)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 20,
+                            "startColumn": 14,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#1}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 30,
+                            "startColumn": 14,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (main::{closure#0}::{closure#1}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 30,
+                            "startColumn": 27,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#0}::{closure#1}): wait for sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T3 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 20,
+                            "startColumn": 27,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T3 (main::{closure#0}::{closure#0}): wait for interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T3 (main::{closure#0}::{closure#0}): wake from interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T3 (main::{closure#0}::{closure#0}): try write/excl lock `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T3 (main::{closure#0}::{closure#0}): acquired `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T3 (main::{closure#0}::{closure#0}): wait for interval tick (50ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 16,
+                            "startColumn": 19,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T1 (main::{closure#0}::{closure#1}): wake from sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T1 (main::{closure#0}::{closure#1}): try write/excl lock `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T1 (main::{closure#0}::{closure#1}): acquired `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T1 (main::{closure#0}::{closure#1}): try write/excl lock `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 27,
+                            "startColumn": 30,
+                            "startLine": 27
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T3 (main::{closure#0}::{closure#0}): wake from interval tick (50ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 16,
+                            "startColumn": 19,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 18,
+                      "location": {
+                        "message": {
+                          "text": "[Step #18] T3 (main::{closure#0}::{closure#0}): try write/excl lock `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 17,
+                            "startColumn": 30,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `blocked control point`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 22,
+                  "endLine": 33,
+                  "startColumn": 5,
+                  "startLine": 33
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "main::{closure#0}::{closure#1} (T1) blocked waiting for `g1#0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 35,
+                  "endLine": 27,
+                  "startColumn": 30,
+                  "startLine": 27
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "main::{closure#0} (T2) blocked waiting for `blocked control point`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 21,
+                  "endLine": 32,
+                  "startColumn": 16,
+                  "startLine": 32
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "main::{closure#0}::{closure#0} (T3) blocked waiting for `g2#1`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 35,
+                  "endLine": 17,
+                  "startColumn": 30,
+                  "startLine": 17
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (4 execution unit(s) permanently blocked at S747) — main (T0) blocked; main::{closure#0}::{closure#1} (T1) holds [g2#1] and waits for `g1#0`; main::{closure#0} (T2) blocked; main::{closure#0}::{closure#0} (T3) holds [g1#0] and waits for `g2#1`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 8,
+                            "endLine": 33,
+                            "startColumn": 5,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 5,
+                            "startColumn": 1,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T3)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 20,
+                            "startColumn": 14,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#1}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 30,
+                            "startColumn": 14,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (main::{closure#0}::{closure#1}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 30,
+                            "startColumn": 27,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#0}::{closure#1}): wait for sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T3 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 20,
+                            "startColumn": 27,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T3 (main::{closure#0}::{closure#0}): wait for interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T3 (main::{closure#0}::{closure#0}): wake from interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T3 (main::{closure#0}::{closure#0}): try write/excl lock `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T3 (main::{closure#0}::{closure#0}): acquired `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T3 (main::{closure#0}::{closure#0}): wait for interval tick (50ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 16,
+                            "startColumn": 19,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T1 (main::{closure#0}::{closure#1}): wake from sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T1 (main::{closure#0}::{closure#1}): try write/excl lock `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T1 (main::{closure#0}::{closure#1}): acquired `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T1 (main::{closure#0}::{closure#1}): try write/excl lock `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 27,
+                            "startColumn": 30,
+                            "startLine": 27
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main::{closure#0}::{closure#1} (T1) becomes permanently stuck on `g1#0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 35,
+                  "endLine": 27,
+                  "startColumn": 30,
+                  "startLine": 27
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Partial deadlock: main::{closure#0}::{closure#1} (T1) permanently blocked on `g1#0` — From S447, main::{closure#0}::{closure#1} (T1) cannot ever acquire `g1#0` along any future execution path, even while other tasks continue."
+          },
+          "ruleId": "PN003"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 8,
+                            "endLine": 33,
+                            "startColumn": 5,
+                            "startLine": 33
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 5,
+                            "startColumn": 1,
+                            "startLine": 5
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T3)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 20,
+                            "startColumn": 14,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T3 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 20,
+                            "startColumn": 27,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T3 (main::{closure#0}::{closure#0}): wait for interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T3 (main::{closure#0}::{closure#0}): wake from interval tick (0ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 14,
+                            "startColumn": 19,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T3 (main::{closure#0}::{closure#0}): try write/excl lock `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T3 (main::{closure#0}::{closure#0}): acquired `g1#0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 15,
+                            "startColumn": 30,
+                            "startLine": 15
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T3 (main::{closure#0}::{closure#0}): wait for interval tick (50ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 16,
+                            "startColumn": 19,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T3 (main::{closure#0}::{closure#0}): wake from interval tick (50ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 24,
+                            "endLine": 16,
+                            "startColumn": 19,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#1}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 30,
+                            "startColumn": 14,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T1 (main::{closure#0}::{closure#1}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 30,
+                            "startColumn": 27,
+                            "startLine": 24
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T1 (main::{closure#0}::{closure#1}): wait for sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T1 (main::{closure#0}::{closure#1}): wake from sleep (20ms)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 60,
+                            "endLine": 25,
+                            "startColumn": 55,
+                            "startLine": 25
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T1 (main::{closure#0}::{closure#1}): try write/excl lock `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T1 (main::{closure#0}::{closure#1}): acquired `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 26,
+                            "startColumn": 30,
+                            "startLine": 26
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T3 (main::{closure#0}::{closure#0}): try write/excl lock `g2#1`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 35,
+                            "endLine": 17,
+                            "startColumn": 30,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main::{closure#0}::{closure#0} (T3) becomes permanently stuck on `g2#1`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 35,
+                  "endLine": 17,
+                  "startColumn": 30,
+                  "startLine": 17
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Partial deadlock: main::{closure#0}::{closure#0} (T3) permanently blocked on `g2#1` — From S514, main::{closure#0}::{closure#0} (T3) cannot ever acquire `g2#1` along any future execution path, even while other tasks continue."
+          },
+          "ruleId": "PN003"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "ConcBugDetector",
+          "rules": [
+            {
+              "id": "PN001",
+              "name": "GlobalDeadlock",
+              "shortDescription": {
+                "text": "Global deadlock across blocking primitives"
+              }
+            },
+            {
+              "id": "PN002",
+              "name": "CycleDeadlock",
+              "shortDescription": {
+                "text": "Cycle deadlock or spin livelock"
+              }
+            },
+            {
+              "id": "PN003",
+              "name": "PartialDeadlock",
+              "shortDescription": {
+                "text": "Partial deadlock blocking a subset of tasks"
+              }
+            },
+            {
+              "id": "PN004",
+              "name": "DoubleLock",
+              "shortDescription": {
+                "text": "Non-reentrant double lock acquisition"
+              }
+            },
+            {
+              "id": "PN005",
+              "name": "LostWakeup",
+              "shortDescription": {
+                "text": "Lost notification wakeup on Condvar/Notify"
+              }
+            },
+            {
+              "id": "PN006",
+              "name": "Starvation",
+              "shortDescription": {
+                "text": "Unfair lock scheduling starvation"
+              }
+            },
+            {
+              "id": "PN010",
+              "name": "DataRace",
+              "shortDescription": {
+                "text": "Unsynchronized concurrent memory access"
+              }
+            },
+            {
+              "id": "PN020",
+              "name": "AtomicityViolation",
+              "shortDescription": {
+                "text": "Non-atomic interleaved read/write sequence"
+              }
+            },
+            {
+              "id": "PN030",
+              "name": "OrderViolation",
+              "shortDescription": {
+                "text": "Temporal ordering protocol violation"
+              }
+            },
+            {
+              "id": "PN040",
+              "name": "SyncLockAcrossAwait",
+              "shortDescription": {
+                "text": "Blocking sync lock held across .await point"
+              }
+            },
+            {
+              "id": "PN041",
+              "name": "ChannelDeadlock",
+              "shortDescription": {
+                "text": "Channel bounded/closed protocol violation"
+              }
+            },
+            {
+              "id": "PN042",
+              "name": "CancelSafetyViolation",
+              "shortDescription": {
+                "text": "Non-cancel-safe partial mutation dropped by tokio::select!"
+              }
+            },
+            {
+              "id": "PN043",
+              "name": "BlockingInAsync",
+              "shortDescription": {
+                "text": "Synchronous blocking call inside async runtime context"
+              }
+            },
+            {
+              "id": "PN044",
+              "name": "ChannelShutdownHang",
+              "shortDescription": {
+                "text": "Channel receiver hangs waiting for EOF due to leaked Sender clone"
+              }
+            },
+            {
+              "id": "PN050",
+              "name": "SpecViolation",
+              "shortDescription": {
+                "text": "User temporal logic specification violation"
+              }
+            }
+          ],
+          "version": "0.3.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

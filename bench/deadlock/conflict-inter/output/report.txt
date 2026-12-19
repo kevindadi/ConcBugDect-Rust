@@ -1,0 +1,107 @@
+=== ConcBugDetector Report ===
+Crate: conflict-inter
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: High
+Verification stats: P-invariants=10, LP-pruned=0, check-time=1.00ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S70)
+    ╭─[ src\main.rs:25:10 ]
+    │
+ 25 │         *self.rw1.write().unwrap() += 1;
+    │          ────────────┬────────────  
+    │                      ╰────────────── main::{closure#0} (T0) blocked waiting for `RwLock_1`
+    │ 
+ 36 │         *self.mu1.lock().unwrap() += 1;
+    │          ────────────┬───────────  
+    │                      ╰───────────── main (T1) blocked waiting for `Mutex_0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main::{closure#0} (T0) holds [Mutex_0] and waits for `RwLock_1`; main (T1) holds [RwLock_1] and waits for `Mutex_0`
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(RwLock_1)──▶ T1 (main)
+    T1 (main) ──waits(Mutex_0)──▶ T0 (main::{closure#0})
+  Execution Timeline (11 steps, 6 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:41:30
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:12:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:15:6
+     4 | T1 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:43:14
+     5 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:44:9
+     6 | T0 (main::{closure#0})   |   try write/excl lock `Mutex_0`  | src\main.rs:18:16
+     7 | T0 (main::{closure#0})   |   acquired `Mutex_0`             | src\main.rs:18:16
+     8 | T1 (main)                | ⚡try read lock `RwLock_1`        | src\main.rs:29:16
+     9 | T1 (main)                |   read-acquired `RwLock_1`       | src\main.rs:29:16
+    10 | T0 (main::{closure#0})   | ⚡try write/excl lock `RwLock_1`  | src\main.rs:25:10
+    11 | T1 (main)                | ⚡try write/excl lock `Mutex_0`   | src\main.rs:36:10
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: main::{closure#0} (T0) permanently blocked on `RwLock_1`
+    ╭─[ src\main.rs:25:10 ]
+    │
+ 25 │         *self.rw1.write().unwrap() += 1;
+    │          ────────────┬────────────  
+    │                      ╰────────────── main::{closure#0} (T0) becomes permanently stuck on `RwLock_1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S62, main::{closure#0} (T0) cannot ever acquire `RwLock_1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(RwLock_1)──▶ T1 (main)
+    T1 (main) ──waits(Mutex_0)──▶ T0 (main::{closure#0})
+  Execution Timeline (10 steps, 5 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:41:30
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:12:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:15:6
+     4 | T1 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:43:14
+     5 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:44:9
+     6 | T0 (main::{closure#0})   |   try write/excl lock `Mutex_0`  | src\main.rs:18:16
+     7 | T0 (main::{closure#0})   |   acquired `Mutex_0`             | src\main.rs:18:16
+     8 | T1 (main)                | ⚡try read lock `RwLock_1`        | src\main.rs:29:16
+     9 | T1 (main)                |   read-acquired `RwLock_1`       | src\main.rs:29:16
+    10 | T0 (main::{closure#0})   | ⚡try write/excl lock `RwLock_1`  | src\main.rs:25:10
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: main (T1) permanently blocked on `Mutex_0`
+    ╭─[ src\main.rs:36:10 ]
+    │
+ 36 │         *self.mu1.lock().unwrap() += 1;
+    │          ────────────┬───────────  
+    │                      ╰───────────── main (T1) becomes permanently stuck on `Mutex_0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S64, main (T1) cannot ever acquire `Mutex_0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──waits(RwLock_1)──▶ T1 (main)
+    T1 (main) ──waits(Mutex_0)──▶ T0 (main::{closure#0})
+  Execution Timeline (10 steps, 4 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:41:30
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:12:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:15:6
+     4 | T1 (main)                | ⚡spawn task `main::{closure#0... | src\main.rs:43:14
+     5 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:44:9
+     6 | T0 (main::{closure#0})   |   try write/excl lock `Mutex_0`  | src\main.rs:18:16
+     7 | T0 (main::{closure#0})   |   acquired `Mutex_0`             | src\main.rs:18:16
+     8 | T1 (main)                | ⚡try read lock `RwLock_1`        | src\main.rs:29:16
+     9 | T1 (main)                |   read-acquired `RwLock_1`       | src\main.rs:29:16
+    10 | T1 (main)                |   try write/excl lock `Mutex_0`  | src\main.rs:36:10
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }
+  - CleanupPathSimplified { func_name: "Foo::new" }

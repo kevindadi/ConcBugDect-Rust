@@ -1,0 +1,148 @@
+{
+  "bug_count": 1,
+  "crate_name": "unsafe-write-write",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Protect shared accesses with a `Mutex`/`RwLock` or replace raw shared mutation with atomic operations.",
+      "kind": {
+        "DataRace": {
+          "access1_is_write": true,
+          "access2_is_write": true,
+          "res": 0,
+          "unit1": 1,
+          "unit2": 2
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 106,
+          "label": "concurrent write to `shared#0` by main::{closure#0} (T1)",
+          "primary": true
+        },
+        {
+          "anchor": 143,
+          "label": "conflicting write to `shared#0` by main::{closure#1} (T2)",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#0} (T1) (write) and main::{closure#1} (T2) (write) can concurrently access shared location `shared#0` without mutual exclusion in reachable state S9.",
+      "title": "Data race on `shared#0` (write vs write)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Co-enabled memory accesses at S9",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 1
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 2
+          },
+          {
+            "from_state": 3,
+            "to_state": 5,
+            "trans": 6
+          },
+          {
+            "from_state": 5,
+            "to_state": 9,
+            "trans": 9
+          }
+        ],
+        "terminal_state": 9
+      }
+    }
+  ],
+  "modes": "DataRace",
+  "refined_traces": [
+    {
+      "context_switches": 2,
+      "elided_noop_count": 0,
+      "lasso_loop_start": null,
+      "note": "Co-enabled memory accesses at S9",
+      "steps": [
+        {
+          "anchor": 19,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:15:32",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 29,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:19:20",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 32,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#1}` (T2)",
+          "formatted_loc": "src\\main.rs:25:20",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 2,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 87,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:20:19",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 5,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 124,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:26:19",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 9,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#1})",
+          "verb": "enter"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

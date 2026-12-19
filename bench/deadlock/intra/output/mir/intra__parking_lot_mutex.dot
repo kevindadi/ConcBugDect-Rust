@@ -1,0 +1,25 @@
+digraph MIR_parking_lot_mutex {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_5 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_3 = &_4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_9 = &_1\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_7 = &mut _8\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_10 = AddWithOverflow(copy (*_6), const 1_i32)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n(*_6) = move (_10.0: i32)\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb8 [label="1"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="assert"];
+    bb7 -> end_7 [label="drop(_8) -> [return: bb8, unwind: bb11]"];
+    bb8 -> end_8 [label="drop(_4) -> [return: bb9, unwind continue]"];
+    bb9 -> return [label="return"];
+}

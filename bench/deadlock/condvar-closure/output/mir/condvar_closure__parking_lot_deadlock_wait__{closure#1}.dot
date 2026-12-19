@@ -1,0 +1,25 @@
+digraph MIR_parking_lot_deadlock_wait__{closure#1} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_4 = &(_1.0: std::sync::Arc\\\<parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, i32\\\>\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_8 = &(_1.1: std::sync::Arc\\\<(parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, bool\\\>, parking_lot::Condvar)\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_5 = &((*_7).0: parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, bool\\\>)\\n_6 = &((*_7).1: parking_lot::Condvar)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_11 = &mut _9\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n(*_10) = const true\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> end_6 [label="drop(_9) -> [return: bb7, unwind: bb11]"];
+    bb7 -> end_7 [label="drop(_2) -> [return: bb8, unwind: bb12]"];
+    bb8 -> end_8 [label="drop(_1) -> [return: bb9, unwind continue]"];
+    bb9 -> return [label="return"];
+}

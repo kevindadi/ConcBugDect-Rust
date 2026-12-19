@@ -1,0 +1,243 @@
+{
+  "bug_count": 1,
+  "crate_name": "tokio-select-cancel-unsafe",
+  "findings": [
+    {
+      "blocked_units": [],
+      "hint": "Use cancel-safe primitives outside `select!`, hoist state mutations past `.await`, or pin/reuse the future across iterations.",
+      "kind": {
+        "CancelSafetyViolation": {
+          "site": 142,
+          "unit": 4
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 789,
+          "label": "main::{closure#0}::{closure#0} (T4) performs uncommitted side-effect prior to suspension",
+          "primary": false
+        },
+        {
+          "anchor": 608,
+          "label": "sibling `tokio::select!` branch wins and cancels main::{closure#0}::{closure#0} (T4)",
+          "primary": true
+        }
+      ],
+      "summary": "Cancelled select! branch main::{closure#0}::{closure#0} (T4) holds uncommitted side-effect at site 142 across an `.await` point when dropped by a winning sibling branch.",
+      "title": "`tokio::select!` cancellation drops uncommitted effect in main::{closure#0}::{closure#0} (T4)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "`tokio::select!` branch cancelled with uncommitted effect",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 57
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 40
+          },
+          {
+            "from_state": 3,
+            "to_state": 5,
+            "trans": 41
+          },
+          {
+            "from_state": 5,
+            "to_state": 8,
+            "trans": 56
+          },
+          {
+            "from_state": 8,
+            "to_state": 12,
+            "trans": 42
+          },
+          {
+            "from_state": 12,
+            "to_state": 17,
+            "trans": 43
+          },
+          {
+            "from_state": 17,
+            "to_state": 23,
+            "trans": 44
+          },
+          {
+            "from_state": 23,
+            "to_state": 30,
+            "trans": 45
+          },
+          {
+            "from_state": 30,
+            "to_state": 38,
+            "trans": 46
+          },
+          {
+            "from_state": 38,
+            "to_state": 48,
+            "trans": 50
+          },
+          {
+            "from_state": 48,
+            "to_state": 60,
+            "trans": 52
+          },
+          {
+            "from_state": 60,
+            "to_state": 73,
+            "trans": 51
+          },
+          {
+            "from_state": 73,
+            "to_state": 88,
+            "trans": 83
+          },
+          {
+            "from_state": 88,
+            "to_state": 102,
+            "trans": 84
+          },
+          {
+            "from_state": 102,
+            "to_state": 115,
+            "trans": 110
+          },
+          {
+            "from_state": 115,
+            "to_state": 127,
+            "trans": 85
+          },
+          {
+            "from_state": 127,
+            "to_state": 139,
+            "trans": 86
+          },
+          {
+            "from_state": 139,
+            "to_state": 87,
+            "trans": 59
+          }
+        ],
+        "terminal_state": 87
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 4,
+      "elided_noop_count": 12,
+      "lasso_loop_start": null,
+      "note": "`tokio::select!` branch cancelled with uncommitted effect",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:13:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 546,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:5:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 57,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 392,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:21:13",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 40,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 443,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "src\\main.rs:23:10",
+          "from_state": 60,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 73,
+          "trans": 51,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0}::{closure#1})",
+          "verb": "return"
+        },
+        {
+          "anchor": 781,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:14:13",
+          "from_state": 73,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 88,
+          "trans": 83,
+          "unit": 4,
+          "unit_name": "T4 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 789,
+          "context_switch": false,
+          "description": "atomic store `Atomic_1` (SeqCst)",
+          "formatted_loc": "src\\main.rs:17:13",
+          "from_state": 127,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 139,
+          "trans": 86,
+          "unit": 4,
+          "unit_name": "T4 (main::{closure#0}::{closure#0})",
+          "verb": "atomic_store"
+        },
+        {
+          "anchor": 608,
+          "context_switch": true,
+          "description": "select! branch won, cancelling siblings",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\tokio-1.54.2\\src\\macros\\select.rs:664:13",
+          "from_state": 139,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 87,
+          "trans": 59,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0})",
+          "verb": "select_cancel"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

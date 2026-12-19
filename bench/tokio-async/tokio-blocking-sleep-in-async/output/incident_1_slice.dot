@@ -1,0 +1,22 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Blocking call `std::thread::sleep` inside async context main::{closure#0} (T1)";
+  p1 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_start\\n[init=1]"];
+  p3 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_start"];
+  p5 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb4_call0_wait"];
+  p7 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_bb1"];
+  p11 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_ret_join"];
+  t0 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t3 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#2]"];
+  t4 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="blocking_syscall [#3]"];
+  p1 -> t0 [label=""];
+  p3 -> t3 [label=""];
+  p7 -> t4 [label=""];
+  t4 -> p11 [label=""];
+  t3 -> p7 [label=""];
+  t0 -> p5 [label=""];
+  t0 -> p3 [label=""];
+}

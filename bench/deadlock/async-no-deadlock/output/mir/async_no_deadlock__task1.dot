@@ -1,0 +1,7 @@
+digraph MIR_task1 {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_0 = \\\{coroutine@src\\\\main.rs:11:36: 15:2 (#0)\\\} \\\{ m: move _1 \\\}\\n\\n---\\nreturn", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> return [label="return"];
+}

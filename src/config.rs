@@ -305,6 +305,8 @@ fn default_condvar_notify() -> Vec<String> {
         // std delegates to the internal `poison::condvar::{impl}::notify_*` impl,
         // which is what actually shows up in MIR.
         r"std::sync::(?:Condvar|poison::condvar)[:a-zA-Z0-9_#\{\}]*::notify".to_string(),
+        // parking_lot::Condvar delegates to `parking_lot::condvar::{impl}::notify_*` in MIR.
+        r"parking_lot::(?:Condvar|condvar)[:a-zA-Z0-9_#\{\}]*::notify_(?:one|all)\b".to_string(),
     ]
 }
 
@@ -314,6 +316,8 @@ fn default_condvar_wait() -> Vec<String> {
         // std delegates to the internal `poison::condvar::{impl}::wait*` impl,
         // which is what actually shows up in MIR.
         r"std::sync::(?:Condvar|poison::condvar)[:a-zA-Z0-9_#\{\}]*::wait".to_string(),
+        // parking_lot::Condvar delegates to `parking_lot::condvar::{impl}::wait*` in MIR.
+        r"parking_lot::(?:Condvar|condvar)[:a-zA-Z0-9_#\{\}]*::wait(?:_(?:for|until|while(?:_(?:for|until))?))?\b".to_string(),
     ]
 }
 
@@ -360,5 +364,50 @@ mod tests {
         assert!(regex.channel_recv.is_match("std::sync::mpsc::Receiver::recv"));
         assert!(regex.atomic_load.is_match("core::sync::atomic::AtomicUsize::load"));
         assert!(regex.atomic_store.is_match("core::sync::atomic::AtomicUsize::store"));
+    }
+
+    #[test]
+    fn root_pn_toml_regexes_match_parking_lot_condvar() {
+        let toml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pn.toml");
+        let cfg = PnConfig::load_from_file(&toml_path).expect("root pn.toml should parse");
+        for regex in [
+            crate::frontend::KeyApiRegex::new(&cfg),
+            crate::frontend::KeyApiRegex::new(&PnConfig::default()),
+        ] {
+            for wait_path in [
+                "parking_lot::Condvar::wait",
+                "parking_lot::condvar::{impl#1}::wait",
+                "parking_lot::condvar::{impl#1}::wait_for",
+                "parking_lot::condvar::{impl#1}::wait_until",
+                "parking_lot::condvar::{impl#1}::wait_while",
+                "parking_lot::condvar::{impl#1}::wait_while_for",
+                "parking_lot::condvar::{impl#1}::wait_while_until",
+            ] {
+                assert!(
+                    regex.condvar_wait.is_match(wait_path),
+                    "expected condvar_wait to match `{wait_path}`"
+                );
+            }
+            assert!(
+                !regex
+                    .condvar_wait
+                    .is_match("parking_lot::condvar::{impl#1}::wait_until_internal")
+            );
+            for notify_path in [
+                "parking_lot::Condvar::notify_one",
+                "parking_lot::condvar::{impl#1}::notify_one",
+                "parking_lot::condvar::{impl#1}::notify_all",
+            ] {
+                assert!(
+                    regex.condvar_notify.is_match(notify_path),
+                    "expected condvar_notify to match `{notify_path}`"
+                );
+            }
+            assert!(
+                !regex
+                    .condvar_notify
+                    .is_match("parking_lot::condvar::{impl#1}::notify_one_slow")
+            );
+        }
     }
 }

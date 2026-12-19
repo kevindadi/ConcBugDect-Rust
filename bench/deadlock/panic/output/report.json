@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "panic",
+  "findings": [],
+  "modes": "Deadlock",
+  "refined_traces": []
+}

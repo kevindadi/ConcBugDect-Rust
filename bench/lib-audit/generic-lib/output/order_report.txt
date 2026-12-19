@@ -1,0 +1,11 @@
+=== ConcBugDetector Report ===
+Crate: generic-lib
+Mode: OrderViolation
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=11, LP-pruned=0, check-time=1.80ms
+
+Approximation / Coverage Warnings (2):
+  - CleanupPathSimplified { func_name: "GenericBank::<T>::transfer_ab" }
+  - CleanupPathSimplified { func_name: "GenericBank::<U>::transfer_ba" }

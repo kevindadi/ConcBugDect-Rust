@@ -1,0 +1,44 @@
+=== ConcBugDetector Report ===
+Crate: tokio-loop-bounded-mpsc-deadlock
+Mode: All
+Result: BUG FOUND
+Bug count: 1
+Confidence: Medium
+Verification stats: P-invariants=5, LP-pruned=0, check-time=0.83ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S15)
+   ╭─[ src\main.rs:5:28 ]
+   │
+ 4 │ ╭─▶     for i in 0..2 {
+ 5 │ │           let _ = tx.send(i).await;
+   │ │                              ──┬──  
+   │ │                                ╰──── main::{closure#0} (T0) blocked waiting for `Channel_0`
+ 6 │ ├─▶     }
+   │ │           
+   │ ╰─────────── main (T1) blocked waiting for `blocked control point`
+   │     
+   │     Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+   │     
+   │     Note: main::{closure#0} (T0) waits for `Channel_0`; main (T1) blocked
+───╯
+  Wait-For Graph:
+    T0 (main::{closure#0}) ──blocked on(Channel_0)──▶ ⊗
+    T1 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (5 steps, 1 context switches, 4 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:4:5
+     2 | T0 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:1:1
+     3 | T0 (main::{closure#0})   |   try write/excl lock `Channe... | src\main.rs:5:17
+     4 | T0 (main::{closure#0})   |   send on channel `Channel_0`    | src\main.rs:5:17
+     5 | T0 (main::{closure#0})   |   try write/excl lock `Channe... | src\main.rs:5:28
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (6):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::mpsc::channel" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }

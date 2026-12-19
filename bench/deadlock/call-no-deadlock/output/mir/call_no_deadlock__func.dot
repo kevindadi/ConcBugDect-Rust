@@ -1,0 +1,11 @@
+digraph MIR_func {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_0 = const ()\\n\\n---\\ndrop", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> end_0 [label="drop(_2) -> [return: bb1, unwind: bb3]"];
+    bb1 -> end_1 [label="drop(_1) -> [return: bb2, unwind continue]"];
+    bb2 -> return [label="return"];
+}

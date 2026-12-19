@@ -1,0 +1,762 @@
+{
+  "bug_count": 2,
+  "crate_name": "static-ref",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 64,
+          "holding": [
+            0
+          ],
+          "unit": 3,
+          "waiting_on": 0
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 64,
+          "label": "main (T3) blocked waiting for `_tmp#0`",
+          "primary": true
+        }
+      ],
+      "summary": "main (T3) holds [_tmp#0] and waits for `_tmp#0`",
+      "title": "Deadlock detected (1 execution unit(s) permanently blocked at S22)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S22",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 8
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 2
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 5
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 0
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 1
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 6
+          },
+          {
+            "from_state": 6,
+            "to_state": 7,
+            "trans": 7
+          },
+          {
+            "from_state": 7,
+            "to_state": 8,
+            "trans": 3
+          },
+          {
+            "from_state": 8,
+            "to_state": 9,
+            "trans": 4
+          },
+          {
+            "from_state": 9,
+            "to_state": 10,
+            "trans": 9
+          },
+          {
+            "from_state": 10,
+            "to_state": 11,
+            "trans": 10
+          },
+          {
+            "from_state": 11,
+            "to_state": 12,
+            "trans": 11
+          },
+          {
+            "from_state": 12,
+            "to_state": 13,
+            "trans": 2
+          },
+          {
+            "from_state": 13,
+            "to_state": 14,
+            "trans": 5
+          },
+          {
+            "from_state": 14,
+            "to_state": 15,
+            "trans": 0
+          },
+          {
+            "from_state": 15,
+            "to_state": 16,
+            "trans": 1
+          },
+          {
+            "from_state": 16,
+            "to_state": 17,
+            "trans": 6
+          },
+          {
+            "from_state": 17,
+            "to_state": 18,
+            "trans": 7
+          },
+          {
+            "from_state": 18,
+            "to_state": 19,
+            "trans": 3
+          },
+          {
+            "from_state": 19,
+            "to_state": 20,
+            "trans": 4
+          },
+          {
+            "from_state": 20,
+            "to_state": 21,
+            "trans": 12
+          },
+          {
+            "from_state": 21,
+            "to_state": 22,
+            "trans": 13
+          }
+        ],
+        "terminal_state": 22
+      }
+    },
+    {
+      "blocked_units": [],
+      "hint": "Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.",
+      "kind": {
+        "DoubleLock": {
+          "res": 0,
+          "unit": 3
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 64,
+          "label": "re-entrant lock attempt on `_tmp#0`",
+          "primary": true
+        }
+      ],
+      "summary": "main (T3) attempts to re-acquire non-reentrant lock `_tmp#0` while already holding it.",
+      "title": "Double-lock on `_tmp#0` in main (T3)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Double-lock trigger step",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 8
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 2
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 5
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 0
+          },
+          {
+            "from_state": 4,
+            "to_state": 5,
+            "trans": 1
+          },
+          {
+            "from_state": 5,
+            "to_state": 6,
+            "trans": 6
+          },
+          {
+            "from_state": 6,
+            "to_state": 7,
+            "trans": 7
+          },
+          {
+            "from_state": 7,
+            "to_state": 8,
+            "trans": 3
+          },
+          {
+            "from_state": 8,
+            "to_state": 9,
+            "trans": 4
+          },
+          {
+            "from_state": 9,
+            "to_state": 10,
+            "trans": 9
+          },
+          {
+            "from_state": 10,
+            "to_state": 11,
+            "trans": 10
+          },
+          {
+            "from_state": 11,
+            "to_state": 12,
+            "trans": 11
+          },
+          {
+            "from_state": 12,
+            "to_state": 13,
+            "trans": 2
+          },
+          {
+            "from_state": 13,
+            "to_state": 14,
+            "trans": 5
+          },
+          {
+            "from_state": 14,
+            "to_state": 15,
+            "trans": 0
+          },
+          {
+            "from_state": 15,
+            "to_state": 16,
+            "trans": 1
+          },
+          {
+            "from_state": 16,
+            "to_state": 17,
+            "trans": 6
+          },
+          {
+            "from_state": 17,
+            "to_state": 18,
+            "trans": 7
+          },
+          {
+            "from_state": 18,
+            "to_state": 19,
+            "trans": 3
+          },
+          {
+            "from_state": 19,
+            "to_state": 20,
+            "trans": 4
+          },
+          {
+            "from_state": 20,
+            "to_state": 21,
+            "trans": 12
+          },
+          {
+            "from_state": 21,
+            "to_state": 22,
+            "trans": 13
+          }
+        ],
+        "terminal_state": 22
+      }
+    }
+  ],
+  "modes": "Deadlock",
+  "refined_traces": [
+    {
+      "context_switches": 12,
+      "elided_noop_count": 6,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S22",
+      "steps": [
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 8,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 15,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 27,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 5,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 2,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:64",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 9,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 5,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "return"
+        },
+        {
+          "anchor": 35,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 7,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "return"
+        },
+        {
+          "anchor": 21,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 9,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "return"
+        },
+        {
+          "anchor": 55,
+          "context_switch": true,
+          "description": "try write/excl lock `_tmp#0`",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 10,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 11,
+          "trans": 10,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 55,
+          "context_switch": false,
+          "description": "acquired `_tmp#0`",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 11,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 12,
+          "trans": 11,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 15,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 13,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 27,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21",
+          "from_state": 13,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 14,
+          "trans": 5,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 2,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:64",
+          "from_state": 14,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 15,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 9,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58",
+          "from_state": 15,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 16,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "return"
+        },
+        {
+          "anchor": 35,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 18,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "return"
+        },
+        {
+          "anchor": 21,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14",
+          "from_state": 19,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 20,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "return"
+        },
+        {
+          "anchor": 64,
+          "context_switch": true,
+          "description": "try write/excl lock `_tmp#0`",
+          "formatted_loc": "src\\main.rs:12:17",
+          "from_state": 21,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 22,
+          "trans": 13,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T3 (main)",
+          "holder_unit": 3,
+          "resource_name": "_tmp#0",
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "waiting_on": 0
+        }
+      ]
+    },
+    {
+      "context_switches": 12,
+      "elided_noop_count": 6,
+      "lasso_loop_start": null,
+      "note": "Double-lock trigger step",
+      "steps": [
+        {
+          "anchor": 47,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 8,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 15,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 27,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 5,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 2,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:64",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 9,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 5,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "return"
+        },
+        {
+          "anchor": 35,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 7,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "return"
+        },
+        {
+          "anchor": 21,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14",
+          "from_state": 8,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 9,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "return"
+        },
+        {
+          "anchor": 55,
+          "context_switch": true,
+          "description": "try write/excl lock `_tmp#0`",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 10,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 11,
+          "trans": 10,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 55,
+          "context_switch": false,
+          "description": "acquired `_tmp#0`",
+          "formatted_loc": "src\\main.rs:11:16",
+          "from_state": 11,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 12,
+          "trans": 11,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "lock"
+        },
+        {
+          "anchor": 15,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:145:17",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 13,
+          "trans": 2,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 27,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:143:21",
+          "from_state": 13,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 14,
+          "trans": 5,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 2,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:64",
+          "from_state": 14,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 15,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 9,
+          "context_switch": false,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:138:58",
+          "from_state": 15,
+          "is_loop_entry": false,
+          "step_no": 13,
+          "to_state": 16,
+          "trans": 1,
+          "unit": 0,
+          "unit_name": "T0 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__static_ref_initialize)",
+          "verb": "return"
+        },
+        {
+          "anchor": 35,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:144:18",
+          "from_state": 17,
+          "is_loop_entry": false,
+          "step_no": 14,
+          "to_state": 18,
+          "trans": 7,
+          "unit": 2,
+          "unit_name": "T2 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref::__stability)",
+          "verb": "return"
+        },
+        {
+          "anchor": 21,
+          "context_switch": true,
+          "description": "return from execution unit",
+          "formatted_loc": "C:\\Users\\78680\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\lazy_static-1.5.1\\src\\lib.rs:146:14",
+          "from_state": 19,
+          "is_loop_entry": false,
+          "step_no": 15,
+          "to_state": 20,
+          "trans": 4,
+          "unit": 1,
+          "unit_name": "T1 (<GRAPH_ACQUIRE_LOCK as std::ops::Deref>::deref)",
+          "verb": "return"
+        },
+        {
+          "anchor": 64,
+          "context_switch": true,
+          "description": "try write/excl lock `_tmp#0`",
+          "formatted_loc": "src\\main.rs:12:17",
+          "from_state": 21,
+          "is_loop_entry": false,
+          "step_no": 16,
+          "to_state": 22,
+          "trans": 13,
+          "unit": 3,
+          "unit_name": "T3 (main)",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": []
+    }
+  ]
+}

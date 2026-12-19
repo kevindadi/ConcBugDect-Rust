@@ -1,0 +1,1111 @@
+{
+  "bug_count": 3,
+  "crate_name": "tokio-mutex-deadlock",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 532,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 762,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 1098,
+          "holding": [
+            0
+          ],
+          "unit": 3,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 1232,
+          "holding": [],
+          "unit": 4,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 532,
+          "label": "main::{closure#0}::{closure#0} (T1) blocked waiting for `g2#0`",
+          "primary": true
+        },
+        {
+          "anchor": 762,
+          "label": "main::{closure#0} (T2) blocked waiting for `blocked control point`",
+          "primary": false
+        },
+        {
+          "anchor": 1098,
+          "label": "main::{closure#0}::{closure#1} (T3) blocked waiting for `g1#1`",
+          "primary": false
+        },
+        {
+          "anchor": 1232,
+          "label": "main (T4) blocked waiting for `blocked control point`",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#0}::{closure#0} (T1) holds [g1#1] and waits for `g2#0`; main::{closure#0} (T2) blocked; main::{closure#0}::{closure#1} (T3) holds [g2#0] and waits for `g1#1`; main (T4) blocked",
+      "title": "Deadlock detected (4 execution unit(s) permanently blocked at S390)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S390",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 128
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 71
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 72
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 32
+          },
+          {
+            "from_state": 4,
+            "to_state": 6,
+            "trans": 33
+          },
+          {
+            "from_state": 6,
+            "to_state": 9,
+            "trans": 34
+          },
+          {
+            "from_state": 9,
+            "to_state": 13,
+            "trans": 35
+          },
+          {
+            "from_state": 13,
+            "to_state": 18,
+            "trans": 36
+          },
+          {
+            "from_state": 18,
+            "to_state": 25,
+            "trans": 40
+          },
+          {
+            "from_state": 25,
+            "to_state": 35,
+            "trans": 41
+          },
+          {
+            "from_state": 35,
+            "to_state": 47,
+            "trans": 42
+          },
+          {
+            "from_state": 47,
+            "to_state": 61,
+            "trans": 46
+          },
+          {
+            "from_state": 61,
+            "to_state": 78,
+            "trans": 47
+          },
+          {
+            "from_state": 78,
+            "to_state": 97,
+            "trans": 48
+          },
+          {
+            "from_state": 97,
+            "to_state": 119,
+            "trans": 73
+          },
+          {
+            "from_state": 119,
+            "to_state": 144,
+            "trans": 89
+          },
+          {
+            "from_state": 144,
+            "to_state": 170,
+            "trans": 90
+          },
+          {
+            "from_state": 170,
+            "to_state": 199,
+            "trans": 91
+          },
+          {
+            "from_state": 199,
+            "to_state": 232,
+            "trans": 92
+          },
+          {
+            "from_state": 232,
+            "to_state": 263,
+            "trans": 93
+          },
+          {
+            "from_state": 263,
+            "to_state": 290,
+            "trans": 97
+          },
+          {
+            "from_state": 290,
+            "to_state": 313,
+            "trans": 98
+          },
+          {
+            "from_state": 313,
+            "to_state": 332,
+            "trans": 99
+          },
+          {
+            "from_state": 332,
+            "to_state": 352,
+            "trans": 103
+          },
+          {
+            "from_state": 352,
+            "to_state": 372,
+            "trans": 104
+          },
+          {
+            "from_state": 372,
+            "to_state": 390,
+            "trans": 105
+          }
+        ],
+        "terminal_state": 390
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 532,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 762,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 1006,
+          "holding": [
+            0
+          ],
+          "unit": 3,
+          "waiting_on": null
+        },
+        {
+          "anchor": 1232,
+          "holding": [],
+          "unit": 4,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            1
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 532,
+          "label": "main::{closure#0}::{closure#0} (T1) becomes permanently stuck on `g2#0`",
+          "primary": true
+        }
+      ],
+      "summary": "From S232, main::{closure#0}::{closure#0} (T1) cannot ever acquire `g2#0` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: main::{closure#0}::{closure#0} (T1) permanently blocked on `g2#0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 128
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 71
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 72
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 32
+          },
+          {
+            "from_state": 4,
+            "to_state": 6,
+            "trans": 33
+          },
+          {
+            "from_state": 6,
+            "to_state": 9,
+            "trans": 34
+          },
+          {
+            "from_state": 9,
+            "to_state": 13,
+            "trans": 35
+          },
+          {
+            "from_state": 13,
+            "to_state": 18,
+            "trans": 36
+          },
+          {
+            "from_state": 18,
+            "to_state": 25,
+            "trans": 40
+          },
+          {
+            "from_state": 25,
+            "to_state": 35,
+            "trans": 41
+          },
+          {
+            "from_state": 35,
+            "to_state": 47,
+            "trans": 42
+          },
+          {
+            "from_state": 47,
+            "to_state": 61,
+            "trans": 46
+          },
+          {
+            "from_state": 61,
+            "to_state": 78,
+            "trans": 47
+          },
+          {
+            "from_state": 78,
+            "to_state": 97,
+            "trans": 48
+          },
+          {
+            "from_state": 97,
+            "to_state": 119,
+            "trans": 73
+          },
+          {
+            "from_state": 119,
+            "to_state": 144,
+            "trans": 89
+          },
+          {
+            "from_state": 144,
+            "to_state": 170,
+            "trans": 90
+          },
+          {
+            "from_state": 170,
+            "to_state": 199,
+            "trans": 91
+          },
+          {
+            "from_state": 199,
+            "to_state": 232,
+            "trans": 92
+          }
+        ],
+        "terminal_state": 232
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 440,
+          "holding": [
+            1
+          ],
+          "unit": 1,
+          "waiting_on": null
+        },
+        {
+          "anchor": 762,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        },
+        {
+          "anchor": 1098,
+          "holding": [
+            0
+          ],
+          "unit": 3,
+          "waiting_on": 1
+        },
+        {
+          "anchor": 1232,
+          "holding": [],
+          "unit": 4,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            3
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 1098,
+          "label": "main::{closure#0}::{closure#1} (T3) becomes permanently stuck on `g1#1`",
+          "primary": true
+        }
+      ],
+      "summary": "From S249, main::{closure#0}::{closure#1} (T3) cannot ever acquire `g1#1` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: main::{closure#0}::{closure#1} (T3) permanently blocked on `g1#1`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 128
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 71
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 72
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 32
+          },
+          {
+            "from_state": 4,
+            "to_state": 6,
+            "trans": 33
+          },
+          {
+            "from_state": 6,
+            "to_state": 9,
+            "trans": 34
+          },
+          {
+            "from_state": 9,
+            "to_state": 13,
+            "trans": 35
+          },
+          {
+            "from_state": 13,
+            "to_state": 20,
+            "trans": 73
+          },
+          {
+            "from_state": 20,
+            "to_state": 29,
+            "trans": 89
+          },
+          {
+            "from_state": 29,
+            "to_state": 40,
+            "trans": 90
+          },
+          {
+            "from_state": 40,
+            "to_state": 54,
+            "trans": 91
+          },
+          {
+            "from_state": 54,
+            "to_state": 70,
+            "trans": 92
+          },
+          {
+            "from_state": 70,
+            "to_state": 88,
+            "trans": 93
+          },
+          {
+            "from_state": 88,
+            "to_state": 110,
+            "trans": 97
+          },
+          {
+            "from_state": 110,
+            "to_state": 134,
+            "trans": 98
+          },
+          {
+            "from_state": 134,
+            "to_state": 158,
+            "trans": 99
+          },
+          {
+            "from_state": 158,
+            "to_state": 186,
+            "trans": 103
+          },
+          {
+            "from_state": 186,
+            "to_state": 218,
+            "trans": 104
+          },
+          {
+            "from_state": 218,
+            "to_state": 249,
+            "trans": 105
+          }
+        ],
+        "terminal_state": 249
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 4,
+      "elided_noop_count": 14,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S390",
+      "steps": [
+        {
+          "anchor": 1208,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:27:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 128,
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 700,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:4:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 71,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 727,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:11:14",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 72,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 407,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:11:27",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 32,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 34,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "acquired `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 13,
+          "trans": 35,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 532,
+          "context_switch": false,
+          "description": "try write/excl lock `g2#0`",
+          "formatted_loc": "src\\main.rs:14:31",
+          "from_state": 78,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 97,
+          "trans": 48,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 739,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}::{closure#1}` (T3)",
+          "formatted_loc": "src\\main.rs:20:14",
+          "from_state": 97,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 119,
+          "trans": 73,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 973,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:20:27",
+          "from_state": 119,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 144,
+          "trans": 89,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "try write/excl lock `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 170,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 199,
+          "trans": 91,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "acquired `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 199,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 232,
+          "trans": 92,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 1098,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#1`",
+          "formatted_loc": "src\\main.rs:23:31",
+          "from_state": 372,
+          "is_loop_entry": false,
+          "step_no": 12,
+          "to_state": 390,
+          "trans": 105,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T3 (main::{closure#0}::{closure#1})",
+          "holder_unit": 3,
+          "resource_name": "g2#0",
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": "T1 (main::{closure#0}::{closure#0})",
+          "holder_unit": 1,
+          "resource_name": "g1#1",
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 4,
+      "elided_noop_count": 8,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 1208,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:27:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 128,
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 700,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:4:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 71,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 727,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:11:14",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 72,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 407,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:11:27",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 32,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 34,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "acquired `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 13,
+          "trans": 35,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 532,
+          "context_switch": false,
+          "description": "try write/excl lock `g2#0`",
+          "formatted_loc": "src\\main.rs:14:31",
+          "from_state": 78,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 97,
+          "trans": 48,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 739,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}::{closure#1}` (T3)",
+          "formatted_loc": "src\\main.rs:20:14",
+          "from_state": 97,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 119,
+          "trans": 73,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 973,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:20:27",
+          "from_state": 119,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 144,
+          "trans": 89,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "try write/excl lock `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 170,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 199,
+          "trans": 91,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "acquired `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 199,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 232,
+          "trans": 92,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": "T3 (main::{closure#0}::{closure#1})",
+          "holder_unit": 3,
+          "resource_name": "g2#0",
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 4,
+      "elided_noop_count": 8,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 1208,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:27:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 128,
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 700,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:4:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 71,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 727,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:11:14",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 72,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 407,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:11:27",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 32,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 34,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 438,
+          "context_switch": false,
+          "description": "acquired `g1#1`",
+          "formatted_loc": "src\\main.rs:12:31",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 13,
+          "trans": 35,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 739,
+          "context_switch": true,
+          "description": "spawn task `main::{closure#0}::{closure#1}` (T3)",
+          "formatted_loc": "src\\main.rs:20:14",
+          "from_state": 13,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 20,
+          "trans": 73,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 973,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:20:27",
+          "from_state": 20,
+          "is_loop_entry": false,
+          "step_no": 8,
+          "to_state": 29,
+          "trans": 89,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "try write/excl lock `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 40,
+          "is_loop_entry": false,
+          "step_no": 9,
+          "to_state": 54,
+          "trans": 91,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 1004,
+          "context_switch": false,
+          "description": "acquired `g2#0`",
+          "formatted_loc": "src\\main.rs:21:31",
+          "from_state": 54,
+          "is_loop_entry": false,
+          "step_no": 10,
+          "to_state": 70,
+          "trans": 92,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "lock"
+        },
+        {
+          "anchor": 1098,
+          "context_switch": false,
+          "description": "try write/excl lock `g1#1`",
+          "formatted_loc": "src\\main.rs:23:31",
+          "from_state": 218,
+          "is_loop_entry": false,
+          "step_no": 11,
+          "to_state": 249,
+          "trans": 105,
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": null
+        },
+        {
+          "holder_name": "T1 (main::{closure#0}::{closure#0})",
+          "holder_unit": 1,
+          "resource_name": "g1#1",
+          "unit": 3,
+          "unit_name": "T3 (main::{closure#0}::{closure#1})",
+          "waiting_on": 1
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 4,
+          "unit_name": "T4 (main)",
+          "waiting_on": null
+        }
+      ]
+    }
+  ]
+}

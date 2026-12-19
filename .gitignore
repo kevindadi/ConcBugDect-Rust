@@ -1,10 +1,9 @@
 **/target
 **/Cargo.lock
 
-bench/**
-
 **.mir
 **.dot
+!bench/**/output/**/*.dot
 
 .vscode
 .DS_Store

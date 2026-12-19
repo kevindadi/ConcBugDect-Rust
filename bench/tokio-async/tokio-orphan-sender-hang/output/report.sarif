@@ -1,0 +1,1264 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "results": [
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 10,
+                            "endLine": 14,
+                            "startColumn": 5,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 3,
+                            "startColumn": 1,
+                            "startLine": 3
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): clone sender for channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 6,
+                            "startColumn": 21,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 18,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 31,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T1 (main::{closure#0}::{closure#0}): close channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 5,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T1 (main::{closure#0}::{closure#0}): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 6,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (main::{closure#0}): join `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 25,
+                            "endLine": 12,
+                            "startColumn": 20,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main (T0) blocked waiting for `blocked control point`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 14,
+                  "endLine": 15,
+                  "startColumn": 5,
+                  "startLine": 14
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "main::{closure#0} (T2) blocked waiting for `Channel_0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 37,
+                  "endLine": 14,
+                  "startColumn": 28,
+                  "startLine": 14
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Deadlock detected (2 execution unit(s) permanently blocked at S48) — main (T0) blocked; main::{closure#0} (T2) waits for `Channel_0`"
+          },
+          "ruleId": "PN001"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 10,
+                            "endLine": 14,
+                            "startColumn": 5,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 3,
+                            "startColumn": 1,
+                            "startLine": 3
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): clone sender for channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 6,
+                            "startColumn": 21,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 18,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 31,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T1 (main::{closure#0}::{closure#0}): close channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 5,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T1 (main::{closure#0}::{closure#0}): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 6,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (main::{closure#0}): join `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 25,
+                            "endLine": 12,
+                            "startColumn": 20,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main::{closure#0} (T2) waits on `Channel_0` without guaranteed subsequent wakeup"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 37,
+                  "endLine": 14,
+                  "startColumn": 28,
+                  "startLine": 14
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Lost wakeup on `Channel_0`: main::{closure#0} (T2) can park permanently — Notification on `Channel_0` can fire before main::{closure#0} (T2) enters wait, leaving main::{closure#0} (T2) parked forever with no remaining wakeup."
+          },
+          "ruleId": "PN005"
+        },
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T0 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 10,
+                            "endLine": 14,
+                            "startColumn": 5,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 15,
+                            "endLine": 3,
+                            "startColumn": 1,
+                            "startLine": 3
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T2 (main::{closure#0}): clone sender for channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 31,
+                            "endLine": 6,
+                            "startColumn": 21,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T2 (main::{closure#0}): spawn task `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 18,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T1 (main::{closure#0}::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 31,
+                            "startLine": 8
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 34,
+                            "endLine": 9,
+                            "startColumn": 17,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T1 (main::{closure#0}::{closure#0}): try write/excl lock `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 9,
+                      "location": {
+                        "message": {
+                          "text": "[Step #9] T1 (main::{closure#0}::{closure#0}): send on channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 40,
+                            "endLine": 9,
+                            "startColumn": 35,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 10,
+                      "location": {
+                        "message": {
+                          "text": "[Step #10] T1 (main::{closure#0}::{closure#0}): close channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 6,
+                            "endLine": 10,
+                            "startColumn": 5,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 11,
+                      "location": {
+                        "message": {
+                          "text": "[Step #11] T1 (main::{closure#0}::{closure#0}): return from execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 10,
+                            "startColumn": 6,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 12,
+                      "location": {
+                        "message": {
+                          "text": "[Step #12] T2 (main::{closure#0}): join `main::{closure#0}::{closure#0}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 25,
+                            "endLine": 12,
+                            "startColumn": 20,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 13,
+                      "location": {
+                        "message": {
+                          "text": "[Step #13] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 14,
+                      "location": {
+                        "message": {
+                          "text": "[Step #14] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 15,
+                      "location": {
+                        "message": {
+                          "text": "[Step #15] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 16,
+                      "location": {
+                        "message": {
+                          "text": "[Step #16] T2 (main::{closure#0}): recv from channel `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 43,
+                            "endLine": 14,
+                            "startColumn": 38,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 17,
+                      "location": {
+                        "message": {
+                          "text": "[Step #17] T2 (main::{closure#0}): parked waiting on `Channel_0`"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 37,
+                            "endLine": 14,
+                            "startColumn": 28,
+                            "startLine": 14
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "main::{closure#0} (T2) parked awaiting `Channel_0` while `Sender` ref-count > 0"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 37,
+                  "endLine": 14,
+                  "startColumn": 28,
+                  "startLine": 14
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Channel `Channel_0` receiver hang in main::{closure#0} (T2) due to live `Sender` — main::{closure#0} (T2) waits indefinitely for `Channel_0` EOF because at least one `Sender` clone remains alive in a blocked/parent scope."
+          },
+          "ruleId": "PN044"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "ConcBugDetector",
+          "rules": [
+            {
+              "id": "PN001",
+              "name": "GlobalDeadlock",
+              "shortDescription": {
+                "text": "Global deadlock across blocking primitives"
+              }
+            },
+            {
+              "id": "PN002",
+              "name": "CycleDeadlock",
+              "shortDescription": {
+                "text": "Cycle deadlock or spin livelock"
+              }
+            },
+            {
+              "id": "PN003",
+              "name": "PartialDeadlock",
+              "shortDescription": {
+                "text": "Partial deadlock blocking a subset of tasks"
+              }
+            },
+            {
+              "id": "PN004",
+              "name": "DoubleLock",
+              "shortDescription": {
+                "text": "Non-reentrant double lock acquisition"
+              }
+            },
+            {
+              "id": "PN005",
+              "name": "LostWakeup",
+              "shortDescription": {
+                "text": "Lost notification wakeup on Condvar/Notify"
+              }
+            },
+            {
+              "id": "PN006",
+              "name": "Starvation",
+              "shortDescription": {
+                "text": "Unfair lock scheduling starvation"
+              }
+            },
+            {
+              "id": "PN010",
+              "name": "DataRace",
+              "shortDescription": {
+                "text": "Unsynchronized concurrent memory access"
+              }
+            },
+            {
+              "id": "PN020",
+              "name": "AtomicityViolation",
+              "shortDescription": {
+                "text": "Non-atomic interleaved read/write sequence"
+              }
+            },
+            {
+              "id": "PN030",
+              "name": "OrderViolation",
+              "shortDescription": {
+                "text": "Temporal ordering protocol violation"
+              }
+            },
+            {
+              "id": "PN040",
+              "name": "SyncLockAcrossAwait",
+              "shortDescription": {
+                "text": "Blocking sync lock held across .await point"
+              }
+            },
+            {
+              "id": "PN041",
+              "name": "ChannelDeadlock",
+              "shortDescription": {
+                "text": "Channel bounded/closed protocol violation"
+              }
+            },
+            {
+              "id": "PN042",
+              "name": "CancelSafetyViolation",
+              "shortDescription": {
+                "text": "Non-cancel-safe partial mutation dropped by tokio::select!"
+              }
+            },
+            {
+              "id": "PN043",
+              "name": "BlockingInAsync",
+              "shortDescription": {
+                "text": "Synchronous blocking call inside async runtime context"
+              }
+            },
+            {
+              "id": "PN044",
+              "name": "ChannelShutdownHang",
+              "shortDescription": {
+                "text": "Channel receiver hangs waiting for EOF due to leaked Sender clone"
+              }
+            },
+            {
+              "id": "PN050",
+              "name": "SpecViolation",
+              "shortDescription": {
+                "text": "User temporal logic specification violation"
+              }
+            }
+          ],
+          "version": "0.3.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

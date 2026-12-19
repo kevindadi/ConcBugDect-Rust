@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "shared-helper-summary-ok",
+  "findings": [],
+  "modes": "Deadlock",
+  "refined_traces": []
+}

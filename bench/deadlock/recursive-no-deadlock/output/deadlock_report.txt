@@ -1,0 +1,10 @@
+=== ConcBugDetector Report ===
+Crate: recursive-no-deadlock
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=4, LP-pruned=0, check-time=0.67ms
+
+Approximation / Coverage Warnings (1):
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::RwLock::<R, T>::new" }

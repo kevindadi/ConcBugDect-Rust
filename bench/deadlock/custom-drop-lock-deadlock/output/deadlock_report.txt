@@ -1,0 +1,39 @@
+=== ConcBugDetector Report ===
+Crate: custom-drop-lock-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=5, LP-pruned=0, check-time=0.84ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S5)
+    ╭─[ src\main.rs:9:22 ]
+    │
+  9 │         let _inner = self.m.lock().unwrap();
+    │                      ───────────┬──────────  
+    │                                 ╰──────────── <DropLocker as std::ops::Drop>::drop (T0) blocked waiting for `_inner#0`
+    │ 
+ 18 │     }
+    │     ┬  
+    │     ╰── main (T1) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: <DropLocker as std::ops::Drop>::drop (T0) waits for `_inner#0`; main (T1) holds [_inner#0] and blocked
+────╯
+  Wait-For Graph:
+    T0 (<DropLocker as std::ops::Drop>::drop) ──waits(_inner#0)──▶ T1 (main)
+    T1 (main) ──blocked on(control)──▶ ⊗
+  Execution Timeline (5 steps, 1 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T1 (main)                |   enter execution unit           | src\main.rs:14:22
+     2 | T1 (main)                |   try write/excl lock `_inner#0` | src\main.rs:15:18
+     3 | T1 (main)                |   acquired `_inner#0`            | src\main.rs:15:18
+     4 | T0 (<DropLocker as st... | ⚡enter execution unit            | src\main.rs:9:22
+     5 | T0 (<DropLocker as st... |   try write/excl lock `_inner#0` | src\main.rs:9:22
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

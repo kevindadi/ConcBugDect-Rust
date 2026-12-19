@@ -1,0 +1,190 @@
+{
+  "bug_count": 1,
+  "crate_name": "tokio-loop-bounded-mpsc-deadlock",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 120,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 216,
+          "holding": [],
+          "unit": 1,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 120,
+          "label": "main::{closure#0} (T0) blocked waiting for `Channel_0`",
+          "primary": true
+        },
+        {
+          "anchor": 216,
+          "label": "main (T1) blocked waiting for `blocked control point`",
+          "primary": false
+        }
+      ],
+      "summary": "main::{closure#0} (T0) waits for `Channel_0`; main (T1) blocked",
+      "title": "Deadlock detected (2 execution unit(s) permanently blocked at S15)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S15",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 26
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 0
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 1
+          },
+          {
+            "from_state": 3,
+            "to_state": 5,
+            "trans": 3
+          },
+          {
+            "from_state": 5,
+            "to_state": 7,
+            "trans": 4
+          },
+          {
+            "from_state": 7,
+            "to_state": 9,
+            "trans": 5
+          },
+          {
+            "from_state": 9,
+            "to_state": 11,
+            "trans": 9
+          },
+          {
+            "from_state": 11,
+            "to_state": 13,
+            "trans": 10
+          },
+          {
+            "from_state": 13,
+            "to_state": 15,
+            "trans": 11
+          }
+        ],
+        "terminal_state": 15
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 1,
+      "elided_noop_count": 4,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S15",
+      "steps": [
+        {
+          "anchor": 192,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:4:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 26,
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 53,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:1:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 94,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:5:17",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 7,
+          "trans": 4,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 94,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:5:17",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 9,
+          "trans": 5,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 120,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:5:28",
+          "from_state": 13,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 15,
+          "trans": 11,
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 0,
+          "unit_name": "T0 (main::{closure#0})",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 1,
+          "unit_name": "T1 (main)",
+          "waiting_on": null
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+=== ConcBugDetector Report ===
+Crate: tokio-notify-lost-wakeup
+Mode: AsyncHazard
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=13, LP-pruned=0, check-time=0.88ms
+
+Approximation / Coverage Warnings (14):
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::maybe_done" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Notify::new" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Notify::notified" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#2}" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::Rotator::<COUNT>::num_skip" }
+  - UnresolvedJoinTarget { func_name: "main::{closure#0}::{closure#2}" }
+  - OpaqueCalleeSkipped { callee: "tokio::future::maybe_done::MaybeDone::<Fut>::take_output" }
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  ... and 2 more warning(s)

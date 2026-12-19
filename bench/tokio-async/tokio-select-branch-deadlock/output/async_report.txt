@@ -1,0 +1,21 @@
+=== ConcBugDetector Report ===
+Crate: tokio-select-branch-deadlock
+Mode: AsyncHazard
+Result: OK
+Bug count: 0
+Confidence: Medium
+Verification stats: P-invariants=10, LP-pruned=0, check-time=5.85ms
+
+Approximation / Coverage Warnings (12):
+  - CleanupPathSimplified { func_name: "main" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::new_multi_thread" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::enable_all" }
+  - OpaqueCalleeSkipped { callee: "tokio::runtime::Builder::build" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::lock" }
+  - OpaqueCalleeSkipped { callee: "tokio::task::yield_now" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}::{closure#1}" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::poll_budget_available" }
+  - OpaqueCalleeSkipped { callee: "tokio::macros::support::thread_rng_n" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - OpaqueCalleeSkipped { callee: "tokio::sync::Mutex::<T>::new" }

@@ -1,0 +1,19 @@
+digraph MIR_Foo__parking_lot_mutex_1 {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_5 = &((*_1).2: parking_lot::lock_api::Mutex\\\<parking_lot::RawMutex, i32\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_3 = &_4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\ngoto BB4", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb4 [label="1"];
+    bb3 -> bb8 [label="call"];
+    bb4 -> end_4 [label="drop(_4) -> [return: bb5, unwind continue]"];
+    bb5 -> return [label="return"];
+    bb8 -> bb4;
+}

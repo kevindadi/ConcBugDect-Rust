@@ -1,0 +1,271 @@
+=== ConcBugDetector Report ===
+Crate: intra
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 8
+Confidence: High
+Verification stats: P-invariants=19, LP-pruned=0, check-time=1.59ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S8)
+    ╭─[ src\main.rs:41:5 ]
+    │
+  8 │         _ => { *mu1.lock().unwrap() += 1; },
+    │                 ─────────┬─────────  
+    │                          ╰─────────── std_mutex (T1) blocked waiting for `Mutex_0`
+    │ 
+ 41 │     std_mutex();
+    │     ─────┬─────  
+    │          ╰─────── main (T0) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) blocked; std_mutex (T1) holds [Mutex_0] and waits for `Mutex_0`
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T1 (std_mutex) ──waits(Mutex_0)──▶ T1 (std_mutex)
+  Execution Timeline (5 steps, 1 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:8:17
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#2] Deadlock detected (2 execution unit(s) permanently blocked at S16)
+    ╭─[ src\main.rs:42:5 ]
+    │
+ 16 │         1 => { *rw1.write().unwrap() += 1; },
+    │                 ──────────┬─────────  
+    │                           ╰─────────── std_rwlock (T2) blocked waiting for `RwLock_1`
+    │ 
+ 42 │     std_rwlock();
+    │     ──────┬─────  
+    │           ╰─────── main (T0) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) blocked; std_rwlock (T2) holds [RwLock_1] and waits for `RwLock_1`
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T2 (std_rwlock) ──waits(RwLock_1)──▶ T2 (std_rwlock)
+  Execution Timeline (10 steps, 2 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try write/excl lock `RwLock_1` | src\main.rs:16:17
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#3] Deadlock detected (1 execution unit(s) permanently blocked at S28)
+    ╭─[ src\main.rs:26:17 ]
+    │
+ 26 │         _ => { *mu1.lock() += 1; },
+    │                 ─────┬────  
+    │                      ╰────── main (T0) blocked waiting for `Mutex_3`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) holds [Mutex_3] and waits for `Mutex_3`
+────╯
+  Wait-For Graph:
+    T0 (main) ──waits(Mutex_3)──▶ T0 (main)
+  Execution Timeline (17 steps, 3 context switches, 5 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:17:21
+    11 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:17:21
+    12 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:17:40
+    13 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:18:6
+    14 | T2 (std_rwlock)          |   return from execution unit     | src\main.rs:20:2
+    15 | T0 (main)                | ⚡try write/excl lock `Mutex_3`   | src\main.rs:24:12
+    16 | T0 (main)                |   acquired `Mutex_3`             | src\main.rs:24:12
+    17 | T0 (main)                |   try write/excl lock `Mutex_3`  | src\main.rs:26:17
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#4] Deadlock detected (1 execution unit(s) permanently blocked at S33)
+    ╭─[ src\main.rs:34:17 ]
+    │
+ 34 │         1 => { *rw1.write() += 1; },
+    │                 ─────┬─────  
+    │                      ╰─────── main (T0) blocked waiting for `RwLock_2`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) holds [RwLock_2] and waits for `RwLock_2`
+────╯
+  Wait-For Graph:
+    T0 (main) ──waits(RwLock_2)──▶ T0 (main)
+  Execution Timeline (20 steps, 3 context switches, 6 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:17:21
+    11 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:17:21
+    12 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:17:40
+    13 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:18:6
+    14 | T2 (std_rwlock)          |   return from execution unit     | src\main.rs:20:2
+    15 | T0 (main)                | ⚡try write/excl lock `Mutex_3`   | src\main.rs:24:12
+    16 | T0 (main)                |   acquired `Mutex_3`             | src\main.rs:24:12
+    17 | T0 (main)                |   released `Mutex_3`             | src\main.rs:27:6
+    18 | T0 (main)                |   try read lock `RwLock_2`       | src\main.rs:33:12
+    19 | T0 (main)                |   read-acquired `RwLock_2`       | src\main.rs:33:12
+    20 | T0 (main)                |   try write/excl lock `RwLock_2` | src\main.rs:34:17
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#5] Double-lock on `Mutex_0` in std_mutex (T1)
+   ╭─[ src\main.rs:8:17 ]
+   │
+ 8 │         _ => { *mu1.lock().unwrap() += 1; },
+   │                 ─────────┬─────────  
+   │                          ╰─────────── re-entrant lock attempt on `Mutex_0`
+   │ 
+   │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+   │ 
+   │ Note: std_mutex (T1) attempts to re-acquire non-reentrant lock `Mutex_0` while already holding it.
+───╯
+  Execution Timeline (5 steps, 1 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:8:17
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#6] Double-lock on `RwLock_1` in std_rwlock (T2)
+    ╭─[ src\main.rs:16:17 ]
+    │
+ 16 │         1 => { *rw1.write().unwrap() += 1; },
+    │                 ──────────┬─────────  
+    │                           ╰─────────── re-entrant lock attempt on `RwLock_1`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: std_rwlock (T2) attempts to re-acquire non-reentrant lock `RwLock_1` while already holding it.
+────╯
+  Execution Timeline (10 steps, 2 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try write/excl lock `RwLock_1` | src\main.rs:16:17
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#7] Double-lock on `Mutex_3` in main (T0)
+    ╭─[ src\main.rs:26:17 ]
+    │
+ 26 │         _ => { *mu1.lock() += 1; },
+    │                 ─────┬────  
+    │                      ╰────── re-entrant lock attempt on `Mutex_3`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T0) attempts to re-acquire non-reentrant lock `Mutex_3` while already holding it.
+────╯
+  Execution Timeline (17 steps, 3 context switches, 5 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:17:21
+    11 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:17:21
+    12 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:17:40
+    13 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:18:6
+    14 | T2 (std_rwlock)          |   return from execution unit     | src\main.rs:20:2
+    15 | T0 (main)                | ⚡try write/excl lock `Mutex_3`   | src\main.rs:24:12
+    16 | T0 (main)                |   acquired `Mutex_3`             | src\main.rs:24:12
+    17 | T0 (main)                |   try write/excl lock `Mutex_3`  | src\main.rs:26:17
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#8] Double-lock on `RwLock_2` in main (T0)
+    ╭─[ src\main.rs:34:17 ]
+    │
+ 34 │         1 => { *rw1.write() += 1; },
+    │                 ─────┬─────  
+    │                      ╰─────── re-entrant lock attempt on `RwLock_2`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T0) attempts to re-acquire non-reentrant lock `RwLock_2` while already holding it.
+────╯
+  Execution Timeline (20 steps, 3 context switches, 6 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:41:5
+     2 | T1 (std_mutex)           | ⚡enter execution unit            | src\main.rs:5:15
+     3 | T1 (std_mutex)           |   try write/excl lock `Mutex_0`  | src\main.rs:6:12
+     4 | T1 (std_mutex)           |   acquired `Mutex_0`             | src\main.rs:6:12
+     5 | T1 (std_mutex)           |   released `Mutex_0`             | src\main.rs:9:6
+     6 | T1 (std_mutex)           |   return from execution unit     | src\main.rs:10:2
+     7 | T2 (std_rwlock)          | ⚡enter execution unit            | src\main.rs:13:15
+     8 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:15:12
+     9 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:15:12
+    10 | T2 (std_rwlock)          |   try read lock `RwLock_1`       | src\main.rs:17:21
+    11 | T2 (std_rwlock)          |   read-acquired `RwLock_1`       | src\main.rs:17:21
+    12 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:17:40
+    13 | T2 (std_rwlock)          |   released `RwLock_1`            | src\main.rs:18:6
+    14 | T2 (std_rwlock)          |   return from execution unit     | src\main.rs:20:2
+    15 | T0 (main)                | ⚡try write/excl lock `Mutex_3`   | src\main.rs:24:12
+    16 | T0 (main)                |   acquired `Mutex_3`             | src\main.rs:24:12
+    17 | T0 (main)                |   released `Mutex_3`             | src\main.rs:27:6
+    18 | T0 (main)                |   try read lock `RwLock_2`       | src\main.rs:33:12
+    19 | T0 (main)                |   read-acquired `RwLock_2`       | src\main.rs:33:12
+    20 | T0 (main)                |   try write/excl lock `RwLock_2` | src\main.rs:34:17
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (4):
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::RwLock::<R, T>::new" }
+  - CleanupPathSimplified { func_name: "std_mutex" }
+  - CleanupPathSimplified { func_name: "std_rwlock" }

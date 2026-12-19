@@ -1,0 +1,20 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1, _g0#0:2"];
+  s1 [label="s1\\n_g0#0:2, main_bb6:1"];
+  s2 [label="s2\\n_g0#0:2, main_bb6_lock_wait:1"];
+  s3 [label="s3\\n_g0#0:1, main_bb9:1"];
+  s4 [label="s4\\n_g0#0:1, main_bb9_lock_wait:1"];
+  s5 [label="s5\\nmain_bb10:1"];
+  s6 [label="s6\\n_g0#0:1, main_bb11:1"];
+  s7 [label="s7\\n_g0#0:2, main_ret_join:1"];
+  s8 [label="s8\\nmain_end:1, _g0#0:2"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="main_bb6_lock_enter"];
+  s2 -> s3 [label="main_bb6_lock_ret"];
+  s3 -> s4 [label="main_bb9_lock_enter"];
+  s4 -> s5 [label="main_bb9_lock_ret"];
+  s5 -> s6 [label="main_bb10_unlock"];
+  s6 -> s7 [label="main_bb11_unlock"];
+  s7 -> s8 [label="main_return"];
+}

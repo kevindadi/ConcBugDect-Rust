@@ -1,0 +1,29 @@
+digraph MIR_main__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_12 = const false\\n_5 = &(_1.0: std::sync::Arc\\\<std::sync::Mutex\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_12 = const true\\n_12 = const false\\n_7 = move _2\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_11 = &(_1.1: std::sync::Arc\\\<std::sync::Mutex\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n_12 = const false\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb13 [label="BB13\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> end_7 [label="drop(_8) -> [return: bb8, unwind: bb15]"];
+    bb8 -> bb9 [label="0"];
+    bb9 -> end_9 [label="drop(_1) -> [return: bb10, unwind continue]"];
+    bb10 -> return [label="return"];
+    bb13 -> end_13 [label="drop(_2) -> [return: bb9, unwind: bb11]"];
+}

@@ -1,0 +1,7 @@
+{
+  "bug_count": 0,
+  "crate_name": "unsafe-read-read-ok",
+  "findings": [],
+  "modes": "DataRace",
+  "refined_traces": []
+}

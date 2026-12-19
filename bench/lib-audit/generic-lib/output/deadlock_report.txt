@@ -1,0 +1,103 @@
+=== ConcBugDetector Report ===
+Crate: generic-lib
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 3
+Confidence: High
+Verification stats: P-invariants=11, LP-pruned=0, check-time=1.80ms
+
+[PN001] Error: [#1] Deadlock detected (3 execution unit(s) permanently blocked at S40)
+    ╭─[ src\lib.rs:20:19 ]
+    │
+ 20 │         let _gb = self.b.lock().unwrap();
+    │                   ───────────┬──────────  
+    │                              ╰──────────── GenericBank::<T>::transfer_ab (T0) blocked waiting for `_gb#1`
+    │ 
+ 32 │         let _ga = self.a.lock().unwrap();
+    │                   ───────────┬──────────  
+    │                              ╰──────────── GenericBank::<U>::transfer_ba (T1) blocked waiting for `_ga#0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: GenericBank::<T>::transfer_ab (T0) holds [_ga#0] and waits for `_gb#1`; GenericBank::<U>::transfer_ba (T1) holds [_gb#1] and waits for `_ga#0`; generic-lib::__pn_lib_audit_entry (T2) blocked
+────╯
+  Wait-For Graph:
+    T0 (GenericBank::<T>::transfer_ab) ──waits(_gb#1)──▶ T1 (GenericBank::<U>::transfer_ba)
+    T1 (GenericBank::<U>::transfer_ba) ──waits(_ga#0)──▶ T0 (GenericBank::<T>::transfer_ab)
+    T2 (generic-lib::__pn_lib_audit_entry) ──blocked on(control)──▶ ⊗
+  Execution Timeline (9 steps, 2 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (generic-lib::__pn... |   enter execution unit           | generic-lib::__pn_lib_audit_entry_start_t
+     2 | T0 (GenericBank::<T>:... | ⚡enter execution unit            | src\lib.rs:19:19
+     3 | T0 (GenericBank::<T>:... |   try write/excl lock `_ga#0`    | src\lib.rs:19:19
+     4 | T0 (GenericBank::<T>:... |   acquired `_ga#0`               | src\lib.rs:19:19
+     5 | T0 (GenericBank::<T>:... |   try write/excl lock `_gb#1`    | src\lib.rs:20:19
+     6 | T1 (GenericBank::<U>:... | ⚡enter execution unit            | src\lib.rs:31:19
+     7 | T1 (GenericBank::<U>:... |   try write/excl lock `_gb#1`    | src\lib.rs:31:19
+     8 | T1 (GenericBank::<U>:... |   acquired `_gb#1`               | src\lib.rs:31:19
+     9 | T1 (GenericBank::<U>:... |   try write/excl lock `_ga#0`    | src\lib.rs:32:19
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#2] Partial deadlock: GenericBank::<T>::transfer_ab (T0) permanently blocked on `_gb#1`
+    ╭─[ src\lib.rs:20:19 ]
+    │
+ 20 │         let _gb = self.b.lock().unwrap();
+    │                   ───────────┬──────────  
+    │                              ╰──────────── GenericBank::<T>::transfer_ab (T0) becomes permanently stuck on `_gb#1`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S32, GenericBank::<T>::transfer_ab (T0) cannot ever acquire `_gb#1` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (GenericBank::<T>::transfer_ab) ──waits(_gb#1)──▶ T1 (GenericBank::<U>::transfer_ba)
+    T1 (GenericBank::<U>::transfer_ba) ──waits(_ga#0)──▶ T0 (GenericBank::<T>::transfer_ab)
+    T2 (generic-lib::__pn_lib_audit_entry) ──blocked on(control)──▶ ⊗
+  Execution Timeline (8 steps, 2 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (generic-lib::__pn... |   enter execution unit           | generic-lib::__pn_lib_audit_entry_start_t
+     2 | T0 (GenericBank::<T>:... | ⚡enter execution unit            | src\lib.rs:19:19
+     3 | T0 (GenericBank::<T>:... |   try write/excl lock `_ga#0`    | src\lib.rs:19:19
+     4 | T0 (GenericBank::<T>:... |   acquired `_ga#0`               | src\lib.rs:19:19
+     5 | T0 (GenericBank::<T>:... |   try write/excl lock `_gb#1`    | src\lib.rs:20:19
+     6 | T1 (GenericBank::<U>:... | ⚡enter execution unit            | src\lib.rs:31:19
+     7 | T1 (GenericBank::<U>:... |   try write/excl lock `_gb#1`    | src\lib.rs:31:19
+     8 | T1 (GenericBank::<U>:... |   acquired `_gb#1`               | src\lib.rs:31:19
+  ------------------------------------------------------------------------------
+
+[PN003] Error: [#3] Partial deadlock: GenericBank::<U>::transfer_ba (T1) permanently blocked on `_ga#0`
+    ╭─[ src\lib.rs:32:19 ]
+    │
+ 32 │         let _ga = self.a.lock().unwrap();
+    │                   ───────────┬──────────  
+    │                              ╰──────────── GenericBank::<U>::transfer_ba (T1) becomes permanently stuck on `_ga#0`
+    │ 
+    │ Help: Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.
+    │ 
+    │ Note: From S33, GenericBank::<U>::transfer_ba (T1) cannot ever acquire `_ga#0` along any future execution path, even while other tasks continue.
+────╯
+  Wait-For Graph:
+    T0 (GenericBank::<T>::transfer_ab) ──waits(_gb#1)──▶ T1 (GenericBank::<U>::transfer_ba)
+    T1 (GenericBank::<U>::transfer_ba) ──waits(_ga#0)──▶ T0 (GenericBank::<T>::transfer_ab)
+    T2 (generic-lib::__pn_lib_audit_entry) ──blocked on(control)──▶ ⊗
+  Execution Timeline (8 steps, 2 context switches, 0 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (generic-lib::__pn... |   enter execution unit           | generic-lib::__pn_lib_audit_entry_start_t
+     2 | T0 (GenericBank::<T>:... | ⚡enter execution unit            | src\lib.rs:19:19
+     3 | T0 (GenericBank::<T>:... |   try write/excl lock `_ga#0`    | src\lib.rs:19:19
+     4 | T0 (GenericBank::<T>:... |   acquired `_ga#0`               | src\lib.rs:19:19
+     5 | T1 (GenericBank::<U>:... | ⚡enter execution unit            | src\lib.rs:31:19
+     6 | T1 (GenericBank::<U>:... |   try write/excl lock `_gb#1`    | src\lib.rs:31:19
+     7 | T1 (GenericBank::<U>:... |   acquired `_gb#1`               | src\lib.rs:31:19
+     8 | T1 (GenericBank::<U>:... |   try write/excl lock `_ga#0`    | src\lib.rs:32:19
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (2):
+  - CleanupPathSimplified { func_name: "GenericBank::<T>::transfer_ab" }
+  - CleanupPathSimplified { func_name: "GenericBank::<U>::transfer_ba" }

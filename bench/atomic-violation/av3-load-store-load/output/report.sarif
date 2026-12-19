@@ -1,0 +1,350 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "results": [
+        {
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "executionOrder": 1,
+                      "location": {
+                        "message": {
+                          "text": "[Step #1] T2 (main): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 46,
+                            "endLine": 6,
+                            "startColumn": 27,
+                            "startLine": 6
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 2,
+                      "location": {
+                        "message": {
+                          "text": "[Step #2] T2 (main): spawn task `main::{closure#0}` (T0)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 13,
+                            "startColumn": 20,
+                            "startLine": 9
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 3,
+                      "location": {
+                        "message": {
+                          "text": "[Step #3] T0 (main::{closure#0}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 53,
+                            "endLine": 10,
+                            "startColumn": 21,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 4,
+                      "location": {
+                        "message": {
+                          "text": "[Step #4] T0 (main::{closure#0}): atomic load `Atomic_0` (Relaxed)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 53,
+                            "endLine": 10,
+                            "startColumn": 21,
+                            "startLine": 10
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 5,
+                      "location": {
+                        "message": {
+                          "text": "[Step #5] T2 (main): spawn task `main::{closure#1}` (T1)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 7,
+                            "endLine": 18,
+                            "startColumn": 20,
+                            "startLine": 16
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 6,
+                      "location": {
+                        "message": {
+                          "text": "[Step #6] T1 (main::{closure#1}): enter execution unit"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 45,
+                            "endLine": 17,
+                            "startColumn": 9,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 7,
+                      "location": {
+                        "message": {
+                          "text": "[Step #7] T1 (main::{closure#1}): atomic store `Atomic_0` (Relaxed)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 45,
+                            "endLine": 17,
+                            "startColumn": 9,
+                            "startLine": 17
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    },
+                    {
+                      "executionOrder": 8,
+                      "location": {
+                        "message": {
+                          "text": "[Step #8] T0 (main::{closure#0}): atomic load `Atomic_0` (Relaxed)"
+                        },
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs"
+                          },
+                          "region": {
+                            "endColumn": 55,
+                            "endLine": 12,
+                            "startColumn": 23,
+                            "startLine": 12
+                          }
+                        }
+                      },
+                      "nestingLevel": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "level": "error",
+          "locations": [
+            {
+              "message": {
+                "text": "[1/3] main::{closure#0} (T0) starts atomic sequence on `Atomic_0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 53,
+                  "endLine": 10,
+                  "startColumn": 21,
+                  "startLine": 10
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "[2/3] main::{closure#1} (T1) interleaves store to `Atomic_0`"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 45,
+                  "endLine": 17,
+                  "startColumn": 9,
+                  "startLine": 17
+                }
+              }
+            },
+            {
+              "message": {
+                "text": "[3/3] main::{closure#0} (T0) completes atomic sequence with stale state"
+              },
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs"
+                },
+                "region": {
+                  "endColumn": 55,
+                  "endLine": 12,
+                  "startColumn": 23,
+                  "startLine": 12
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "Atomicity violation (AV3) on `Atomic_0` — main::{closure#0} (T0)'s non-atomic read/write pair on `Atomic_0` can be interleaved by main::{closure#1} (T1)'s write."
+          },
+          "ruleId": "PN020"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "ConcBugDetector",
+          "rules": [
+            {
+              "id": "PN001",
+              "name": "GlobalDeadlock",
+              "shortDescription": {
+                "text": "Global deadlock across blocking primitives"
+              }
+            },
+            {
+              "id": "PN002",
+              "name": "CycleDeadlock",
+              "shortDescription": {
+                "text": "Cycle deadlock or spin livelock"
+              }
+            },
+            {
+              "id": "PN003",
+              "name": "PartialDeadlock",
+              "shortDescription": {
+                "text": "Partial deadlock blocking a subset of tasks"
+              }
+            },
+            {
+              "id": "PN004",
+              "name": "DoubleLock",
+              "shortDescription": {
+                "text": "Non-reentrant double lock acquisition"
+              }
+            },
+            {
+              "id": "PN005",
+              "name": "LostWakeup",
+              "shortDescription": {
+                "text": "Lost notification wakeup on Condvar/Notify"
+              }
+            },
+            {
+              "id": "PN006",
+              "name": "Starvation",
+              "shortDescription": {
+                "text": "Unfair lock scheduling starvation"
+              }
+            },
+            {
+              "id": "PN010",
+              "name": "DataRace",
+              "shortDescription": {
+                "text": "Unsynchronized concurrent memory access"
+              }
+            },
+            {
+              "id": "PN020",
+              "name": "AtomicityViolation",
+              "shortDescription": {
+                "text": "Non-atomic interleaved read/write sequence"
+              }
+            },
+            {
+              "id": "PN030",
+              "name": "OrderViolation",
+              "shortDescription": {
+                "text": "Temporal ordering protocol violation"
+              }
+            },
+            {
+              "id": "PN040",
+              "name": "SyncLockAcrossAwait",
+              "shortDescription": {
+                "text": "Blocking sync lock held across .await point"
+              }
+            },
+            {
+              "id": "PN041",
+              "name": "ChannelDeadlock",
+              "shortDescription": {
+                "text": "Channel bounded/closed protocol violation"
+              }
+            },
+            {
+              "id": "PN042",
+              "name": "CancelSafetyViolation",
+              "shortDescription": {
+                "text": "Non-cancel-safe partial mutation dropped by tokio::select!"
+              }
+            },
+            {
+              "id": "PN043",
+              "name": "BlockingInAsync",
+              "shortDescription": {
+                "text": "Synchronous blocking call inside async runtime context"
+              }
+            },
+            {
+              "id": "PN044",
+              "name": "ChannelShutdownHang",
+              "shortDescription": {
+                "text": "Channel receiver hangs waiting for EOF due to leaked Sender clone"
+              }
+            },
+            {
+              "id": "PN050",
+              "name": "SpecViolation",
+              "shortDescription": {
+                "text": "User temporal logic specification violation"
+              }
+            }
+          ],
+          "version": "0.3.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

@@ -1,0 +1,13 @@
+digraph MIR_assume {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> end_2 [label="drop(_2) -> [return: bb3, unwind continue]"];
+    bb3 -> return [label="return"];
+}

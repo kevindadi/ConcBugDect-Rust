@@ -1,0 +1,466 @@
+{
+  "bug_count": 2,
+  "crate_name": "tokio-mpsc-bounded-deadlock",
+  "findings": [
+    {
+      "blocked_units": [
+        {
+          "anchor": 39,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 137,
+          "holding": [],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 321,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.",
+      "kind": "GlobalDeadlock",
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 39,
+          "label": "main (T0) blocked waiting for `blocked control point`",
+          "primary": true
+        },
+        {
+          "anchor": 137,
+          "label": "main::{closure#0}::{closure#0} (T1) blocked waiting for `Channel_0`",
+          "primary": false
+        },
+        {
+          "anchor": 321,
+          "label": "main::{closure#0} (T2) blocked waiting for `blocked control point`",
+          "primary": false
+        }
+      ],
+      "summary": "main (T0) blocked; main::{closure#0}::{closure#0} (T1) waits for `Channel_0`; main::{closure#0} (T2) blocked",
+      "title": "Deadlock detected (3 execution unit(s) permanently blocked at S16)",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "Reachable deadlock state S16",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 38
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 39
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          },
+          {
+            "from_state": 4,
+            "to_state": 6,
+            "trans": 35
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 36
+          },
+          {
+            "from_state": 8,
+            "to_state": 10,
+            "trans": 4
+          },
+          {
+            "from_state": 10,
+            "to_state": 12,
+            "trans": 5
+          },
+          {
+            "from_state": 12,
+            "to_state": 14,
+            "trans": 6
+          },
+          {
+            "from_state": 14,
+            "to_state": 16,
+            "trans": 40
+          }
+        ],
+        "terminal_state": 16
+      }
+    },
+    {
+      "blocked_units": [
+        {
+          "anchor": 39,
+          "holding": [],
+          "unit": 0,
+          "waiting_on": null
+        },
+        {
+          "anchor": 137,
+          "holding": [],
+          "unit": 1,
+          "waiting_on": 0
+        },
+        {
+          "anchor": 315,
+          "holding": [],
+          "unit": 2,
+          "waiting_on": null
+        }
+      ],
+      "hint": "Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.",
+      "kind": {
+        "PartialDeadlock": {
+          "blocked_units": [
+            1
+          ]
+        }
+      },
+      "severity": "Error",
+      "spans": [
+        {
+          "anchor": 137,
+          "label": "main::{closure#0}::{closure#0} (T1) becomes permanently stuck on `Channel_0`",
+          "primary": true
+        }
+      ],
+      "summary": "From S14, main::{closure#0}::{closure#0} (T1) cannot ever acquire `Channel_0` along any future execution path, even while other tasks continue.",
+      "title": "Partial deadlock: main::{closure#0}::{closure#0} (T1) permanently blocked on `Channel_0`",
+      "trace": {
+        "kind": "FiniteCounterexample",
+        "note": "AG(phi) violated",
+        "steps": [
+          {
+            "from_state": 0,
+            "to_state": 1,
+            "trans": 0
+          },
+          {
+            "from_state": 1,
+            "to_state": 2,
+            "trans": 38
+          },
+          {
+            "from_state": 2,
+            "to_state": 3,
+            "trans": 39
+          },
+          {
+            "from_state": 3,
+            "to_state": 4,
+            "trans": 3
+          },
+          {
+            "from_state": 4,
+            "to_state": 6,
+            "trans": 35
+          },
+          {
+            "from_state": 6,
+            "to_state": 8,
+            "trans": 36
+          },
+          {
+            "from_state": 8,
+            "to_state": 10,
+            "trans": 4
+          },
+          {
+            "from_state": 10,
+            "to_state": 12,
+            "trans": 5
+          },
+          {
+            "from_state": 12,
+            "to_state": 14,
+            "trans": 6
+          }
+        ],
+        "terminal_state": 14
+      }
+    }
+  ],
+  "modes": "All",
+  "refined_traces": [
+    {
+      "context_switches": 2,
+      "elided_noop_count": 3,
+      "lasso_loop_start": null,
+      "note": "Reachable deadlock state S16",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:13:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 285,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 38,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 303,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:7:18",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 39,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 108,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:31",
+          "from_state": 5,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 7,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 239,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:17",
+          "from_state": 7,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 9,
+          "trans": 35,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 239,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:17",
+          "from_state": 9,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 11,
+          "trans": 36,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 137,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:28",
+          "from_state": 15,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 16,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    },
+    {
+      "context_switches": 2,
+      "elided_noop_count": 2,
+      "lasso_loop_start": null,
+      "note": "AG(phi) violated",
+      "steps": [
+        {
+          "anchor": 15,
+          "context_switch": false,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:13:5",
+          "from_state": 0,
+          "is_loop_entry": false,
+          "step_no": 1,
+          "to_state": 1,
+          "trans": 0,
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "verb": "enter"
+        },
+        {
+          "anchor": 285,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:3:1",
+          "from_state": 1,
+          "is_loop_entry": false,
+          "step_no": 2,
+          "to_state": 2,
+          "trans": 38,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 303,
+          "context_switch": false,
+          "description": "spawn task `main::{closure#0}::{closure#0}` (T1)",
+          "formatted_loc": "src\\main.rs:7:18",
+          "from_state": 2,
+          "is_loop_entry": false,
+          "step_no": 3,
+          "to_state": 3,
+          "trans": 39,
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "verb": "spawn"
+        },
+        {
+          "anchor": 108,
+          "context_switch": true,
+          "description": "enter execution unit",
+          "formatted_loc": "src\\main.rs:7:31",
+          "from_state": 3,
+          "is_loop_entry": false,
+          "step_no": 4,
+          "to_state": 4,
+          "trans": 3,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "enter"
+        },
+        {
+          "anchor": 239,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:17",
+          "from_state": 4,
+          "is_loop_entry": false,
+          "step_no": 5,
+          "to_state": 6,
+          "trans": 35,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        },
+        {
+          "anchor": 239,
+          "context_switch": false,
+          "description": "send on channel `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:17",
+          "from_state": 6,
+          "is_loop_entry": false,
+          "step_no": 6,
+          "to_state": 8,
+          "trans": 36,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "send"
+        },
+        {
+          "anchor": 137,
+          "context_switch": false,
+          "description": "try write/excl lock `Channel_0`",
+          "formatted_loc": "src\\main.rs:8:28",
+          "from_state": 12,
+          "is_loop_entry": false,
+          "step_no": 7,
+          "to_state": 14,
+          "trans": 6,
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "verb": "try_lock"
+        }
+      ],
+      "wait_for_cycle": [
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 0,
+          "unit_name": "T0 (main)",
+          "waiting_on": null
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "Channel_0",
+          "unit": 1,
+          "unit_name": "T1 (main::{closure#0}::{closure#0})",
+          "waiting_on": 0
+        },
+        {
+          "holder_name": null,
+          "holder_unit": null,
+          "resource_name": "control",
+          "unit": 2,
+          "unit_name": "T2 (main::{closure#0})",
+          "waiting_on": null
+        }
+      ]
+    }
+  ]
+}

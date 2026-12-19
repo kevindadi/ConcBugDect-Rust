@@ -1,0 +1,10 @@
+=== ConcBugDetector Report ===
+Crate: call-no-deadlock
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=5, LP-pruned=0, check-time=1.07ms
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

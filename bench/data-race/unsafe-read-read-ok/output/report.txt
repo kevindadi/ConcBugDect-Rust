@@ -1,0 +1,10 @@
+=== ConcBugDetector Report ===
+Crate: unsafe-read-read-ok
+Mode: DataRace
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=4, LP-pruned=0, check-time=0.61ms
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

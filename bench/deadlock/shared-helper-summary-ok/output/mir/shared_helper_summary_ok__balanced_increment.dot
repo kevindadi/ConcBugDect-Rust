@@ -1,0 +1,19 @@
+digraph MIR_balanced_increment {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_7 = &mut _3\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_8 = AddWithOverflow(copy (*_6), copy _5)\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n(*_6) = move (_8.0: i32)\\n_0 = const ()\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="assert"];
+    bb5 -> end_5 [label="drop(_3) -> [return: bb6, unwind continue]"];
+    bb6 -> return [label="return"];
+}

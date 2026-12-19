@@ -1,0 +1,194 @@
+=== ConcBugDetector Report ===
+Crate: inter
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 6
+Confidence: Medium
+Verification stats: P-invariants=55, LP-pruned=0, check-time=10.74ms
+
+[PN001] Error: [#1] Deadlock detected (1 execution unit(s) permanently blocked at S10)
+    ╭─[ src\main.rs:35:10 ]
+    │
+ 35 │         *self.mu1.lock().unwrap() += 1;
+    │          ────────────┬───────────  
+    │                      ╰───────────── main (T3) blocked waiting for `guard1#0`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T3) holds [guard1#0] and waits for `guard1#0`
+────╯
+  Wait-For Graph:
+    T3 (main) ──waits(guard1#0)──▶ T3 (main)
+  Execution Timeline (6 steps, 2 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+  ------------------------------------------------------------------------------
+
+[PN001] Error: [#2] Deadlock detected (1 execution unit(s) permanently blocked at S18)
+    ╭─[ src\main.rs:65:10 ]
+    │
+ 65 │         *self.rw1.write().unwrap() += 1;
+    │          ────────────┬────────────  
+    │                      ╰────────────── main (T3) blocked waiting for `RwLock_5`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T3) holds [RwLock_5] and waits for `RwLock_5`
+────╯
+  Wait-For Graph:
+    T3 (main) ──waits(RwLock_5)──▶ T3 (main)
+  Execution Timeline (12 steps, 2 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   released `guard1#0`            | src\main.rs:32:5
+     7 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+     8 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:35:10
+     9 | T3 (main)                |   released `guard1#0`            | src\main.rs:35:39
+    10 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:39:16
+    11 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:39:16
+    12 | T3 (main)                |   try write/excl lock `RwLock_5` | src\main.rs:65:10
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#3] Double-lock on `guard1#0` in main (T3)
+    ╭─[ src\main.rs:35:10 ]
+    │
+ 35 │         *self.mu1.lock().unwrap() += 1;
+    │          ────────────┬───────────  
+    │                      ╰───────────── re-entrant lock attempt on `guard1#0`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T3) attempts to re-acquire non-reentrant lock `guard1#0` while already holding it.
+────╯
+  Execution Timeline (6 steps, 2 context switches, 2 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#4] Double-lock on `RwLock_5` in main (T3)
+    ╭─[ src\main.rs:65:10 ]
+    │
+ 65 │         *self.rw1.write().unwrap() += 1;
+    │          ────────────┬────────────  
+    │                      ╰────────────── re-entrant lock attempt on `RwLock_5`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T3) attempts to re-acquire non-reentrant lock `RwLock_5` while already holding it.
+────╯
+  Execution Timeline (12 steps, 2 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   released `guard1#0`            | src\main.rs:32:5
+     7 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+     8 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:35:10
+     9 | T3 (main)                |   released `guard1#0`            | src\main.rs:35:39
+    10 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:39:16
+    11 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:39:16
+    12 | T3 (main)                |   try write/excl lock `RwLock_5` | src\main.rs:65:10
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#5] Double-lock on `RwLock_5` in main (T3)
+    ╭─[ src\main.rs:65:10 ]
+    │
+ 65 │         *self.rw1.write().unwrap() += 1;
+    │          ────────────┬────────────  
+    │                      ╰────────────── re-entrant lock attempt on `RwLock_5`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T3) attempts to re-acquire non-reentrant lock `RwLock_5` while already holding it.
+────╯
+  Execution Timeline (18 steps, 2 context switches, 4 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   released `guard1#0`            | src\main.rs:32:5
+     7 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+     8 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:35:10
+     9 | T3 (main)                |   released `guard1#0`            | src\main.rs:35:39
+    10 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:39:16
+    11 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:39:16
+    12 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:61:18
+    13 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:61:18
+    14 | T3 (main)                |   released `RwLock_5`            | src\main.rs:61:42
+    15 | T3 (main)                |   released `RwLock_5`            | src\main.rs:46:10
+    16 | T3 (main)                |   try write/excl lock `RwLock_5` | src\main.rs:50:16
+    17 | T3 (main)                |   acquired `RwLock_5`            | src\main.rs:50:16
+    18 | T3 (main)                |   try write/excl lock `RwLock_5` | src\main.rs:65:10
+  ------------------------------------------------------------------------------
+
+[PN004] Error: [#6] Double-lock on `RwLock_5` in main (T3)
+    ╭─[ src\main.rs:61:18 ]
+    │
+ 61 │         let _ = *self.rw1.read().unwrap();
+    │                  ────────────┬───────────  
+    │                              ╰───────────── re-entrant lock attempt on `RwLock_5`
+    │ 
+    │ Help: Drop the existing guard or pass it down instead of calling `.lock()`/`.write()` twice on the same lock.
+    │ 
+    │ Note: main (T3) attempts to re-acquire non-reentrant lock `RwLock_5` while already holding it.
+────╯
+  Execution Timeline (18 steps, 2 context switches, 4 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T3 (main)                |   enter execution unit           | src\main.rs:160:16
+     2 | T2 (Foo::new)            | ⚡enter execution unit            | src\main.rs:15:33
+     3 | T2 (Foo::new)            |   return from execution unit     | src\main.rs:22:6
+     4 | T3 (main)                | ⚡try write/excl lock `guard1#0`  | src\main.rs:25:22
+     5 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:25:22
+     6 | T3 (main)                |   released `guard1#0`            | src\main.rs:32:5
+     7 | T3 (main)                |   try write/excl lock `guard1#0` | src\main.rs:35:10
+     8 | T3 (main)                |   acquired `guard1#0`            | src\main.rs:35:10
+     9 | T3 (main)                |   released `guard1#0`            | src\main.rs:35:39
+    10 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:39:16
+    11 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:39:16
+    12 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:61:18
+    13 | T3 (main)                |   read-acquired `RwLock_5`       | src\main.rs:61:18
+    14 | T3 (main)                |   released `RwLock_5`            | src\main.rs:61:42
+    15 | T3 (main)                |   released `RwLock_5`            | src\main.rs:46:10
+    16 | T3 (main)                |   try write/excl lock `RwLock_5` | src\main.rs:50:16
+    17 | T3 (main)                |   acquired `RwLock_5`            | src\main.rs:50:16
+    18 | T3 (main)                |   try read lock `RwLock_5`       | src\main.rs:61:18
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (7):
+  - CleanupPathSimplified { func_name: "Foo::spin_mutex_1" }
+  - CleanupPathSimplified { func_name: "Foo::new" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::Mutex::<R, T>::new" }
+  - OpaqueCalleeSkipped { callee: "parking_lot::lock_api::RwLock::<R, T>::new" }
+  - OpaqueCalleeSkipped { callee: "spin::Mutex::<T>::new" }
+  - OpaqueCalleeSkipped { callee: "spin::RwLock::<T>::new" }
+  - CleanupPathSimplified { func_name: "main" }

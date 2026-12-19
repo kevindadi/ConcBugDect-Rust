@@ -1,0 +1,10 @@
+=== ConcBugDetector Report ===
+Crate: vec-mutex-shards-ok
+Mode: Deadlock
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=3, LP-pruned=0, check-time=0.81ms
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

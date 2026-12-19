@@ -1,0 +1,12 @@
+=== ConcBugDetector Report ===
+Crate: deadlock-lib
+Mode: AsyncHazard
+Result: OK
+Bug count: 0
+Confidence: High
+Verification stats: P-invariants=12, LP-pruned=0, check-time=1.79ms
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "Bank::transfer_ab" }
+  - CleanupPathSimplified { func_name: "Bank::transfer_ba" }
+  - CleanupPathSimplified { func_name: "internal_reentrant" }

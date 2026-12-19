@@ -1,0 +1,36 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1, Channel_0_slots:1, Channel_0_live_senders:1"];
+  s1 [label="s1\\nmain::\{closure#0\}_start:1, Channel_0_slots:1, Channel_0_live_senders:1, main_bb4_call0_wait:1"];
+  s2 [label="s2\\nChannel_0_slots:1, Channel_0_live_senders:1, main::\{closure#0\}_bb3:1, main_bb4_call0_wait:1"];
+  s3 [label="s3\\nChannel_0_slots:1, Channel_0_live_senders:1, main::\{closure#0\}_bb4:1, main_bb4_call0_wait:1"];
+  s4 [label="s4\\nChannel_0_slots:1, Channel_0_live_senders:1, main::\{closure#0\}_bb7:1, main_bb4_call0_wait:1"];
+  s5 [label="s5\\nChannel_0_slots:1, Channel_0_live_senders:1, main::\{closure#0\}_bb6:1, main_bb4_call0_wait:1"];
+  s6 [label="s6\\nChannel_0_slots:1, Channel_0_closed:1, Channel_0_live_senders:1, main::\{closure#0\}_bb15:1, main_bb4_call0_wait:1"];
+  s7 [label="s7\\nChannel_0_slots:1, Channel_0_live_senders:1, main::\{closure#0\}_bb6_send_wait:1, main_bb4_call0_wait:1"];
+  s8 [label="s8\\nChannel_0_slots:1, Channel_0_closed:1, main::\{closure#0\}_bb16:1, main_bb4_call0_wait:1"];
+  s9 [label="s9\\nChannel_0_items:1, Channel_0_live_senders:1, main::\{closure#0\}_bb8:1, main_bb4_call0_wait:1"];
+  s10 [label="s10\\nChannel_0_slots:1, Channel_0_closed:1, main::\{closure#0\}_ret_join:1, main_bb4_call0_wait:1"];
+  s11 [label="s11\\nChannel_0_items:1, Channel_0_live_senders:1, main::\{closure#0\}_bb10:1, main_bb4_call0_wait:1"];
+  s12 [label="s12\\nmain::\{closure#0\}_end:1, Channel_0_slots:1, Channel_0_closed:1, main_bb4_call0_wait:1"];
+  s13 [label="s13\\nChannel_0_items:1, Channel_0_live_senders:1, main::\{closure#0\}_bb11:1, main_bb4_call0_wait:1"];
+  s14 [label="s14\\nChannel_0_slots:1, Channel_0_closed:1, main_ret_join:1"];
+  s15 [label="s15\\nChannel_0_items:1, Channel_0_live_senders:1, main::\{closure#0\}_bb11_send_wait:1, main_bb4_call0_wait:1", color=red, penwidth=2];
+  s16 [label="s16\\nmain_end:1, Channel_0_slots:1, Channel_0_closed:1"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="main::\{closure#0\}_start_t"];
+  s2 -> s3 [label="main::\{closure#0\}_bb3_opaque_call"];
+  s3 -> s4 [label="main::\{closure#0\}_bb4_sw0"];
+  s3 -> s5 [label="main::\{closure#0\}_bb4_sw1"];
+  s4 -> s6 [label="main::\{closure#0\}_bb7_chan_rx_close"];
+  s5 -> s7 [label="main::\{closure#0\}_bb6_send_enter"];
+  s6 -> s8 [label="main::\{closure#0\}_bb15_chan_close"];
+  s7 -> s9 [label="main::\{closure#0\}_bb6_send_ret"];
+  s8 -> s10 [label="main::\{closure#0\}_bb16_return_arm"];
+  s9 -> s11 [label="main::\{closure#0\}_bb8_opaque_call"];
+  s10 -> s12 [label="main::\{closure#0\}_return"];
+  s11 -> s13 [label="main::\{closure#0\}_bb10_opaque_call"];
+  s12 -> s14 [label="main_bb4_call0_ret"];
+  s13 -> s15 [label="main::\{closure#0\}_bb11_send_enter"];
+  s14 -> s16 [label="main_return"];
+}

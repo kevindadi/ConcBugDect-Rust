@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ConcBugDetector Verification Report</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --danger: #f87171;
+    --warn: #fbbf24; --ok: #4ade80; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc; --panel: #ffffff; --panel-2: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #0284c7; --danger: #dc2626;
+      --warn: #d97706; --ok: #16a34a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .metrics { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+  .metric strong { color: var(--text); font-size: 15px; margin-right: 4px; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+  .badge-err { background: rgba(248,113,113,.15); color: var(--danger); border: 1px solid var(--danger); }
+  .badge-ok { background: rgba(74,222,128,.15); color: var(--ok); border: 1px solid var(--ok); }
+  .layout { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 68px); }
+  .sidebar { border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; background: var(--panel-2); }
+  .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .incident-item { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px; cursor: pointer; background: var(--panel); transition: border-color .15s; }
+  .incident-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .incident-code { font-family: var(--mono); font-size: 11px; color: var(--danger); font-weight: 700; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  tr.step-row { cursor: pointer; }
+  tr.step-row.active { background: rgba(56,189,248,.16); }
+  pre.code { font-family: var(--mono); font-size: 12px; line-height: 1.5; background: var(--panel-2); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 0; border: 1px solid var(--border); }
+  .code-line { display: block; padding: 0 6px; }
+  .code-line.hl { background: rgba(248,113,113,.22); border-left: 3px solid var(--danger); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .grid-2 { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 280px; background: var(--panel-2); border-radius: 8px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h2 style="margin:0;font-size:18px;">ConcBugDetector Report — <span id="crate-name"></span></h2>
+    <div style="font-size:12px;color:var(--muted);margin-top:2px;">Modes: <span id="modes"></span> | Confidence: <span id="confidence"></span></div>
+  </div>
+  <div class="metrics" id="metrics-bar"></div>
+</header>
+<div class="layout">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main" id="main"></main>
+</div>
+<script>
+const DATA = {"bugCount":3,"confidence":"Medium","crateName":"tokio-rwlock-writer-sandwich-deadlock","files":{"src\\main.rs":"use std::sync::Arc;\nuse tokio::sync::RwLock;\n\n#[tokio::main]\nasync fn main() {\n    let rw = Arc::new(RwLock::new(0i32));\n\n    let rw1 = Arc::clone(&rw);\n    let h1 = tokio::spawn(async move {\n        let _r1 = rw1.read().await;\n        let rw3 = Arc::clone(&rw1);\n        let h3 = tokio::spawn(async move {\n            let _r3 = rw3.read().await;\n        });\n        let _ = h3.await;\n    });\n\n    let rw2 = Arc::clone(&rw);\n    let h2 = tokio::spawn(async move {\n        let _w = rw2.write().await;\n    });\n\n    let _ = h1.await;\n    let _ = h2.await;\n}\n"},"incidents":[{"category":"deadlock","code":"PN001","contextSwitches":5,"elidedNoop":7,"hint":"Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.","index":1,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":14,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":2,"fromKind":"t","style":"Output","to":35,"toKind":"p"},{"from":35,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":11,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":12,"fromKind":"p","style":"Inhibitor(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":15,"toKind":"p"},{"from":19,"fromKind":"p","style":"Input(1)","to":9,"toKind":"t"},{"from":9,"fromKind":"t","style":"Output","to":5,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":28,"toKind":"t"},{"from":39,"fromKind":"p","style":"Input(1)","to":29,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":40,"fromKind":"p","style":"Input(1)","to":30,"toKind":"t"},{"from":30,"fromKind":"t","style":"Output","to":7,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":52,"toKind":"t"},{"from":60,"fromKind":"p","style":"Input(1)","to":54,"toKind":"t"},{"from":54,"fromKind":"t","style":"Output","to":69,"toKind":"p"},{"from":7,"fromKind":"p","style":"Input(1)","to":66,"toKind":"t"},{"from":73,"fromKind":"p","style":"Input(1)","to":68,"toKind":"t"},{"from":68,"fromKind":"t","style":"Output","to":82,"toKind":"p"},{"from":68,"fromKind":"t","style":"Output","to":12,"toKind":"p"},{"from":9,"fromKind":"p","style":"Input(1)","to":80,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":40,"toKind":"p"},{"from":9,"fromKind":"t","style":"Output","to":20,"toKind":"p"},{"from":30,"fromKind":"t","style":"Output","to":41,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":13,"toKind":"p"},{"from":28,"fromKind":"t","style":"Output","to":39,"toKind":"p"},{"from":52,"fromKind":"t","style":"Output","to":59,"toKind":"p"},{"from":66,"fromKind":"t","style":"Output","to":72,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":85,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_start","row":0},{"id":3,"initial":0,"kind":"control","name":"main::{closure#0}_start","row":1},{"id":5,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_start","row":2},{"id":7,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_start","row":3},{"id":9,"initial":1,"kind":"control","name":"main_start","row":4},{"id":11,"initial":10,"kind":"resource","name":"_r1#0","row":5},{"id":12,"initial":0,"kind":"control","name":"_r1#0_writer_waiting","row":6},{"id":13,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb4","row":7},{"id":14,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb5","row":8},{"id":15,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb6","row":9},{"id":19,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb11","row":10},{"id":20,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb14","row":11},{"id":35,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#0}_bb5_async_lock_wait","row":12},{"id":39,"initial":0,"kind":"control","name":"main::{closure#0}_bb3","row":13},{"id":40,"initial":0,"kind":"control","name":"main::{closure#0}_bb5","row":14},{"id":41,"initial":0,"kind":"control","name":"main::{closure#0}_bb8","row":15},{"id":59,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_bb4","row":16},{"id":60,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5","row":17},{"id":69,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5_async_lock_wait","row":18},{"id":72,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb4","row":19},{"id":73,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb5","row":20},{"id":82,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#1}_bb5_async_lock_wait","row":21},{"id":85,"initial":0,"kind":"control","name":"main_bb4_call0_wait","row":22}],"transitions":[{"id":0,"label":"enter","name":"main::{closure#0}::{closure#0}_start_t","row":0},{"id":2,"label":"try_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_enter","row":1},{"id":3,"label":"read_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_ret","row":2},{"id":9,"label":"spawn","name":"main::{closure#0}::{closure#0}_bb11_spawn","row":3},{"id":28,"label":"enter","name":"main::{closure#0}_start_t","row":4},{"id":29,"label":"spawn","name":"main::{closure#0}_bb3_spawn","row":5},{"id":30,"label":"spawn","name":"main::{closure#0}_bb5_spawn","row":6},{"id":52,"label":"enter","name":"main::{closure#0}::{closure#0}::{closure#0}_start_t","row":7},{"id":54,"label":"try_lock","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5_async_lock_enter","row":8},{"id":66,"label":"enter","name":"main::{closure#0}::{closure#1}_start_t","row":9},{"id":68,"label":"try_lock","name":"main::{closure#0}::{closure#1}_bb5_async_lock_enter","row":10},{"id":80,"label":"enter","name":"main_start_t","row":11}]},"severity":"Error","spans":[{"endLine":15,"file":"src\\main.rs","label":"main::{closure#0}::{closure#0} (T0) blocked waiting for `blocked control point`","primary":true,"startLine":15},{"endLine":23,"file":"src\\main.rs","label":"main::{closure#0} (T1) blocked waiting for `blocked control point`","primary":false,"startLine":23},{"endLine":13,"file":"src\\main.rs","label":"main::{closure#0}::{closure#0}::{closure#0} (T2) blocked waiting for `_r1#0`","primary":false,"startLine":13},{"endLine":20,"file":"src\\main.rs","label":"main::{closure#0}::{closure#1} (T3) blocked waiting for `_r1#0`","primary":false,"startLine":20},{"endLine":24,"file":"src\\main.rs","label":"main (T4) blocked waiting for `blocked control point`","primary":false,"startLine":24}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\main.rs","fromState":0,"isLoopEntry":false,"line":24,"loc":"src\\main.rs:24:5","stepNo":1,"toState":1,"transId":80,"unitName":"T4 (main)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":1,"isLoopEntry":false,"line":4,"loc":"src\\main.rs:4:1","stepNo":2,"toState":2,"transId":28,"unitName":"T1 (main::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"spawn task `main::{closure#0}::{closure#0}` (T0)","file":"src\\main.rs","fromState":2,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:14","stepNo":3,"toState":3,"transId":29,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":3,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:27","stepNo":4,"toState":4,"transId":0,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"try read lock `_r1#0`","file":"src\\main.rs","fromState":6,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":5,"toState":10,"transId":2,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"try_lock"},{"contextSwitch":false,"description":"read-acquired `_r1#0`","file":"src\\main.rs","fromState":10,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":6,"toState":16,"transId":3,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"read_lock"},{"contextSwitch":false,"description":"spawn task `main::{closure#0}::{closure#0}::{closure#0}` (T2)","file":"src\\main.rs","fromState":35,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:18","stepNo":7,"toState":50,"transId":9,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"spawn task `main::{closure#0}::{closure#1}` (T3)","file":"src\\main.rs","fromState":70,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:14","stepNo":8,"toState":95,"transId":30,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":122,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:31","stepNo":9,"toState":148,"transId":52,"unitName":"T2 (main::{closure#0}::{closure#0}::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"try read lock `_r1#0`","file":"src\\main.rs","fromState":171,"isLoopEntry":false,"line":13,"loc":"src\\main.rs:13:34","stepNo":10,"toState":196,"transId":54,"unitName":"T2 (main::{closure#0}::{closure#0}::{closure#0})","verb":"try_lock"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":196,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:27","stepNo":11,"toState":228,"transId":66,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `_r1#0`","file":"src\\main.rs","fromState":266,"isLoopEntry":false,"line":20,"loc":"src\\main.rs:20:30","stepNo":12,"toState":306,"transId":68,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"try_lock"}],"summary":"main::{closure#0}::{closure#0} (T0) holds [_r1#0] and blocked; main::{closure#0} (T1) blocked; main::{closure#0}::{closure#0}::{closure#0} (T2) waits for `_r1#0`; main::{closure#0}::{closure#1} (T3) waits for `_r1#0`; main (T4) blocked","title":"Deadlock detected (5 execution unit(s) permanently blocked at S306)","waitFor":[{"holder":null,"resource":"control","unit":"T0 (main::{closure#0}::{closure#0})"},{"holder":null,"resource":"control","unit":"T1 (main::{closure#0})"},{"holder":"T0 (main::{closure#0}::{closure#0})","resource":"_r1#0","unit":"T2 (main::{closure#0}::{closure#0}::{closure#0})"},{"holder":"T0 (main::{closure#0}::{closure#0})","resource":"_r1#0","unit":"T3 (main::{closure#0}::{closure#1})"},{"holder":null,"resource":"control","unit":"T4 (main)"}]},{"category":"deadlock","code":"PN003","contextSwitches":5,"elidedNoop":5,"hint":"Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.","index":2,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":14,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":2,"fromKind":"t","style":"Output","to":35,"toKind":"p"},{"from":35,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":11,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":12,"fromKind":"p","style":"Inhibitor(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":15,"toKind":"p"},{"from":19,"fromKind":"p","style":"Input(1)","to":9,"toKind":"t"},{"from":9,"fromKind":"t","style":"Output","to":5,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":28,"toKind":"t"},{"from":39,"fromKind":"p","style":"Input(1)","to":29,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":40,"fromKind":"p","style":"Input(1)","to":30,"toKind":"t"},{"from":30,"fromKind":"t","style":"Output","to":7,"toKind":"p"},{"from":5,"fromKind":"p","style":"Input(1)","to":52,"toKind":"t"},{"from":60,"fromKind":"p","style":"Input(1)","to":54,"toKind":"t"},{"from":54,"fromKind":"t","style":"Output","to":69,"toKind":"p"},{"from":7,"fromKind":"p","style":"Input(1)","to":66,"toKind":"t"},{"from":73,"fromKind":"p","style":"Input(1)","to":68,"toKind":"t"},{"from":68,"fromKind":"t","style":"Output","to":82,"toKind":"p"},{"from":68,"fromKind":"t","style":"Output","to":12,"toKind":"p"},{"from":9,"fromKind":"p","style":"Input(1)","to":80,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":40,"toKind":"p"},{"from":9,"fromKind":"t","style":"Output","to":20,"toKind":"p"},{"from":30,"fromKind":"t","style":"Output","to":41,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":13,"toKind":"p"},{"from":28,"fromKind":"t","style":"Output","to":39,"toKind":"p"},{"from":52,"fromKind":"t","style":"Output","to":59,"toKind":"p"},{"from":66,"fromKind":"t","style":"Output","to":72,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":85,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_start","row":0},{"id":3,"initial":0,"kind":"control","name":"main::{closure#0}_start","row":1},{"id":5,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_start","row":2},{"id":7,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_start","row":3},{"id":9,"initial":1,"kind":"control","name":"main_start","row":4},{"id":11,"initial":10,"kind":"resource","name":"_r1#0","row":5},{"id":12,"initial":0,"kind":"control","name":"_r1#0_writer_waiting","row":6},{"id":13,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb4","row":7},{"id":14,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb5","row":8},{"id":15,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb6","row":9},{"id":19,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb11","row":10},{"id":20,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb14","row":11},{"id":35,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#0}_bb5_async_lock_wait","row":12},{"id":39,"initial":0,"kind":"control","name":"main::{closure#0}_bb3","row":13},{"id":40,"initial":0,"kind":"control","name":"main::{closure#0}_bb5","row":14},{"id":41,"initial":0,"kind":"control","name":"main::{closure#0}_bb8","row":15},{"id":59,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_bb4","row":16},{"id":60,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5","row":17},{"id":69,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5_async_lock_wait","row":18},{"id":72,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb4","row":19},{"id":73,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb5","row":20},{"id":82,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#1}_bb5_async_lock_wait","row":21},{"id":85,"initial":0,"kind":"control","name":"main_bb4_call0_wait","row":22}],"transitions":[{"id":0,"label":"enter","name":"main::{closure#0}::{closure#0}_start_t","row":0},{"id":2,"label":"try_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_enter","row":1},{"id":3,"label":"read_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_ret","row":2},{"id":9,"label":"spawn","name":"main::{closure#0}::{closure#0}_bb11_spawn","row":3},{"id":28,"label":"enter","name":"main::{closure#0}_start_t","row":4},{"id":29,"label":"spawn","name":"main::{closure#0}_bb3_spawn","row":5},{"id":30,"label":"spawn","name":"main::{closure#0}_bb5_spawn","row":6},{"id":52,"label":"enter","name":"main::{closure#0}::{closure#0}::{closure#0}_start_t","row":7},{"id":54,"label":"try_lock","name":"main::{closure#0}::{closure#0}::{closure#0}_bb5_async_lock_enter","row":8},{"id":66,"label":"enter","name":"main::{closure#0}::{closure#1}_start_t","row":9},{"id":68,"label":"try_lock","name":"main::{closure#0}::{closure#1}_bb5_async_lock_enter","row":10},{"id":80,"label":"enter","name":"main_start_t","row":11}]},"severity":"Error","spans":[{"endLine":13,"file":"src\\main.rs","label":"main::{closure#0}::{closure#0}::{closure#0} (T2) becomes permanently stuck on `_r1#0`","primary":true,"startLine":13}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\main.rs","fromState":0,"isLoopEntry":false,"line":24,"loc":"src\\main.rs:24:5","stepNo":1,"toState":1,"transId":80,"unitName":"T4 (main)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":1,"isLoopEntry":false,"line":4,"loc":"src\\main.rs:4:1","stepNo":2,"toState":2,"transId":28,"unitName":"T1 (main::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"spawn task `main::{closure#0}::{closure#0}` (T0)","file":"src\\main.rs","fromState":2,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:14","stepNo":3,"toState":3,"transId":29,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":3,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:27","stepNo":4,"toState":4,"transId":0,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"try read lock `_r1#0`","file":"src\\main.rs","fromState":6,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":5,"toState":10,"transId":2,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"try_lock"},{"contextSwitch":false,"description":"read-acquired `_r1#0`","file":"src\\main.rs","fromState":10,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":6,"toState":16,"transId":3,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"read_lock"},{"contextSwitch":false,"description":"spawn task `main::{closure#0}::{closure#0}::{closure#0}` (T2)","file":"src\\main.rs","fromState":35,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:18","stepNo":7,"toState":50,"transId":9,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"spawn task `main::{closure#0}::{closure#1}` (T3)","file":"src\\main.rs","fromState":50,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:14","stepNo":8,"toState":71,"transId":30,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":71,"isLoopEntry":false,"line":12,"loc":"src\\main.rs:12:31","stepNo":9,"toState":98,"transId":52,"unitName":"T2 (main::{closure#0}::{closure#0}::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"try read lock `_r1#0`","file":"src\\main.rs","fromState":128,"isLoopEntry":false,"line":13,"loc":"src\\main.rs:13:34","stepNo":10,"toState":157,"transId":54,"unitName":"T2 (main::{closure#0}::{closure#0}::{closure#0})","verb":"try_lock"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":157,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:27","stepNo":11,"toState":184,"transId":66,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `_r1#0`","file":"src\\main.rs","fromState":213,"isLoopEntry":false,"line":20,"loc":"src\\main.rs:20:30","stepNo":12,"toState":248,"transId":68,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"try_lock"}],"summary":"From S248, main::{closure#0}::{closure#0}::{closure#0} (T2) cannot ever acquire `_r1#0` along any future execution path, even while other tasks continue.","title":"Partial deadlock: main::{closure#0}::{closure#0}::{closure#0} (T2) permanently blocked on `_r1#0`","waitFor":[{"holder":null,"resource":"control","unit":"T0 (main::{closure#0}::{closure#0})"},{"holder":null,"resource":"control","unit":"T1 (main::{closure#0})"},{"holder":"T0 (main::{closure#0}::{closure#0})","resource":"_r1#0","unit":"T2 (main::{closure#0}::{closure#0}::{closure#0})"},{"holder":"T0 (main::{closure#0}::{closure#0})","resource":"_r1#0","unit":"T3 (main::{closure#0}::{closure#1})"},{"holder":null,"resource":"control","unit":"T4 (main)"}]},{"category":"deadlock","code":"PN003","contextSwitches":4,"elidedNoop":2,"hint":"Check lock acquisition order or ensure another unit releases the resource rather than exiting/looping.","index":3,"netSlice":{"edges":[{"from":1,"fromKind":"p","style":"Input(1)","to":0,"toKind":"t"},{"from":14,"fromKind":"p","style":"Input(1)","to":2,"toKind":"t"},{"from":2,"fromKind":"t","style":"Output","to":35,"toKind":"p"},{"from":35,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":11,"fromKind":"p","style":"Input(1)","to":3,"toKind":"t"},{"from":12,"fromKind":"p","style":"Inhibitor(1)","to":3,"toKind":"t"},{"from":3,"fromKind":"t","style":"Output","to":15,"toKind":"p"},{"from":3,"fromKind":"p","style":"Input(1)","to":28,"toKind":"t"},{"from":39,"fromKind":"p","style":"Input(1)","to":29,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":1,"toKind":"p"},{"from":40,"fromKind":"p","style":"Input(1)","to":30,"toKind":"t"},{"from":30,"fromKind":"t","style":"Output","to":7,"toKind":"p"},{"from":7,"fromKind":"p","style":"Input(1)","to":66,"toKind":"t"},{"from":73,"fromKind":"p","style":"Input(1)","to":68,"toKind":"t"},{"from":68,"fromKind":"t","style":"Output","to":82,"toKind":"p"},{"from":68,"fromKind":"t","style":"Output","to":12,"toKind":"p"},{"from":9,"fromKind":"p","style":"Input(1)","to":80,"toKind":"t"},{"from":29,"fromKind":"t","style":"Output","to":40,"toKind":"p"},{"from":30,"fromKind":"t","style":"Output","to":41,"toKind":"p"},{"from":0,"fromKind":"t","style":"Output","to":13,"toKind":"p"},{"from":28,"fromKind":"t","style":"Output","to":39,"toKind":"p"},{"from":66,"fromKind":"t","style":"Output","to":72,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":85,"toKind":"p"},{"from":80,"fromKind":"t","style":"Output","to":3,"toKind":"p"}],"places":[{"id":1,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_start","row":0},{"id":3,"initial":0,"kind":"control","name":"main::{closure#0}_start","row":1},{"id":7,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_start","row":2},{"id":9,"initial":1,"kind":"control","name":"main_start","row":3},{"id":11,"initial":10,"kind":"resource","name":"_r1#0","row":4},{"id":12,"initial":0,"kind":"control","name":"_r1#0_writer_waiting","row":5},{"id":13,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb4","row":6},{"id":14,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb5","row":7},{"id":15,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#0}_bb6","row":8},{"id":35,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#0}_bb5_async_lock_wait","row":9},{"id":39,"initial":0,"kind":"control","name":"main::{closure#0}_bb3","row":10},{"id":40,"initial":0,"kind":"control","name":"main::{closure#0}_bb5","row":11},{"id":41,"initial":0,"kind":"control","name":"main::{closure#0}_bb8","row":12},{"id":72,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb4","row":13},{"id":73,"initial":0,"kind":"control","name":"main::{closure#0}::{closure#1}_bb5","row":14},{"id":82,"initial":0,"kind":"wait","name":"main::{closure#0}::{closure#1}_bb5_async_lock_wait","row":15},{"id":85,"initial":0,"kind":"control","name":"main_bb4_call0_wait","row":16}],"transitions":[{"id":0,"label":"enter","name":"main::{closure#0}::{closure#0}_start_t","row":0},{"id":2,"label":"try_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_enter","row":1},{"id":3,"label":"read_lock","name":"main::{closure#0}::{closure#0}_bb5_async_lock_ret","row":2},{"id":28,"label":"enter","name":"main::{closure#0}_start_t","row":3},{"id":29,"label":"spawn","name":"main::{closure#0}_bb3_spawn","row":4},{"id":30,"label":"spawn","name":"main::{closure#0}_bb5_spawn","row":5},{"id":66,"label":"enter","name":"main::{closure#0}::{closure#1}_start_t","row":6},{"id":68,"label":"try_lock","name":"main::{closure#0}::{closure#1}_bb5_async_lock_enter","row":7},{"id":80,"label":"enter","name":"main_start_t","row":8}]},"severity":"Error","spans":[{"endLine":20,"file":"src\\main.rs","label":"main::{closure#0}::{closure#1} (T3) becomes permanently stuck on `_r1#0`","primary":true,"startLine":20}],"steps":[{"contextSwitch":false,"description":"enter execution unit","file":"src\\main.rs","fromState":0,"isLoopEntry":false,"line":24,"loc":"src\\main.rs:24:5","stepNo":1,"toState":1,"transId":80,"unitName":"T4 (main)","verb":"enter"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":1,"isLoopEntry":false,"line":4,"loc":"src\\main.rs:4:1","stepNo":2,"toState":2,"transId":28,"unitName":"T1 (main::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"spawn task `main::{closure#0}::{closure#0}` (T0)","file":"src\\main.rs","fromState":2,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:14","stepNo":3,"toState":3,"transId":29,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":3,"isLoopEntry":false,"line":9,"loc":"src\\main.rs:9:27","stepNo":4,"toState":4,"transId":0,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"enter"},{"contextSwitch":false,"description":"try read lock `_r1#0`","file":"src\\main.rs","fromState":6,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":5,"toState":10,"transId":2,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"try_lock"},{"contextSwitch":false,"description":"read-acquired `_r1#0`","file":"src\\main.rs","fromState":10,"isLoopEntry":false,"line":10,"loc":"src\\main.rs:10:30","stepNo":6,"toState":16,"transId":3,"unitName":"T0 (main::{closure#0}::{closure#0})","verb":"read_lock"},{"contextSwitch":true,"description":"spawn task `main::{closure#0}::{closure#1}` (T3)","file":"src\\main.rs","fromState":16,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:14","stepNo":7,"toState":26,"transId":30,"unitName":"T1 (main::{closure#0})","verb":"spawn"},{"contextSwitch":true,"description":"enter execution unit","file":"src\\main.rs","fromState":26,"isLoopEntry":false,"line":19,"loc":"src\\main.rs:19:27","stepNo":8,"toState":40,"transId":66,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"enter"},{"contextSwitch":false,"description":"try write/excl lock `_r1#0`","file":"src\\main.rs","fromState":58,"isLoopEntry":false,"line":20,"loc":"src\\main.rs:20:30","stepNo":9,"toState":82,"transId":68,"unitName":"T3 (main::{closure#0}::{closure#1})","verb":"try_lock"}],"summary":"From S82, main::{closure#0}::{closure#1} (T3) cannot ever acquire `_r1#0` along any future execution path, even while other tasks continue.","title":"Partial deadlock: main::{closure#0}::{closure#1} (T3) permanently blocked on `_r1#0`","waitFor":[{"holder":null,"resource":"control","unit":"T0 (main::{closure#0}::{closure#0})"},{"holder":null,"resource":"control","unit":"T1 (main::{closure#0})"},{"holder":"T0 (main::{closure#0}::{closure#0})","resource":"_r1#0","unit":"T3 (main::{closure#0}::{closure#1})"},{"holder":null,"resource":"control","unit":"T4 (main)"}]}],"modes":"All","stats":{"checkMs":2.7972,"edges":2109,"lpPruned":0,"pInvariants":13,"places":87,"states":859,"transitions":83,"truncated":false},"warnings":[{"kind":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#0}\" }","message":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#0}\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::read\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::read\" }"},{"kind":"CleanupPathSimplified { func_name: \"main::{closure#0}\" }","message":"CleanupPathSimplified { func_name: \"main::{closure#0}\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::new\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::new\" }"},{"kind":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#0}::{closure#0}\" }","message":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#0}::{closure#0}\" }"},{"kind":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#1}\" }","message":"CleanupPathSimplified { func_name: \"main::{closure#0}::{closure#1}\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::write\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::sync::RwLock::<T>::write\" }"},{"kind":"CleanupPathSimplified { func_name: \"main\" }","message":"CleanupPathSimplified { func_name: \"main\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::new_multi_thread\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::new_multi_thread\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::enable_all\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::enable_all\" }"},{"kind":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::build\" }","message":"OpaqueCalleeSkipped { callee: \"tokio::runtime::Builder::build\" }"}]};
+let selectedIdx = 0;
+let activeStep = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function init() {
+  document.getElementById("crate-name").textContent = DATA.crateName;
+  document.getElementById("modes").textContent = DATA.modes;
+  document.getElementById("confidence").textContent = DATA.confidence;
+  const st = DATA.stats || {};
+  const badgeClass = DATA.bugCount > 0 ? "badge-err" : "badge-ok";
+  const badgeTxt = DATA.bugCount > 0 ? DATA.bugCount + " Bug(s) Found" : "0 Bugs (OK)";
+  document.getElementById("metrics-bar").innerHTML =
+    `<span class="badge ${badgeClass}">${badgeTxt}</span>` +
+    `<span class="metric"><strong>${st.states||0}</strong>states</span>` +
+    `<span class="metric"><strong>${st.edges||0}</strong>edges</span>` +
+    `<span class="metric"><strong>${st.pInvariants||0}</strong>P-invariants</span>` +
+    `<span class="metric"><strong>${(st.checkMs||0).toFixed(1)}ms</strong>check</span>`;
+  renderSidebar();
+  renderMain();
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight") stepBy(1);
+    if (e.key === "ArrowLeft") stepBy(-1);
+  });
+}
+
+function stepBy(delta) {
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc || !inc.steps || inc.steps.length === 0) return;
+  activeStep = Math.max(0, Math.min(inc.steps.length - 1, activeStep + delta));
+  renderMain();
+}
+
+function renderSidebar() {
+  const sb = document.getElementById("sidebar");
+  if (!DATA.incidents || DATA.incidents.length === 0) {
+    sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${DATA.stats.states||0} reachable states.</p></div>`;
+    return;
+  }
+  sb.innerHTML = DATA.incidents.map((inc, i) =>
+    `<div class="incident-item ${i===selectedIdx?'active':''}" onclick="selectIncident(${i})">` +
+    `<div class="incident-code">#${inc.index} · ${esc(inc.code)} (${esc(inc.category)})</div>` +
+    `<div style="font-size:13px;font-weight:600;margin-top:4px">${esc(inc.title)}</div>` +
+    `</div>`
+  ).join("");
+}
+
+function selectIncident(i) {
+  selectedIdx = i;
+  activeStep = 0;
+  renderSidebar();
+  renderMain();
+}
+
+function renderCodeSnippet(inc) {
+  const step = inc.steps && inc.steps[activeStep];
+  const targetFile = (step && step.file) || (inc.spans[0] && inc.spans[0].file);
+  const targetLine = (step && step.line > 0 ? step.line : (inc.spans[0] && inc.spans[0].startLine)) || 0;
+  if (!targetFile || !DATA.files[targetFile]) {
+    return `<pre class="code">Source preview unavailable for this span.</pre>`;
+  }
+  const lines = DATA.files[targetFile].split("\n");
+  const start = Math.max(1, targetLine - 8);
+  const end = Math.min(lines.length, targetLine + 8);
+  let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc(targetFile)}:${targetLine}</div><pre class="code">`;
+  for (let ln = start; ln <= end; ln++) {
+    const cls = ln === targetLine ? "code-line hl" : "code-line";
+    html += `<span class="${cls}">${String(ln).padStart(4," ")} | ${esc(lines[ln-1])}</span>`;
+  }
+  return html + "</pre>";
+}
+
+function renderSvgNet(inc) {
+  const slice = inc.netSlice || { places: [], transitions: [], edges: [] };
+  const ps = slice.places || [], ts = slice.transitions || [], es = slice.edges || [];
+  const step = inc.steps && inc.steps[activeStep];
+  const activeTid = step ? step.transId : -1;
+  const h = Math.max(260, Math.max(ps.length, ts.length) * 44 + 40);
+  const pPos = {}, tPos = {};
+  let svg = `<svg viewBox="0 0 640 ${h}">`;
+  ps.forEach((p, i) => {
+    const x = 90, y = 32 + i * 40;
+    pPos[p.id] = { x, y };
+    const fill = p.kind === "wait" ? "#ef4444" : p.kind === "resource" ? "#f59e0b" : "#38bdf8";
+    svg += `<circle cx="${x}" cy="${y}" r="12" fill="${fill}" fill-opacity="0.2" stroke="${fill}" stroke-width="2"/>`;
+    svg += `<text x="${x+18}" y="${y+4}" fill="currentColor" font-size="11">${esc(p.name.slice(0,22))}</text>`;
+  });
+  ts.forEach((t, i) => {
+    const x = 440, y = 32 + i * 40;
+    tPos[t.id] = { x, y };
+    const isAct = t.id === activeTid;
+    const stroke = isAct ? "#ef4444" : "#64748b";
+    const fill = isAct ? "#ef4444" : "#94a3b8";
+    svg += `<rect x="${x-14}" y="${y-11}" width="28" height="22" rx="4" fill="${fill}" fill-opacity="${isAct?0.45:0.15}" stroke="${stroke}" stroke-width="${isAct?3:1.5}"/>`;
+    svg += `<text x="${x+20}" y="${y+4}" fill="currentColor" font-size="11">${esc(t.label)}</text>`;
+  });
+  es.forEach((e) => {
+    const a = e.fromKind === "p" ? pPos[e.from] : tPos[e.from];
+    const b = e.toKind === "p" ? pPos[e.to] : tPos[e.to];
+    if (!a || !b) return;
+    svg += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#64748b" stroke-opacity="0.5" stroke-width="1.3"/>`;
+  });
+  return svg + "</svg>";
+}
+
+function renderMain() {
+  const main = document.getElementById("main");
+  const inc = (DATA.incidents || [])[selectedIdx];
+  if (!inc) {
+    main.innerHTML = `<div class="card"><h3>Verification Summary</h3><p style="color:var(--muted)">No findings reported.</p></div>`;
+    return;
+  }
+  const waitHtml = (inc.waitFor && inc.waitFor.length)
+    ? `<div class="card"><strong>Wait-For Dependencies</strong><ul>` +
+      inc.waitFor.map(w => `<li>${esc(w.unit)} waits on <code>${esc(w.resource)}</code>${w.holder ? " held by " + esc(w.holder) : ""}</li>`).join("") +
+      `</ul></div>`
+    : "";
+  const stepsHtml = (inc.steps || []).map((st, idx) =>
+    `<tr class="step-row ${idx===activeStep?'active':''}" onclick="activeStep=${idx};renderMain()">` +
+    `<td>${st.stepNo}${st.isLoopEntry?' ↻':st.contextSwitch?' ⚡':''}</td>` +
+    `<td>${esc(st.unitName)}</td><td>${esc(st.description)}</td><td><code>${esc(st.loc)}</code></td></tr>`
+  ).join("");
+  main.innerHTML =
+    `<div class="card">` +
+    `<div class="incident-code">${esc(inc.code)} · ${esc(inc.severity)}</div>` +
+    `<h3 style="margin:6px 0">${esc(inc.title)}</h3>` +
+    `<p style="margin:6px 0;color:var(--muted)">${esc(inc.summary)}</p>` +
+    `<div style="font-size:13px;color:var(--ok)">Hint: ${esc(inc.hint)}</div>` +
+    `</div>` +
+    waitHtml +
+    `<div class="grid-2">` +
+    `<div class="card"><div class="controls"><strong>Source Focus</strong>` +
+    `<button onclick="stepBy(-1)">◀ Prev</button><button onclick="stepBy(1)">Next ▶</button>` +
+    `<span style="font-size:12px;color:var(--muted)">Step ${(inc.steps.length?activeStep+1:0)}/${inc.steps.length} (←/→ keys)</span></div>` +
+    renderCodeSnippet(inc) + `</div>` +
+    `<div class="card"><strong>Petri-Net Slice</strong><div style="margin-top:8px">${renderSvgNet(inc)}</div></div>` +
+    `</div>` +
+    `<div class="card"><strong>Counterexample Swimlane (${inc.contextSwitches} context switches, ${inc.elidedNoop} elided)</strong>` +
+    `<table><thead><tr><th>#</th><th>Execution Unit</th><th>Action</th><th>Location</th></tr></thead><tbody>${stepsHtml}</tbody></table></div>`;
+}
+
+init();
+</script>
+</body>
+</html>

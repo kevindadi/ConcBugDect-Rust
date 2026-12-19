@@ -1,0 +1,39 @@
+=== ConcBugDetector Report ===
+Crate: fn-ptr-indirect-deadlock
+Mode: Deadlock
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=9, LP-pruned=0, check-time=0.96ms
+
+[PN001] Error: [#1] Deadlock detected (2 execution unit(s) permanently blocked at S11)
+    ╭─[ src\main.rs:17:5 ]
+    │
+  6 │     let _g = m.lock().unwrap();
+    │              ────────┬────────  
+    │                      ╰────────── relock (T2) blocked waiting for `_outer#0`
+    │ 
+ 17 │     f(&m);
+    │     ──┬──  
+    │       ╰──── main (T0) blocked waiting for `blocked control point`
+    │ 
+    │ Help: Ensure locks are acquired in a consistent global order or drop guards before awaiting/re-acquiring.
+    │ 
+    │ Note: main (T0) holds [_outer#0] and blocked; relock (T2) waits for `_outer#0`
+────╯
+  Wait-For Graph:
+    T0 (main) ──blocked on(control)──▶ ⊗
+    T2 (relock) ──waits(_outer#0)──▶ T0 (main)
+  Execution Timeline (5 steps, 1 context switches, 3 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T0 (main)                |   enter execution unit           | src\main.rs:10:22
+     2 | T0 (main)                |   try write/excl lock `_outer#0` | src\main.rs:16:18
+     3 | T0 (main)                |   acquired `_outer#0`            | src\main.rs:16:18
+     4 | T2 (relock)              | ⚡enter execution unit            | src\main.rs:6:14
+     5 | T2 (relock)              |   try write/excl lock `_outer#0` | src\main.rs:6:14
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (1):
+  - CleanupPathSimplified { func_name: "main" }

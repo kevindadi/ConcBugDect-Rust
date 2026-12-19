@@ -1,0 +1,26 @@
+digraph StateGraph {
+  rankdir=LR;
+  s0 [label="s0\\nmain_start:1, RwLock_0:10"];
+  s1 [label="s1\\nFoo::new_start:1, RwLock_0:10, main_bb0_call0_wait:1"];
+  s2 [label="s2\\nRwLock_0:10, Foo::new_ret_join:1, main_bb0_call0_wait:1"];
+  s3 [label="s3\\nFoo::new_end:1, RwLock_0:10, main_bb0_call0_wait:1"];
+  s4 [label="s4\\nRwLock_0:10, main_bb1_ingraph_1:1"];
+  s5 [label="s5\\nRwLock_0:10, main_bb1002_lock_wait:1"];
+  s6 [label="s6\\nRwLock_0:9, main_bb1_ingraph_3:1"];
+  s7 [label="s7\\nRwLock_0:9, main_bb1_ingraph_5:1"];
+  s8 [label="s8\\nRwLock_0:9, main_bb1_ingraph_9:1"];
+  s9 [label="s9\\nRwLock_0:9, RwLock_0_writer_waiting:1, main_bb1006_lock_wait:1", color=red, penwidth=2];
+  s10 [label="s10\\nRwLock_0:10, main_ret_join:1"];
+  s11 [label="s11\\nmain_end:1, RwLock_0:10"];
+  s0 -> s1 [label="main_start_t"];
+  s1 -> s2 [label="Foo::new_start_t"];
+  s2 -> s3 [label="Foo::new_return"];
+  s3 -> s4 [label="main_bb0_call0_ret"];
+  s4 -> s5 [label="main_bb1002_lock_enter"];
+  s5 -> s6 [label="main_bb1002_lock_ret"];
+  s6 -> s7 [label="main_bb1_ingraph4_sw0"];
+  s6 -> s8 [label="main_bb1_ingraph4_sw1"];
+  s7 -> s9 [label="main_bb1006_lock_enter"];
+  s8 -> s10 [label="main_bb1010_unlock"];
+  s10 -> s11 [label="main_return"];
+}

@@ -1,0 +1,35 @@
+digraph MIR_main__{closure#0}__{closure#1} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_18 = move _2 as std::ptr::NonNull\\\<std::task::Context\\\<'_\\\>\\\> (Transmute)\\n_17 = std::future::ResumeTy(move _18)\\n_16 = copy (_1.0: &mut \\\{async block@src\\\\main.rs:19:27: 19:37\\\})\\n...\\n\\n---\\nswitch (4 targets)", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n_14 = const true\\n_10 = &((*_16).1: std::sync::Arc\\\<std::sync::Mutex\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_14 = const false\\n_13 = move _3\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_14 = const false\\n\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n_0 = std::task::Poll::\\\<()\\\>::Ready(const ())\\nSetDiscriminant\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb15 [label="BB15\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb17 [label="BB17\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb18 [label="BB18\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb20 [label="BB20\\n_14 = const false\\n_6 = &((*_16).0: std::sync::Arc\\\<std::sync::Mutex\\\<i32\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb20 [label="0"];
+    bb0 -> bb18 [label="1"];
+    bb0 -> bb17 [label="2"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="call"];
+    bb8 -> end_8 [label="drop(((*_16).0: std::sync::Arc<std::sync::Mutex<i32>>)) -> [return: bb15, unwind: bb14]"];
+    bb9 -> return [label="return"];
+    bb15 -> end_15 [label="drop(((*_16).1: std::sync::Arc<std::sync::Mutex<i32>>)) -> [return: bb9, unwind: bb12]"];
+    bb17 -> bb17 [label="assert"];
+    bb18 -> bb18 [label="assert"];
+    bb20 -> bb1 [label="call"];
+}

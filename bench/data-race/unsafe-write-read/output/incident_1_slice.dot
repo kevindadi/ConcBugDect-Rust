@@ -1,0 +1,32 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Data race on `ptr#0` (read vs write)";
+  p1 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#1}_start"];
+  p3 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_start"];
+  p5 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_start\\n[init=1]"];
+  p7 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#1}_bb4"];
+  p9 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main::{closure#0}_bb3"];
+  p11 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb2"];
+  p12 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb3"];
+  p13 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb4"];
+  t0 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#5]"];
+  t3 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#3]"];
+  t6 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t7 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="spawn [#2]"];
+  t8 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="spawn [#4]"];
+  p1 -> t0 [label=""];
+  p3 -> t3 [label=""];
+  p5 -> t6 [label=""];
+  p11 -> t7 [label=""];
+  t7 -> p3 [label=""];
+  t7 -> p12 [label=""];
+  p12 -> t8 [label=""];
+  t8 -> p1 [label=""];
+  t8 -> p13 [label=""];
+  t0 -> p7 [label=""];
+  t3 -> p9 [label=""];
+  t6 -> p11 [label=""];
+}

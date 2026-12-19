@@ -1,0 +1,38 @@
+digraph IncidentSlice {
+  rankdir=LR;
+  graph [fontname="Inter,Helvetica,sans-serif", bgcolor="#ffffff"];
+  node [fontname="Inter,Helvetica,sans-serif", fontsize=11];
+  edge [fontname="Inter,Helvetica,sans-serif", fontsize=10];
+  label="Double-lock on `guard1#0` in main (T3)";
+  p5 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="Foo::new_start"];
+  p6 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="Foo::new_end"];
+  p7 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_start\\n[init=1]"];
+  p9 [shape=doublecircle, style=filled, fillcolor="#fef3c7", color="#d97706", label="guard1#0\\n[init=1]"];
+  p31 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="Foo::new_ret_join"];
+  p44 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb0_call0_wait"];
+  p45 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb1_ingraph_2"];
+  p46 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb1_ingraph_4"];
+  p47 [shape=circle, style=filled, fillcolor="#eff6ff", color="#2563eb", label="main_bb1_ingraph_5"];
+  p50 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="main_bb1003_lock_wait"];
+  p51 [shape=circle, style=filled, fillcolor="#fee2e2", color="#dc2626", label="main_bb1006_lock_wait"];
+  t16 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#2]"];
+  t17 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="return [#3]"];
+  t18 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="enter [#1]"];
+  t20 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#4]"];
+  t21 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="lock [#5]"];
+  t24 [shape=box, style=filled, fillcolor="#dcfce7", color="#16a34a", label="try_lock [#6]"];
+  p5 -> t16 [label=""];
+  p31 -> t17 [label=""];
+  t17 -> p6 [label=""];
+  p7 -> t18 [label=""];
+  p45 -> t20 [label=""];
+  t20 -> p50 [label=""];
+  p50 -> t21 [label=""];
+  p9 -> t21 [label=""];
+  p47 -> t24 [label=""];
+  t24 -> p51 [label=""];
+  t18 -> p44 [label=""];
+  t18 -> p5 [label=""];
+  t21 -> p46 [label=""];
+  t16 -> p31 [label=""];
+}

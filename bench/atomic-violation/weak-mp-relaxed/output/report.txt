@@ -1,0 +1,45 @@
+=== ConcBugDetector Report ===
+Crate: weak-mp-relaxed
+Mode: AtomicityViolation
+Result: BUG FOUND
+Bug count: 1
+Confidence: High
+Verification stats: P-invariants=8, LP-pruned=0, check-time=0.67ms
+
+[PN020] Error: [#1] Atomicity violation (WeakMP) on `Atomic_1`
+    ╭─[ src\main.rs:12:9 ]
+    │
+ 12 │         p_data.store(42, Ordering::Relaxed);
+    │         ─────────────────┬─────────────────  
+    │                          ╰─────────────────── [1/3] main::{closure#1} (T0) starts atomic sequence on `Atomic_1`
+ 13 │         p_ready.store(true, Ordering::Relaxed);
+    │         ───────────────────┬──────────────────  
+    │                            ╰──────────────────── [2/3] main::{closure#0} (T1) interleaves store to `Atomic_1`
+    │ 
+ 20 │             let _ = c_data.load(Ordering::Relaxed);
+    │                     ───────────────┬──────────────  
+    │                                    ╰──────────────── [3/3] main::{closure#1} (T0) completes atomic sequence with stale state
+    │ 
+    │ Help: Combine load+compute+store into an atomic `fetch_update` / `compare_exchange` loop or hold a mutex across both accesses.
+    │ 
+    │ Note: main::{closure#1} (T0)'s non-atomic read/write pair on `Atomic_1` can be interleaved by main::{closure#0} (T1)'s write.
+────╯
+  Execution Timeline (9 steps, 3 context switches, 1 no-op steps elided):
+  ------------------------------------------------------------------------------
+  Step | Unit                     | Action                           | Location
+  ------------------------------------------------------------------------------
+     1 | T2 (main)                |   enter execution unit           | src\main.rs:6:25
+     2 | T2 (main)                |   spawn task `main::{closure#... | src\main.rs:11:20
+     3 | T1 (main::{closure#0})   | ⚡enter execution unit            | src\main.rs:12:9
+     4 | T1 (main::{closure#0})   |   atomic store `Atomic_1` (Re... | src\main.rs:12:9
+     5 | T1 (main::{closure#0})   |   atomic store `Atomic_0` (Re... | src\main.rs:13:9
+     6 | T2 (main)                | ⚡spawn task `main::{closure#1... | src\main.rs:18:20
+     7 | T0 (main::{closure#1})   | ⚡enter execution unit            | src\main.rs:19:12
+     8 | T0 (main::{closure#1})   |   atomic load `Atomic_0` (Rel... | src\main.rs:19:12
+     9 | T0 (main::{closure#1})   |   atomic load `Atomic_1` (Rel... | src\main.rs:20:21
+  ------------------------------------------------------------------------------
+
+Approximation / Coverage Warnings (3):
+  - CleanupPathSimplified { func_name: "main::{closure#1}" }
+  - CleanupPathSimplified { func_name: "main::{closure#0}" }
+  - CleanupPathSimplified { func_name: "main" }

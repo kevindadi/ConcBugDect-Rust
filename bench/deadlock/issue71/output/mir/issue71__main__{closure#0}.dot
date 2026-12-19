@@ -1,0 +1,29 @@
+digraph MIR_main__{closure#0} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n---\\ngoto BB1", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_5 = &(_1.0: std::sync::Arc\\\<std::sync::Mutex\\\<bool\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n_9 = &(_1.1: std::sync::Arc\\\<std::sync::Mutex\\\<bool\\\>\\\>)\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_10 = const \\\"thread\\\"\\n_17 = &_10\\n_16 = &_17\\n...\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb8 [label="BB8\\n_18 = [move _19]\\n_20 = const b\\\"\\\\x1e[src\\\\\\\\main.rs:12:9] \\\\\\\"thread\\\\\\\" = \\\\xc1 \\\\x00\\\\x80`\\\\x01\\\\n\\\\x00\\\"\\n_21 = &_18\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb9 [label="BB9\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1;
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb4 [label="call"];
+    bb4 -> bb5 [label="call"];
+    bb5 -> bb6 [label="call"];
+    bb6 -> bb7 [label="call"];
+    bb7 -> bb8 [label="call"];
+    bb8 -> bb9 [label="call"];
+    bb9 -> bb10 [label="call"];
+    bb10 -> end_10 [label="drop(_6) -> [return: bb11, unwind: bb13]"];
+    bb11 -> end_11 [label="drop(_2) -> [return: bb1, unwind: bb14]"];
+}

@@ -1,0 +1,13 @@
+digraph MIR_main__{closure#1} {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_3 = copy (_1.0: SharedPtr)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n_4 = copy _2 as *const () (PtrToPtr)\\n_5 = copy _4 as usize (Transmute)\\n_6 = Sub(const \\\<i32 as std::mem::SizedTypeProperties\\\>::ALIGN, const 1_usize)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_9 = copy _2 as *const () (PtrToPtr)\\n_10 = copy _9 as usize (Transmute)\\n_11 = Ne(const \\\<i32 as std::mem::SizedTypeProperties\\\>::SIZE, const 0_usize)\\n...\\n\\n---\\nassert", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n(*_2) = const 2_i32\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="assert"];
+    bb2 -> bb3 [label="assert"];
+    bb3 -> return [label="return"];
+}

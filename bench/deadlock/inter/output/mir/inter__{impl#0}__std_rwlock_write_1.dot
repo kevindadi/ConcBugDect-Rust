@@ -1,0 +1,25 @@
+digraph MIR_Foo__std_rwlock_write_1 {
+    rankdir=TB;
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=9];
+    bb0 [label="BB0\\n_6 = &((*_1).1: std::sync::RwLock\\\<i32\\\>)\\n\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
+    bb1 [label="BB1\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb2 [label="BB2\\n_3 = &_4\\n\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb3 [label="BB3\\n---\\nswitch (2 targets)", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb4 [label="BB4\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb5 [label="BB5\\n---\\ncall", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb6 [label="BB6\\n---\\ndrop", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb7 [label="BB7\\n_0 = const ()\\n\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb10 [label="BB10\\n---\\ngoto BB6", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb11 [label="BB11\\n---\\ngoto BB6", shape=box, style=filled, fillcolor="#e3f2fd"];
+    bb0 -> bb1 [label="call"];
+    bb1 -> bb2 [label="call"];
+    bb2 -> bb3 [label="call"];
+    bb3 -> bb5 [label="1"];
+    bb4 -> bb10 [label="call"];
+    bb5 -> bb11 [label="call"];
+    bb6 -> end_6 [label="drop(_4) -> [return: bb7, unwind continue]"];
+    bb7 -> return [label="return"];
+    bb10 -> bb6;
+    bb11 -> bb6;
+}
