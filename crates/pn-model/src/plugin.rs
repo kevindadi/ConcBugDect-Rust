@@ -822,6 +822,7 @@ fn prepare_select_cancellable_resources(
                     inner_func: Some(fid),
                     ..
                 } => {
+                    select_roots.push(*fid);
                     callees.push(*fid);
                 }
                 CirTerminator::OnceCall {

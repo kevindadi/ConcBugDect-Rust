@@ -6982,4 +6982,203 @@ use pn_ir::{
             "two threads both completing two barrier phases must not deadlock"
         );
     }
+
+    #[test]
+    fn async_timeout_cancels_inner_with_uncommitted_effect_and_releases_lock() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("handle_session");
+        let f_inner = db.intern("read_framed_message");
+        let ty_guard = db.intern("tokio::sync::MutexGuard<u32>");
+        let ty_atomic = db.intern("AtomicUsize");
+        let lock_key = AliasKey::new(1, 1);
+        let guard_key = AliasKey::new(1, 2);
+        let atomic_key = AliasKey::new(1, 3);
+
+        let prog = CirProgram {
+            crate_name: "timeout_cancel_safety".to_string(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: Vec::new(),
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AsyncTimeout {
+                                inner_func: Some(1),
+                                duration_ns: Some(10_000_000),
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_inner,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: vec![
+                        CirLocal {
+                            idx: 2,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_guard,
+                            tag: Some(PrimitiveLocalTag::LockGuard {
+                                kind: LockKind::TokioMutex,
+                                receiver: Some(lock_key),
+                                field: None,
+                            }),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                        CirLocal {
+                            idx: 3,
+                            field: None,
+                            var_name: None,
+                            ty_str: ty_atomic,
+                            tag: Some(PrimitiveLocalTag::Atomic),
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    ],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockAcquire {
+                                kind: LockKind::TokioMutex,
+                                guard_key,
+                                receiver_key: lock_key,
+                                target: Some(1),
+                                unwind: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AtomicAccess {
+                                atomic_key,
+                                op: pn_ir::AtomicOpKind::Rmw,
+                                ord: pn_ir::AtomicOrd::SeqCst,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AsyncTimerWait {
+                                duration_ns: Some(5_000_000),
+                                is_periodic: false,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key,
+                                kind: LockKind::TokioMutex,
+                                target: Some(4),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let eff_place = net
+            .places
+            .iter()
+            .find_map(|p| match p.role {
+                pn_ir::PlaceRoleKind::UncommittedEffect { unit, .. } => Some((p.id, unit)),
+                _ => None,
+            })
+            .expect("AsyncTimeout inner coroutine must receive an UncommittedEffect place");
+        let cancel_t = net
+            .transitions
+            .iter()
+            .find(|t| match &t.action {
+                pn_ir::SemanticAction::SelectWinCancel {
+                    cancelled_units, ..
+                } => cancelled_units.contains(&eff_place.1),
+                _ => false,
+            })
+            .expect("AsyncTimeout must emit a SelectWinCancel transition cancelling inner_func");
+        assert!(
+            net.arcs_of_trans(cancel_t.id)
+                .any(|a| a.place == eff_place.0 && matches!(a.kind, pn_ir::NetArcKind::Reset)),
+            "SelectWinCancel transition must reset the inner UncommittedEffect place"
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            !has_dl,
+            "mid-flight AsyncTimeout cancellation must deterministically release held mutex"
+        );
+    }
 }
