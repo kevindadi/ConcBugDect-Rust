@@ -73,20 +73,33 @@ python real-bugs/eval_sarif.py summarize --results tmp/real-bugs-results/results
 
 ---
 
-## 3. Baseline Detection Matrix (39 Bugs / 49 Runs)
+## 3. Detection Matrix After FN Fixes (39 Bugs / 49 Runs)
 
-Executed with `target\release\pn.exe` on `nightly-2026-11-30` (2m07s total, **0** build/tool errors, **0** missing reports, **0** timeouts, **0** crashes/ICEs):
+Executed with `target\release\pn.exe` on `nightly-2026-11-30` after merging **PRs #8–#15** (1m29s total, **0** build/tool errors, **0** missing reports, **0** timeouts, **0** crashes/ICEs):
 
 | Bucket | Runs | `DETECTED_EXPECTED` | `DETECTED_WRONG_SITE` | `DETECTED_OTHER` | `MISSED` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Core (driver)** | 31 | **21** (67.7%) | 1 | 0 | 9 |
+| **Core (driver)** | 31 | **29** (93.5%, baseline 21) | 0 | 0 | 2 |
 | **Core (upstream `--full`)** | 2 | **1** | 0 | 0 | 1 |
 | **Stretch (driver)** | 8 | **3** | 0 | 0 | 5 |
 | **Stretch (upstream `--full`)** | 8 | **0** | **5** | 2 | 1 |
 
-> **Key insight from target-symbol verification**: All 5 upstream `--full` findings in `stretch` that previously passed rule-code-only checks (`heapless-rustsec-2026-0575`, `spin-rustsec-2019-0013`, `lock-api-rustsec-2020-0070`, `tokio-rustsec-2021-0124`, `oneshot-rustsec-2026-0005`) are now honestly classified as `DETECTED_WRONG_SITE` because the reported `PNxxx` rules fired outside the actual buggy symbols. Conversely, `crossbeam-channel-451` upstream genuinely matched `waker::SyncWaker::notify` (`PN020`) in `crossbeam-channel-0.4.2/src/waker.rs`.
+All **8 targeted Petri-net FN cases** (`FN-F1`, `FN-F6`, `FN-F2`, `FN-M1`, `FN-M3`, `FN-M2a`, `FN-M2b`, `FN-M4`) now report `DETECTED_EXPECTED` with **100% (28/28)** recall across lock, channel, async-lock, blocking-in-async, condvar/notify/semaphore/barrier, and cancel-safety core cases:
 
-### 3.1 Core Suite — `double-lock/` (6/9 expected, 1 wrong-site, 2 missed)
+| Tag | PR | Case ID | Fix Summary |
+| --- | --- | --- | --- |
+| `FN-F1` | [#8](https://github.com/kevindadi/ConcBugDect-Rust/pull/8) | `axum-issue438` | Deferred projected `Result::unwrap` lock-guard resolution across `.await` |
+| `FN-F6` | [#9](https://github.com/kevindadi/ConcBugDect-Rust/pull/9) | `servo-issue44778` | Multi-field composite `DropGlueCall` lowering + scoped PTA nested aggregate field expansion |
+| `FN-F2` | [#10](https://github.com/kevindadi/ConcBugDect-Rust/pull/10) | `tikv-issue4686` | Panic-to-cleanup unwind edges, cleanup bool drop flags, and clean `unwind_end` exits |
+| `FN-M1` | [#11](https://github.com/kevindadi/ConcBugDect-Rust/pull/11) | `qdrant-issue5512` | Multi-def lock receiver retention and multi-target may-alias nondeterministic choice |
+| `FN-M3` | [#12](https://github.com/kevindadi/ConcBugDect-Rust/pull/12) | `sled-issue1152` | True zero-capacity rendezvous handshake for `sync_channel(0)` / `bounded(0)` |
+| `FN-M2a` | [#13](https://github.com/kevindadi/ConcBugDect-Rust/pull/13) | `lazy-static-issue95` | `peel_refs` `Once` tagging + `Once::call_once` init closure lowering with in-progress state |
+| `FN-M2b` | [#14](https://github.com/kevindadi/ConcBugDect-Rust/pull/14) | `rust-issue2873-barrier` | Reusable multi-phase `Barrier` reset semantics (`arrived` / `released` + trip transition) |
+| `FN-M4` | [#15](https://github.com/kevindadi/ConcBugDect-Rust/pull/15) | `tokio-issue5684` | `AsyncTimeout` mid-flight cancellation racing `inner_func` vs timer (`PN042`) |
+
+> **Key insight from target-symbol verification**: All 5 upstream `--full` findings in `stretch` that previously passed rule-code-only checks (`heapless-rustsec-2026-0575`, `spin-rustsec-2019-0013`, `lock-api-rustsec-2020-0070`, `tokio-rustsec-2021-0124`, `oneshot-rustsec-2026-0005`) remain honestly classified as `DETECTED_WRONG_SITE` because the reported `PNxxx` rules fire outside the actual buggy symbols. Conversely, `crossbeam-channel-451` upstream genuinely matched `waker::SyncWaker::notify` (`PN020`) in `crossbeam-channel-0.4.2/src/waker.rs`. The only two remaining `Core (driver)` misses are the `crate-dep` atomic driver wrappers `crossbeam-channel-451` (covered by its upstream `--full` run) and `rand-911` (OS `fork()`-triggered atomic bug).
+
+### 3.1 Core Suite — `double-lock/` (9/9 expected)
 
 | Case ID | Upstream Ref | Tag | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | ---: | --- | --- | --- |
@@ -94,63 +107,63 @@ Executed with `target\release\pn.exe` on `nightly-2026-11-30` (2m07s total, **0*
 | `winit-pr1579` | [winit#1579](https://github.com/rust-windowing/winit/pull/1579) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN004` | `set_position_inner` | `17 / 14 / 13` |
 | `qdrant-issue724` | [qdrant#724](https://github.com/qdrant/qdrant/issues/724) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `search, add_deleted_points_condition_to_filter, mark_deleted` | `36 / 28 / 99` |
 | `grin-pr3337` | [grin#3337](https://github.com/mimblewimble/grin/pull/3337) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `build_block_template, update_state` | `29 / 22 / 72` |
-| `teaclave-pr269` | [teaclave-sgx-sdk#269](https://github.com/apache/teaclave-sgx-sdk/pull/269) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `db_get, db_put` | `30 / 23 / 78` |
+| `teaclave-pr269` | [teaclave-sgx-sdk#269](https://github.com/apache/teaclave-sgx-sdk/pull/269) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `db_get, db_put` | `52 / 50 / 261` |
 | `lighthouse-pr1241` | [lighthouse#1241](https://github.com/sigp/lighthouse/pull/1241) | — | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `eq, PartialEq for OperationPool` | `27 / 21 / 69` |
-| `servo-issue44778` | [servo#44778](https://github.com/servo/servo/issues/44778) | `FN-F6` | `MISSED` | 0 | — | — | `32 / 27 / 25` |
-| `lazy-static-issue95` | [lazy-static.rs#95](https://github.com/rust-lang-nursery/lazy-static.rs/issues/95) | `FN-M2` | `MISSED` | 0 | — | — | `21 / 15 / 10` |
-| `tikv-issue4686` | [tikv#4686](https://github.com/tikv/tikv/issues/4686) | `FN-F2` | `DETECTED_WRONG_SITE` | 1 | `PN001` | — | `33 / 30 / 16` |
+| `servo-issue44778` | [servo#44778](https://github.com/servo/servo/issues/44778) | `FN-F6` | `DETECTED_EXPECTED` | 1 | `PN001` | `register_stream, drop, Drop for StreamHandle` | `61 / 63 / 27` |
+| `lazy-static-issue95` | [lazy-static.rs#95](https://github.com/rust-lang-nursery/lazy-static.rs/issues/95) | `FN-M2` | `DETECTED_EXPECTED` | 2 | `PN001, PN003` | `get_config, init_config` | `26 / 19 / 9` |
+| `tikv-issue4686` | [tikv#4686](https://github.com/tikv/tikv/issues/4686) | `FN-F2` | `DETECTED_EXPECTED` | 1 | `PN001` | `flush_with_guard, drop, Drop for UnwindFlusher` | `54 / 57 / 39` |
 
-### 3.2 Core Suite — `conflict-lock/` (3/4 expected, 1 missed)
+### 3.2 Core Suite — `conflict-lock/` (4/4 expected)
 
 | Case ID | Upstream Ref | Tag | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | ---: | --- | --- | --- |
 | `parity-ethereum-pr11764` | [parity-ethereum#11764](https://github.com/openethereum/parity-ethereum/pull/11764) | — | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `add_request, state_sync_completed` | `30 / 22 / 95` |
 | `grin-pr3340` | [grin#3340](https://github.com/mimblewimble/grin/pull/3340) | — | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `remove_worker, update_stats` | `36 / 28 / 108` |
 | `solana-pr10466` | [solana#10466](https://github.com/solana-labs/solana/pull/10466) | — | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `compare_bank, collect_rewards` | `56 / 43 / 179` |
-| `qdrant-issue5512` | [qdrant#5512](https://github.com/qdrant/qdrant/issues/5512) | `FN-M1` | `MISSED` | 0 | — | — | `31 / 23 / 109` |
+| `qdrant-issue5512` | [qdrant#5512](https://github.com/qdrant/qdrant/issues/5512) | `FN-M1` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `optimize_segment, delete_by_filter` | `30 / 23 / 105` |
 
-### 3.3 Core Suite — `channel-deadlock/` (3/4 expected, 1 missed)
+### 3.3 Core Suite — `channel-deadlock/` (4/4 expected)
 
 | Case ID | Upstream Ref | Tag | Mode | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | --- | ---: | --- | --- | --- |
 | `qdrant-issue11452` | [qdrant#11452](https://github.com/qdrant/qdrant/issues/11452) | — | `all` | `DETECTED_EXPECTED` | 11 | `PN001, PN003, PN005, PN044` | `append_and_dispatch, drain_worker` | `109 / 107 / 168` |
 | `tokio-issue5585` | [tokio#5585](https://github.com/tokio-rs/tokio/issues/5585) | — | `all` | `DETECTED_EXPECTED` | 4 | `PN001, PN005, PN044` | `wait_for_shutdown` | `68 / 64 / 49` |
-| `sled-issue1152` | [sled#1152](https://github.com/spacejam/sled/issues/1152) | `FN-M3` | `deadlock` | `MISSED` | 0 | — | — | `40 / 34 / 195` |
+| `sled-issue1152` | [sled#1152](https://github.com/spacejam/sled/issues/1152) | `FN-M3` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN003` | `commit_tx, flush_worker` | `40 / 34 / 22` |
 | `vector-issue15952` | [vector#15952](https://github.com/vectordotdev/vector/issues/15952) | — | `all` | `DETECTED_EXPECTED` | 1 | `PN041` | `reload_sink` | `77 / 74 / 730` |
 
-### 3.4 Core Suite — `async-lock-and-blocking/` (3/4 expected, 1 missed)
+### 3.4 Core Suite — `async-lock-and-blocking/` (4/4 expected)
 
 | Case ID | Upstream Ref | Tag | Mode | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | --- | ---: | --- | --- | --- |
-| `axum-issue438` | [axum#438](https://github.com/tokio-rs/axum/issues/438) | `FN-F1` | `async` | `MISSED` | 0 | — | — | `54 / 58 / 12` |
+| `axum-issue438` | [axum#438](https://github.com/tokio-rs/axum/issues/438) | `FN-F1` | `async` | `DETECTED_EXPECTED` | 2 | `PN040` | `handle_request` | `61 / 64 / 15` |
 | `tokio-issue5024` | [tokio#5024](https://github.com/tokio-rs/tokio/issues/5024) | — | `async` | `DETECTED_EXPECTED` | 2 | `PN040` | `update_cache` | `40 / 35 / 37` |
 | `tokio-issue7892` | [tokio#7892](https://github.com/tokio-rs/tokio/issues/7892) | — | `async` | `DETECTED_EXPECTED` | 1 | `PN043` | `run_async_job` | `32 / 28 / 29` |
 | `tokio-issue4246` | [tokio#4246](https://github.com/tokio-rs/tokio/issues/4246) | — | `deadlock` | `DETECTED_EXPECTED` | 4 | `PN001, PN003` | `watch_reader, watch_sender` | `78 / 75 / 498` |
 
-### 3.5 Core Suite — `condvar-notify-liveness/` (3/4 expected, 1 missed)
+### 3.5 Core Suite — `condvar-notify-liveness/` (4/4 expected)
 
 | Case ID | Upstream Ref | Tag | Mode | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | --- | ---: | --- | --- | --- |
-| `tikv-issue18214` | [tikv#18214](https://github.com/tikv/tikv/issues/18214) | — | `deadlock` | `DETECTED_EXPECTED` | 1 | `PN001` | `gc_a_round, on_region_done` | `46 / 39 / 11` |
+| `tikv-issue18214` | [tikv#18214](https://github.com/tikv/tikv/issues/18214) | — | `deadlock` | `DETECTED_EXPECTED` | 1 | `PN001` | `gc_a_round, on_region_done` | `58 / 55 / 17` |
 | `tokio-issue3757` | [tokio#3757](https://github.com/tokio-rs/tokio/issues/3757) | — | `deadlock` | `DETECTED_EXPECTED` | 2 | `PN001, PN005` | `wait_for_change` | `55 / 47 / 181` |
 | `tokio-issue6450` | [tokio#6450](https://github.com/tokio-rs/tokio/issues/6450) | — | `deadlock` | `DETECTED_EXPECTED` | 5 | `PN001, PN003` | `worker_a, worker_b` | `73 / 71 / 158` |
-| `rust-issue2873-barrier` | [rust#2873](https://github.com/rust-lang/rust/issues/2873) | `FN-M2` | `deadlock` | `MISSED` | 0 | — | — | `25 / 18 / 66` |
+| `rust-issue2873-barrier` | [rust#2873](https://github.com/rust-lang/rust/issues/2873) | `FN-M2` | `deadlock` | `DETECTED_EXPECTED` | 3 | `PN001, PN005` | `phase_worker_a` | `36 / 29 / 85` |
 
-### 3.6 Core Suite — `cancel-safety/` (2/3 expected, 1 missed)
+### 3.6 Core Suite — `cancel-safety/` (3/3 expected)
 
 | Case ID | Upstream Ref | Tag | Mode | Status | Bugs | Rules | Matched Syms | `P / T / S` |
 | --- | --- | --- | --- | --- | ---: | --- | --- | --- |
-| `omicron-issue9259` | [omicron#9259](https://github.com/oxidecomputer/omicron/issues/9259) | `FN-M5` | `all` | `DETECTED_EXPECTED` | 6 | `PN001, PN005, PN042, PN044` | `commit_step` | `142 / 141 / 1958` |
-| `tokio-issue6493` | [tokio#6493](https://github.com/tokio-rs/tokio/issues/6493) | — | `all` | `DETECTED_EXPECTED` | 2 | `PN042` | `select_with_barrier` | `114 / 111 / 1233` |
-| `tokio-issue5684` | [tokio#5684](https://github.com/tokio-rs/tokio/issues/5684) | `FN-M4` | `async` | `MISSED` | 0 | — | — | `87 / 79 / 671` |
+| `omicron-issue9259` | [omicron#9259](https://github.com/oxidecomputer/omicron/issues/9259) | `FN-M5` | `all` | `DETECTED_EXPECTED` | 6 | `PN001, PN005, PN042, PN044` | `commit_step` | `152 / 151 / 1958` |
+| `tokio-issue6493` | [tokio#6493](https://github.com/tokio-rs/tokio/issues/6493) | — | `all` | `DETECTED_EXPECTED` | 2 | `PN042` | `select_with_barrier` | `123 / 120 / 1233` |
+| `tokio-issue5684` | [tokio#5684](https://github.com/tokio-rs/tokio/issues/5684) | `FN-M4` | `async` | `DETECTED_EXPECTED` | 4 | `PN042` | `read_framed_message, handle_session` | `101 / 88 / 2223` |
 
 ### 3.7 Core Suite — `atomicity-violation/` (1/3 driver, 1/2 upstream expected)
 
 | Case ID | Upstream Ref | Kind / Pinned Crate | Driver Result (`P/T/S`) | Upstream `--full` Result (`P/T/S`) |
 | --- | --- | --- | --- | --- |
 | `firecracker-issue2486` | [firecracker#2486](https://github.com/firecracker-microvm/firecracker/issues/2486) | `extracted-repro` | `DETECTED_EXPECTED` (`2`: `PN020`, syms: `init, MetricsLogger`, `30/25/106`) | — |
-| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `MISSED` (`0`, `18/16/39`) | `DETECTED_EXPECTED` (`14`: `PN020`, syms: `SyncWaker, waker.rs`, `14452/14130/502697`) |
-| `rand-911` | [rand#911](https://github.com/rust-random/rand/issues/911) | `rand =0.7.2` | `MISSED` (`0`, `11/8/17`) | `MISSED` (`0`, `246/272/17725`) |
+| `crossbeam-channel-451` | [crossbeam#451](https://github.com/crossbeam-rs/crossbeam/issues/451) | `crossbeam-channel =0.4.2` | `MISSED` (`0`, `23/21/52`) | `DETECTED_EXPECTED` (`14`: `PN020`, syms: `SyncWaker, waker.rs`, `15104/14998/528282`) |
+| `rand-911` | [rand#911](https://github.com/rust-random/rand/issues/911) | `rand =0.7.2` | `MISSED` (`0`, `11/8/17`) | `MISSED` (`0`, `307/352/33856`) |
 
 ### 3.8 Stretch Suite — Low-Level Lock-Free / Memory-Model / Unsafe-Trait UB (8 cases)
 
