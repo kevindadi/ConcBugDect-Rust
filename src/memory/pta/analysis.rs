@@ -252,8 +252,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             let resolved =
                 crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs);
             if let Some(callee) = resolved
-                && (!callee.args.has_non_region_param()
-                    || self.expansion_policy.allows_def_for_cir(self.tcx, callee.def_id()))
+                && self.expansion_policy.allows_def_for_cir(self.tcx, callee.def_id())
             {
                 if Self::is_user_item(self.tcx, callee) {
                     let body = self.tcx.instance_mir(callee.def);
@@ -270,6 +269,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         return;
                     }
                 }
+            }
+            if self.apply_external_future_model(def_id, &pc) {
+                return;
             }
         }
         // Indirect, unresolved, intrinsic/shim, or no MIR: record if `callee_node` is present
@@ -438,6 +440,51 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 }
             }
         }
+    }
+
+    fn apply_external_future_model(&mut self, def_id: DefId, pc: &PendingCall<'tcx>) -> bool {
+        let path = self.tcx.def_path_str(def_id);
+        let is_into_future = path == "core::future::into_future::IntoFuture::into_future"
+            || path == "std::future::IntoFuture::into_future"
+            || (path.starts_with("core::future::into_future::") && path.ends_with("::into_future"));
+        if is_into_future && pc.args.len() == 1 {
+            if let Some(Some(arg0)) = pc.args.first().copied() {
+                self.constraints.add(Constraint::Copy {
+                    dst: pc.dest,
+                    src: arg0,
+                });
+            }
+            return true;
+        }
+        let is_future_poll = path == "core::future::future::Future::poll"
+            || path == "std::future::Future::poll"
+            || (path.starts_with("core::future::") && path.ends_with("::poll"));
+        if is_future_poll && pc.args.len() == 2 {
+            if let Some(Some(arg0)) = pc.args.first().copied() {
+                self.constraints.add(Constraint::Copy {
+                    dst: pc.dest,
+                    src: arg0,
+                });
+                self.constraints.add(Constraint::Load {
+                    dst: pc.dest,
+                    src: arg0,
+                });
+                let empty = self.arena.empty_path();
+                let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                if let Some(dest_f0) = self.arena.project(pc.dest, f0) {
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0,
+                        src: arg0,
+                    });
+                    self.constraints.add(Constraint::Load {
+                        dst: dest_f0,
+                        src: arg0,
+                    });
+                }
+            }
+            return true;
+        }
+        false
     }
 
     fn apply_unknown(&mut self, pc: PendingCall<'tcx>) {

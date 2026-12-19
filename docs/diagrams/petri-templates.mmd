@@ -33,10 +33,3 @@ flowchart LR
         CH_ITEMS -. "Inhibitor(1)" .-> CH_EOF
         CH_LIVE -. "Inhibitor(1)" .-> CH_EOF
     end
-
-    subgraph WEAKMEM["Weak Memory StoreBuffer"]
-        ST_REL["AtomicStore (Relaxed)"] -->|"+1"| SB(("StoreBuffer(unit, res)"))
-        SB -->|"-1"| FLUSH["AtomicFlush (autonomous)"]
-        REL_BAR["Release / AcqRel / SeqCst / FuncReturn"]
-        SB -. "Inhibitor(1)" .-> REL_BAR
-    end

@@ -635,13 +635,8 @@ impl PTACallbacks {
                     AliasUnknownPolicy::Conservative
                 ),
                 model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
-                emit_atomic_ordering_segments: false,
                 emit_shared_mem: needs_shared_mem,
                 timer_ordering: self.options.config.timer_ordering,
-                model_weak_memory_store_buffer: check_cfg
-                    .modes
-                    .iter()
-                    .any(|m| matches!(m, CheckMode::Atomic | CheckMode::All | CheckMode::Check)),
                 enable_modular_summaries: self.options.config.enable_modular_summaries,
                 active_lazy_predicates: active_lazy_predicates.iter().copied().collect(),
                 ..LowerOptions::default()

@@ -57,23 +57,19 @@ impl PrimitiveModel for ChannelModel {
             let first_sym = endpoints.iter().find_map(|e| e.3);
             let first_anchor = endpoints[0].4;
             let (res_kind, bound_opt, is_rendezvous, cap) = match first_kind {
-                ChannelKind::StdSyncChannel { bound: 0 }
-                | ChannelKind::Crossbeam { bound: Some(0) } => {
+                ChannelKind::StdSyncChannel { bound: 0 } => {
                     (ResourceKind::ChannelBounded { cap: 0 }, None, true, 16)
                 }
                 ChannelKind::StdSyncChannel { bound } => {
                     let cap = bound.max(1);
                     (ResourceKind::ChannelBounded { cap }, Some(cap), false, cap)
                 }
-                ChannelKind::TokioMpsc { bound: Some(b) }
-                | ChannelKind::Crossbeam { bound: Some(b) } => {
+                ChannelKind::TokioMpsc { bound: Some(b) } => {
                     let cap = b.max(1);
                     (ResourceKind::ChannelBounded { cap }, Some(cap), false, cap)
                 }
                 ChannelKind::TokioOneshot => (ResourceKind::Oneshot, Some(1), false, 1),
-                ChannelKind::StdMpsc
-                | ChannelKind::TokioMpsc { bound: None }
-                | ChannelKind::Crossbeam { bound: None } => (
+                ChannelKind::StdMpsc | ChannelKind::TokioMpsc { bound: None } => (
                     ResourceKind::ChannelUnbounded,
                     None,
                     false,

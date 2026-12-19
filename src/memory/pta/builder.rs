@@ -1275,6 +1275,65 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 return;
             }
 
+            let is_result_or_option = def_path.starts_with("core::result::Result")
+                || def_path.starts_with("std::result::Result")
+                || def_path.starts_with("core::option::Option")
+                || def_path.starts_with("std::option::Option");
+            if is_result_or_option
+                && matches!(method, "unwrap" | "expect" | "ok")
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                self.constraints.add(Constraint::Copy {
+                    dst: dest,
+                    src: arg0,
+                });
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                let arg0_f0 = self.arena.project(arg0, field0);
+                if let Some(f0) = arg0_f0 {
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest,
+                        src: f0,
+                    });
+                }
+                let ret_ty = self.body.local_decls[destination.local].ty;
+                let ret_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    ret_ty,
+                );
+                let paths = leaf_field_paths(self.tcx, self.typing_env, ret_ty, self.arena);
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        if let Some(dst_f) = self.arena.project(dest, prefix) {
+                            if let Some(src_f) = self.arena.project(arg0, prefix) {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: src_f,
+                                });
+                            }
+                            if let Some(f0) = arg0_f0
+                                && let Some(src_f0) = self.arena.project(f0, prefix)
+                            {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: src_f0,
+                                });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
             let nodes = CallNodes {
                 dest,
                 args: arg_nodes,

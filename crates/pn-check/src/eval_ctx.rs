@@ -296,11 +296,7 @@ impl<'a> EvalContext<'a> {
                     }
                     SemanticAction::BlockingSyscall { unit, api_name } => {
                         if db.exec_unit(*unit).is_some_and(|u| {
-                            matches!(
-                                u.kind,
-                                pn_ir::ExecUnitKind::AsyncTask
-                                    | pn_ir::ExecUnitKind::CombinatorBranch
-                            )
+                            matches!(u.kind, pn_ir::ExecUnitKind::AsyncTask)
                         }) {
                             blocking_in_async_events.push(BlockingInAsyncEvent {
                                 state: s,

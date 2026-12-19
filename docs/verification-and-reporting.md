@@ -80,10 +80,10 @@ flowchart TD
 
 ## 2. Algebraic, Temporal & Detector Engine (`crates/pn-check`)
 
-### 2.1 Structural Siphon/Trap Prover, P-Semiflows, LP & K-Step Symbolic BMC (`algebraic.rs`, `symbolic.rs`, `cegar.rs`)
+### 2.1 Structural Siphon/Trap Prover, P-Semiflows & LP Pruning (`algebraic.rs`, `symbolic.rs`, `cegar.rs`)
 
 - **`p_semiflows`**: Computes nonnegative invariants $y^T C = 0$ via checked `i128` Farkas/Fourier-Motzkin elimination (`MAX_PLACES_FARKAS = 256`, `MAX_ROWS = 2048`, skipping `Reset`/`BroadcastTo`, preserving exact incidence scaling across weighted arcs), reported in `summary.json` as `p_invariants`.
-- **`StateEquationPruner` & `SymbolicBmc`**: `StateEquationPruner` solves the continuous LP relaxation $M = M_0 + C^T x - s \ge \text{req}$ via `microlp`, adding nonnegative drain slack for bounded-capacity saturation soundness and returning `SkippedNonConservative` globally if any `Reset`/`BroadcastTo` arc exists (invoked by `PN003`, `PN005`, `PN006` unless `--no-state-eq-prune`). `SymbolicBmc::check_reachable_within_k` unfolds k-step firing constraints via `microlp`, separating `input_acc`/`read_acc` and requiring `max(input_w, read_w)` per place.
+- **`StateEquationPruner`**: Solves the continuous LP relaxation $M = M_0 + C^T x - s \ge \text{req}$ via `microlp`, adding nonnegative drain slack for bounded-capacity saturation soundness and returning `SkippedNonConservative` globally if any `Reset`/`BroadcastTo` arc exists (invoked by `PN003`, `PN005`, `PN006` unless `--no-state-eq-prune`).
 - **Structural Siphon/Trap Deadlock Prover (`analyze_deadlock_structurally`)**: On ordinary non-`Reset`/`Inhibitor`/`BroadcastTo` nets (`<= 256` places, rejecting `capacity == Some(0)`, `Output(0)`, and incoming `UnwindSink` places as `Inconclusive`), builds the cyclic completion closure `N*`, enumerates up to `512` minimal siphons, and verifies each via marked maximal trap or `microlp` emptying infeasibility (bounding siphon drain by raw output weights). Triggered explicitly by `--symbolic-check` or automatically when explicit search truncates with zero deadlock states; recorded in `summary.json` (`symbolic_deadlock`).
 - **Lightweight Lazy CEGAR (`cegar.rs`)**: `find_spurious_predicates` scans finding witness traces for conflicting `CirTraceTag::PredAssign` vs `PredGuard` events and feeds newly discovered lazy predicates back to `PTACallbacks` (`--cegar-iters`, default `4`; `--no-cegar` disables).
 
@@ -110,7 +110,7 @@ flowchart TD
 | `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | `SuspendAwait` or `TimerWait` while holding a synchronous blocking lock |
 | `PN041` | `ChannelClosedSendOrDeadlock` | `async`, `all` | Warning / Error | `ChannelSend` executed while `M[ChannelClosed] > 0` (Warning) or stalled `ContendWait` in `deadlock_states` while `M[ChannelClosed] > 0` (Error); dedup by `(unit, res)` |
 | `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` when any cancelled unit has `M[UncommittedEffect] > 0` in the pre-state |
-| `PN043` | `BlockingInAsync` | `async`, `all` | Error | `BlockingSyscall` executed by `AsyncTask` or `CombinatorBranch` |
+| `PN043` | `BlockingInAsync` | `async`, `all` | Error | `BlockingSyscall` executed by `AsyncTask` |
 | `PN044` | `ChannelShutdownHang` | `async`, `all` | Error | `deadlock_states` plus `AG(waiting -> EF(!waiting))` scan for `ParkWait` receiver with `ChannelLiveSenders > 0` and `items_ready == 0` |
 | `PN050` | `SpecViolation` | `check` or `--spec` | Error | Falsification of CLI `--spec`, `pn.toml [specs]`, or `#[pn::spec]` formula |
 

@@ -1,8 +1,6 @@
 use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
-use pn_ir::{CompiledNet, DiagnosticDb, NetArcKind, PlaceId, PlaceRoleKind};
+use pn_ir::{CompiledNet, DiagnosticDb, NetArcKind, PlaceRoleKind};
 use serde::{Deserialize, Serialize};
-
-use crate::algebraic::PruneVerdict;
 
 const MAX_STRUCTURAL_PLACES: usize = 256;
 const MAX_SIPHONS: usize = 512;
@@ -547,192 +545,10 @@ pub fn analyze_deadlock_structurally(
     }
 }
 
-/// k-step LP-based bounded model checker verifying whether a target marking
-/// `M[k, p] >= req` can be reached along an enabled firing sequence of length `k = max_k`.
-pub struct SymbolicBmc;
-
-impl SymbolicBmc {
-    pub fn check_reachable_within_k(
-        net: &CompiledNet,
-        targets: &[(PlaceId, u16)],
-        max_k: usize,
-    ) -> PruneVerdict {
-        if targets.is_empty() {
-            return PruneVerdict::ReachableRelaxation;
-        }
-        if max_k == 0 {
-            let reached = targets
-                .iter()
-                .all(|&(p, req)| net.places[p.index()].initial >= req);
-            return if reached {
-                PruneVerdict::ReachableRelaxation
-            } else {
-                PruneVerdict::VerifiedUnreachable {
-                    reason: "target not satisfied at M0 (k=0)".to_string(),
-                }
-            };
-        }
-        if net
-            .arcs
-            .iter()
-            .any(|a| matches!(a.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_)))
-        {
-            return PruneVerdict::ReachableRelaxation;
-        }
-
-        let n_places = net.places.len();
-        let n_trans = net.transitions.len();
-
-        let mut pre_of_place: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
-        let mut delta_of_place: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
-
-        for (ti, t) in net.transitions.iter().enumerate() {
-            let mut input_acc: Vec<(usize, u16)> = Vec::new();
-            let mut read_acc: Vec<(usize, u16)> = Vec::new();
-            let mut delta_acc: Vec<(usize, i32)> = Vec::new();
-            for arc in net.arcs_of_trans(t.id) {
-                let pi = arc.place.index();
-                match arc.kind {
-                    NetArcKind::Input(w) => {
-                        if let Some(e) = input_acc.iter_mut().find(|(p, _)| *p == pi) {
-                            e.1 = e.1.saturating_add(w);
-                        } else {
-                            input_acc.push((pi, w));
-                        }
-                        if let Some(e) = delta_acc.iter_mut().find(|(p, _)| *p == pi) {
-                            e.1 -= i32::from(w);
-                        } else {
-                            delta_acc.push((pi, -i32::from(w)));
-                        }
-                    }
-                    NetArcKind::Read(w) => {
-                        if let Some(e) = read_acc.iter_mut().find(|(p, _)| *p == pi) {
-                            e.1 = e.1.max(w);
-                        } else {
-                            read_acc.push((pi, w));
-                        }
-                    }
-                    NetArcKind::Output(w) => {
-                        if let Some(e) = delta_acc.iter_mut().find(|(p, _)| *p == pi) {
-                            e.1 += i32::from(w);
-                        } else {
-                            delta_acc.push((pi, i32::from(w)));
-                        }
-                    }
-                    NetArcKind::Inhibitor(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {}
-                }
-            }
-            let mut pre_acc: Vec<(usize, u16)> = input_acc;
-            for (pi, rw) in read_acc {
-                if let Some(e) = pre_acc.iter_mut().find(|(p, _)| *p == pi) {
-                    e.1 = e.1.max(rw);
-                } else {
-                    pre_acc.push((pi, rw));
-                }
-            }
-            for (pi, w) in pre_acc {
-                if w > 0 {
-                    pre_of_place[pi].push((ti, f64::from(w)));
-                }
-            }
-            for (pi, d) in delta_acc {
-                if d != 0 {
-                    delta_of_place[pi].push((ti, d as f64));
-                }
-            }
-        }
-
-        let mut problem = Problem::new(OptimizationDirection::Minimize);
-
-        let mut m_vars: Vec<Vec<Variable>> = Vec::with_capacity(max_k + 1);
-        for _ in 0..=max_k {
-            let row = (0..n_places)
-                .map(|_| problem.add_var(0.0, (0.0, f64::INFINITY)))
-                .collect();
-            m_vars.push(row);
-        }
-
-        for (pi, place) in net.places.iter().enumerate() {
-            problem.add_constraint(
-                &[(m_vars[0][pi], 1.0)],
-                ComparisonOp::Eq,
-                f64::from(place.initial),
-            );
-        }
-
-        for s in 0..max_k {
-            let x_row: Vec<Variable> = (0..n_trans)
-                .map(|_| problem.add_var(0.0, (0.0, 1.0)))
-                .collect();
-            if !x_row.is_empty() {
-                let sum_terms: Vec<(Variable, f64)> =
-                    x_row.iter().map(|&v| (v, 1.0)).collect();
-                problem.add_constraint(&sum_terms, ComparisonOp::Le, 1.0);
-            }
-
-            for (pi, place) in net.places.iter().enumerate() {
-                // Enabling constraint: sum_t pre(p, t) * x[s, t] - m[s, p] <= 0.
-                if !pre_of_place[pi].is_empty() {
-                    let mut en_terms: Vec<(Variable, f64)> = pre_of_place[pi]
-                        .iter()
-                        .map(|&(ti, w)| (x_row[ti], w))
-                        .collect();
-                    en_terms.push((m_vars[s][pi], -1.0));
-                    problem.add_constraint(&en_terms, ComparisonOp::Le, 0.0);
-                }
-
-                // State transition: m[s+1, p] - m[s, p] - sum_t delta(p, t)*x[s, t] (+ drain) == 0.
-                let mut eq_terms: Vec<(Variable, f64)> = Vec::with_capacity(
-                    delta_of_place[pi].len() + 3,
-                );
-                eq_terms.push((m_vars[s + 1][pi], 1.0));
-                eq_terms.push((m_vars[s][pi], -1.0));
-                for &(ti, d) in &delta_of_place[pi] {
-                    eq_terms.push((x_row[ti], -d));
-                }
-                if let Some(cap) = place.capacity {
-                    let drain = problem.add_var(0.0, (0.0, f64::INFINITY));
-                    eq_terms.push((drain, 1.0));
-                    problem.add_constraint(
-                        &[(m_vars[s + 1][pi], 1.0)],
-                        ComparisonOp::Le,
-                        f64::from(cap),
-                    );
-                }
-                problem.add_constraint(&eq_terms, ComparisonOp::Eq, 0.0);
-            }
-        }
-
-        // Enforce target marking at step `max_k` (any shorter reachable path can pad x_t = 0).
-        let mut req_by_place: rustc_hash::FxHashMap<usize, u16> = Default::default();
-        for &(p, req) in targets {
-            let e = req_by_place.entry(p.index()).or_insert(0);
-            *e = (*e).max(req);
-        }
-        for (pi, req) in req_by_place {
-            problem.add_constraint(
-                &[(m_vars[max_k][pi], 1.0)],
-                ComparisonOp::Ge,
-                f64::from(req),
-            );
-        }
-
-        match problem.solve() {
-            Ok(_) => PruneVerdict::ReachableRelaxation,
-            Err(LpError::Infeasible) => PruneVerdict::VerifiedUnreachable {
-                reason: format!(
-                    "target unreachable within k={max_k} step(s) under symbolic LP BMC"
-                ),
-            },
-            Err(_) => PruneVerdict::ReachableRelaxation,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pn_ir::{ExecUnitId, NetBuilder, ResourceId, SemanticAction, SourceAnchorId};
+    use pn_ir::{ExecUnitId, NetBuilder, PlaceId, ResourceId, SemanticAction, SourceAnchorId};
 
     fn build_two_mutex_fork_join_net(reversed_t2: bool) -> CompiledNet {
         let db = DiagnosticDb::new();
@@ -919,77 +735,6 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_bmc_k_step_prunes_spurious_one_step_borrowing_cycle() {
-        let build = |init_a: u16| {
-            let mut net = NetBuilder::new();
-            let p_a = net.add_place(
-                "p_a".into(),
-                PlaceRoleKind::Control(ExecUnitId(0)),
-                init_a,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-            let p_b = net.add_place(
-                "p_b".into(),
-                PlaceRoleKind::Control(ExecUnitId(0)),
-                0,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-            let p_goal = net.add_place(
-                "p_goal".into(),
-                PlaceRoleKind::Control(ExecUnitId(0)),
-                0,
-                Some(1),
-                SourceAnchorId::NONE,
-            );
-
-            let t1 = net.add_transition(
-                "t1".into(),
-                Some(ExecUnitId(0)),
-                SemanticAction::NoopControl,
-                SourceAnchorId::NONE,
-            );
-            net.add_input(p_a, t1, 1);
-            net.add_output(t1, p_b, 1);
-            net.add_output(t1, p_goal, 1);
-
-            let t2 = net.add_transition(
-                "t2".into(),
-                Some(ExecUnitId(0)),
-                SemanticAction::NoopControl,
-                SourceAnchorId::NONE,
-            );
-            net.add_input(p_b, t2, 1);
-            net.add_output(t2, p_a, 1);
-
-            (net.build(), p_goal)
-        };
-
-        let (net_unreach, goal_unreach) = build(0);
-        assert_eq!(
-            crate::algebraic::StateEquationPruner::new(&net_unreach)
-                .check_places_ge(&[(goal_unreach, 1)]),
-            PruneVerdict::ReachableRelaxation,
-            "state-equation LP alone accepts borrowing cycle x1=1, x2=1"
-        );
-        assert!(
-            matches!(
-                SymbolicBmc::check_reachable_within_k(&net_unreach, &[(goal_unreach, 1)], 4),
-                PruneVerdict::VerifiedUnreachable { .. }
-            ),
-            "k-step LP BMC must reject spurious borrowing cycle when p_a=0"
-        );
-
-        let (net_reach, goal_reach) = build(1);
-        assert_eq!(
-            SymbolicBmc::check_reachable_within_k(&net_reach, &[(goal_reach, 1)], 4),
-            PruneVerdict::ReachableRelaxation,
-            "genuinely reachable target (p_a=1) must remain ReachableRelaxation"
-        );
-    }
-
-    #[test]
     fn siphon_trap_does_not_prove_deadlock_free_under_capacity_clamping() {
         let db = DiagnosticDb::new();
         let mut b = NetBuilder::new();
@@ -1026,25 +771,6 @@ mod tests {
         assert!(
             !matches!(verdict, SymbolicDeadlockVerdict::ProvenDeadlockFree { .. }),
             "deadlocking net with capacity clamping must NOT be proven deadlock-free, got {verdict:?}"
-        );
-    }
-
-    #[test]
-    fn symbolic_bmc_handles_read_plus_input_on_same_place() {
-        let mut b = NetBuilder::new();
-        let u0 = ExecUnitId(0);
-        let p_in = b.add_place("p_in".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
-        let p_goal = b.add_place("p_goal".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
-        let t = b.add_transition("t".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
-        // Place Read(1) before Input(1) to verify max(1, 1) == 1 (not 1 + 1 == 2).
-        b.add_arc(p_in, t, NetArcKind::Read(1));
-        b.add_input(p_in, t, 1);
-        b.add_output(t, p_goal, 1);
-        let net = b.build();
-        assert_eq!(
-            SymbolicBmc::check_reachable_within_k(&net, &[(p_goal, 1)], 1),
-            PruneVerdict::ReachableRelaxation,
-            "Read(1)+Input(1) on place with 1 token must remain enabled in SymbolicBmc"
         );
     }
 }

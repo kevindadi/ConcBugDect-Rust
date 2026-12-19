@@ -12,7 +12,7 @@
 - [x] **[S-002] Custom `Drop::drop` Glue Inlining & Unwind Cleanup Net** <!-- probe: id=S-002; all=symbol:crates/pn-ir/src/cir.rs:DropGlueCall,test:crates/pn-model/src/lib.rs:custom_drop_glue_lock_deadlock -->
 - [x] **[S-003] PTA-Driven Indirect Call & Escaped Closure Expansion** <!-- probe: id=S-003; all=symbol:src/frontend/callgraph.rs:resolve_indirect_callees_via_pta,test:crates/pn-model/src/lib.rs:indirect_call_fanout_preserves_deadlock -->
 - [x] **[S-004] Bounded-Resource CFG Back-Edge Retention** <!-- probe: id=S-004; all=symbol:src/config.rs:CycleRetentionPolicy,test:crates/pn-model/src/lib.rs:loop_backedge_detects_second_iteration_channel_deadlock -->
-- [x] **[S-005] Weak Memory (`Relaxed` / `Release-Acquire`) Store-Buffer Over-Approximation** (gated to `Atomic` / `All` / `Check` modes; `emit_atomic_ordering_segments` defaults to `false`) <!-- probe: id=S-005; all=symbol:crates/pn-ir/src/net.rs:StoreBuffer,test:crates/pn-check/src/trace_automata.rs:weak_memory_relaxed_mp_detects_unsynchronized_race -->
+- [x] **[S-005] SC `Relaxed` / `Release-Acquire` Message-Passing Ordering Check** (hardware weak-memory store-buffer modeling is out of scope; the tool verifies SC interleaving semantics only) <!-- probe: id=S-005; all=symbol:crates/pn-check/src/trace_automata.rs:WeakMemoryMessagePassing,test:crates/pn-check/src/trace_automata.rs:weak_memory_relaxed_mp_detects_unsynchronized_race -->
 
 ---
 
@@ -74,10 +74,7 @@ flowchart LR
 
 ---
 
-### `[S-005]` Weak Memory (`Relaxed` / `Release-Acquire`) Store-Buffer Over-Approximation
+### `[S-005]` SC `Relaxed` / `Release-Acquire` Message-Passing Ordering Check
 
-- **Current Soundness Gap**: Direct P/T transition interleaving explores Sequential Consistency (SC). Under Rust/C11 weak memory, `Ordering::Relaxed` stores may remain buffered locally while subsequent loads execute, allowing **Message-Passing (MP)** violations (e.g., publishing a flag with `Relaxed` to guard non-atomic `SharedMemAccess` data) and **Store-Buffering (SB)** outcomes unreachable under SC. Thus an SC-only net is an under-approximation of real hardware behavior.
-- **Pure P/T Net Encoding**:
-  1. Add 1-safe `PlaceRoleKind::StoreBuffer { unit: ExecUnitId, res: ResourceId }` in `crates/pn-ir/src/net.rs`.
-  2. In `crates/pn-model/src/atomics.rs`, lower `AtomicStore(Relaxed)` to place a pending write token into `StoreBuffer { unit, res }` without forcing global visibility; add an autonomous flush transition (`StoreBuffer -> GlobalVis`) that can fire either immediately or **after** subsequent `Relaxed`/non-atomic operations of `unit`.
-  3. Wire `Release` / `AcqRel` / `SeqCst` transitions with `Inhibitor(1)` on `StoreBuffer` (requiring pending buffered stores of `unit` to flush before release completes), so proper `Release`–`Acquire` pairs forbid stale visibility while `Relaxed` misuse exposes concurrent unsynchronized `SharedMemAccess` to `DataRace` (`PN010`) and `AtomicityViolation` (`PN020`) in `crates/pn-check/src/trace_automata.rs`.
+- **Scope Decision**: ConcBugDect-Rust verifies **sequentially consistent (SC) interleaving semantics only**. Hardware weak-memory store-buffer modeling (`StoreBuffer`, `OrderingSeg`, `SeqCstGlobal`, `AtomicFlush`) was removed because it did not delay read visibility and was logically redundant with `Release` inhibitor arcs while expanding state spaces.
+- **Active Check**: `run_weak_memory_mp_dfa` in `crates/pn-check/src/trace_automata.rs` directly detects unsynchronized `Ordering::Relaxed` message-passing patterns (`AtomicityPattern::WeakMemoryMessagePassing`) where producer and consumer lack a `Release`–`Acquire` pair on the flag atomic.

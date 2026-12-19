@@ -56,7 +56,7 @@ flowchart LR
 | `crates/pn-ir` | `CirProgram`, `PointsToIndex`, `DiagnosticDb`, `CompiledNet`, `NetBuilder` | Compiler-independent Concurrency IR, source-anchor/warning database, and multi-arc P/T Petri net representation |
 | `crates/pn-model` | `unify_alias_keys()`, `FuncSummaryTable`, `PrimitiveModel`, `ModelRegistry`, `compile_cir_to_net()` | `ena` union-find + `RoaringBitmap` unification, bottom-up `Pure`/`InlineLeaf` helper summaries, and priority-ordered lowering via 7 plugins |
 | `crates/pn-engine` | `CompactMarking`, `PropertyPreservingReducer`, `StaticPor`, `PorMode`, `explore()`, `CsrStateGraph` | Bit-packed markings, sound 3-pass net reduction (`cir_trace_tags` & `spec` preservation), `PorMode` C0–C4/C3-cycle POR, sequential/parallel exploration, dual CSR state graph |
-| `crates/pn-check` | `p_semiflows()`, `StateEquationPruner`, `SymbolicBmc`, `analyze_deadlock_structurally()`, `find_spurious_predicates()`, `run_checks()` | Farkas `i128` P-semiflows, LP & k-step symbolic BMC pruning, Siphon/Trap structural deadlock prover on `N*`, lazy CEGAR conflict detection, CTL/SE-LTL/ptLTL/DFAs, and `PN001`–`PN050` |
+| `crates/pn-check` | `p_semiflows()`, `StateEquationPruner`, `analyze_deadlock_structurally()`, `find_spurious_predicates()`, `run_checks()` | Farkas `i128` P-semiflows, LP pruning, Siphon/Trap structural deadlock prover on `N*`, lazy CEGAR conflict detection, CTL/SE-LTL/ptLTL/DFAs, and `PN001`–`PN050` |
 | `crates/pn-report` | `refine_finding_trace()`, `emit_all_outputs()` | Foata min-context-switch trace refinement, Wait-For cycles, `ariadne` text snippets, strictly offline `report.html`, SARIF 2.1.0, and 1-hop DOT slices |
 
 ---

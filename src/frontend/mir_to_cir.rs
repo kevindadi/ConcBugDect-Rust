@@ -37,7 +37,7 @@ use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
 };
 use crate::frontend::crate_scope::{CrateExpansionPolicy, should_ignore_function_in_mode};
-use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, rvalue_read_places};
+use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name};
 use crate::memory::alias_engine::AliasEngine;
 use crate::memory::pointsto::AliasId;
 use crate::options::Options;
@@ -1293,6 +1293,7 @@ fn extract_single_func<'tcx>(
     }
 
     // Main pass over basic blocks -> CirBlock
+    let shared_mem_registry = crate::frontend::shared_mem::SharedMemRecognizerRegistry::builtin();
     let mut blocks = Vec::with_capacity(body.basic_blocks.len());
     let mut any_concurrent = !blocking.lockguards.is_empty() || !blocking.condvars.is_empty();
 
@@ -1313,38 +1314,26 @@ fn extract_single_func<'tcx>(
                     }
                     let stmt_anchor =
                         intern_span(tcx, db, def_id, stmt.source_info.span, local_var_names.get(&dest.local).copied());
-                    for read_p in rvalue_read_places(rvalue) {
-                        if raw_ptr_locals.contains(&read_p.local)
-                            && read_p
-                                .projection
-                                .iter()
-                                .any(|e| matches!(e, ProjectionElem::Deref))
-                        {
-                            let ty_name =
-                                db.intern(&format!("{:?}", read_p.ty(body, tcx).ty));
-                            let ak = AliasKey::new(func_id, read_p.local.as_u32());
-                            all_alias_keys.push(ak);
-                            ops.push(CirStmtOp::SharedMemAccess {
-                                alias: ak,
-                                is_write: false,
-                                ty_name,
-                                bb: bb_id,
-                                anchor: stmt_anchor,
-                            });
+                    for ev in shared_mem_registry.recognize_assign(
+                        tcx,
+                        body,
+                        dest,
+                        rvalue,
+                        &raw_ptr_locals,
+                    ) {
+                        let ty_name = match ev.ty_name {
+                            Some(t) => db.intern(&t),
+                            None => db.intern(&format!("{:?}", body.local_decls[ev.local].ty)),
+                        };
+                        let ak = AliasKey::new(func_id, ev.local.as_u32());
+                        if ev.track_as_shared_local {
+                            interior_mut_shared_locals.insert(ev.local);
+                            any_concurrent = true;
                         }
-                    }
-                    if raw_ptr_locals.contains(&dest.local)
-                        && dest
-                            .projection
-                            .iter()
-                            .any(|e| matches!(e, ProjectionElem::Deref))
-                    {
-                        let ty_name = db.intern(&format!("{:?}", dest.ty(body, tcx).ty));
-                        let ak = AliasKey::new(func_id, dest.local.as_u32());
                         all_alias_keys.push(ak);
                         ops.push(CirStmtOp::SharedMemAccess {
                             alias: ak,
-                            is_write: true,
+                            is_write: ev.is_write,
                             ty_name,
                             bb: bb_id,
                             anchor: stmt_anchor,
@@ -1397,6 +1386,7 @@ fn extract_single_func<'tcx>(
                 &local_var_names,
                 db,
                 &mut ops,
+                &shared_mem_registry,
                 &mut interior_mut_shared_locals,
                 all_alias_keys,
                 &mut any_concurrent,
@@ -2679,6 +2669,7 @@ fn lower_mir_terminator<'tcx>(
     local_var_names: &FxHashMap<Local, Spur>,
     db: &mut DiagnosticDb,
     ops: &mut Vec<CirStmtOp>,
+    shared_mem_registry: &crate::frontend::shared_mem::SharedMemRecognizerRegistry<'tcx>,
     interior_mut_shared_locals: &mut FxHashSet<Local>,
     all_alias_keys: &mut Vec<AliasKey>,
     any_concurrent: &mut bool,
@@ -2969,23 +2960,32 @@ fn lower_mir_terminator<'tcx>(
             let callee_sym = db.intern(&callee_def_path);
 
             if !body.basic_blocks[bb_idx].is_cleanup {
-                collect_call_shared_mem_access(
+                for ev in shared_mem_registry.recognize_call(
                     tcx,
-                    body,
-                    func_id,
-                    bb_idx.as_u32(),
-                    anchor,
                     callee_def_id,
                     &callee_def_path,
                     callee_substs,
                     args,
                     destination,
-                    db,
-                    ops,
-                    interior_mut_shared_locals,
-                    all_alias_keys,
-                    any_concurrent,
-                );
+                ) {
+                    let ty_name = match ev.ty_name {
+                        Some(t) => db.intern(&t),
+                        None => db.intern(&format!("{:?}", body.local_decls[ev.local].ty)),
+                    };
+                    let ak = AliasKey::new(func_id, ev.local.as_u32());
+                    if ev.track_as_shared_local {
+                        interior_mut_shared_locals.insert(ev.local);
+                        *any_concurrent = true;
+                    }
+                    all_alias_keys.push(ak);
+                    ops.push(CirStmtOp::SharedMemAccess {
+                        alias: ak,
+                        is_write: ev.is_write,
+                        ty_name,
+                        bb: bb_idx.as_u32(),
+                        anchor,
+                    });
+                }
             }
 
             // Track JoinHandle Vec container flows.
@@ -3278,25 +3278,12 @@ fn lower_mir_terminator<'tcx>(
                                     anchor,
                                 };
                             }
-                            FutureAcquireKind::TokioMpscRecv
-                            | FutureAcquireKind::TokioOneshotRecv => {
+                            FutureAcquireKind::TokioMpscRecv => {
                                 return CirTerminator::ChannelRecv {
                                     chan_key: fo.receiver,
                                     pair_key: fo.pair_key,
                                     target: target_bb,
                                     eof_target: None,
-                                    anchor,
-                                };
-                            }
-                            FutureAcquireKind::JoinHandleAwait
-                            | FutureAcquireKind::JoinSetJoinNext => {
-                                return CirTerminator::Join {
-                                    kind: SpawnKind::TokioTask,
-                                    handle_key: Some(fo.receiver),
-                                    matching_callees: Vec::new(),
-                                    ordered_fallback: true,
-                                    vec_root_local: None,
-                                    target: target_bb,
                                     anchor,
                                 };
                             }
@@ -3884,115 +3871,6 @@ fn to_alias_key(a: AliasId) -> AliasKey {
         local: a.local.as_u32(),
         field: a.field,
         array_idx: a.array_index,
-    }
-}
-
-/// Emit `CirStmtOp::SharedMemAccess` for unsynchronized interior-mutability calls
-/// (`Cell`, `RefCell`, non-atomic `Rc::clone`) and raw-pointer read/write functions
-/// (`core::ptr::{read,write,...}`) so `PN010` detects data races across threads.
-#[allow(clippy::too_many_arguments)]
-fn collect_call_shared_mem_access<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    func_id: u32,
-    bb: u32,
-    anchor: SourceAnchorId,
-    callee_def_id: DefId,
-    callee_def_path: &str,
-    callee_substs: Option<rustc_middle::ty::GenericArgs<'tcx>>,
-    args: &[rustc_span::Spanned<Operand<'tcx>>],
-    destination: &Place<'tcx>,
-    db: &mut DiagnosticDb,
-    ops: &mut Vec<CirStmtOp>,
-    interior_mut_shared_locals: &mut FxHashSet<Local>,
-    all_alias_keys: &mut Vec<AliasKey>,
-    any_concurrent: &mut bool,
-) {
-    let mut record = |local: Local, is_write: bool| {
-        let ty_name = db.intern(&format!("{:?}", body.local_decls[local].ty));
-        let ak = AliasKey::new(func_id, local.as_u32());
-        interior_mut_shared_locals.insert(local);
-        all_alias_keys.push(ak);
-        ops.push(CirStmtOp::SharedMemAccess {
-            alias: ak,
-            is_write,
-            ty_name,
-            bb,
-            anchor,
-        });
-        *any_concurrent = true;
-    };
-
-    if let Some(substs) = callee_substs
-        && crate::memory::ownership::is_rc_clone(callee_def_id, substs, tcx)
-    {
-        record(destination.local, true);
-        return;
-    }
-
-    let method = callee_def_path.rsplit("::").next().unwrap_or("");
-    let is_cell = callee_def_path.starts_with("core::cell::Cell")
-        || callee_def_path.starts_with("std::cell::Cell");
-    if is_cell {
-        let is_write = match method {
-            "set" | "replace" | "swap" | "take" => Some(true),
-            "get" => Some(false),
-            _ => None,
-        };
-        if let Some(w) = is_write {
-            if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                record(arg0.local, w);
-            }
-            if method == "swap"
-                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
-            {
-                record(arg1.local, true);
-            }
-        }
-        return;
-    }
-
-    let is_refcell = callee_def_path.starts_with("core::cell::RefCell")
-        || callee_def_path.starts_with("std::cell::RefCell");
-    if is_refcell {
-        let is_write = match method {
-            "borrow_mut" | "try_borrow_mut" | "replace" | "swap" | "take" => Some(true),
-            "borrow" | "try_borrow" => Some(false),
-            _ => None,
-        };
-        if let Some(w) = is_write {
-            if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                record(arg0.local, w);
-            }
-            if method == "swap"
-                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
-            {
-                record(arg1.local, true);
-            }
-        }
-        return;
-    }
-
-    let is_ptr_api = (callee_def_path.starts_with("core::ptr::")
-        || callee_def_path.starts_with("std::ptr::"))
-        && !callee_def_path.contains("NonNull")
-        && !callee_def_path.contains("Unique");
-    if is_ptr_api {
-        let is_write = match method {
-            "write" | "write_volatile" | "write_unaligned" | "replace" | "swap" => Some(true),
-            "read" | "read_volatile" | "read_unaligned" => Some(false),
-            _ => None,
-        };
-        if let Some(w) = is_write
-            && let Some(arg0) = args.first().and_then(|a| a.node.place())
-        {
-            record(arg0.local, w);
-            if method == "swap"
-                && let Some(arg1) = args.get(1).and_then(|a| a.node.place())
-            {
-                record(arg1.local, true);
-            }
-        }
     }
 }
 

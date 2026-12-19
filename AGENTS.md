@@ -11,7 +11,7 @@ The codebase is strictly split across two boundaries:
 | Tier | Path | Compiler Dependency | Responsibilities |
 | --- | --- | --- | --- |
 | **Driver & MIR Frontend** | [`src/`](src/) | **Depends on `rustc_private`** (`nightly-2026-11-30`) | `RUSTC_WRAPPER` CLI (`pn`, `cargo-pn`), `PTACallbacks`, `CallGraph`, `CoroutineLayoutResolver`, `BlockingCollector`, `mir_to_cir`, k-CFA `pta/` |
-| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (alias unification, `Pure`/`InlineLeaf` summaries & primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, symbolic BMC, CEGAR, CTL/LTL/ptLTL/DFAs, detectors), `pn-report` (Foata refinement, HTML/SARIF/text) |
+| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (alias unification, `Pure`/`InlineLeaf` summaries & primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, CEGAR, CTL/LTL/ptLTL/DFAs, detectors), `pn-report` (Foata refinement, HTML/SARIF/text) |
 
 **Architectural rule**: Never import `rustc_*` crates inside `crates/*`. All compiler-specific information must cross the boundary serialized inside `pn_ir::CirProgram` and `pn_ir::DiagnosticDb`.
 
@@ -33,11 +33,27 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 | `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `unify_alias_keys_tracked` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
 | Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Currently defaults to `false`; emits `CleanupPathSimplified` warnings when cleanup blocks/unwind edges are skipped |
 | Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-model/src/summary.rs`), `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) | `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
-| Structural & symbolic check | `analyze_deadlock_structurally`, `SymbolicBmc` (`crates/pn-check/src/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) and k-step `microlp` BMC |
+| Structural deadlock check | `analyze_deadlock_structurally` (`crates/pn-check/src/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) |
+| DataRace frontend plugins | `SharedMemRecognizerRegistry` (`src/frontend/shared_mem.rs`) | Built-in `RawPtrDerefRecognizer`, `InteriorMutCallRecognizer`, `RawPtrCallRecognizer`; extensible via `register()` |
+| Weak-memory semantics | *(Removed — SC interleaving only)* | Hardware `StoreBuffer`/`OrderingSeg`/`SeqCstGlobal`/`AtomicFlush` were removed; `PN020` checks Release/Acquire annotations on SC traces |
 
 ---
 
-## 3. Build, Environment & Test Commands
+## 3. Core Architectural Invariants & Scope Boundaries
+
+These invariants represent deliberate design decisions and MUST be preserved:
+
+1. **1-Safe MIR-Faithful Static Net (`FuncStart(1)`)**: Each MIR function compiles to a single static subnet rather than being cloned into multiple static instances (avoiding state explosion). Concurrent multi-instance races belong to unfolding/runtime-level techniques rather than static MIR function cloning.
+2. **Selective MIR Lowering & Extensible `DataRace` Plugins**: Full MIR translation is intentionally out of scope. The frontend lowers concurrency primitives (`Type.api`), locks, atomics, `unsafe` raw-pointer operations, and cross-thread interior mutability (`Cell`/`RefCell`/`Rc::clone`/`core::ptr::*`) via the extensible `SharedMemRecognizer` code-plugin registry (`src/frontend/shared_mem.rs`).
+3. **Channel Modeling Boundary**: Type-paired `ChannelModel` (`(ChannelKind, elem_ty)`) is intentionally kept independent of PTA `AllocSite` unification.
+4. **Sequentially Consistent (SC) Interleaving Semantics Only**: ConcBugDect-Rust does not model hardware weak-memory store buffers (`StoreBuffer`/`OrderingSeg`/`SeqCstGlobal`/`AtomicFlush` were removed). `PN020` inspects Release/Acquire ordering annotations over SC traces.
+5. **Two-Stage `lib_audit`**: Library auditing uses lock-graph screening to find concurrent entry pairs and constructs concrete Petri-net counterexamples to eliminate false positives.
+6. **PTA Expansion Boundary**: Whole-program PTA expansion (`src/memory/pta/analysis.rs`) is gated strictly by `CrateExpansionPolicy::allows_def_for_cir`, relying on explicit stdlib `CallModel`s (`src/memory/pta/model/std_sync.rs`, `arc_rc.rs`, `atomic.rs`, `index.rs`), `Result`/`Option` unwrap forwarding (`src/memory/pta/builder.rs`), and external `Future::poll`/`IntoFuture::into_future` handling rather than expanding stdlib MIR.
+7. **Lazy Predicate CEGAR Limitation**: `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) currently refines reachability/safety counterexamples (e.g., `PN001`/`PN010`). Existential/liveness properties (`PN002`/`PN003`/`PN005`) and non-reset `PredicateFlag` places in loops remain known limitations.
+
+---
+
+## 4. Build, Environment & Test Commands
 
 Toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-2026-11-30`, components `rustc-dev`, `rust-src`).
 
@@ -69,7 +85,7 @@ cargo test --test regression -- --nocapture
 
 ---
 
-## 4. Critical Repository Invariants & Pitfalls
+## 5. Critical Repository Invariants & Pitfalls
 
 1. **Roadmap Probe Automation**: [`docs/roadmap-pt-soundness.md`](docs/roadmap-pt-soundness.md) and [`docs/roadmap-sound-refinement-and-detectors.md`](docs/roadmap-sound-refinement-and-detectors.md) contain `<!-- probe: ... -->` comments evaluated by [`scripts/sync_roadmap_checklist.py`](scripts/sync_roadmap_checklist.py) and `.github/workflows/roadmap-auto-check.yml`. Never rename probed symbols/tests or alter probe comments without running `python scripts/sync_roadmap_checklist.py`.
 2. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
@@ -81,7 +97,7 @@ cargo test --test regression -- --nocapture
 
 ---
 
-## 5. Common Development Playbooks
+## 6. Common Development Playbooks
 
 - **Adding a Concurrency Primitive**:
   1. Add detection / MIR lowering in `src/frontend/` (`api_regex.rs`, `callgraph.rs`, `blocking.rs`, `mir_to_cir.rs`) -> emit new or existing `CirTerminator` / `PrimitiveLocalTag` in `crates/pn-ir/src/cir.rs`.
@@ -94,7 +110,7 @@ cargo test --test regression -- --nocapture
 
 ---
 
-## 6. Deeper Guides
+## 7. Deeper Guides
 
 - **Frontend (`src/`)**: [src/AGENTS.md](src/AGENTS.md)
 - **Backend (`crates/`)**: [crates/AGENTS.md](crates/AGENTS.md)

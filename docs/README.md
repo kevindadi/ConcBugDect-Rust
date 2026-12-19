@@ -25,7 +25,7 @@ ConcBugDect-Rust is a static concurrency bug detector and temporal model checker
 | [diagrams/architecture.mmd](diagrams/architecture.mmd) | High-level two-tier architecture diagram (Mermaid) |
 | [diagrams/pipeline-dataflow.mmd](diagrams/pipeline-dataflow.mmd) | End-to-end `PTACallbacks::analyze_with_pta` execution flow (Mermaid) |
 | [diagrams/frontend-pta.mmd](diagrams/frontend-pta.mmd) | Frontend CallGraph, k-CFA PTA, and MIR-to-CIR lowering flow (Mermaid) |
-| [diagrams/petri-templates.mmd](diagrams/petri-templates.mmd) | Templates for write-preferring `RwLock`, `select!` cancellation, channel EOF, and `StoreBuffer` (Mermaid) |
+| [diagrams/petri-templates.mmd](diagrams/petri-templates.mmd) | Templates for write-preferring `RwLock`, `select!` cancellation, and channel EOF (Mermaid) |
 | [diagrams/verification-engine.mmd](diagrams/verification-engine.mmd) | Reduction, state exploration, model checking, and reporting pipeline (Mermaid) |
 | [roadmap-pt-soundness.md](roadmap-pt-soundness.md) | Track A: Pure untimed P/T net MIR translation completeness roadmap (CI probe-checked) |
 | [roadmap-sound-refinement-and-detectors.md](roadmap-sound-refinement-and-detectors.md) | Track B: Sound abstract refinement & extended async/protocol detectors roadmap (CI probe-checked) |

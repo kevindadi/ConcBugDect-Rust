@@ -321,9 +321,6 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
         SemanticAction::BlockingSyscall { api_name, .. } => {
             format!("blocking syscall `{}`", db.resolve(*api_name))
         }
-        SemanticAction::AtomicFlush { res, .. } => {
-            format!("flush buffered store to `{}`", res_name(db, *res))
-        }
         SemanticAction::SharedMem(evs) => {
             let names: Vec<String> = evs
                 .iter()

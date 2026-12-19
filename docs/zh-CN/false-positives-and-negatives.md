@@ -86,7 +86,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-M4** | **单实例并发闭包 & `AsyncTimeout` 未入可取消集**（`plugin.rs:342-360, 702`） | 同一工作闭包被 spawn 两次时的自竞争漏报；`timeout` 内的 `PN042` 漏报 | `FuncStart(cap=1)` 无法实例化同一闭包的两个并行副本；`prepare_select_cancellable_resources` 未将 `AsyncTimeout::inner_func` 纳入 `cancellable_funcs`。 |
 | **FN-M5** | **`UncommittedEffect` 漏掉子协程挂起与 `AcquireTry` 挂起**（`plugin.rs:1664-1688`） | 副作用在父分支而 `.await` 在子函数或仅 `Mutex::lock().await` 时漏报 `PN042` | 仅检查本函数体是否含 `SuspendAwait`/`TimerWait`/`WaitPark`。 |
 | **FN-M6** | **缺少 `RuntimeWorkerPool` & 不透明回退** | Tokio/Rayon 线程池耗尽死锁漏报 | 尚未对执行器工作线程数建模（未知调用与未解析 `Join` 现已发出 `OpaqueCalleeSkipped` / `UnresolvedJoinTarget` 警告）。 |
-| **FN-M7** | **`--timer-order` 时间语义简化 & `Relaxed` RMW 不入写缓冲** | 顺序 `sleep` 累加超时、主任务前置定时器及 `Relaxed` RMW 弱内存发布漏报 | `--timer-order` 比较单次字面时长而非累计墙钟截止时间，`main` 前置定时器置 `pre_armed=true` 而未武装；`StoreBuffer` 仅拦截 `AtomicOpKind::Store`；`CoroutineDrop` 多释放路径并行放行 `func_end`。 |
+| **FN-M7** | **`--timer-order` 时间语义简化与仅 SC 原子语义** | 顺序 `sleep` 累加超时、主任务前置定时器及硬件弱内存重排不在范围内 | `--timer-order` 比较单次字面时长而非累计墙钟截止时间；工具仅验证 SC 交错语义，已移除硬件弱内存写缓冲建模。 |
 
 ### 3.3 状态空间引擎、检测器与报告层（`pn-engine/`, `pn-check/`, `pn-report/`）
 
@@ -97,7 +97,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-E3** | 开启 `--por` 时的局部约简受限（`por.rs`） | 含非标准弧时会回退放弃部分 Ample 收缩 | 性质定制 `PorMode` 现已为 `Branching` 补齐单元素 C4 条件、为 `Branching`/`Liveness` 实施强 C3 环路条件，并将 Sleep-set 限定在 `Safety` 模式。 |
 | **FN-C1** | **`PN001` 抑制 `PN002` & `PN003` 单证过滤**（`detectors.rs:393, 478, 533`） | 存在任意全局死锁时 `PN002`（以及同含全局死锁的 `PN003`）漏报 | 命中 `deadlock_states` 直接跳过 `PN002`；`PN002` 找到首个 `ContendWait` 即 `break`；`PN004` 忽略写者优先 RwLock 读-读重入。 |
 | **FN-C2** | **`EvalContext` 单次访问 BFS 覆盖替代持锁路径**（`eval_ctx.rs:196-321`） | 多路径汇聚到同一状态时，第 2 条路径携带的锁漏报 `PN004` / `PN040` | `held_locks[d]` 仅记录 BFS 首次到达时的锁集合。 |
-| **FN-C3** | **`PN044` 仅扫全局死锁 & `PN020`/`PN030` 覆盖局限**（`detectors.rs`、`trace_automata.rs`） | 局部通道挂起（有其他活跃任务）、多组原子违例、SB/LB 弱内存、跨线程释放漏报 | `PN044` 只检查 `deadlock_states`；`AsyncAwaitAV` 忽略 `CombinatorBranch`；`WeakMP` 仅检查 2 线程 MP；`PN030` 的 `O(lock)` 不区分执行单元与重入次数。 |
+| **FN-C3** | **`PN020`/`PN030` 覆盖局限**（`detectors.rs`、`trace_automata.rs`） | SB/LB 硬件弱内存、跨线程释放漏报 | `WeakMP` 仅在 SC 迹上检查 2 线程 MP 的 Release/Acquire 标注；`PN030` 的 `O(lock)` 不区分执行单元与重入次数。 |
 | **FN-C4** | GBA/ptLTL 上限与 Fair-CTL 状态原子局限（`ltl.rs`、`ctl.rs`） | Fair-CTL 边公平性与超限 `--spec` 公式被跳过 | `ltl.rs` 中 `Nnf::X` 未写入 `old` 集合的缺陷已修复；Fair-CTL 仍仅支持状态原子命题，且 GBA（>512 状态、>48 `U`/`F`）/ ptLTL（>64 节点或混合过去/将来算子）超限时仍会跳过并警告。 |
 | **FN-R1** | **Foata 反例精化重排跨库所关键步**（`refiner.rs:128-160`） | `report.txt`/`report.html` 中的 `AsyncAwaitAV`/`WeakMP` 反例顺序失真且 state ID 断档 | `commute_for_min_switches` 仅基于 Petri 网库所静态独立性交换相邻步，既未更新 `from_state`/`to_state`，也可能重排涉及其它资源库所的关键因果事件。 |
 

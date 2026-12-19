@@ -42,13 +42,6 @@ flowchart LR
         CH_ITEMS -. "Inhibitor(1)" .-> CH_EOF
         CH_LIVE -. "Inhibitor(1)" .-> CH_EOF
     end
-
-    subgraph WEAKMEM["Weak Memory StoreBuffer"]
-        ST_REL["AtomicStore (Relaxed)"] -->|"+1"| SB(("StoreBuffer(unit, res)"))
-        SB -->|"-1"| FLUSH["AtomicFlush (autonomous)"]
-        REL_BAR["Release / AcqRel / SeqCst / FuncReturn"]
-        SB -. "Inhibitor(1)" .-> REL_BAR
-    end
 ```
 
 ---
@@ -68,13 +61,13 @@ flowchart LR
 
 `CompiledNet` is constructed via `NetBuilder` (which merges parallel `Input` or `Output` arcs on the same `(PlaceId, TransId)` using `saturating_add`):
 
-- **`PlaceRoleKind` (20 variants)**:
+- **`PlaceRoleKind` (17 variants)**:
   - **Active Control / Wait** (non-resource, non-terminal; marked with no enabled transitions ⇒ deadlock): `FuncStart(u)`, `Control(u)`, `ContendWait { unit, res }`, `ParkWait { unit, res }`.
   - **Terminal (`is_terminal() == true`)**: `FuncEnd(u)`, `UnwindSink`.
-  - **Resource / Auxiliary State (`is_resource() == true`)**: `ResourcePool(r)`, `ChannelSlotsFree(r)`, `ChannelClosed(r)`, `ChannelLiveSenders(r)`, `BarrierPhase(r)`, `OrderingSeg { unit, seg }`, `HeldGuard { unit, res }`, `ParkedWaiter { unit, res }`, `WriterWaiting(r)`, `StoreBuffer { unit, res }`, `TimerEpoch(u)`, `PredicateFlag { id, variant }`, `UncommittedEffect { unit, site }`, `SeqCstGlobal`.
+  - **Resource / Auxiliary State (`is_resource() == true`)**: `ResourcePool(r)`, `ChannelSlotsFree(r)`, `ChannelClosed(r)`, `ChannelLiveSenders(r)`, `BarrierPhase(r)`, `HeldGuard { unit, res }`, `ParkedWaiter { unit, res }`, `WriterWaiting(r)`, `TimerEpoch(u)`, `PredicateFlag { id, variant }`, `UncommittedEffect { unit, site }`.
 - **`NetArcKind` (6 variants)**: `Input(w)`, `Output(w)`, `Read(w)` (non-consuming test `M[p] >= w`), `Inhibitor(w)` (test `M[p] < w`), `Reset` (zeroes place), `BroadcastTo(dst)` (atomic clamped token move, wired for `Condvar::notify_all` and `TokioNotify::notify_waiters`). `TransMeta` also records `cir_trace_tags: Vec<CirTraceTag>` (`PredAssign` / `PredGuard`) propagated through linear fusion so lazy CEGAR detects predicate conflicts along counterexample traces.
-- **`SemanticAction` (29 variants)**: Every variant except `NoopControl` has `is_observable() == true`, protecting it from net reduction and POR invisibility.
-- **`ResourceDecl` & `ExecUnitKind` (`db.rs`)**: 14 `ResourceKind` variants (carrying `is_summary_resource: bool`) and 6 `ExecUnitKind` variants (`pn-model` currently emits `MainThread`, `OsThread`, and `AsyncTask`).
+- **`SemanticAction`**: Every variant except `NoopControl` has `is_observable() == true`, protecting it from net reduction and POR invisibility.
+- **`ResourceDecl` & `ExecUnitKind` (`db.rs`)**: 14 `ResourceKind` variants (carrying `is_summary_resource: bool`) and 5 `ExecUnitKind` variants (`pn-model` currently emits `MainThread`, `OsThread`, and `AsyncTask`).
 
 ---
 
@@ -106,12 +99,10 @@ flowchart LR
 - **Pass 2.5**:
   - `prepare_select_cancellable_resources`: traces transitive callees of `tokio::select!` branches and `AsyncTimeout` (`cancellable_funcs`), pre-allocates `HeldGuard` and `ParkedWaiter` places, and tracks multi-target/fallback acquires via `multi_guard_held` and `multi_permit_held` (wired into `LockAcquire`, `LockRelease`, `SemaphoreAcquire`, `SemaphoreRelease`, `Drop`, and `finalize_select_cancellations`).
   - `prepare_timer_epoch_places`: under `--timer-order`, allocates `TimerEpoch(unit)` places and detects leading timers from `bb0`.
-  - Allocates global `SeqCst_Global` (`init=1, cap=1`) when atomics and `emit_atomic_ordering_segments` are enabled (defaults to `false`; `model_weak_memory_store_buffer` is gated to `Atomic` / `All` / `Check`).
 - **Pass 3**: Lowers each non-summarized function: creates 1-safe `PredicateFlag` places for eager and active lazy CEGAR predicates (havocing unknown init via pairwise `from_v -> to_v` transitions, while tagging inactive lazy assignments/guards with `CirTraceTag`), determines `include_cleanup` (`model_unwind_cleanup` or cleanup blocks containing `DropGlueCall`/`LockAcquire`/`LockRelease`), lowers `PredicateAssign` and coalesced per-block `SharedMem` events, lowers terminators (joining normal and unwind exits via `LoweringCtx::merge_normal_and_unwind_end` in `join!`/`ScopedThread`/`RayonJoin`; replacing summarized helpers inline via `lower_inline_summary`), and attaches `UncommittedEffect` places via forward BFS strictly when a suspend (including async `AcquireTry`) is reachable after the effect.
-- **Pass 4 / 4b / 4c**:
+- **Pass 4 / 4b**:
   - `finalize_select_cancellations`: attaches `Reset` arcs on `SelectWinCancel` for cancelled units' control/wait/uncommitted-effect places and appends deterministic cleanup chains releasing `HeldGuard` and `ParkedWaiter`.
   - `finalize_timer_ordering` (`--timer-order`): adds `Inhibitor(1)` on `TimerWake` against strictly smaller active `TimerEpoch`s, inserts `PendingContendYield` on contended `LockAcquire`/`SemaphoreAcquire`, and resets `TimerEpoch` on return, park, join, and `select!` win.
-  - `finalize_store_buffer_barriers`: attaches `Inhibitor(1)` from every `StoreBuffer` of unit `u` onto `u`'s `Release`/`AcqRel`/`SeqCst` atomic stores/RMWs and `FuncReturn`.
 
 ---
 
@@ -126,8 +117,8 @@ flowchart LR
 | **Condvar** | `waiters_p` (`init=0, cap=16`), `signal_p` (`init=0, cap=1`), `woke_all_p` (`init=0, cap=16`) | `CondvarWait` releases bound mutex, `+1 waiters_p`, parks on `ParkWait`; `notify_one` sets `signal_p`; `notify_all` clears `signal_p`, broadcasts `waiters_p -> woke_all_p`, and waits consume either `signal_p` or `woke_all_p` plus mutex |
 | **Tokio `Notify`** | `waiters_p` (`init=0, cap=16`), `permit_p` (`init=0, cap=1`), `woke_all_p` (`init=0, cap=16`) | `notified().await` enters `ParkWait` & `+1 waiters_p`; `notify_one` outputs `+1 permit_p`; `notify_waiters` broadcasts `waiters_p -> woke_all_p` via `BroadcastTo` |
 | **Barrier / Once / Semaphore** | `BarrierPhase` (`init=0, cap=max_parties` across unified groups, default `2`); `Once` `idle(1)+done(0)`; `Semaphore` (`init = N`, `cap = max(N, 16)`) | `BarrierWait` outputs `+1` and tests `Read(parties)`; `OnceCall` consumes `idle` -> `done` (also traversed by `lib_audit`) or fast-paths via `Read(1)` on `done`; `Semaphore` consumes/releases `permits` (including `acquire_many`, preserving `new(0)`) |
-| **Channels** (`mpsc`/`oneshot`/`crossbeam`) | `items_ready` (`init=0, cap=bound` or `16`); `ChannelSlotsFree` (bounded `init=cap`); `ChannelLiveSenders` (`init=1, cap=32`); `ChannelClosed` (`init=0, cap=1`) | `ChannelSend` (bounded consumes `ChannelSlotsFree`, with non-blocking `closed_t` guarded by `Read(closed_flag, 1)` for both zero-cap rendezvous and bounded channels) outputs `+1 items_ready`; `ChannelRecv` consumes `items_ready` (bounded restores `ChannelSlotsFree`); `ChannelClone` `+1` / sender `ChannelClose` `-1` `ChannelLiveSenders`; receiver `ChannelClose` sets `ChannelClosed`; `eof_target` guarded by `Inhibitor(1)` on both `items_ready` and `ChannelLiveSenders` |
-| **Atomics & Weak Memory** | `ResourcePool(1,1)`, optional `OrderingSeg(1,1)` (`emit_atomic_ordering_segments: false`), `SeqCstGlobal(1,1)`, lazy `StoreBuffer(0,1)` (gated to `Atomic`/`All`/`Check`) | `Relaxed` store populates `StoreBuffer` (flushed autonomously by `AtomicFlush`); `Release`/`AcqRel`/`SeqCst` stores/RMWs are inhibited by `StoreBuffer` |
+| **Channels** (`mpsc`/`oneshot`) | `items_ready` (`init=0, cap=bound` or `16`); `ChannelSlotsFree` (bounded `init=cap`); `ChannelLiveSenders` (`init=1, cap=32`); `ChannelClosed` (`init=0, cap=1`) | `ChannelSend` (bounded consumes `ChannelSlotsFree`, with non-blocking `closed_t` guarded by `Read(closed_flag, 1)` for both zero-cap rendezvous and bounded channels) outputs `+1 items_ready`; `ChannelRecv` consumes `items_ready` (bounded restores `ChannelSlotsFree`); `ChannelClone` `+1` / sender `ChannelClose` `-1` `ChannelLiveSenders`; receiver `ChannelClose` sets `ChannelClosed`; `eof_target` guarded by `Inhibitor(1)` on both `items_ready` and `ChannelLiveSenders` |
+| **Atomics (SC Semantics)** | `ResourcePool(1,1)` | Models atomic reads/writes/RMWs directly under sequentially consistent (SC) interleaving semantics; no hardware weak-memory store buffer is modeled |
 | **Thread / `join!` / `select!` / `CoroutineDrop` / `timeout`** | `FuncStart(1)`, `FuncEnd(1)`, `Control(1)`, shared `return_join` | Multi-return functions funnel normal `Return` arms into `return_join` -> `FuncEnd`; `Spawn`/`RayonJoin`/`tokio::join!` merge normal and unwind exits via `merge_normal_and_unwind_end`; `select!` resets losing arms and cleans `HeldGuard`/`ParkedWaiter`/`multi_guard_held`/`multi_permit_held`; `CoroutineDrop` emits noop to `func_end` when empty and chains `step_p` with `Inhibitor` skip arcs; `AsyncTimeout` races `inner_func` against timeout |
 
 ### 3.2 Hardcoded Constants & Capacities
