@@ -546,7 +546,7 @@ fn extract_single_func<'tcx>(
             tag = Some(PrimitiveLocalTag::Semaphore {
                 initial_permits: None,
             });
-        } else if is_barrier_ty(tcx, ty) {
+        } else if is_barrier_ty(tcx, peel_refs(ty)) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Barrier { parties: None });
         } else if is_once_ty(tcx, peel_refs(ty)) {

@@ -6671,4 +6671,315 @@ use pn_ir::{
             "non-reentrant concurrent Once::call_once must complete without deadlock"
         );
     }
+
+    fn build_barrier_program(worker_b_may_exit_early: bool) -> (CirProgram, DiagnosticDb) {
+        let db_init = || {
+            let mut db = DiagnosticDb::new();
+            let f_main = db.intern("main");
+            let f_a = db.intern("phase_worker_a");
+            let f_b = db.intern("phase_worker_b");
+            let ty_bar = db.intern("std::sync::Barrier");
+            (db, f_main, f_a, f_b, ty_bar)
+        };
+        let (db, f_main, f_a, f_b, ty_bar) = db_init();
+        let bar_main = AliasKey::new(0, 1);
+        let bar_a = AliasKey::new(1, 1);
+        let bar_b = AliasKey::new(2, 1);
+        let mut pts = PointsToIndex::default();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(42);
+        pts.insert_points_to(bar_main, bm.clone());
+        pts.insert_points_to(bar_a, bm.clone());
+        pts.insert_points_to(bar_b, bm);
+
+        let b_blocks = if worker_b_may_exit_early {
+            vec![
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::BarrierWait {
+                        barrier_key: bar_b,
+                        parties: 2,
+                        target: Some(1),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Switch {
+                        targets: vec![2, 3],
+                        is_coroutine_entry_dispatch: false,
+                        predicate_guard: None,
+                    },
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 3,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::BarrierWait {
+                        barrier_key: bar_b,
+                        parties: 2,
+                        target: Some(4),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 4,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+            ]
+        } else {
+            vec![
+                CirBlock {
+                    id: 0,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::BarrierWait {
+                        barrier_key: bar_b,
+                        parties: 2,
+                        target: Some(1),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::BarrierWait {
+                        barrier_key: bar_b,
+                        parties: 2,
+                        target: Some(2),
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+                CirBlock {
+                    id: 2,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    anchor: SourceAnchorId::NONE,
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                },
+            ]
+        };
+
+        let prog = CirProgram {
+            crate_name: "barrier_multiphase".to_string(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: Some(2) }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(1),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(2),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_a,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: Some(2) }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::BarrierWait {
+                                barrier_key: bar_a,
+                                parties: 2,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::BarrierWait {
+                                barrier_key: bar_a,
+                                parties: 2,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_b,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: false,
+                    is_public: false,
+                    receiver_mutability: ReceiverMutability::None,
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: None,
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: Some(2) }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    blocks: b_blocks,
+                },
+            ],
+        };
+        (prog, db)
+    }
+
+    #[test]
+    fn barrier_multi_phase_early_exit_deadlocks() {
+        let (prog, mut db) = build_barrier_program(true);
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            has_dl,
+            "lone thread waiting at phase 2 after peer early exit must deadlock"
+        );
+    }
+
+    #[test]
+    fn barrier_multi_phase_both_complete_ok() {
+        let (prog, mut db) = build_barrier_program(false);
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        let (_states, has_dl) = simulate_net_reachable(&net, 5000);
+        assert!(
+            !has_dl,
+            "two threads both completing two barrier phases must not deadlock"
+        );
+    }
 }

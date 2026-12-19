@@ -125,6 +125,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
             }
             for (bi, group) in groups.into_iter().enumerate() {
                 let (_, parties, first_sym, first_anchor) = barriers[group[0]];
+                let parties = parties.max(1);
                 let name = format!("Barrier_{bi}");
                 let res_id = db.add_resource(
                     name.clone(),
@@ -134,17 +135,39 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     0,
                     parties,
                 );
-                let pool = net.add_place(
-                    name,
+                let arrived_p = net.add_place(
+                    format!("{name}_arrived"),
                     PlaceRoleKind::BarrierPhase(res_id),
                     0,
                     Some(parties),
                     first_anchor,
                 );
+                let released_p = net.add_place(
+                    format!("{name}_released"),
+                    PlaceRoleKind::BarrierPhase(res_id),
+                    0,
+                    Some(parties),
+                    first_anchor,
+                );
+                // Reusable multi-phase barrier trip: once all `parties` threads
+                // arrive and no previous phase releases remain, atomically convert
+                // arrivals into `parties` release permits so the next phase must
+                // wait for a fresh round of arrivals.
+                let trip_t = net.add_transition(
+                    format!("{name}_trip"),
+                    None,
+                    SemanticAction::NoopControl,
+                    first_anchor,
+                );
+                net.add_input(arrived_p, trip_t, parties);
+                net.add_arc(released_p, trip_t, NetArcKind::Inhibitor(1));
+                net.add_output(trip_t, released_p, parties);
                 for idx in group {
                     let bk = barriers[idx].0;
-                    res.barrier_to_resource.insert(bk, (res_id, pool));
-                    res.barrier_lookup.insert(bk, (res_id, pool), &prog.pts);
+                    res.barrier_to_resource
+                        .insert(bk, (res_id, arrived_p, released_p, parties));
+                    res.barrier_lookup
+                        .insert(bk, (res_id, arrived_p, released_p, parties), &prog.pts);
                 }
             }
         }
@@ -352,11 +375,11 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
             }
             CirTerminator::BarrierWait {
                 barrier_key,
-                parties,
+                parties: _,
                 target,
                 anchor,
             } => {
-                let candidates: Vec<(pn_ir::ResourceId, PlaceId)> =
+                let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, u16)> =
                     if let Some(entry) = ctx.res.barrier_to_resource.get(barrier_key).copied() {
                         vec![entry]
                     } else {
@@ -380,7 +403,9 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     return false;
                 }
                 let multi = candidates.len() > 1;
-                for (ci, (res_id, b_place)) in candidates.into_iter().enumerate() {
+                for (ci, (res_id, arrived_p, released_p, res_parties)) in
+                    candidates.into_iter().enumerate()
+                {
                     let suffix = if multi {
                         format!("_c{ci}")
                     } else {
@@ -401,8 +426,11 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                         Some(res_id),
                         None,
                     );
-                    ctx.net.add_output(arr_t, b_place, 1);
-                    ctx.net.add_arc(b_place, pass_t, NetArcKind::Read(*parties));
+                    ctx.net.add_arc(released_p, arr_t, NetArcKind::Inhibitor(1));
+                    ctx.net
+                        .add_arc(arrived_p, arr_t, NetArcKind::Inhibitor(res_parties));
+                    ctx.net.add_output(arr_t, arrived_p, 1);
+                    ctx.net.add_input(released_p, pass_t, 1);
                     ctx.connect_to_target(pass_t, *target);
                 }
                 true
