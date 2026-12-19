@@ -419,6 +419,7 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
     // Precompute canonical resource names for every place and identify lock places
     // (for `held_locks` per reachable state).
     let lock_places = collect_lock_places(net, inputs.initial_marking);
+    let mut extraction_warnings: BTreeSet<String> = BTreeSet::new();
     let place_canonical: Vec<String> = (0..net.num_places())
         .map(|idx| {
             let pid = PlaceId::from(idx);
@@ -427,7 +428,15 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
             let hint = inputs.place_field_hints.get(&idx).map(String::as_str);
             codegen_map
                 .and_then(|map| map.resolve_resource(raw_name, hint, rk))
-                .unwrap_or_else(|| raw_name.to_string())
+                .unwrap_or_else(|| {
+                    if let Some(h) = hint.filter(|h| !h.is_empty())
+                        && (raw_name.is_empty() || is_synthetic_spn_resource_name(raw_name))
+                    {
+                        h.to_string()
+                    } else {
+                        raw_name.to_string()
+                    }
+                })
         })
         .collect();
 
@@ -463,14 +472,28 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
 
             let (raw_observable, op, custom_hint) = classify_transition(net, tid, prov);
             let resource = if raw_observable {
-                resolve_transition_resource(
+                let res = resolve_transition_resource(
                     net,
                     tid,
                     custom_hint.as_deref(),
                     codegen_map,
                     inputs.place_field_hints,
                     prov,
-                )
+                );
+                if res.is_empty() {
+                    extraction_warnings.insert(format!(
+                        "unresolved_resource: transition '{}' ({}) has empty canonical resource",
+                        trans.name, op
+                    ));
+                } else if let Some(map) = codegen_map
+                    && !map.resources.iter().any(|r| r.fqn == res)
+                {
+                    extraction_warnings.insert(format!(
+                        "unmapped_resource: transition '{}' ({}) resolved to '{}' outside codegen_map",
+                        trans.name, op, res
+                    ));
+                }
+                res
             } else {
                 String::new()
             };
@@ -525,6 +548,28 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
                 .map(|arc| json!({ "place": arc.place.index(), "weight": arc.weight }))
                 .collect();
 
+            // Distinguish subnet return transitions (producing tokens in `subnet.end`)
+            // from join transitions (consuming tokens from `subnet.end`).
+            let mut completes_fns: BTreeSet<String> = BTreeSet::new();
+            let mut joins_fns: BTreeSet<String> = BTreeSet::new();
+            for subnet in inputs.subnets {
+                let in_end: usize = net
+                    .arcs_of(tid, ArcDir::Input)
+                    .filter(|arc| arc.place == subnet.end)
+                    .map(|arc| arc.weight)
+                    .sum();
+                let out_end: usize = net
+                    .arcs_of(tid, ArcDir::Output)
+                    .filter(|arc| arc.place == subnet.end)
+                    .map(|arc| arc.weight)
+                    .sum();
+                if out_end > in_end {
+                    completes_fns.insert(subnet.fn_def_path.clone());
+                } else if in_end > out_end {
+                    joins_fns.insert(subnet.fn_def_path.clone());
+                }
+            }
+
             json!({
                 "id": idx,
                 "name": trans.name,
@@ -535,6 +580,8 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
                 "bb": bb,
                 "span": span,
                 "hole_id": hole_id,
+                "completes_functions": completes_fns.into_iter().collect::<Vec<_>>(),
+                "joins_functions": joins_fns.into_iter().collect::<Vec<_>>(),
                 "inputs": inputs_arcs,
                 "outputs": outputs_arcs,
             })
@@ -584,6 +631,13 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
         }
     }
 
+    let (per_state_holders, lock_attribution_complete, single_instance_functions) = compute_state_lock_holders(
+        inputs,
+        &lock_places,
+        &place_canonical,
+        &mut extraction_warnings,
+    );
+
     let states: Vec<Value> = sg
         .states
         .iter()
@@ -604,12 +658,23 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
                     }
                 }
             }
+            let at_end_functions: Vec<String> = inputs
+                .subnets
+                .iter()
+                .filter(|subnet| state.marking.tokens(subnet.end) > 0)
+                .map(|subnet| subnet.fn_def_path.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             json!({
                 "id": state_id,
                 "initial": state_id == sg.initial,
                 "terminal": terminal,
                 "deadlock": deadlock,
                 "held_locks": held.into_iter().collect::<Vec<_>>(),
+                "lock_holders": per_state_holders.get(state_id).cloned().unwrap_or_default(),
+                "at_end_functions": at_end_functions,
+                "completed_functions": at_end_functions,
             })
         })
         .collect();
@@ -639,18 +704,30 @@ pub fn build_concir_net(inputs: &ConcirNetInputs<'_>) -> Value {
         }
     }
     let completed_functions: Vec<String> = completed.into_iter().collect();
+    let tracked_functions: Vec<String> = inputs
+        .subnets
+        .iter()
+        .map(|s| s.fn_def_path.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     let mut report = json!({
         "schema": SCHEMA,
         "crate": inputs.crate_name,
         "entry_mode": inputs.entry_mode,
+        "completion_semantics": "return_transition_and_end_place/1",
+        "tracked_functions": tracked_functions,
         "truncated": sg.truncated,
+        "lock_attribution_complete": lock_attribution_complete,
+        "single_instance_functions": single_instance_functions,
         "places": places,
         "transitions": transitions,
         "states": states,
         "edges": edges,
         "purity_violations": purity_violations,
         "completed_functions": completed_functions,
+        "extraction_warnings": extraction_warnings.into_iter().collect::<Vec<_>>(),
     });
     if let Some(fmod) = focus_module {
         report["focus_module"] = json!(fmod);
@@ -1075,11 +1152,261 @@ fn resolve_transition_resource(
         }
     }
 
-    if !fallback.is_empty() {
+    if !fallback.is_empty() && !is_synthetic_spn_resource_name(&fallback) {
+        fallback
+    } else if let Some(h) = field_hint.filter(|h| !h.is_empty()) {
+        h.to_string()
+    } else if !fallback.is_empty() {
         fallback
     } else {
         place_name.unwrap_or("").to_string()
     }
+}
+
+/// Derive per-function lock ownership (`lock_holders`) along reachable state-graph edges.
+fn compute_state_lock_holders(
+    inputs: &ConcirNetInputs<'_>,
+    lock_places: &[PlaceId],
+    place_canonical: &[String],
+    extraction_warnings: &mut BTreeSet<String>,
+) -> (Vec<Vec<Value>>, bool, Vec<String>) {
+    use std::collections::VecDeque;
+
+    let net = inputs.net;
+    let sg = inputs.state_graph;
+    let prov = inputs.provenance;
+    let n_states = sg.states.len();
+    if n_states == 0 || lock_places.is_empty() {
+        let single_fns = if !sg.truncated {
+            inputs
+                .subnets
+                .iter()
+                .map(|s| s.fn_def_path.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return (vec![Vec::new(); n_states], true, single_fns);
+    }
+
+    let mut attribution_complete = true;
+    let mut single_instance_fns: BTreeSet<String> = BTreeSet::new();
+
+    // Detect multi-instance concurrent execution in uncolored PT net (across all subnets).
+    let mut lock_touching_fns: BTreeSet<String> = BTreeSet::new();
+    for tidx in 0..net.num_transitions() {
+        let tid = TransitionId::from(tidx);
+        let touches_lock = net
+            .arcs_of(tid, ArcDir::Input)
+            .chain(net.arcs_of(tid, ArcDir::Output))
+            .any(|arc| lock_places.contains(&arc.place));
+        if touches_lock
+            && let Some(origin) = prov.origin(tid)
+            && !origin.fn_def_path.is_empty()
+        {
+            lock_touching_fns.insert(origin.fn_def_path.clone());
+        }
+    }
+    for subnet in inputs.subnets {
+        let mut active_control_places: BTreeSet<PlaceId> = BTreeSet::new();
+        active_control_places.insert(subnet.start);
+        for tidx in 0..net.num_transitions() {
+            let tid = TransitionId::from(tidx);
+            let is_fn = prov
+                .origin(tid)
+                .map(|o| o.fn_def_path == subnet.fn_def_path)
+                .unwrap_or(false);
+            if !is_fn {
+                continue;
+            }
+            for arc in net.arcs_of(tid, ArcDir::Input).chain(net.arcs_of(tid, ArcDir::Output)) {
+                if arc.place != subnet.end
+                    && let Some(pl) = net.place(arc.place)
+                    && matches!(pl.kind.place_type, PlaceClass::Control(_))
+                {
+                    active_control_places.insert(arc.place);
+                }
+            }
+        }
+        let max_active: usize = sg
+            .states
+            .iter()
+            .map(|st| {
+                active_control_places
+                    .iter()
+                    .map(|&pid| st.marking.tokens(pid))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        if max_active > 1 && lock_touching_fns.contains(&subnet.fn_def_path) {
+            attribution_complete = false;
+            extraction_warnings.insert(format!(
+                "uncolored_multi_instance_lock_ambiguity: function '{}' has {} active control tokens simultaneously",
+                subnet.fn_def_path, max_active
+            ));
+        } else if !sg.truncated && max_active <= 1 {
+            single_instance_fns.insert(subnet.fn_def_path.clone());
+        }
+    }
+
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_states];
+    for (from, to, edge) in &sg.edges {
+        if *from < n_states && *to < n_states {
+            adj[*from].push((*to, edge.transition.id.index()));
+        }
+    }
+
+    type HolderMap = BTreeMap<String, BTreeMap<usize, usize>>;
+    let mut visited: Vec<Option<HolderMap>> = vec![None; n_states];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    if sg.initial < n_states {
+        visited[sg.initial] = Some(BTreeMap::new());
+        queue.push_back(sg.initial);
+    } else {
+        attribution_complete = false;
+        extraction_warnings.insert("invalid_initial_state_index".to_string());
+    }
+
+    while let Some(u) = queue.pop_front() {
+        let Some(cur_holders) = visited[u].clone() else {
+            continue;
+        };
+        for &(v, tidx) in &adj[u] {
+            let tid = TransitionId::from(tidx);
+            let mut deltas: Vec<(usize, isize)> = Vec::new();
+            for &lock_pid in lock_places {
+                let pre = sg.states[u].marking.tokens(lock_pid) as isize;
+                let post = sg.states[v].marking.tokens(lock_pid) as isize;
+                if pre != post {
+                    deltas.push((lock_pid.index(), pre - post));
+                }
+            }
+
+            let mut next_holders = cur_holders.clone();
+            if !deltas.is_empty() {
+                let fn_def_path = prov
+                    .origin(tid)
+                    .map(|o| o.fn_def_path.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if fn_def_path.is_empty() {
+                    attribution_complete = false;
+                    extraction_warnings.insert(format!(
+                        "unattributed_lock_transition: transition index {tidx} changed lock marking without fn_def_path"
+                    ));
+                } else {
+                    for (pid_idx, acq_delta) in deltas {
+                        if acq_delta > 0 {
+                            *next_holders
+                                .entry(fn_def_path.clone())
+                                .or_default()
+                                .entry(pid_idx)
+                                .or_insert(0) += acq_delta as usize;
+                        } else if acq_delta < 0 {
+                            let rel = (-acq_delta) as usize;
+                            let mut mismatch = false;
+                            if let Some(fn_map) = next_holders.get_mut(&fn_def_path) {
+                                match fn_map.get_mut(&pid_idx) {
+                                    Some(cnt) if *cnt >= rel => {
+                                        *cnt -= rel;
+                                        if *cnt == 0 {
+                                            fn_map.remove(&pid_idx);
+                                        }
+                                    }
+                                    _ => mismatch = true,
+                                }
+                                if fn_map.is_empty() {
+                                    next_holders.remove(&fn_def_path);
+                                }
+                            } else {
+                                mismatch = true;
+                            }
+                            if mismatch {
+                                attribution_complete = false;
+                                extraction_warnings.insert(format!(
+                                    "lock_release_attribution_mismatch: function '{fn_def_path}' released unheld lock place {pid_idx}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            match &visited[v] {
+                None => {
+                    visited[v] = Some(next_holders);
+                    queue.push_back(v);
+                }
+                Some(existing) => {
+                    if *existing != next_holders {
+                        attribution_complete = false;
+                        extraction_warnings.insert(format!(
+                            "uncolored_lock_attribution_conflict: state {v} reachable with conflicting per-function lock holders"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut per_state_json = Vec::with_capacity(n_states);
+    for (state_id, state) in sg.states.iter().enumerate() {
+        let expected_pids: BTreeSet<usize> = lock_places
+            .iter()
+            .filter(|&&pid| state.marking.tokens(pid) < inputs.initial_marking.tokens(pid))
+            .map(|pid| pid.index())
+            .collect();
+        let Some(hmap) = visited[state_id].as_ref() else {
+            attribution_complete = false;
+            extraction_warnings.insert(format!(
+                "unreachable_state_without_lock_attribution: state {state_id}"
+            ));
+            per_state_json.push(Vec::new());
+            continue;
+        };
+        let mut attributed_pids: BTreeSet<usize> = BTreeSet::new();
+        let mut entries: Vec<Value> = Vec::new();
+        for (func, locks_map) in hmap {
+            let mut lock_names: BTreeSet<String> = BTreeSet::new();
+            for (&pid_idx, &cnt) in locks_map {
+                if cnt > 0 && expected_pids.contains(&pid_idx) {
+                    attributed_pids.insert(pid_idx);
+                    let label = place_canonical
+                        .get(pid_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !label.is_empty() {
+                        lock_names.insert(label);
+                    } else {
+                        lock_names.insert(format!("place_{pid_idx}"));
+                    }
+                }
+            }
+            if !lock_names.is_empty() {
+                entries.push(json!({
+                    "instance_id": format!("fn:{func}"),
+                    "function": func,
+                    "held_locks": lock_names.into_iter().collect::<Vec<_>>(),
+                }));
+            }
+        }
+        if attributed_pids != expected_pids {
+            attribution_complete = false;
+            extraction_warnings.insert(format!(
+                "lock_attribution_marking_mismatch: state {state_id} held locks do not match attributed instances"
+            ));
+        }
+        per_state_json.push(entries);
+    }
+
+        if !attribution_complete {
+            single_instance_fns.clear();
+        }
+    (per_state_json, attribution_complete, single_instance_fns.into_iter().collect())
 }
 
 fn transition_resource_place(net: &PtNet, tid: TransitionId) -> Option<PlaceId> {
@@ -1786,6 +2113,11 @@ mod tests {
         assert_eq!(terminal_states.len(), 1);
         assert_eq!(terminal_states[0]["deadlock"], false);
         assert_eq!(terminal_states[0]["held_locks"], json!([]));
+        assert_eq!(
+            terminal_states[0]["completed_functions"],
+            json!(["cir_generated::main::cf_main"])
+        );
+        assert_eq!(states[0]["completed_functions"], json!([]));
 
         // Verify edges match state graph 1-to-1.
         assert_eq!(report["edges"].as_array().unwrap().len(), sg.edges.len());
@@ -1796,6 +2128,7 @@ mod tests {
             json!(["cir_generated::main::cf_main"])
         );
         assert_eq!(report["purity_violations"], json!([]));
+        assert!(report["extraction_warnings"].is_array());
     }
 
     #[test]
@@ -2748,6 +3081,192 @@ mod tests {
                 Some(ResourceKind::Condvar)
             ),
             Some("main::pool_cond".to_string())
+        );
+    }
+
+    #[test]
+    fn build_concir_net_tracks_per_function_lock_holders_and_multi_instance_ambiguity() {
+        let mut b = PtBuilder::new();
+        let m_a = b.add_marked_place("Mutex_0", resource_place(Some(1)), 1);
+        let m_b = b.add_marked_place("Mutex_1", resource_place(Some(1)), 1);
+        let w1_p0 = b.add_marked_place("w1_p0", control_place(ControlSub::FunctionStart), 1);
+        let w1_p1 = b.add_place("w1_p1", control_place(ControlSub::FunctionEnd));
+        let w2_p0 = b.add_marked_place("w2_p0", control_place(ControlSub::FunctionStart), 1);
+        let w2_p1 = b.add_place("w2_p1", control_place(ControlSub::FunctionEnd));
+
+        let t_lock_a = b.add_transition(
+            "lock_a",
+            PtTransitionKind::new(TransitionType::Lock(m_a.index())),
+        );
+        b.add_input_arc(w1_p0, t_lock_a, 1);
+        b.add_input_arc(m_a, t_lock_a, 1);
+        b.add_output_arc(w1_p1, t_lock_a, 1);
+
+        let t_lock_b = b.add_transition(
+            "lock_b",
+            PtTransitionKind::new(TransitionType::Lock(m_b.index())),
+        );
+        b.add_input_arc(w2_p0, t_lock_b, 1);
+        b.add_input_arc(m_b, t_lock_b, 1);
+        b.add_output_arc(w2_p1, t_lock_b, 1);
+
+        let (net, m0) = b.build();
+        let sg = build_sg(&net, &m0);
+
+        let prov = TranslationProvenance {
+            origins: vec![
+                TransOrigin {
+                    fn_def_path: "crate::w1".to_string(),
+                    bb: 0,
+                    span: String::new(),
+                },
+                TransOrigin {
+                    fn_def_path: "crate::w2".to_string(),
+                    bb: 0,
+                    span: String::new(),
+                },
+            ],
+            ..TranslationProvenance::default()
+        };
+        let mut hints = BTreeMap::new();
+        hints.insert(m_a.index(), "a".to_string());
+        hints.insert(m_b.index(), "b".to_string());
+
+        let rep = build_concir_net(&ConcirNetInputs {
+            crate_name: "test_crate",
+            entry_mode: "main",
+            net: &net,
+            initial_marking: &m0,
+            state_graph: &sg,
+            provenance: &prov,
+            subnets: &[],
+            codegen_map: None,
+            place_field_hints: &hints,
+            focus_module: None,
+            unsafe_spans: &[],
+        });
+        assert_eq!(rep["lock_attribution_complete"], json!(true));
+        let final_state = rep["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|st| st["terminal"] == json!(true))
+            .expect("terminal state");
+        assert_eq!(
+            final_state["lock_holders"],
+            json!([
+                {"instance_id": "fn:crate::w1", "function": "crate::w1", "held_locks": ["a"]},
+                {"instance_id": "fn:crate::w2", "function": "crate::w2", "held_locks": ["b"]},
+            ])
+        );
+
+        let partial_prov = TranslationProvenance {
+            origins: vec![TransOrigin {
+                fn_def_path: "crate::w1".to_string(),
+                bb: 0,
+                span: String::new(),
+            }],
+            ..TranslationProvenance::default()
+        };
+        let rep_incomplete = build_concir_net(&ConcirNetInputs {
+            crate_name: "test_crate",
+            entry_mode: "main",
+            net: &net,
+            initial_marking: &m0,
+            state_graph: &sg,
+            provenance: &partial_prov,
+            subnets: &[],
+            codegen_map: None,
+            place_field_hints: &hints,
+            focus_module: None,
+            unsafe_spans: &[],
+        });
+        assert_eq!(rep_incomplete["lock_attribution_complete"], json!(false));
+        assert!(rep_incomplete["single_instance_functions"].is_array());
+    }
+
+    #[test]
+    fn build_concir_net_distinguishes_return_join_and_at_end_positions() {
+        let mut b = PtBuilder::new();
+        let main_start = b.add_marked_place("main_start", control_place(ControlSub::FunctionStart), 1);
+        let main_wait = b.add_place("main_wait", control_place(ControlSub::BasicBlock));
+        let main_end = b.add_place("main_end", control_place(ControlSub::FunctionEnd));
+        let w1_start = b.add_place("w1_start", control_place(ControlSub::FunctionStart));
+        let w1_end = b.add_place("w1_end", control_place(ControlSub::FunctionEnd));
+
+        let t_spawn = b.add_transition("spawn_w1", PtTransitionKind::new(TransitionType::Spawn("c::w1".to_string())));
+        b.add_input_arc(main_start, t_spawn, 1);
+        b.add_output_arc(main_wait, t_spawn, 1);
+        b.add_output_arc(w1_start, t_spawn, 1);
+
+        let t_w1_ret = b.add_transition("w1_return", PtTransitionKind::new(TransitionType::Normal));
+        b.add_input_arc(w1_start, t_w1_ret, 1);
+        b.add_output_arc(w1_end, t_w1_ret, 1);
+
+        let t_join = b.add_transition("join_w1", PtTransitionKind::new(TransitionType::Join("c::w1".to_string())));
+        b.add_input_arc(main_wait, t_join, 1);
+        b.add_input_arc(w1_end, t_join, 1);
+        b.add_output_arc(main_end, t_join, 1);
+
+        let (net, m0) = b.build();
+        let sg = build_sg(&net, &m0);
+        let subnets = vec![
+            SubNetContext {
+                fn_def_path: "c::main".to_string(),
+                start: main_start,
+                end: main_end,
+                resource_ports: Vec::new(),
+                held_on_entry: Vec::new(),
+                held_on_exit: Vec::new(),
+                spawn_ports: Vec::new(),
+                thread_place: None,
+                calls: Vec::new(),
+            },
+            SubNetContext {
+                fn_def_path: "c::w1".to_string(),
+                start: w1_start,
+                end: w1_end,
+                resource_ports: Vec::new(),
+                held_on_entry: Vec::new(),
+                held_on_exit: Vec::new(),
+                spawn_ports: Vec::new(),
+                thread_place: None,
+                calls: Vec::new(),
+            },
+        ];
+        let prov = TranslationProvenance {
+            origins: vec![
+                TransOrigin { fn_def_path: "c::main".to_string(), bb: 0, span: String::new() },
+                TransOrigin { fn_def_path: "c::w1".to_string(), bb: 0, span: String::new() },
+                TransOrigin { fn_def_path: "c::main".to_string(), bb: 1, span: String::new() },
+            ],
+            ..TranslationProvenance::default()
+        };
+        let rep = build_concir_net(&ConcirNetInputs {
+            crate_name: "c",
+            entry_mode: "main",
+            net: &net,
+            initial_marking: &m0,
+            state_graph: &sg,
+            provenance: &prov,
+            subnets: &subnets,
+            codegen_map: None,
+            place_field_hints: &BTreeMap::new(),
+            focus_module: None,
+            unsafe_spans: &[],
+        });
+        assert_eq!(rep["completion_semantics"], json!("return_transition_and_end_place/1"));
+        assert_eq!(rep["tracked_functions"], json!(["c::main", "c::w1"]));
+        let trs = rep["transitions"].as_array().unwrap();
+        assert_eq!(trs[1]["completes_functions"], json!(["c::w1"]));
+        assert_eq!(trs[2]["joins_functions"], json!(["c::w1"]));
+        assert_eq!(trs[2]["completes_functions"], json!(["c::main"]));
+        let term = rep["states"].as_array().unwrap().iter().find(|s| s["terminal"] == json!(true)).unwrap();
+        // Raw post-join state only marks c::main at its end place (no predecessor union mutation).
+        assert_eq!(term["at_end_functions"], json!(["c::main"]));
+        assert_eq!(term["completed_functions"], json!(["c::main"]));
+        assert!(
+            rep["states"].as_array().unwrap().iter().any(|s| s["at_end_functions"] == json!(["c::w1"]))
         );
     }
 }
