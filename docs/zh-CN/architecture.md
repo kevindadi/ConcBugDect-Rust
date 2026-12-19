@@ -56,7 +56,7 @@ flowchart LR
 | `crates/pn-ir` | `CirProgram`、`PointsToIndex`、`DiagnosticDb`、`CompiledNet`、`NetBuilder` | 定义编译器无关 IR、源码锚点与近似警告数据库，以及支持多弧种类的 Petri 网拓扑表示 |
 | `crates/pn-model` | `unify_alias_keys()`、`FuncSummaryTable`、`PrimitiveModel`、`ModelRegistry`、`compile_cir_to_net()` | 基于 `ena` 并查集统一资源身份、按 `Pure`/`InlineLeaf` 摘要内联纯/叶子辅助函数，并通过 7 个插件编译为 `CompiledNet` |
 | `crates/pn-engine` | `CompactMarking`、`PropertyPreservingReducer`、`StaticPor`、`PorMode`、`explore()`、`CsrStateGraph` | 位压缩标记、保护 `cir_trace_tags` 与 `--spec` 可观测量、支持 `PorMode`（C0–C4/强 C3 环路条件）与无锁并行探索 |
-| `crates/pn-check` | `p_semiflows()`、`StateEquationPruner`、`SymbolicBmc`、`analyze_deadlock_structurally()`、`find_spurious_predicates()`、`run_checks()` | Farkas `i128` P-半流、LP 与 k 步符号 BMC 剪枝、`N*` Siphon/Trap 结构死锁证明、惰性 CEGAR、时序引擎与 `PN001`–`PN050` |
+| `crates/pn-check` | `p_semiflows()`、`StateEquationPruner`、`analyze_deadlock_structurally()`、`find_spurious_predicates()`、`run_checks()` | Farkas `i128` P-半流、LP 剪枝、`N*` Siphon/Trap 结构死锁证明、惰性 CEGAR、时序引擎与 `PN001`–`PN050` |
 | `crates/pn-report` | `refine_finding_trace()`、`emit_all_outputs()` | Foata 最小上下文切换迹精化、Wait-For 环提取、`ariadne` 文本、纯离线 `report.html`、SARIF 2.1.0 与 1-hop DOT 切片 |
 
 ---

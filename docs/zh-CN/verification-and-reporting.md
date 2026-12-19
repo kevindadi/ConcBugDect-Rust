@@ -80,10 +80,10 @@ flowchart TD
 
 ## 2. 代数分析、时序检验与检测器（`crates/pn-check`）
 
-### 2.1 结构化 Siphon/Trap 死锁证明、P-半流、LP 与 k 步符号 BMC（`algebraic.rs`, `symbolic.rs`, `cegar.rs`）
+### 2.1 结构化 Siphon/Trap 死锁证明、P-半流与 LP 剪枝（`algebraic.rs`, `symbolic.rs`, `cegar.rs`）
 
 - **`p_semiflows`**：基于检查溢出的 `i128` Farkas/Fourier-Motzkin 消元计算非负最小支撑 $y^T C = 0$（上限 `MAX_PLACES_FARKAS = 256`、`MAX_ROWS = 2048`，跳过 `Reset`/`BroadcastTo` 非线性部分），统计结果记入 `summary.json` 的 `p_invariants`。
-- **`StateEquationPruner` 与 `SymbolicBmc`**：`StateEquationPruner` 调用 `microlp` 求解连续松弛 $M = M_0 + C^T x - s \ge \text{req}$（含容量排空松弛变量 `drain >= 0`；含 `Reset`/`BroadcastTo` 时全局返回 `SkippedNonConservative`）。`SymbolicBmc::check_reachable_within_k` 则通过 `microlp` 展开 $k$ 步使能与迁移约束 `m[s+1] = m[s] + C x[s]`，剪除单步借用环引入的虚假可达解。
+- **`StateEquationPruner`**：调用 `microlp` 求解连续松弛 $M = M_0 + C^T x - s \ge \text{req}$（含容量排空松弛变量 `drain >= 0`；含 `Reset`/`BroadcastTo` 时全局返回 `SkippedNonConservative`）。
 - **结构化 Siphon/Trap 死锁证明器（`analyze_deadlock_structurally`）**：面向不含 `Reset`/`Inhibitor`/`BroadcastTo` 且不超过 256 个库所的普通 P/T 网，在循环补全闭包 `N*`（将 `entry_end` 与未 join 的 `FuncEnd` 闭环接回 `entry_start`）上枚举至多 512 个极小 Siphon，结合初始标记极大 Trap 与 `microlp` 排空不可行性检验给出 `ProvenDeadlockFree` / `PotentialDeadlockSiphon` / `Inconclusive`。可通过 `--symbolic-check` 主动开启，或在显式探索截断且未发现死锁时自动触发，并将简明结果写入 `summary.json`（`symbolic_deadlock`）。
 - **轻量级惰性 CEGAR（`cegar.rs`）**：`find_spurious_predicates` 沿反例轨迹扫描 `CirTraceTag::PredAssign` 与 `PredGuard` 冲突并回传待细化的惰性谓词给 `PTACallbacks`（默认上限 `--cegar-iters 4`，`--no-cegar` 可关闭）。
 
@@ -110,7 +110,7 @@ flowchart TD
 | `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | 在持有同步阻塞锁期间执行 `SuspendAwait` 或 `TimerWait` |
 | `PN041` | `ChannelClosedSendOrDeadlock` | `async`, `all` | Warning / Error | `ChannelClosed > 0` 时执行 `ChannelSend`（Warning），或 `deadlock_states` 中存在 `ContendWait` 且 `ChannelClosed > 0`（Error）；按 `(unit, res)` 去重 |
 | `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` 触发时，任意被取消分支前置状态存在 `M[UncommittedEffect] > 0` |
-| `PN043` | `BlockingInAsync` | `async`, `all` | Error | `AsyncTask` / `CombinatorBranch` 单元执行 `BlockingSyscall` |
+| `PN043` | `BlockingInAsync` | `async`, `all` | Error | `AsyncTask` 单元执行 `BlockingSyscall` |
 | `PN044` | `ChannelShutdownHang` | `async`, `all` | Error | 在 `deadlock_states` 中存在 `ParkWait` 接收者且 `ChannelLiveSenders > 0` 与 `items_ready == 0` |
 | `PN050` | `SpecViolation` | `check` 或含 `--spec` | Error | 验证 `--spec`、`pn.toml [specs]` 或 `#[pn::spec]` 公式失败 |
 
