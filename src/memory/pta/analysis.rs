@@ -932,6 +932,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
         entries.sort_unstable_by_key(|(node, _)| *node);
 
         let mut out = String::from("=== PTA Points-To Report (new engine) ===\n");
+        out.push_str(&format!("total-locs: {}\n", self.arena.loc_count()));
+        out.push_str(&format!("total-constraints: {}\n", self.constraints.len()));
         out.push_str(&format!("nodes-with-pointees: {}\n", entries.len()));
         for (node, pointees) in &entries {
             let lhs = self.fmt_loc(*node);

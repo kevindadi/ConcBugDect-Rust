@@ -27,6 +27,9 @@ pub struct PtaAliasAnalysis<'a, 'tcx> {
     pta: PointerAnalysis<'tcx>,
     callgraph: &'a CallGraph<'tcx>,
     result: Option<PointsToResult>,
+    build_us: u64,
+    solve_us: u64,
+    export_us: u64,
 }
 
 impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
@@ -55,6 +58,9 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
             pta: PointerAnalysis::with_k_and_policy(tcx, k, expansion_policy),
             callgraph,
             result: None,
+            build_us: 0,
+            solve_us: 0,
+            export_us: 0,
         }
     }
 
@@ -68,8 +74,12 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
             .filter_map(|idx| self.callgraph.index_to_instance(idx))
             .map(|node| *node.instance())
             .collect();
+        let t_build = std::time::Instant::now();
         self.pta.build_reachable(roots);
+        self.build_us = t_build.elapsed().as_micros() as u64;
+        let t_solve = std::time::Instant::now();
         self.result = Some(self.pta.solve());
+        self.solve_us = t_solve.elapsed().as_micros() as u64;
     }
 
     fn instance_of(&self, aid: AliasId) -> Option<Instance<'tcx>> {
@@ -239,7 +249,19 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
     /// comparison against the legacy engine). Call after [`Self::build`].
     pub fn format_report(&self) -> String {
         match &self.result {
-            Some(r) => self.pta.format_report(r),
+            Some(r) => {
+                let mut header = format!(
+                    "pta-build-us: {}\npta-solve-us: {}\npta-export-us: {}\n",
+                    self.build_us, self.solve_us, self.export_us
+                );
+                let body = self.pta.format_report(r);
+                if let Some((first, rest)) = body.split_once('\n') {
+                    header = format!("{first}\n{header}{rest}");
+                    header
+                } else {
+                    format!("{header}{body}")
+                }
+            }
             None => String::from("=== PTA Points-To Report (unsolved) ===\n"),
         }
     }
@@ -289,6 +311,7 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         use std::collections::HashMap;
         use roaring::RoaringBitmap;
 
+        let t_export = std::time::Instant::now();
         let mut out = pn_ir::PointsToIndex::default();
         let Some(result) = self.result.as_ref() else {
             return out;
@@ -377,6 +400,7 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
                 }
             }
         }
+        self.export_us = t_export.elapsed().as_micros() as u64;
         out
     }
 }
