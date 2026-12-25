@@ -22,7 +22,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | 编号 | 机制与源码位置 | 误报表现 | 精确根因 |
 | --- | --- | --- | --- |
 | **FP-F1** | `type_param_groups` / `may_alias_via_type_param`（`src/memory/pta/adapter.rs`） | *（已缓解）* 仅限未解析的多态参数 | `type_param_groups` 现已限制仅对指向为空/未解析局部生效，且保留 `Arc`/`Rc`/`Box` 包装内层 ADT 名；`collapsed_receiver_points_to` 仅在 `base_pointees.is_empty()` 时回退 `stored_into`。无具体指向对象的多态泛型辅助函数仍可能合并同位置参数。 |
-| **FP-F2** | k-CFA 堆分配上下文不敏感（`src/memory/pta/loc.rs:110-116`、`builder.rs:985-992`） | 工厂函数创建的多把锁合并成一把锁 | 即使 `pta_k >= 1`，`LocArena::heap` 始终使用 `Context::empty()`；多次调用 `make_mutex()` 共享同一个堆节点。 |
+| **FP-F2** | k-CFA 堆分配上下文深度上限（`src/memory/pta/loc.rs`、`builder.rs`） | *（在 `pta_k` 深度内已缓解）* 嵌套深度 `> pta_k` 的工厂链仍合并锁 | `LocArena::heap_ctx` 现已为堆分配附带 `self.ctx`（并在 `CiKey::Heap { ctx: ContextId, .. }` 中保留），在 `pta_k`（默认 `1`）深度内可区分不同调用点经工厂函数创建的独立锁；超过 `pta_k` 层的工厂链仍保守合并。 |
 | **FP-F3** | 数组/切片索引折叠与投影深度上限（`builder.rs:410-420`、`model/index.rs:28-35`、`loc.rs:20`） | `arr[0]` 与 `arr[1]` 混淆，引发假读写锁死锁或数据竞争 | `Index`/`ConstantIndex`/`Subslice` 统一折叠为 `ProjKind::Index`；`IndexModel` 直接将容器复制给返回值；`FIELD_DEPTH_CAP = 8` 截断更深路径。 |
 | **FP-F4** | 过程内循环检测漏掉跨函数工厂调用（`src/memory/pta/builder.rs:299-357`） | 循环内调用工厂构造多把锁时出现假自死锁 | `compute_mir_loop_bbs` 仅标记当前函数循环体内部直接分配的堆为 `summary_nodes`，工厂返回的锁容量保持为 `1`。 |
 | **FP-F5** | 通道按 `(ChannelKind, elem_ty)` 配对与分家族容量（`mir_to_cir.rs`） | 相同元素类型的独立通道混用令牌 | `detect_mpsc_bound` 现已区分 `tokio_mpsc`、`std_sync` 与 `has_std_unbounded`（忽略 `crossbeam_channel` 并用 `u16::try_from` 饱和转换），但 `pair_key` 仍基于 `(ChannelKind, elem_ty)` 而非 PTA 分配身份。 |
@@ -33,7 +33,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FP-F10** | `spawn_blocking` 归类（`src/config.rs`） | *（已修复）* | `default_async_spawn` 现匹配 `tokio...::spawn(?:_local)?\b`，不再将 `tokio::task::spawn_blocking` 误判为 `TokioTask`（`PN043`）。 |
 | **FP-F11** | 循环内 `Interval::tick()` 恒取 `duration_ns = 0`（`mir_to_cir.rs`） | `--timer-order` 下周期滴答始终抢占其他定时器 | 按 `(iv_slot, bb_idx)` 计数，循环体内单处 `.tick().await` 永远处于 `tick_ord == 0`。 |
 | **FP-F12** | 原子操作匹配与 `compare_exchange` 内存序（`mir_utils.rs`、`mir_to_cir.rs`） | *（已修复）* | Step 10 现要求 `::atomic::` 或 `is_atomic_ty` 接收者，5 参 `compare_exchange` 在 `ord_idx = 3` 读取 `success` 序；并已覆盖 `compare_exchange_weak` 与 `fetch_max`/`min`/`nand`/`update`。 |
-| **FP-F13** | `select!` 非协程/非 `Sleep` 分支降级为 `ExternalReady`（`mir_to_cir.rs:2768-2812, 3743-3773`） | 阻塞的 `mpsc::recv` / `Notify` 分支无条件获胜 | `ExternalReady` 无阻塞前置，可任意抢先取消兄弟分支。 |
+| **FP-F13** | 其余非协程/非 `Sleep`/非 `Barrier` 的 `select!` 分支降级为 `ExternalReady`（`mir_to_cir.rs`） | 阻塞的 `mpsc::recv` / `Notify` 分支无条件获胜 | `select!` 现已精确建模 `Coroutine`、`BarrierWait` 与 `Timer`（`Sleep`）分支；其余未建模分支仍降级为无阻塞前置的 `ExternalReady`。 |
 
 ### 2.2 Petri 网建模层（`crates/pn-model/`）
 
@@ -84,7 +84,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-M2** | **可复用 `Barrier` 与 `OnceCall::init_func`**（`condvar_sync.rs`、`lib_audit.rs`） | *（常量/可解析情形已修复）* 动态 `Barrier::new(n)` 默认为 `2` | `Barrier` 现实现可复用多阶段重置语义（`arrived`/`released` + `trip_t`）并使用提取的常量 `parties`；`OnceCall` 展开 `init_func` 且在初始化期间阻塞重入调用，并纳入 `lib_audit` 可达性。 |
 | **FN-M3** | **摘要 `Mutex` 容量 2 & 零容量/已关闭通道**（`sync_locks.rs`、`channels.rs`） | 集合内**同一个**元素上的 2 线程 AB-BA 死锁漏报 | 零容量 `sync_channel(0)` / `bounded(0)` 现已实现真交会握手（`rendezvous_ack`）并带有接收端关闭非阻塞边 `closed_t`（`Read(closed_flag, 1)`）；摘要 `Mutex` 容量 `2` 仍允许两线程同时持有同一索引元素锁。 |
 | **FN-M4** | **单实例并发闭包 & `AsyncTimeout`**（`plugin.rs`、`summary.rs`、`tokio_async.rs`） | 同一工作闭包被 spawn 两次时的自竞争漏报 | `AsyncTimeout::inner_func` 现与合成定时器竞速并支持中段 `SelectWinCancel` 取消（`PN042` 已修复）；未摘要闭包仍共享 `FuncStart(cap=1)`。 |
-| **FN-M5** | **`select!` 中 `UncommittedEffect` 覆盖**（`plugin.rs`） | `select!` 内 `tokio::sync::Barrier::wait()` 取消不安全漏报（`tokio-issue6493`） | 从副作用输出出发的前向 BFS 已覆盖含异步 `AcquireTry`（`AsyncMutex`/`AsyncRwLock`/`Semaphore`/`ChannelBounded`）的挂起可达性；`Barrier::wait()` 尚未标注为 `UncommittedEffect`。 |
+| **FN-M5** | **`select!` 中 `UncommittedEffect` 覆盖**（`plugin.rs`、`tokio_async.rs`、`mir_to_cir.rs`） | *（`tokio::sync::Barrier::wait()` 已修复）* `CancelUnsafeIo`/`BarrierWait`/锁之外的其他取消不安全 Future 仍需显式前端建模 | `tokio::sync::Barrier::wait()` 现已接入异步降维（含 `select!` 内 `CirSelectBranch::BarrierWait`），跨 `BarrierArrive -> WaitWake` 追踪 `UncommittedEffect` 并在取消时清理 `ParkedWaiter`（`tokio-issue6493` 已稳定检出 `PN042` 与 `PN001`）。 |
 | **FN-M6** | **缺少 `RuntimeWorkerPool` & 不透明回退** | Tokio/Rayon 线程池耗尽死锁漏报 | 尚未对执行器工作线程数建模（未知调用与未解析 `Join` 现已发出 `OpaqueCalleeSkipped` / `UnresolvedJoinTarget` 警告）。 |
 | **FN-M7** | **`--timer-order` 时间语义简化与仅 SC 原子语义** | 顺序 `sleep` 累加超时、主任务前置定时器及硬件弱内存重排不在范围内 | `--timer-order` 比较单次字面时长而非累计墙钟截止时间；工具仅验证 SC 交错语义，已移除硬件弱内存写缓冲建模。 |
 
@@ -96,7 +96,7 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-E2** | **弱饱和容量丢令牌 & `Weight == 0` 边界**（`explore.rs:122, 295-317`） | 上界溢出的重释放/写缓冲丢失，无法检测缓冲区超限 | 超出 `cap` 及 `BroadcastTo` 目标容量上限时静默饱和截断。 |
 | **FN-E3** | 开启 `--por` 时的局部约简受限（`por.rs`） | 含非标准弧时会回退放弃部分 Ample 收缩 | 性质定制 `PorMode` 现已为 `Branching` 补齐单元素 C4 条件、为 `Branching`/`Liveness` 实施强 C3 环路条件，并将 Sleep-set 限定在 `Safety` 模式。 |
 | **FN-C1** | **`PN001` 抑制 `PN002` & `PN003` 单证过滤**（`detectors.rs:393, 478, 533`） | 存在任意全局死锁时 `PN002`（以及同含全局死锁的 `PN003`）漏报 | 命中 `deadlock_states` 直接跳过 `PN002`；`PN002` 找到首个 `ContendWait` 即 `break`；`PN004` 忽略写者优先 RwLock 读-读重入。 |
-| **FN-C2** | **`EvalContext` 单次访问 BFS 覆盖替代持锁路径**（`eval_ctx.rs:196-321`） | 多路径汇聚到同一状态时，第 2 条路径携带的锁漏报 `PN004` / `PN040` | `held_locks[d]` 仅记录 BFS 首次到达时的锁集合。 |
+| **FN-C2** | **`EvalContext` 有界多路径 `held_locks` BFS**（`eval_ctx.rs`） | *（每状态最多 16 组锁集合内已修复）* 同一状态超过 16 种不同持锁组合时舍弃超出部分 | `EvalContext::build` 现改为在 `(state, held_locks)` 乘积空间执行 BFS（每状态上限 `MAX_HELD_SETS_PER_STATE = 16`），并为 `PN004` / `PN040` 保存精确 `witness_prefix` 路径。 |
 | **FN-C3** | **`PN020`/`PN030` 覆盖局限**（`detectors.rs`、`trace_automata.rs`） | SB/LB 硬件弱内存、按单元区分的次序违例漏报 | `PN044` 现已扩展 `AG(waiting -> EF(!waiting))` 扫描且 `run_async_await_av_dfa` 要求 `op2` 严格在挂起之后；`WeakMP` 仅在 SC 迹上检查 2 线程 MP 的 Release/Acquire 标注；`PN030` 的 `O(lock)` 不区分执行单元与重入次数。 |
 | **FN-C4** | GBA/ptLTL 上限与 Fair-CTL 状态原子局限（`ltl.rs`、`ctl.rs`） | Fair-CTL 边公平性与超限 `--spec` 公式被跳过 | `ltl.rs` 中 `Nnf::X` 未写入 `old` 集合的缺陷已修复；Fair-CTL 仍仅支持状态原子命题，且 GBA（>512 状态、>48 `U`/`F`）/ ptLTL（>64 节点或混合过去/将来算子）超限时仍会跳过并警告。 |
 | **FN-R1** | **Foata `commute_for_min_switches` 迹失真**（`refiner.rs`） | *（已修复）* | 绝不交换两个可观测事件，并在 `graph` 上重放重排后的序列验证边存在性与同步更新 `(from_state, to_state)`。 |

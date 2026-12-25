@@ -20,7 +20,7 @@ flowchart TD
         BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
         MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
         SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
-        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 4-Round Indirect Call Resolution"]
+        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Sensitive Heap (pta_k), 4-Round Indirect Call Resolution"]
         EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
         BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
     end
@@ -71,7 +71,7 @@ flowchart TD
 
 ### 2.2 上下文敏感、域敏感与协程布局处理
 
-- **k-CFA 上下文**：`KCallSite` 保留最近 `pta_k`（默认 `1`，`--pta-k`）个 `CallSite { func, bb }`。但需注意：**堆分配点（`LocArena::heap`）使用 `Context::empty()`（上下文不敏感）**，且 `PtaAliasAnalysis::build` 会将调用图全部节点同时作为 `Context::empty()` 根注入求解器；查询阶段 `collapsed_receiver_points_to` 将上下文指向集折叠为 `CiKey`，并仅在 `base_pointees.is_empty()` 时回退到 `stored_into`，避免空 `Context::empty()` 桩把不同调用者的实参经共享被调函数（如 `Mutex::lock`）混叠。
+- **k-CFA 上下文**：`KCallSite` 保留最近 `pta_k`（默认 `1`，`--pta-k`）个 `CallSite { func, bb }`。**堆分配点（`LocArena::heap_ctx`）携带当前有界调用上下文 `self.ctx`** 并在 `CiKey::Heap { ctx: ContextId, site, path }` 中保留，使不同调用点（深度 `<= pta_k`）经由工厂函数创建的锁与结构体对象保持独立；`PtaAliasAnalysis::build` 将调用图节点作为 `Context::empty()` 根注入求解器；查询阶段 `collapsed_receiver_points_to` 折叠变量上下文而保留堆上下文为 `CiKey`，并仅在 `base_pointees.is_empty()` 时回退到 `stored_into`，避免空 `Context::empty()` 桩把不同调用者的实参经共享被调函数（如 `Mutex::lock`）混叠。
 - **域敏感**：`PlaceWalk` 将 `Field(f)` 转为 `Constraint::Offset` 交由求解器在 `LocArena::project` 上动态投影（上限 `FIELD_DEPTH_CAP = 8`）；`Index`、`ConstantIndex`、`Subslice`、`Downcast` 等均折叠为 `ProjKind::Index`。`typeutil::leaf_field_paths` 在 `FLATTEN_DEPTH = 6` 内展开结构体、元组、闭包、枚举（合并各变体字段并去重叶子路径）与数组/切片；`expand_aggregate_copy` 跳过解引用源并按 `src_prefix · leaf_path` 顺序拼接字段路径。
 - **闭包与协程环境绑定（`builder.rs` + `analysis.rs`）**：
   - `process_closure_aggregate` 将最多 `MAX_UPVAR_FIELDS = 32` 个捕获字段绑定到 `clo_heap`（含经 `tcx.coroutine_for_closure` 映射的 `AggregateKind::CoroutineClosure`），`process_call` 为传入闭包分配独立返回节点而不把外层实参误拷入 `clo_heap`。
@@ -102,10 +102,10 @@ flowchart TD
 ### 3.2 Tokio 异步 Future 溯源与组合器（`src/frontend/mir_to_cir.rs`）
 
 - **3 遍扫描 + 2 跳前向追踪**：在 `extract_single_func` 中对 `future_origins` 进行过程内数据流传播，穿透 `Ref`、`CopyForDeref`、`Use`、`IntoFuture::into_future`、`Pin::{new_unchecked, as_mut}` 与 `DerefMut::deref_mut`：
-  - 识别 `tokio::sync::{Mutex::lock*, RwLock::{read*, write*}, Semaphore::acquire*, Notify::notified, mpsc::{send, recv}}`、`tokio::time::{sleep, sleep_until, Interval::tick, timeout}`、`tokio::io::{read_exact, read_until, read_line, write_all, flush}`（`CancelUnsafeIo`）以及 `JoinHandle`。
+  - 识别 `tokio::sync::{Mutex::lock*, RwLock::{read*, write*}, Semaphore::acquire*, Barrier::wait, Notify::notified, mpsc::{send, recv}}`、`tokio::time::{sleep, sleep_until, Interval::tick, timeout}`、`tokio::io::{read_exact, read_until, read_line, write_all, flush}`（`CancelUnsafeIo`）以及 `JoinHandle`。
   - 在 `::poll` 调用点，从 `poll` 的 `Poll<T>` 目标局部变量沿赋值链向前 BFS，匹配后续受保护的 `tokio_guards` / `sem_permits` 规范槽位。
   - 将已知 `FutureState` 降低为对应 `CirTerminator`；对普通异步子协程则生成 `CirTerminator::Call`；在返回 `Poll::Pending` 的 `Return` 块自动定位 `SwitchInt` 的恢复块作为 `suspend_resume_bb`。
-- **`tokio::select!` 与 `tokio::join!`**：`extract_select_branches_from_poll_fn` 解析 `poll_fn` 闭合元组生成 `CirSelectBranch::{Coroutine, Timer { duration_ns }, ExternalReady}`（通过 `__tokio_select_util`、被调路径或 `outer_expn_data().macro_def_id` 识别，不再依赖裸 span 字符串；若分支为空则将 `degraded = true` 并记录 `ApproximationWarning::DegradedSelectMacro`），并剪枝 `__tokio_select_util` 生成的禁用分支 panic 块。
+- **`tokio::select!` 与 `tokio::join!`**：`extract_select_branches_from_poll_fn` 解析 `poll_fn` 闭合元组（经协程保存 `PlaceSlot` 传递分支定时器与 `Barrier::wait` 元数据）生成 `CirSelectBranch::{Coroutine, BarrierWait { barrier_key, parties }, Timer { duration_ns }, ExternalReady}`（通过 `__tokio_select_util`、被调路径或 `outer_expn_data().macro_def_id` 识别，不再依赖裸 span 字符串；若分支为空则将 `degraded = true` 并记录 `ApproximationWarning::DegradedSelectMacro`），并剪枝 `__tokio_select_util` 生成的禁用分支 panic 块。
 - **定时器与阻塞调用**：解析 `Duration::{from_secs, from_millis, from_micros, from_nanos, new}` 与 12 字节 `ConstValue::Indirect` 常量；按 `KeyApiRegex::blocking_syscall` 识别异步体内的同步阻塞系统调用并生成 `CirTerminator::BlockingSyscall`。`default_async_spawn` 使用 `tokio...::spawn(?:_local)?\b`，避免将 `tokio::task::spawn_blocking` 误归类为 `TokioTask`。
 
 ### 3.3 同步锁、通道、共享内存与原子操作

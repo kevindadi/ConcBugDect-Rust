@@ -20,7 +20,7 @@ flowchart TD
         BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
         MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
         SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
-        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 4-Round Indirect Call Resolution"]
+        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Sensitive Heap (pta_k), 4-Round Indirect Call Resolution"]
         EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
         BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
     end
@@ -71,7 +71,7 @@ flowchart TD
 
 ### 2.2 Context Sensitivity, Field Sensitivity & Coroutine Layouts
 
-- **k-CFA Contexts**: `KCallSite` retains the last `pta_k` (default `1`, `--pta-k`) `CallSite { func, bb }` entries. Heap allocations (`LocArena::heap`) use `Context::empty()` (context-insensitive), `PtaAliasAnalysis::build` seeds every call-graph node under `Context::empty()`, and `collapsed_receiver_points_to` collapses context-qualified points-to sets into `CiKey`s at query time — falling back to `stored_into` only when `base_pointees.is_empty()` so empty `Context::empty()` stubs never merge distinct caller parameters through shared callees such as `Mutex::lock`.
+- **k-CFA Contexts**: `KCallSite` retains the last `pta_k` (default `1`, `--pta-k`) `CallSite { func, bb }` entries. Heap allocations (`LocArena::heap_ctx`) carry the bounded k-CFA calling context `self.ctx` preserved in `CiKey::Heap { ctx: ContextId, site, path }` so factory helpers called from distinct call sites (up to depth `pta_k`) remain distinct abstract objects. `PtaAliasAnalysis::build` seeds every call-graph node under `Context::empty()`, and `collapsed_receiver_points_to` collapses `Var` contexts while preserving `Heap` contexts into `CiKey`s at query time — falling back to `stored_into` only when `base_pointees.is_empty()` so empty `Context::empty()` stubs never merge distinct caller parameters through shared callees such as `Mutex::lock`.
 - **Field Sensitivity**: `PlaceWalk` converts `Field(f)` projections into `Constraint::Offset` (resolved dynamically in `Solver::solve` up to `FIELD_DEPTH_CAP = 8`) and collapses `Index`/`ConstantIndex`/`Subslice`/`Downcast` to `ProjKind::Index`. `typeutil::leaf_field_paths` flattens structs, tuples, closures, enums (merging variant fields and deduplicating leaf paths), and arrays/slices up to `FLATTEN_DEPTH = 6` (`expand_aggregate_copy` skips dereferenced sources cleanly and composes `src_prefix · leaf_path`).
 - **Closure vs Coroutine Environment Binding (`builder.rs` & `analysis.rs`)**:
   - `process_closure_aggregate` binds up to `MAX_UPVAR_FIELDS = 32` captured fields onto `clo_heap` (including `AggregateKind::CoroutineClosure` mapped to `tcx.coroutine_for_closure(*def_id)`), and `process_call` queues passed closures with their own return node rather than copying outer call arguments onto `clo_heap`.
@@ -96,11 +96,11 @@ flowchart TD
 ### 3.2 Tokio Async Future Tracking & Combinators (`src/frontend/mir_to_cir.rs`)
 
 - **3-Pass 2-Hop Provenance**: Tracks `future_origins` across `Ref`, `CopyForDeref`, `Use`, `IntoFuture::into_future`, `Pin::{new_unchecked, as_mut}`, and `DerefMut::deref_mut` for:
-  - `tokio::sync::{Mutex::lock*, RwLock::{read*, write*}, Semaphore::acquire*, Notify::notified, mpsc::{send, recv}}`,
+  - `tokio::sync::{Mutex::lock*, RwLock::{read*, write*}, Semaphore::acquire*, Barrier::wait, Notify::notified, mpsc::{send, recv}}`,
   - `tokio::time::{sleep, sleep_until, Interval::tick, timeout}`,
   - `tokio::io::{read_exact, read_until, read_line, write_all, flush}` (`CancelUnsafeIo`), and `JoinHandle`.
   - At `::poll`, BFS along `assign_forward_from_local` binds downstream guard/permit slots (`tokio_guards`, `sem_permits`). `Poll::Pending` `Return` blocks locate their `SwitchInt` continuation as `suspend_resume_bb`.
-- **`tokio::select!` & `tokio::join!`**: `extract_select_branches_from_poll_fn` inspects the `poll_fn` upvar tuple to emit `CirSelectBranch::{Coroutine, Timer { duration_ns }, ExternalReady}` (detecting `select!` via `__tokio_select_util`, callee path, or `outer_expn_data().macro_def_id`, never raw span debug strings; logging `ApproximationWarning::DegradedSelectMacro` if empty) and prunes disabled `__tokio_select_util` panic branches.
+- **`tokio::select!` & `tokio::join!`**: `extract_select_branches_from_poll_fn` inspects the `poll_fn` upvar tuple (tracking branch durations and `Barrier::wait` metadata through coroutine-saved `PlaceSlot` tuples) to emit `CirSelectBranch::{Coroutine, BarrierWait { barrier_key, parties }, Timer { duration_ns }, ExternalReady}` (detecting `select!` via `__tokio_select_util`, callee path, or `outer_expn_data().macro_def_id`, never raw span debug strings; logging `ApproximationWarning::DegradedSelectMacro` if empty) and prunes disabled `__tokio_select_util` panic branches.
 - **Timers & Blocking Syscalls**: Extracts constant `Duration` values (including 12-byte `ConstValue::Indirect`); lowers `KeyApiRegex::blocking_syscall` calls inside functions to `CirTerminator::BlockingSyscall`. `default_async_spawn` matches `tokio...::spawn(?:_local)?\b` so `tokio::task::spawn_blocking` is never misclassified as `TokioTask`.
 
 ### 3.3 Sync Locks, Channels, Raw Pointers & Atomics

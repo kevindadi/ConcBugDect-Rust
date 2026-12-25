@@ -16,7 +16,7 @@ flowchart TD
     subgraph CHECK["pn-check Verification Suite"]
         FARKAS["p_semiflows (Farkas i128, <=256 places)"]
         LP["StateEquationPruner (microlp LP pruning for PN003/PN005/PN006)"]
-        EV["EvalContext (held_locks BFS, shared-mem & async hazards)"]
+        EV["EvalContext (multi-path held_locks BFS, shared-mem & async hazards)"]
         CTL["CTL & Fair-CTL (bitset fixpoints + Tarjan SCC)"]
         LTL["State-Event LTL (GPWV GBA + Tarjan SCC) & ptLTL (64-bit monitor)"]
         AUTO["Trace Automata (AV1-AV3, AsyncAwaitAV, WeakMP)"]
