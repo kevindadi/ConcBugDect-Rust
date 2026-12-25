@@ -71,6 +71,7 @@ impl ModelRegistry {
                 Box::new(atomic::AtomicPtrStoreModel),
                 Box::new(atomic::AtomicPtrLoadModel),
                 Box::new(std_sync::SyncContainerNewModel),
+                Box::new(std_sync::SyncValueNewModel),
                 Box::new(std_sync::TransparentWrapperCopyModel),
                 Box::new(std_sync::PointerRefDerefModel),
                 Box::new(std_sync::SyncLockAndDerefModel),

@@ -116,7 +116,7 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                     current_variant = Some(v);
                 }
                 ProjectionElem::Field(f, _) => {
-                    if let Some(variant_idx) = current_variant {
+                    if seen_deref && let Some(variant_idx) = current_variant {
                         let fields = self.layout.variant_fields.get(variant_idx)?;
                         let &saved_local = fields.get(f)?;
                         let saved_ty = self.layout.field_tys.get(saved_local)?;

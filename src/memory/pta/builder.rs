@@ -71,6 +71,13 @@ pub(crate) fn emit_boxed_value(
         dst: dest,
         obj: heap,
     });
+    // Always link the base value slot into the heap root so both scalar boxed
+    // values (empty path) and by-value sync primitives (e.g. `Semaphore::new(2)`,
+    // `Barrier::new(3)`) flow into `heap` via `value_flow_succ` / `stored_into`.
+    out.add(Constraint::Copy {
+        dst: heap,
+        src: value,
+    });
     // Copy every field-path prefix of the boxed value into the heap, not just
     // the leaves: a whole-aggregate field (`(Mutex, Condvar).1`) holds the
     // value that is later referenced from a spawned closure (`&(*arc).1`), so
@@ -1494,6 +1501,9 @@ mod place_tests {
         // dest points at the heap, and heap.0 carries the lock (shared content).
         assert!(pts.points_to(dest).contains(&heap));
         assert!(pts.points_to(heap_f0).contains(&lock));
+        // Base slot also copies `value` into `heap` so scalar / by-value
+        // primitives (empty path) connect to `heap` via value-flow.
+        assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: heap, src: value }));
     }
 
     #[test]

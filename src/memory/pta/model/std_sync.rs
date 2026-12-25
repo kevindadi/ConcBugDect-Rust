@@ -118,6 +118,16 @@ fn is_sync_container_new_path(path: &str) -> bool {
         || is_plain_cell(path)
 }
 
+fn is_sync_value_new_path(path: &str) -> bool {
+    if !is_sync_crate_prefix(path) || !matches!(method_of(path), "new" | "const_new") {
+        return false;
+    }
+    path.contains("::Semaphore")
+        || path.contains("::Barrier")
+        || path.contains("::Condvar")
+        || path.contains("::Notify")
+}
+
 fn is_transparent_wrapper_copy_path(path: &str, first_subst_ty: Option<&str>) -> bool {
     let method = method_of(path);
     if is_sync_crate_prefix(path) {
@@ -309,6 +319,27 @@ fn is_container_iter_path(path: &str, first_subst_ty: Option<&str>) -> bool {
         return true;
     }
     false
+}
+
+/// `Semaphore::{new, const_new}`, `Barrier::new`, `Condvar::new`, `Notify::{new, const_new}`:
+/// pure value constructors for synchronization primitives that hold no user pointer.
+/// Emitting no constraints leaves the destination local without a spurious heap pointee so
+/// `value_flow_succ` / `stored_into` links the constructor site cleanly to the `Arc`/`Box`
+/// heap slot (or stack variable) that workers actually dereference.
+pub struct SyncValueNewModel;
+
+impl CallModel for SyncValueNewModel {
+    fn matches<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        def_id: DefId,
+        _substs: GenericArgs<'tcx>,
+        _n_args: usize,
+    ) -> bool {
+        is_sync_value_new_path(&tcx.def_path_str(def_id))
+    }
+
+    fn emit(&self, _nodes: &CallNodes, _out: &mut ConstraintSet) {}
 }
 
 /// `Mutex::new`, `RwLock::new`, `RefCell::new`, `UnsafeCell::new`, `Cell::new`:
@@ -944,5 +975,29 @@ mod tests {
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
         assert!(res.points_to(item).contains(&elem_obj));
+    }
+
+    #[test]
+    fn sync_value_new_matches_semaphore_barrier_condvar_notify_and_emits_no_pointer() {
+        assert!(is_sync_value_new_path("tokio::sync::Semaphore::new"));
+        assert!(is_sync_value_new_path("tokio::sync::semaphore::Semaphore::const_new"));
+        assert!(is_sync_value_new_path("std::sync::Barrier::new"));
+        assert!(is_sync_value_new_path("std::sync::Condvar::new"));
+        assert!(is_sync_value_new_path("tokio::sync::Notify::new"));
+        assert!(!is_sync_value_new_path("std::sync::Mutex::new"));
+        assert!(!is_sync_value_new_path("my_crate::Semaphore::new"));
+
+        let mut cs = ConstraintSet::default();
+        SyncValueNewModel.emit(
+            &CallNodes {
+                dest: 0,
+                args: smallvec![None],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 1,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        assert!(cs.is_empty());
     }
 }
