@@ -27,5 +27,3 @@ ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检
 | [diagrams/frontend-pta.mmd](../diagrams/frontend-pta.mmd) | 前端 CallGraph、k-CFA PTA 与 MIR→CIR 降低流程图（Mermaid） |
 | [diagrams/petri-templates.mmd](../diagrams/petri-templates.mmd) | 写者优先 `RwLock`、`select!` 取消与通道 EOF 模板图（Mermaid） |
 | [diagrams/verification-engine.mmd](../diagrams/verification-engine.mmd) | 约简、状态探索、模型检验与报告输出流程图（Mermaid） |
-| [roadmap-pt-soundness.md](../roadmap-pt-soundness.md) | Track A：纯无时间 P/T 网 MIR 翻译完备性路线图（CI 自动探针检查） |
-| [roadmap-sound-refinement-and-detectors.md](../roadmap-sound-refinement-and-detectors.md) | Track B：Sound 抽象精化与扩展异步/协议检测器路线图（CI 自动探针检查） |

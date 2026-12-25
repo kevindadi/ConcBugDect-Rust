@@ -31,7 +31,7 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 | `CIR`/`Net` contracts & MIR tests | `validate_cir`, `validate_net`, `--dump-cir-json`, `--dump-net-json`, `tests/mir_to_net.rs` | White-box MIR-to-Net conformance & differential P-invariant/reduction/POR verification (mapping specs in module doc comments of `mir_to_cir.rs`, `plugin.rs`, `net.rs`, `explore.rs`) |
 | `PN041` rule | `FindingKind::ChannelClosedSendOrDeadlock` | **Implemented & tested** in `channels.rs`, `detectors.rs`, & `sarif.rs` |
 | `PN042` / `PN043` / `PN044` | `CancelSafetyViolation`, `BlockingInAsync`, `ChannelShutdownHang` | **Implemented and tested** in `crates/pn-check` & `tests/regression.rs` |
-| `RuntimeWorkerPool` | *(Does not exist)* | Referenced in roadmap prose, **not** implemented in `pn-ir` or `pn-model` |
+| `RuntimeWorkerPool` | *(Does not exist)* | Not implemented in `pn-ir` or `pn-model` |
 | `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | **Wired** in `condvar_sync.rs`, `tokio_async.rs`, `channels.rs`, & `explore.rs` |
 | `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `resolve_alloc_resources` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
 | Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Defaults to `false`, while `pn-model` automatically includes cleanup blocks & `func_unwind_ends` for explicit `Panic`, unwinding callees, and cleanup blocks with `DropGlueCall`/`LockAcquire`/`LockRelease`; emits `CleanupPathSimplified` when remaining cleanup/unwind edges are skipped |
@@ -95,13 +95,12 @@ cargo test --test regression -- --nocapture
 
 ## 5. Critical Repository Invariants & Pitfalls
 
-1. **Roadmap Probe Automation**: [`docs/roadmap-pt-soundness.md`](docs/roadmap-pt-soundness.md) and [`docs/roadmap-sound-refinement-and-detectors.md`](docs/roadmap-sound-refinement-and-detectors.md) contain `<!-- probe: ... -->` comments evaluated by [`scripts/sync_roadmap_checklist.py`](scripts/sync_roadmap_checklist.py) and `.github/workflows/roadmap-auto-check.yml`. Never rename probed symbols/tests or alter probe comments without running `python scripts/sync_roadmap_checklist.py`.
-2. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
-3. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-report/src/html.rs` 100% self-contained.
-4. **Root `pn.toml` Auto-Loading Behavior**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. Keep `pn.toml` regexes free of raw-string `'r...'` prefixes so repository-root runs match standard-library and user concurrency paths cleanly.
-5. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
-6. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
-7. **Repository Language Convention**: All repository files (source code, comments, canonical `README.md` and `docs/*.md`, `AGENTS.md`, commit messages) MUST be written in English. Optional Simplified Chinese translations live exclusively under `README.zh-CN.md` and `docs/zh-CN/`.
+1. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
+2. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-report/src/html.rs` 100% self-contained.
+3. **Root `pn.toml` Auto-Loading Behavior**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. Keep `pn.toml` regexes free of raw-string `'r...'` prefixes so repository-root runs match standard-library and user concurrency paths cleanly.
+4. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
+5. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
+6. **Repository Language Convention**: All repository files (source code, comments, canonical `README.md` and `docs/*.md`, `AGENTS.md`, commit messages) MUST be written in English. Optional Simplified Chinese translations live exclusively under `README.zh-CN.md` and `docs/zh-CN/`.
 
 ---
 
