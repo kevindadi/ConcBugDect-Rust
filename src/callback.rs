@@ -310,11 +310,39 @@ impl PTACallbacks {
             return;
         }
 
+        let cir_issues = pn_ir::validate_cir(&cir);
+        if !cir_issues.is_empty() {
+            for issue in &cir_issues {
+                warn!("CIR validation issue: {issue}");
+            }
+        }
+
         if self.options.dump_options.dump_cir {
             let path = self.output_directory.join("cir.txt");
             let text = format!("{cir:#?}");
             if let Err(err) = std::fs::write(&path, text) {
                 error!("failed to write CIR debug dump to {:?}: {err}", path);
+            }
+        }
+
+        if self.options.dump_options.dump_cir_json {
+            let cir_path = self.output_directory.join("cir.json");
+            match serde_json::to_string_pretty(&cir) {
+                Ok(json) => {
+                    if let Err(err) = std::fs::write(&cir_path, json) {
+                        error!("failed to write CIR JSON dump to {:?}: {err}", cir_path);
+                    }
+                }
+                Err(err) => error!("failed to serialize CIR JSON: {err}"),
+            }
+            let diag_path = self.output_directory.join("diag.json");
+            match serde_json::to_string_pretty(&db.snapshot()) {
+                Ok(json) => {
+                    if let Err(err) = std::fs::write(&diag_path, json) {
+                        error!("failed to write DiagnosticSnapshot JSON to {:?}: {err}", diag_path);
+                    }
+                }
+                Err(err) => error!("failed to serialize DiagnosticSnapshot JSON: {err}"),
             }
         }
 
@@ -506,6 +534,13 @@ impl PTACallbacks {
             let net_construct_time = net_construct_start.elapsed();
             log::info!("Compiled Petri net in {:?} (cegar iter {iter})", net_construct_time);
 
+            let raw_net_issues = pn_ir::validate_net(&raw_net, Some(db));
+            if !raw_net_issues.is_empty() {
+                for issue in &raw_net_issues {
+                    warn!("Raw CompiledNet validation issue: {issue}");
+                }
+            }
+
             if emit_debug_artifacts && iter == 0 {
                 for (idx, res) in db
                     .resources()
@@ -525,6 +560,17 @@ impl PTACallbacks {
             if emit_debug_artifacts && self.options.dump_options.dump_petri_net {
                 if let Err(err) = raw_net.write_dot(&self.output_directory.join("petrinet_raw.dot")) {
                     error!("failed to write raw Petri net dot file: {err}");
+                }
+            }
+            if emit_debug_artifacts && self.options.dump_options.dump_net_json {
+                let raw_path = self.output_directory.join("net_raw.json");
+                match serde_json::to_string_pretty(&raw_net) {
+                    Ok(json) => {
+                        if let Err(err) = std::fs::write(&raw_path, json) {
+                            error!("failed to write raw net JSON to {:?}: {err}", raw_path);
+                        }
+                    }
+                    Err(err) => error!("failed to serialize raw net JSON: {err}"),
                 }
             }
 
@@ -564,9 +610,36 @@ impl PTACallbacks {
                 raw_net
             };
 
+            let net_issues = pn_ir::validate_net(&net, Some(db));
+            if !net_issues.is_empty() {
+                for issue in &net_issues {
+                    warn!("Reduced CompiledNet validation issue: {issue}");
+                }
+            }
+
             if emit_debug_artifacts && self.options.dump_options.dump_petri_net {
                 if let Err(err) = net.write_dot(&self.output_directory.join("petrinet.dot")) {
                     error!("failed to write Petri net dot file: {err}");
+                }
+            }
+            if emit_debug_artifacts && self.options.dump_options.dump_net_json {
+                let red_path = self.output_directory.join("net_reduced.json");
+                match serde_json::to_string_pretty(&net) {
+                    Ok(json) => {
+                        if let Err(err) = std::fs::write(&red_path, json) {
+                            error!("failed to write reduced net JSON to {:?}: {err}", red_path);
+                        }
+                    }
+                    Err(err) => error!("failed to serialize reduced net JSON: {err}"),
+                }
+                let diag_path = self.output_directory.join("diag.json");
+                match serde_json::to_string_pretty(&db.snapshot()) {
+                    Ok(json) => {
+                        if let Err(err) = std::fs::write(&diag_path, json) {
+                            error!("failed to write DiagnosticSnapshot JSON to {:?}: {err}", diag_path);
+                        }
+                    }
+                    Err(err) => error!("failed to serialize DiagnosticSnapshot JSON: {err}"),
                 }
             }
 

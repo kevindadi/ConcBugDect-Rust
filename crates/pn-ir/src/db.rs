@@ -390,4 +390,114 @@ impl DiagnosticDb {
             ConfidenceLevel::High
         }
     }
+
+    /// Exports a self-contained, serde-serializable snapshot of interned symbols, files,
+    /// source anchors, resources, execution units, and approximation warnings.
+    pub fn snapshot(&self) -> DiagnosticSnapshot {
+        let mut symbols: Vec<(Spur, String)> = self
+            .rodeo
+            .iter()
+            .map(|(spur, s)| (spur, s.to_string()))
+            .collect();
+        symbols.sort_by_key(|(spur, _)| *spur);
+        let files = self
+            .files
+            .iter()
+            .map(|f| (f.id, self.resolve(f.path).to_string()))
+            .collect();
+        DiagnosticSnapshot {
+            symbols,
+            files,
+            anchors: self.anchors.clone(),
+            resources: self.resources.clone(),
+            exec_units: self.exec_units.clone(),
+            warnings: self.warnings.clone(),
+        }
+    }
+}
+
+/// Serializable companion snapshot of [`DiagnosticDb`] used with `--dump-cir-json` and
+/// `--dump-net-json` so external tools and MIR-to-Net tests can resolve every interned `Spur`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticSnapshot {
+    pub symbols: Vec<(Spur, String)>,
+    pub files: Vec<(FileId, String)>,
+    pub anchors: Vec<SourceAnchor>,
+    pub resources: Vec<ResourceDecl>,
+    pub exec_units: Vec<ExecUnitDecl>,
+    pub warnings: Vec<ApproximationWarning>,
+}
+
+impl DiagnosticSnapshot {
+    pub fn resolve(&self, spur: Spur) -> Option<&str> {
+        self.symbols
+            .binary_search_by_key(&spur, |(k, _)| *k)
+            .ok()
+            .map(|idx| self.symbols[idx].1.as_str())
+    }
+
+    pub fn symbol_map(&self) -> HashMap<Spur, &str> {
+        self.symbols
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect()
+    }
+
+    pub fn resource(&self, id: ResourceId) -> Option<&ResourceDecl> {
+        self.resources.get(id.index())
+    }
+
+    pub fn exec_unit(&self, id: ExecUnitId) -> Option<&ExecUnitDecl> {
+        self.exec_units.get(id.index())
+    }
+
+    /// Reconstructs a `DiagnosticDb` preserving resource/unit/warning/file/anchor tables
+    /// (for backend checking/validation on deserialized snapshots).
+    pub fn to_diagnostic_db(&self) -> DiagnosticDb {
+        let mut db = DiagnosticDb::new();
+        let mut sym_remap: HashMap<Spur, Spur> = HashMap::with_capacity(self.symbols.len());
+        for (old, text) in &self.symbols {
+            let new_spur = db.intern(text);
+            sym_remap.insert(*old, new_spur);
+        }
+        let map_spur = |s: Spur| sym_remap.get(&s).copied().unwrap_or(s);
+        for (_, path) in &self.files {
+            db.register_file(path, None);
+        }
+        for a in &self.anchors {
+            db.add_anchor(SourceAnchor {
+                file: a.file,
+                byte_start: a.byte_start,
+                byte_end: a.byte_end,
+                start_line: a.start_line,
+                start_col: a.start_col,
+                end_line: a.end_line,
+                end_col: a.end_col,
+                enclosing_fn: map_spur(a.enclosing_fn),
+                var_name: a.var_name.map(map_spur),
+                macro_callsite: a.macro_callsite,
+                macro_name: a.macro_name.map(map_spur),
+            });
+        }
+        for r in &self.resources {
+            let rid = db.add_resource(
+                r.display_name.clone(),
+                r.var_symbol.map(map_spur),
+                r.kind,
+                r.decl_anchor,
+                r.initial_tokens,
+                r.capacity,
+            );
+            if r.is_summary_resource {
+                db.mark_summary_resource(rid);
+            }
+        }
+        for u in &self.exec_units {
+            db.add_exec_unit(u.kind, u.name.clone(), map_spur(u.entry_fn), u.spawn_anchor);
+        }
+        for w in &self.warnings {
+            db.push_warning(w.clone());
+        }
+        db
+    }
 }

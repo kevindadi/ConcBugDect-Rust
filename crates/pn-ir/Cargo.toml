@@ -9,3 +9,6 @@ serde = { workspace = true }
 smallvec = { workspace = true }
 lasso = { workspace = true }
 roaring = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

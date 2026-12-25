@@ -35,13 +35,42 @@ impl AliasKey {
     }
 }
 
+mod alias_map_serde {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::AliasKey;
+
+    pub fn serialize<S, V>(map: &HashMap<AliasKey, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let mut entries: Vec<(&AliasKey, &V)> = map.iter().collect();
+        entries.sort_by_key(|(k, _)| **k);
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<HashMap<AliasKey, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let entries: Vec<(AliasKey, V)> = Vec::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 /// Pre-solved points-to index exported from `PtaAliasAnalysis` for O(N) resource unification.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PointsToIndex {
     /// For each `AliasKey`, the RoaringBitmap of abstract `AllocId(u32)`s it may alias/point to.
+    #[serde(with = "alias_map_serde")]
     pub points_to: HashMap<AliasKey, RoaringBitmap>,
     /// Optional fallback equivalence group for same-type/same-position function parameters
     /// (`may_alias_via_type_param` soundness heuristic).
+    #[serde(with = "alias_map_serde")]
     pub type_param_groups: HashMap<AliasKey, u32>,
     /// Allocation IDs originating from loops, indexed containers, or summary contexts.
     #[serde(default)]

@@ -136,6 +136,18 @@ fn make_options_parser() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("dump_cir_json")
+                .long("dump-cir-json")
+                .help("Write machine-readable CIR snapshot (cir.json + diag.json)")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("dump_net_json")
+                .long("dump-net-json")
+                .help("Write machine-readable Petri net snapshots (net_raw.json, net_reduced.json, diag.json)")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("stop_after")
                 .long("stop-after")
                 .value_name("STAGE")
@@ -348,6 +360,10 @@ pub struct DumpOptions {
     pub dump_mir: bool,
     /// Emit `cir.txt` (concurrency IR debug dump) alongside analysis outputs.
     pub dump_cir: bool,
+    /// Emit `cir.json` + `diag.json` machine-readable CIR snapshots.
+    pub dump_cir_json: bool,
+    /// Emit `net_raw.json`, `net_reduced.json`, and `diag.json` machine-readable Petri-net snapshots.
+    pub dump_net_json: bool,
 }
 
 /// Pipeline stop point for debugging.
@@ -370,6 +386,8 @@ impl Default for DumpOptions {
             dump_points_to: false,
             dump_mir: false,
             dump_cir: false,
+            dump_cir_json: false,
+            dump_net_json: false,
         }
     }
 }
@@ -471,6 +489,8 @@ impl Options {
             dump_points_to: matches.get_flag("dump_points_to"),
             dump_mir: matches.get_flag("dump_mir"),
             dump_cir: matches.get_flag("dump_cir"),
+            dump_cir_json: matches.get_flag("dump_cir_json"),
+            dump_net_json: matches.get_flag("dump_net_json"),
         };
 
         self.stop_after = match matches.get_one::<String>("stop_after") {

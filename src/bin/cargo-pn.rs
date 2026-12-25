@@ -37,6 +37,8 @@ VISUALIZATION OPTIONS:
         --viz-stategraph           Emit stategraph.dot
         --viz-mir                  Emit MIR DOT files under mir/
         --viz-cir                  Emit cir.txt (Concurrency IR dump)
+        --dump-cir-json            Emit cir.json + diag.json (machine-readable CIR snapshot)
+        --dump-net-json            Emit net_raw.json, net_reduced.json, diag.json (Petri net snapshots)
         --viz-pointsto             Emit points_to_report.txt
 
 EXAMPLES:
