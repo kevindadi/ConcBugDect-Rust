@@ -158,7 +158,13 @@ pub fn is_ptr_read(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
 
 #[inline]
 pub fn is_index(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
-    tcx.def_path_str(def_id).ends_with("::index")
+    matches!(
+        tcx.def_path_str(def_id).as_str(),
+        "core::ops::index::Index::index"
+            | "std::ops::Index::index"
+            | "core::ops::index::IndexMut::index_mut"
+            | "std::ops::IndexMut::index_mut"
+    )
 }
 
 /// Lock-acquiring methods whose returned guard conceptually refers to the

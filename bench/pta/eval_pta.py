@@ -110,13 +110,62 @@ def decode_roaring(raw) -> set[int]:
     return out
 
 
-def alias_key_tuple(ak: dict) -> tuple[int, int, int | None, int | None]:
-    return (
-        int(ak["func_id"]),
-        int(ak["local"]),
-        ak.get("field"),
-        ak.get("array_idx"),
-    )
+def normalize_proj(raw_proj) -> tuple[tuple[str, int | None], ...]:
+    """Normalize `AliasPath` JSON array into a hashable tuple of `(tag, val)` steps."""
+    if not raw_proj:
+        return ()
+    out: list[tuple[str, int | None]] = []
+    for elem in raw_proj:
+        if isinstance(elem, str):
+            out.append((elem, None))
+        elif isinstance(elem, dict) and len(elem) == 1:
+            tag, val = next(iter(elem.items()))
+            out.append((tag, int(val)))
+        else:
+            raise ValueError(f"Unsupported AliasProj element: {elem!r}")
+    return tuple(out)
+
+
+def proj_may_overlap(
+    pa: tuple[tuple[str, int | None], ...],
+    pb: tuple[tuple[str, int | None], ...],
+) -> bool:
+    """Exact mirror of `pn_ir::AliasPath::may_overlap`."""
+    if any(t == "CoroutineSlot" for t, _ in pa) or any(t == "CoroutineSlot" for t, _ in pb):
+        return pa == pb
+    for (ta, va), (tb, vb) in zip(pa, pb):
+        if ta == "Truncated" or tb == "Truncated":
+            return True
+        if ta == "Field" and tb == "Field":
+            if va != vb:
+                return False
+        elif ta == "ConstIndex" and tb == "ConstIndex":
+            if va != vb:
+                return False
+        elif (ta, tb) in (
+            ("Index", "ConstIndex"),
+            ("ConstIndex", "Index"),
+            ("Index", "Index"),
+            ("Deref", "Deref"),
+        ):
+            continue
+        else:
+            return False
+    return True
+
+
+def alias_key_tuple(ak: dict) -> tuple[int, int, tuple[tuple[str, int | None], ...], int | None]:
+    if "proj" in ak or "site_bb" in ak or ("field" not in ak and "array_idx" not in ak):
+        proj = normalize_proj(ak.get("proj"))
+        site_bb = int(ak["site_bb"]) if ak.get("site_bb") is not None else None
+        return (int(ak["func_id"]), int(ak["local"]), proj, site_bb)
+    # Legacy fallback for older cir.json files.
+    legacy: list[tuple[str, int | None]] = []
+    if ak.get("field") is not None:
+        legacy.append(("Field", int(ak["field"])))
+    if ak.get("array_idx") is not None:
+        legacy.append(("ConstIndex", int(ak["array_idx"])))
+    return (int(ak["func_id"]), int(ak["local"]), tuple(legacy), None)
 
 
 def find_first(base_dir: str, filename: str) -> str | None:
@@ -230,31 +279,37 @@ def parse_points_to_report(path: str | None) -> dict:
 
 
 def evaluate_may_alias(
-    ak_a: tuple[int, int, int | None, int | None],
-    ak_b: tuple[int, int, int | None, int | None],
+    ak_a: tuple[int, int, tuple[tuple[str, int | None], ...], int | None],
+    ak_b: tuple[int, int, tuple[tuple[str, int | None], ...], int | None],
     pts_map: dict[tuple, set[int]],
     tparam_map: dict[tuple, int],
     conservative_on_empty: bool = True,
 ) -> tuple[bool, str]:
     """Exact mirror of `pn_ir::PointsToIndex::may_alias` with reason attribution."""
-    if ak_a[0] == ak_b[0] and ak_a[1] == ak_b[1]:
-        if ak_a[2] is not None and ak_b[2] is not None and ak_a[2] != ak_b[2]:
-            return False, "disjoint_same_local_field"
-        if ak_a[3] is not None and ak_b[3] is not None:
-            return (ak_a[3] == ak_b[3]), ("same_array_idx" if ak_a[3] == ak_b[3] else "disjoint_array_idx")
-        if ak_a[3] is None and ak_b[3] is None:
-            return True, "same_local"
-        return conservative_on_empty, "partial_array_idx"
-
     pa = pts_map.get(ak_a)
     pb = pts_map.get(ak_b)
-    if pa is not None and pb is not None and not pa.isdisjoint(pb):
-        return True, "pta_alloc_overlap"
+    if pa is not None and pb is not None:
+        if not pa.isdisjoint(pb):
+            return True, "pta_alloc_overlap"
+        if (
+            ak_a[0] == ak_b[0]
+            and ak_a[1] == ak_b[1]
+            and ak_a[2] == ak_b[2]
+            and ak_a[3] is not None
+            and ak_b[3] is not None
+            and ak_a[3] != ak_b[3]
+        ):
+            return False, "disjoint_ssa_site"
+
+    if ak_a[0] == ak_b[0] and ak_a[1] == ak_b[1]:
+        if proj_may_overlap(ak_a[2], ak_b[2]):
+            return True, "same_local"
+        return False, "disjoint_same_local_proj"
 
     ga = tparam_map.get(ak_a)
     gb = tparam_map.get(ak_b)
     if ga is not None and gb is not None and ga == gb:
-        if not (ak_a[2] is not None and ak_b[2] is not None and ak_a[2] != ak_b[2]):
+        if proj_may_overlap(ak_a[2], ak_b[2]):
             return True, "type_param_fallback"
 
     if conservative_on_empty and (pa is None or pb is None):
@@ -683,6 +738,31 @@ def self_test() -> None:
     # 3. Run container (cookie 12347, 1 container key=0, card=5, run [10..=14])
     run_payload = struct.pack("<HHBHHHH", SERIAL_COOKIE, 0, 1, 0, 4, 1, 10) + struct.pack("<H", 4)
     assert decode_roaring(run_payload) == {10, 11, 12, 13, 14}, decode_roaring(run_payload)
+    # 4. AliasKey multi-level projection and SSA site disambiguation
+    k_left = alias_key_tuple({"func_id": 1, "local": 1, "proj": [{"Field": 0}, {"Field": 0}]})
+    k_right = alias_key_tuple({"func_id": 1, "local": 1, "proj": [{"Field": 1}, {"Field": 0}]})
+    assert evaluate_may_alias(k_left, k_right, {}, {}) == (False, "disjoint_same_local_proj")
+    k_arr0 = alias_key_tuple({"func_id": 1, "local": 2, "proj": [{"ConstIndex": 0}]})
+    k_arr1 = alias_key_tuple({"func_id": 1, "local": 2, "proj": [{"ConstIndex": 1}]})
+    k_arr_dyn = alias_key_tuple({"func_id": 1, "local": 2, "proj": ["Index"]})
+    assert evaluate_may_alias(k_arr0, k_arr1, {}, {}) == (False, "disjoint_same_local_proj")
+    assert evaluate_may_alias(k_arr0, k_arr_dyn, {}, {}) == (True, "same_local")
+    k_ssa1 = alias_key_tuple({"func_id": 1, "local": 3, "site_bb": 1})
+    k_ssa2 = alias_key_tuple({"func_id": 1, "local": 3, "site_bb": 4})
+    assert evaluate_may_alias(k_ssa1, k_ssa2, {k_ssa1: {10}, k_ssa2: {20}}, {}) == (
+        False,
+        "disjoint_ssa_site",
+    )
+    # Different projections on the same local across BBs must NOT be marked disjoint SSA sites.
+    k_ssa_field = alias_key_tuple({"func_id": 1, "local": 3, "proj": [{"Field": 0}], "site_bb": 4})
+    assert evaluate_may_alias(k_ssa1, k_ssa_field, {k_ssa1: {10}, k_ssa_field: {20}}, {}) == (
+        True,
+        "same_local",
+    )
+    # Empty path vs CoroutineSlot must not overlap.
+    k_empty = alias_key_tuple({"func_id": 1, "local": 4})
+    k_coro = alias_key_tuple({"func_id": 1, "local": 4, "proj": [{"CoroutineSlot": 0}]})
+    assert evaluate_may_alias(k_empty, k_coro, {}, {}) == (False, "disjoint_same_local_proj")
     print("eval_pta.py self-test OK")
 
 

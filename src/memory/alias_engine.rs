@@ -1,11 +1,11 @@
-//! Alias-query facade for the Petri-net translation.
+//! Facade over the whole-program, field-sensitive, k-CFA pointer analysis
+//! ([`PtaAliasAnalysis`]).
 //!
-//! Wraps the single whole-program, field-sensitive, k-CFA pointer-analysis
-//! engine ([`PtaAliasAnalysis`]) behind the `AliasId`-based query surface
-//! (`alias` / `alias_atomic` / `points_to`) returning
-//! [`ApproximateAliasKind`]. Consumers are agnostic to the backing engine, and
-//! new call models (async, macro-expanded code, …) are registered on the
-//! engine's [`ModelRegistry`] without touching these call sites.
+//! Exposes the compiler-side PTA contract consumed by the call-graph fixed
+//! point (`extend_from_callgraph`, `finalize_virtual_fallbacks`,
+//! `resolve_indirect_callees`, `resolve_virtual_callees`) and on-demand
+//! synchronization-primitive export (`export_points_to_index` ->
+//! `pn_ir::PointsToIndex`).
 
 extern crate rustc_middle;
 
@@ -14,7 +14,6 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use crate::config::PnConfig;
 use crate::frontend::callgraph::CallGraph;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
-use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 use crate::memory::pta::PtaAliasAnalysis;
 
 pub struct AliasEngine<'tcx> {
@@ -53,18 +52,6 @@ impl<'tcx> AliasEngine<'tcx> {
         self.pta.finalize_virtual_fallbacks();
     }
 
-    pub fn alias(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {
-        self.pta.alias(aid1, aid2)
-    }
-
-    pub fn alias_atomic(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {
-        self.pta.alias_atomic(aid1, aid2)
-    }
-
-    pub fn points_to(&mut self, pointer: AliasId, pointee: AliasId) -> ApproximateAliasKind {
-        self.pta.points_to(pointer, pointee)
-    }
-
     pub fn resolve_indirect_callees(
         &self,
         caller: Instance<'tcx>,
@@ -81,20 +68,25 @@ impl<'tcx> AliasEngine<'tcx> {
         self.pta.resolve_virtual_callees(caller, bb)
     }
 
-    /// The PTA engine is built whole-program, so no lazy pre-fill is needed.
-    /// Kept for API stability with the previous on-demand engine.
-    pub fn ensure_pts_for_instances(&mut self, _instances: &[Instance<'tcx>]) {}
-
     /// Human-readable points-to dump from the engine.
     pub fn format_points_to_report(&self) -> String {
         self.pta.format_report()
     }
 
+    /// Export solved points-to bitmaps on demand for the collected
+    /// synchronization-primitive `AliasKey`s into compiler-independent
+    /// [`pn_ir::PointsToIndex`].
+    ///
+    /// `shared_mem_keys` marks the subset of `keys` originating from
+    /// `CirStmtOp::SharedMemAccess` so whole-aggregate accesses soundly overlap
+    /// descendant field/element accesses without affecting sync-container locks.
     pub fn export_points_to_index(
         &mut self,
         keys: &[pn_ir::AliasKey],
+        shared_mem_keys: &rustc_data_structures::fx::FxHashSet<pn_ir::AliasKey>,
         instance_map: &rustc_data_structures::fx::FxHashMap<u32, Instance<'tcx>>,
     ) -> pn_ir::PointsToIndex {
-        self.pta.export_points_to_index(keys, instance_map)
+        self.pta
+            .export_points_to_index(keys, shared_mem_keys, instance_map)
     }
 }

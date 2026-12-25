@@ -7,18 +7,22 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
-use rustc_data_structures::fx::FxHashSet;
+use pn_ir::AliasPath;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, BorrowKind, Local, Operand, Place, ProjectionElem, Rvalue};
-use rustc_middle::ty::{GenericArgs, TyCtxt};
+use rustc_middle::ty::{GenericArgs, Instance, TyCtxt, TypingEnv};
 use rustc_span::Spanned;
 
-use crate::frontend::mir_utils::rvalue_read_places;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
+use crate::frontend::mir_utils::{place_to_post_deref_alias_path, rvalue_read_places};
 
 /// A single recognized unsynchronized shared-memory access emitted by a [`SharedMemRecognizer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedMemEvent {
     pub local: Local,
+    /// Post-deref access-path suffix (e.g. `[Field(0)]` for `(*ptr).a`, `[Deref, Field(0)]` for `(**pp).a`).
+    pub proj: AliasPath,
     pub is_write: bool,
     /// When `true`, marks `local` as a shared interior-mutability/raw-pointer local
     /// and sets `any_concurrent = true` for the enclosing function.
@@ -33,13 +37,18 @@ pub struct SharedMemEvent {
 pub trait SharedMemRecognizer<'tcx> {
     fn name(&self) -> &'static str;
 
+    #[allow(clippy::too_many_arguments)]
     fn recognize_assign(
         &self,
         _tcx: TyCtxt<'tcx>,
+        _instance: Instance<'tcx>,
+        _typing_env: TypingEnv<'tcx>,
         _body: &Body<'tcx>,
         _dest: &Place<'tcx>,
         _rvalue: &Rvalue<'tcx>,
         _raw_ptr_locals: &FxHashSet<Local>,
+        _const_usize_locals: &FxHashMap<Local, u32>,
+        _expansion_policy: &CrateExpansionPolicy,
         _out: &mut Vec<SharedMemEvent>,
     ) {
     }
@@ -104,17 +113,33 @@ impl<'tcx> SharedMemRecognizerRegistry<'tcx> {
         self.recognizers.iter().map(|r| r.name()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn recognize_assign(
         &self,
         tcx: TyCtxt<'tcx>,
+        instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
         body: &Body<'tcx>,
         dest: &Place<'tcx>,
         rvalue: &Rvalue<'tcx>,
         raw_ptr_locals: &FxHashSet<Local>,
+        const_usize_locals: &FxHashMap<Local, u32>,
+        expansion_policy: &CrateExpansionPolicy,
     ) -> Vec<SharedMemEvent> {
         let mut out = Vec::new();
         for rec in &self.recognizers {
-            rec.recognize_assign(tcx, body, dest, rvalue, raw_ptr_locals, &mut out);
+            rec.recognize_assign(
+                tcx,
+                instance,
+                typing_env,
+                body,
+                dest,
+                rvalue,
+                raw_ptr_locals,
+                const_usize_locals,
+                expansion_policy,
+                &mut out,
+            );
         }
         out
     }
@@ -160,7 +185,7 @@ impl<'tcx> SharedMemRecognizerRegistry<'tcx> {
     }
 }
 
-/// Built-in recognizer for raw-pointer dereference reads and writes (`*ptr`).
+/// Built-in recognizer for raw-pointer dereference reads and writes (`*ptr`, `(*ptr).field`).
 pub struct RawPtrDerefRecognizer;
 
 impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
@@ -171,10 +196,14 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
     fn recognize_assign(
         &self,
         tcx: TyCtxt<'tcx>,
+        instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
         body: &Body<'tcx>,
         dest: &Place<'tcx>,
         rvalue: &Rvalue<'tcx>,
         raw_ptr_locals: &FxHashSet<Local>,
+        const_usize_locals: &FxHashMap<Local, u32>,
+        expansion_policy: &CrateExpansionPolicy,
         out: &mut Vec<SharedMemEvent>,
     ) {
         match rvalue {
@@ -188,8 +217,18 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
                         .iter()
                         .any(|e| matches!(e, ProjectionElem::Deref))
                 {
+                    let proj = place_to_post_deref_alias_path(
+                        tcx,
+                        body,
+                        instance,
+                        typing_env,
+                        place,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
                     out.push(SharedMemEvent {
                         local: place.local,
+                        proj,
                         is_write: matches!(borrow_kind, BorrowKind::Mut { .. }),
                         track_as_shared_local: false,
                         ty_name: Some(format!("{:?}", place.ty(body, tcx).ty)),
@@ -207,8 +246,18 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
                             .iter()
                             .any(|e| matches!(e, ProjectionElem::Deref))
                     {
+                        let proj = place_to_post_deref_alias_path(
+                            tcx,
+                            body,
+                            instance,
+                            typing_env,
+                            read_p,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         out.push(SharedMemEvent {
                             local: read_p.local,
+                            proj,
                             is_write: false,
                             track_as_shared_local: false,
                             ty_name: Some(format!("{:?}", read_p.ty(body, tcx).ty)),
@@ -223,8 +272,18 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
                 .iter()
                 .any(|e| matches!(e, ProjectionElem::Deref))
         {
+            let proj = place_to_post_deref_alias_path(
+                tcx,
+                body,
+                instance,
+                typing_env,
+                dest,
+                const_usize_locals,
+                expansion_policy,
+            );
             out.push(SharedMemEvent {
                 local: dest.local,
+                proj,
                 is_write: true,
                 track_as_shared_local: false,
                 ty_name: Some(format!("{:?}", dest.ty(body, tcx).ty)),
@@ -261,6 +320,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 if let Some(Some(arg0)) = arg_locals.first().copied() {
                     out.push(SharedMemEvent {
                         local: arg0,
+                        proj: AliasPath::EMPTY,
                         is_write: w,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -271,6 +331,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
+                        proj: AliasPath::EMPTY,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -292,6 +353,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 if let Some(Some(arg0)) = arg_locals.first().copied() {
                     out.push(SharedMemEvent {
                         local: arg0,
+                        proj: AliasPath::EMPTY,
                         is_write: w,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -302,6 +364,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
+                        proj: AliasPath::EMPTY,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -326,6 +389,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
         {
             out.push(SharedMemEvent {
                 local: destination.local,
+                proj: AliasPath::EMPTY,
                 is_write: true,
                 track_as_shared_local: true,
                 ty_name: None,
@@ -365,6 +429,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrCallRecognizer {
             {
                 out.push(SharedMemEvent {
                     local: arg0,
+                    proj: AliasPath::EMPTY,
                     is_write: w,
                     track_as_shared_local: true,
                     ty_name: None,
@@ -374,6 +439,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrCallRecognizer {
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
+                        proj: AliasPath::EMPTY,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -407,6 +473,7 @@ mod tests {
             {
                 out.push(SharedMemEvent {
                     local: arg0,
+                    proj: AliasPath::EMPTY,
                     is_write: true,
                     track_as_shared_local: true,
                     ty_name: Some("*mut u8".into()),

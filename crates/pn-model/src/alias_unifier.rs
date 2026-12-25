@@ -1,5 +1,5 @@
 use ena::unify::{InPlaceUnificationTable, UnifyKey};
-use pn_ir::{AliasKey, PointsToIndex};
+use pn_ir::{AliasKey, AliasPath, PointsToIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -24,8 +24,7 @@ enum ObjectKey {
     Alloc(u32),
     TypeParam {
         group: u32,
-        field: Option<u32>,
-        array_idx: Option<u64>,
+        proj: AliasPath,
     },
     Fallback(u32),
 }
@@ -92,6 +91,7 @@ pub fn resolve_alloc_resources(
 
     // 1. Collect raw ObjectKeys per candidate from PTA `points_to` and `type_param_groups`.
     let mut raw_objs: Vec<SmallVec<[ObjectKey; 4]>> = vec![SmallVec::new(); n];
+    let mut by_tparam_group: FxHashMap<u32, SmallVec<[usize; 4]>> = FxHashMap::default();
     for (idx, ak) in candidates.iter().enumerate() {
         if let Some(bm) = pts.points_to.get(ak) {
             for alloc in bm.iter() {
@@ -101,44 +101,47 @@ pub fn resolve_alloc_resources(
         if let Some(&tp) = pts.type_param_groups.get(ak) {
             raw_objs[idx].push(ObjectKey::TypeParam {
                 group: tp,
-                field: ak.field,
-                array_idx: ak.array_idx,
+                proj: ak.proj,
             });
+            by_tparam_group.entry(tp).or_default().push(idx);
         }
     }
 
-    // 2. Propagate resolved objects across compatible same-(func_id, local) keys
-    //    when one candidate lacks PTA entries, and group remaining unknown-provenance keys.
+    // 1b. Non-transitive projection overlap within each `type_param_group`:
+    //     attach broader/wildcard/truncated keys (e.g. `[]` or `[Index]`) to every
+    //     overlapping more-specific `TypeParam` object (`[Field(0)]`, `[ConstIndex(0)]`)
+    //     so whole-vs-field and wildcard-vs-const-index keys soundly alias without
+    //     transitively merging disjoint sibling projections.
+    for (&tp, group) in &by_tparam_group {
+        for &i in group {
+            let pi = candidates[i].proj;
+            for &j in group {
+                if i == j {
+                    continue;
+                }
+                let pj = candidates[j].proj;
+                if pi == pj || !pi.may_overlap(&pj) {
+                    continue;
+                }
+                if pi.is_more_general_than(&pj) || !pj.is_more_general_than(&pi) {
+                    let obj = ObjectKey::TypeParam { group: tp, proj: pj };
+                    if !raw_objs[i].contains(&obj) {
+                        raw_objs[i].push(obj);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Propagate resolved objects across overlapping same-(func_id, local) keys
+    //    when one candidate lacks PTA entries, and group remaining unknown-provenance keys
+    //    non-transitively (exact-path Union-Find + broader-to-narrower Fallback links).
     let mut by_local: FxHashMap<(u32, u32), SmallVec<[usize; 4]>> = FxHashMap::default();
     for (idx, ak) in candidates.iter().enumerate() {
         by_local.entry((ak.func_id, ak.local)).or_default().push(idx);
     }
 
-    let mut local_multi_field: FxHashMap<(u32, u32), bool> = FxHashMap::default();
-    for (&fl, group) in &by_local {
-        let mut distinct_fields: SmallVec<[u32; 4]> = SmallVec::new();
-        for &idx in group {
-            if let Some(f) = candidates[idx].field
-                && !distinct_fields.contains(&f)
-            {
-                distinct_fields.push(f);
-            }
-        }
-        local_multi_field.insert(fl, distinct_fields.len() >= 2);
-    }
-
-    let same_local_compatible = |a: &AliasKey, b: &AliasKey, multi_field: bool| -> bool {
-        let field_conflict = if multi_field {
-            a.field != b.field
-        } else {
-            matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2)
-        };
-        let arr_conflict = matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
-        !field_conflict && !arr_conflict
-    };
-
-    for (&fl, group) in &by_local {
-        let multi_field = local_multi_field[&fl];
+    for group in by_local.values() {
         for &i in group {
             if !raw_objs[i].is_empty() {
                 continue;
@@ -148,7 +151,7 @@ pub fn resolve_alloc_resources(
                 if i == j || raw_objs[j].is_empty() {
                     continue;
                 }
-                if same_local_compatible(&candidates[i], &candidates[j], multi_field) {
+                if candidates[i].proj.may_overlap(&candidates[j].proj) {
                     for &obj in &raw_objs[j] {
                         if !inherited.contains(&obj) {
                             inherited.push(obj);
@@ -172,9 +175,8 @@ pub fn resolve_alloc_resources(
             unk_pos.insert(ci, pos);
         }
 
-        // Same-(func_id, local) compatible unknown keys unify cleanly.
-        for (&fl, group) in &by_local {
-            let multi_field = local_multi_field[&fl];
+        // Exact-path same-(func_id, local) unknown keys unify into one equivalence class.
+        for group in by_local.values() {
             for gi in 0..group.len() {
                 let ci = group[gi];
                 let Some(&pi) = unk_pos.get(&ci) else {
@@ -184,30 +186,28 @@ pub fn resolve_alloc_resources(
                     let Some(&pj) = unk_pos.get(&cj) else {
                         continue;
                     };
-                    if same_local_compatible(&candidates[ci], &candidates[cj], multi_field) {
+                    if candidates[ci].proj == candidates[cj].proj {
                         uf.union(ukeys[pi], ukeys[pj]);
                     }
                 }
             }
         }
 
-        // Optional conservative cross-function merge for unknown-provenance keys.
+        // Optional conservative cross-function merge for identical-path unknown keys.
         if conservative_on_empty {
             for p1 in 0..unknown_indices.len() {
                 let c1 = unknown_indices[p1];
                 let a = &candidates[c1];
+                if a.has_coroutine_slot() {
+                    continue;
+                }
                 for p2 in (p1 + 1)..unknown_indices.len() {
                     let c2 = unknown_indices[p2];
                     let b = &candidates[c2];
-                    if a.func_id == b.func_id {
+                    if a.func_id == b.func_id || b.has_coroutine_slot() {
                         continue;
                     }
-                    let field_conflict =
-                        matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
-                    let arr_conflict =
-                        matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
-                    if !field_conflict && !arr_conflict && uf.find(ukeys[p1]) != uf.find(ukeys[p2])
-                    {
+                    if a.proj == b.proj && uf.find(ukeys[p1]) != uf.find(ukeys[p2]) {
                         uf.union(ukeys[p1], ukeys[p2]);
                         conservative_merges += 1;
                     }
@@ -217,6 +217,7 @@ pub fn resolve_alloc_resources(
 
         let mut root_to_cid: FxHashMap<u32, u32> = FxHashMap::default();
         let mut next_cid = 0u32;
+        let mut unk_cids: Vec<u32> = Vec::with_capacity(unknown_indices.len());
         for (pos, &ci) in unknown_indices.iter().enumerate() {
             let root = uf.find(ukeys[pos]).index();
             let cid = *root_to_cid.entry(root).or_insert_with(|| {
@@ -224,7 +225,45 @@ pub fn resolve_alloc_resources(
                 next_cid += 1;
                 id
             });
+            unk_cids.push(cid);
             raw_objs[ci].push(ObjectKey::Fallback(cid));
+        }
+
+        // Non-transitive overlap links between distinct-projection unknown keys
+        // (e.g. whole-object `[]` overlapping sibling `[Field(0)]` and `[Field(1)]`,
+        // or `[Index]` overlapping `[ConstIndex(0)]` and `[ConstIndex(1)]`): attach
+        // narrower sibling Fallback objects to the broader key without transitively
+        // collapsing disjoint siblings.
+        for p1 in 0..unknown_indices.len() {
+            let c1 = unknown_indices[p1];
+            let a = &candidates[c1];
+            for p2 in 0..unknown_indices.len() {
+                if p1 == p2 {
+                    continue;
+                }
+                let c2 = unknown_indices[p2];
+                let b = &candidates[c2];
+                if a.proj == b.proj || !a.proj.may_overlap(&b.proj) {
+                    continue;
+                }
+                let same_local = a.func_id == b.func_id && a.local == b.local;
+                let cross_fn_allowed = conservative_on_empty
+                    && a.func_id != b.func_id
+                    && !a.has_coroutine_slot()
+                    && !b.has_coroutine_slot();
+                if !same_local && !cross_fn_allowed {
+                    continue;
+                }
+                if a.proj.is_more_general_than(&b.proj) || !b.proj.is_more_general_than(&a.proj) {
+                    let target = ObjectKey::Fallback(unk_cids[p2]);
+                    if !raw_objs[c1].contains(&target) {
+                        raw_objs[c1].push(target);
+                        if cross_fn_allowed {
+                            conservative_merges += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -439,13 +478,22 @@ impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
                 }
             }
         }
+        let query_has_pts = pts.points_to.contains_key(query);
         if let Some(cands) = self.by_local.get(&(query.func_id, query.local)) {
             for (k, v) in cands {
-                let field_conflict =
-                    matches!((query.field, k.field), (Some(f1), Some(f2)) if f1 != f2);
-                let arr_conflict =
-                    matches!((query.array_idx, k.array_idx), (Some(x), Some(y)) if x != y);
-                if !field_conflict && !arr_conflict {
+                // Distinct SSA use sites of a reassigned local whose points-to sets
+                // were both resolved by PTA must not collapse via syntactic `by_local`
+                // fallback (any shared `AllocId` was already matched by `by_alloc`).
+                if query_has_pts
+                    && pts.points_to.contains_key(k)
+                    && query.proj == k.proj
+                    && query.site_bb.is_some()
+                    && k.site_bb.is_some()
+                    && query.site_bb != k.site_bb
+                {
+                    continue;
+                }
+                if query.proj.may_overlap(&k.proj) {
                     push_unique(v);
                 }
             }
@@ -454,11 +502,7 @@ impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
             && let Some(cands) = self.by_tparam.get(&tp)
         {
             for (k, v) in cands {
-                let field_conflict =
-                    matches!((query.field, k.field), (Some(f1), Some(f2)) if f1 != f2);
-                let arr_conflict =
-                    matches!((query.array_idx, k.array_idx), (Some(x), Some(y)) if x != y);
-                if !field_conflict && !arr_conflict {
+                if query.proj.may_overlap(&k.proj) {
                     push_unique(v);
                 }
             }

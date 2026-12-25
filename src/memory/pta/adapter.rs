@@ -1,14 +1,13 @@
-//! Compatibility shim bridging the new engine to the legacy alias-query API.
+//! Adapter bridging [`PointerAnalysis`] to the compiler frontend (`CallGraph`
+//! fixed-point expansion and on-demand `pn_ir::PointsToIndex` export).
 //!
-//! [`PtaAliasAnalysis`] reuses the existing [`AliasId`] / [`ApproximateAliasKind`]
-//! types and exposes `alias` / `alias_atomic` / `points_to` backed by the new
-//! [`PointerAnalysis`]. This lets Petri-net construction switch to the new
-//! engine without changing call sites (migration happens in a later task).
-//!
-//! Fixed-size arrays with bounded constant indices (`< CONST_INDEX_CAP`) are
-//! distinguished element-sensitively via `ProjElem::ConstIndex`, while dynamic
-//! and slice indices merge into `ProjElem::Index` and soundly intersect all
-//! `ConstIndex` elements on the same object.
+//! Only synchronization-primitive and shared-memory [`pn_ir::AliasKey`]s
+//! collected by the frontend are queried and serialized into
+//! [`pn_ir::PointsToIndex`]. Fixed-size arrays with bounded constant indices
+//! (`< CONST_INDEX_CAP`) are distinguished element-sensitively via
+//! `ProjElem::ConstIndex`, while dynamic and slice indices merge into
+//! `ProjElem::Index` and soundly intersect all `ConstIndex` elements on the
+//! same object.
 
 extern crate rustc_middle;
 
@@ -18,16 +17,19 @@ use rustc_middle::mir::{
     Const, ConstValue, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty::{Instance, TyKind, TypeVisitableExt, TypingEnv};
+use smallvec::SmallVec;
 
-use super::analysis::PointerAnalysis;
+use pn_ir::{AliasKey, AliasPath, AliasProj};
+
+use super::analysis::{CiBase, ExportObjKey, PointerAnalysis};
+use super::loc::ProjElem;
 use super::result::PointsToResult;
-use crate::frontend::callgraph::{CallGraph, CallGraphNode, CallSiteLocation, InstanceId};
+use super::typeutil::const_indexable_array_len;
+use crate::frontend::callgraph::{CallGraph, CallGraphNode, CallSiteLocation};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
-use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 
 pub struct PtaAliasAnalysis<'tcx> {
     pta: PointerAnalysis<'tcx>,
-    cg_instances: FxHashMap<InstanceId, Instance<'tcx>>,
     result: Option<PointsToResult>,
     build_us: u64,
     solve_us: u64,
@@ -35,17 +37,17 @@ pub struct PtaAliasAnalysis<'tcx> {
 }
 
 impl<'tcx> PtaAliasAnalysis<'tcx> {
-    /// Context-insensitive (`k = 0`) shim. Prefer [`Self::with_k`].
+    /// Context-insensitive (`k = 0`) adapter. Prefer [`Self::with_k`].
     pub fn new(tcx: rustc_middle::ty::TyCtxt<'tcx>) -> Self {
         Self::with_k(tcx, 0)
     }
 
-    /// Shim using call-site sensitivity depth `k` (k-CFA).
+    /// Adapter using call-site sensitivity depth `k` (k-CFA).
     pub fn with_k(tcx: rustc_middle::ty::TyCtxt<'tcx>, k: usize) -> Self {
         Self::with_policy(tcx, k, CrateExpansionPolicy::local_only(""))
     }
 
-    /// Shim using call-site sensitivity depth `k` and a layered crate expansion policy.
+    /// Adapter using call-site sensitivity depth `k` and a layered crate expansion policy.
     pub fn with_policy(
         tcx: rustc_middle::ty::TyCtxt<'tcx>,
         k: usize,
@@ -53,7 +55,6 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
     ) -> Self {
         Self {
             pta: PointerAnalysis::with_k_and_policy(tcx, k, expansion_policy),
-            cg_instances: FxHashMap::default(),
             result: None,
             build_us: 0,
             solve_us: 0,
@@ -158,189 +159,27 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         let mut single_callsite: FxHashSet<Instance<'tcx>> = FxHashSet::default();
 
         for idx in callgraph.graph.node_indices() {
-            if let Some(node) = callgraph.index_to_instance(idx) {
-                self.cg_instances.insert(idx, *node.instance());
-                if let CallGraphNode::WithBody(inst) = node
-                    && entry_def != Some(inst.def_id())
-                    && !tcx.is_closure_like(inst.def_id())
+            if let Some(CallGraphNode::WithBody(inst)) = callgraph.index_to_instance(idx)
+                && entry_def != Some(inst.def_id())
+                && !tcx.is_closure_like(inst.def_id())
+            {
+                let mut incoming = callgraph
+                    .graph
+                    .edges_directed(idx, petgraph::Direction::Incoming);
+                if let Some(first) = incoming.next()
+                    && incoming.next().is_none()
+                    && first.source() != idx
+                    && first.weight().len() == 1
+                    && matches!(first.weight()[0], CallSiteLocation::Direct(_))
                 {
-                    let mut incoming = callgraph
-                        .graph
-                        .edges_directed(idx, petgraph::Direction::Incoming);
-                    if let Some(first) = incoming.next()
-                        && incoming.next().is_none()
-                        && first.source() != idx
-                        && first.weight().len() == 1
-                        && matches!(first.weight()[0], CallSiteLocation::Direct(_))
-                    {
-                        single_callsite.insert(*inst);
-                    }
+                    single_callsite.insert(*inst);
                 }
             }
         }
         self.pta.set_single_callsite_instances(single_callsite);
     }
 
-    fn instance_of(&self, aid: AliasId) -> Option<Instance<'tcx>> {
-        self.cg_instances.get(&aid.instance_id).copied()
-    }
-
-    /// Check if two locals may alias via the type-parameter heuristic: if both
-    /// locals point to parameters of the same index and the same type, they may
-    /// be the same object (e.g., two `&Mutex<T>` parameters could be the same).
-    /// This mirrors the legacy engine's `point_to_same_type_param` heuristic.
-    fn may_alias_via_type_param(
-        &self,
-        a: Instance<'tcx>,
-        a_local: Local,
-        b: Instance<'tcx>,
-        b_local: Local,
-    ) -> bool {
-        // Get body for instance A
-        let body_a = if self.pta.tcx().is_mir_available(a.def_id()) {
-            let body = self.pta.tcx().instance_mir(a.def);
-            if body.source.promoted.is_some() {
-                return false;
-            }
-            body
-        } else {
-            return false;
-        };
-        // Get body for instance B
-        let body_b = if self.pta.tcx().is_mir_available(b.def_id()) {
-            let body = self.pta.tcx().instance_mir(b.def);
-            if body.source.promoted.is_some() {
-                return false;
-            }
-            body
-        } else {
-            return false;
-        };
-
-        // Check if locals are function parameters
-        let param_idx_a = body_a.args_iter().position(|l| l == a_local);
-        let param_idx_b = body_b.args_iter().position(|l| l == b_local);
-
-        let param_idx_a = match param_idx_a {
-            Some(i) => i,
-            None => return false,
-        };
-        let param_idx_b = match param_idx_b {
-            Some(i) => i,
-            None => return false,
-        };
-
-        // Parameter indices must match (same position) unless same function
-        let same_func = a.def_id() == b.def_id();
-        if !same_func && param_idx_a != param_idx_b {
-            return false;
-        }
-
-        // Types must match exactly
-        let typing_env_a = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), a.def_id());
-        let ty_a = crate::util::safe_instantiate_mir_ty(
-            self.pta.tcx(),
-            a,
-            typing_env_a,
-            body_a.local_decls[a_local].ty,
-        );
-        let typing_env_b = TypingEnv::post_analysis_no_rigid_aliases(self.pta.tcx(), b.def_id());
-        let ty_b = crate::util::safe_instantiate_mir_ty(
-            self.pta.tcx(),
-            b,
-            typing_env_b,
-            body_b.local_decls[b_local].ty,
-        );
-
-        ty_a == ty_b
-    }
-
-    /// May `aid1` and `aid2` alias? Uses context-collapsed points-to sets so the
-    /// result is sound regardless of the configured k-CFA depth. Also applies
-    /// the type-parameter heuristic: two parameters of the same type and index
-    /// in different functions may alias.
-    pub fn alias(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {
-        // Same instance and local - check array_index and field for disambiguation
-        if aid1.instance_id == aid2.instance_id && aid1.local == aid2.local {
-            // If both have field values, they must match for aliasing
-            match (aid1.field, aid2.field) {
-                (Some(f1), Some(f2)) => {
-                    return if f1 == f2 {
-                        ApproximateAliasKind::Probably
-                    } else {
-                        ApproximateAliasKind::Unlikely
-                    };
-                }
-                (Some(_), None) | (None, Some(_)) => {
-                    // One has field, one doesn't - conservative: they could be same
-                    return ApproximateAliasKind::Possibly;
-                }
-                (None, None) => {}
-            }
-            // If both have array indices, they must match
-            if let (Some(i), Some(j)) = (aid1.array_index, aid2.array_index) {
-                return if i == j {
-                    ApproximateAliasKind::Probably
-                } else {
-                    ApproximateAliasKind::Unlikely
-                };
-            }
-            // If neither has array index, they definitely alias
-            if aid1.array_index.is_none() && aid2.array_index.is_none() {
-                return ApproximateAliasKind::Probably;
-            }
-            // One has array_index, one doesn't - conservative: they could be same
-            return ApproximateAliasKind::Possibly;
-        }
-
-        // Different instance but same local. We cannot conclude that different
-        // `field`s disallow aliasing here: the two locals may belong to distinct
-        // closure environments / receivers whose field indexes are unrelated
-        // (e.g. `(env_a).0` vs `(env_b).1`), so a syntactic field mismatch is
-        // unsound. Fall through to the points-to query, which projects the field
-        // and compares the actual pointees (this is what keeps `self.mu` apart
-        // from `self.rw1` while still merging the same field across functions).
-
-        // Different instance or local - use points-to analysis
-        let ia = self.instance_of(aid1);
-        let ib = self.instance_of(aid2);
-        match (ia, ib, &self.result) {
-            (Some(ia), Some(ib), Some(result)) => {
-                if self.pta.collapsed_may_alias_receiver(
-                    result,
-                    ia,
-                    aid1.local.as_u32(),
-                    aid1.field,
-                    ib,
-                    aid2.local.as_u32(),
-                    aid2.field,
-                ) {
-                    return ApproximateAliasKind::Probably;
-                }
-                // Type-parameter heuristic: parameters of same type/index may
-                // alias. Only applies when the field projections are compatible —
-                // `self.a` and `self.b` (same `&Foo` parameter) are different
-                // fields of one object and must not be merged.
-                if self.may_alias_via_type_param(ia, aid1.local, ib, aid2.local) {
-                    match (aid1.field, aid2.field) {
-                        (Some(f1), Some(f2)) if f1 != f2 => {}
-                        _ => return ApproximateAliasKind::Possibly,
-                    }
-                }
-                ApproximateAliasKind::Unlikely
-            }
-            _ => ApproximateAliasKind::Unknown,
-        }
-    }
-
-    /// Atomic-context alias query. Same semantics as [`Self::alias`] under the
-    /// unified engine (the legacy split was an artifact of the heuristic layer).
-    pub fn alias_atomic(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {
-        self.alias(aid1, aid2)
-    }
-
-    /// Human-readable dump of the solved points-to relation (for differential
-    /// comparison against the legacy engine). Call after [`Self::build`].
+    /// Human-readable dump of the solved points-to relation with build/solve/export timing.
     pub fn format_report(&self) -> String {
         match &self.result {
             Some(r) => {
@@ -382,34 +221,22 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         self.pta.resolve_virtual_callees(caller, bb)
     }
 
-    /// May `pointer` point to `pointee`?
-    pub fn points_to(&mut self, pointer: AliasId, pointee: AliasId) -> ApproximateAliasKind {
-        let ip = self.instance_of(pointer);
-        let it = self.instance_of(pointee);
-        match (ip, it, &self.result) {
-            (Some(ip), Some(it), Some(result)) => {
-                if self.pta.collapsed_points_to_local(
-                    result,
-                    ip,
-                    pointer.local.as_u32(),
-                    it,
-                    pointee.local.as_u32(),
-                ) {
-                    ApproximateAliasKind::Probably
-                } else {
-                    ApproximateAliasKind::Unlikely
-                }
-            }
-            _ => ApproximateAliasKind::Unknown,
-        }
-    }
-
-    /// Export solved points-to sets for a slice of `AliasKey`s into compiler-independent
-    /// `pn_ir::PointsToIndex` (`RoaringBitmap` of interned `CiKey` allocation IDs + type-param groups).
+    /// Export solved points-to sets on demand for the requested synchronization-primitive
+    /// `AliasKey`s into compiler-independent `pn_ir::PointsToIndex` (`RoaringBitmap` of
+    /// interned abstract allocation IDs + type-param groups).
+    ///
+    /// - Strictly read-only on `LocArena` (100% independent of key iteration order).
+    /// - Order-independently reconciles wildcard `Index` objects against `ConstIndex`
+    ///   siblings on the same base object (covering virtual scalar array projections).
+    /// - Propagates prefix-to-descendant `AllocId`s **strictly** for `shared_mem_keys`
+    ///   so whole-aggregate raw-pointer accesses (`*p = Pair { .. }`, `(*p).inner = ..`,
+    ///   `ptr::write(p, ..)`, `*p = [1, 2]`, type-punned casts) soundly overlap any
+    ///   descendant field/element access without affecting sync-container locks.
     pub fn export_points_to_index(
         &mut self,
-        keys: &[pn_ir::AliasKey],
-        instance_map: &rustc_data_structures::fx::FxHashMap<u32, Instance<'tcx>>,
+        keys: &[AliasKey],
+        shared_mem_keys: &FxHashSet<AliasKey>,
+        instance_map: &FxHashMap<u32, Instance<'tcx>>,
     ) -> pn_ir::PointsToIndex {
         use std::collections::HashMap;
         use roaring::RoaringBitmap;
@@ -419,31 +246,100 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         let Some(result) = self.result.as_ref() else {
             return out;
         };
-        let summary_cikeys = self.pta.compute_summary_cikeys(result);
-        let mut alloc_intern: HashMap<super::loc::CiKey, u32> = HashMap::new();
+        let summary_objs = self.pta.compute_summary_objects(result);
+        let mut summary_by_base: FxHashMap<CiBase, Vec<SmallVec<[ProjElem; 4]>>> =
+            FxHashMap::default();
+        for obj in &summary_objs {
+            summary_by_base
+                .entry(obj.base)
+                .or_default()
+                .push(obj.path.clone());
+        }
+        let mut alloc_intern: HashMap<ExportObjKey, u32> = HashMap::new();
         let mut tparam_intern: HashMap<String, u32> = HashMap::new();
+        let mut seen_keys: FxHashSet<AliasKey> = FxHashSet::default();
+        let mut exported_records: Vec<(AliasKey, Vec<ExportObjKey>)> = Vec::new();
+        let mut exported_by_base: FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>> =
+            FxHashMap::default();
+        let mut exported_seen_obj: FxHashSet<ExportObjKey> = FxHashSet::default();
+        let mut any_wildcard_obj = false;
+        let mut shared_mem_records: Vec<(AliasKey, Vec<ExportObjKey>)> = Vec::new();
+        let mut shared_by_base: FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>> =
+            FxHashMap::default();
+        let mut shared_seen_obj: FxHashSet<ExportObjKey> = FxHashSet::default();
 
         for &ak in keys {
+            if ak.has_coroutine_slot() || !seen_keys.insert(ak) {
+                continue;
+            }
             let Some(&inst) = instance_map.get(&ak.func_id) else {
                 continue;
             };
-            let cikeys = self
-                .pta
-                .collapsed_receiver_points_to(result, inst, ak.local, ak.field);
+            let (pta_proj, truncated) = alias_path_to_pta_elems(&ak.proj);
+            let objs = self.pta.collapsed_receiver_objects(
+                result,
+                inst,
+                ak.local,
+                &pta_proj,
+                truncated,
+                ak.site_bb,
+            );
+            let inst_func = self.pta.func_id(inst);
+            let is_shared_mem = shared_mem_keys.contains(&ak);
+
             let mut bm = RoaringBitmap::new();
-            for ck in cikeys {
-                let is_sum = summary_cikeys.contains(&ck);
+            let mut has_resolved_target = false;
+            let mut obj_vec: Vec<ExportObjKey> = Vec::with_capacity(objs.len());
+            for obj in objs {
+                if !matches!(
+                    obj.base,
+                    CiBase::Var { func: f, base: l } if Some(f) == inst_func && l == ak.local
+                ) {
+                    has_resolved_target = true;
+                }
+                if obj.path.iter().any(|e| matches!(e, ProjElem::Index)) {
+                    any_wildcard_obj = true;
+                }
+                let is_sum = summary_objs.contains(&obj)
+                    || summary_by_base.get(&obj.base).is_some_and(|prefixes| {
+                        prefixes
+                            .iter()
+                            .any(|pre| pta_path_is_overlapping_prefix(pre, &obj.path))
+                    });
                 let next_id = alloc_intern.len() as u32;
-                let id = *alloc_intern.entry(ck).or_insert(next_id);
+                let id = *alloc_intern.entry(obj.clone()).or_insert(next_id);
                 bm.insert(id);
                 if is_sum {
                     out.mark_summary_alloc(id);
                 }
+                if exported_seen_obj.insert(obj.clone()) {
+                    exported_by_base
+                        .entry(obj.base)
+                        .or_default()
+                        .push((obj.path.clone(), id));
+                }
+                if is_shared_mem && shared_seen_obj.insert(obj.clone()) {
+                    shared_by_base
+                        .entry(obj.base)
+                        .or_default()
+                        .push((obj.path.clone(), id));
+                }
+                obj_vec.push(obj);
             }
             let is_empty_bm = bm.is_empty();
             out.insert_points_to(ak, bm);
 
-            if (is_empty_bm || !self.pta.local_has_resolved_pointee(result, inst, ak.local))
+            if is_shared_mem {
+                shared_mem_records.push((ak, obj_vec.clone()));
+            }
+            if obj_vec
+                .iter()
+                .any(|o| o.path.iter().any(|e| matches!(e, ProjElem::Index)))
+            {
+                exported_records.push((ak, obj_vec));
+            }
+
+            if (is_empty_bm || !has_resolved_target)
                 && self.pta.tcx().is_mir_available(inst.def_id())
             {
                 let tcx = self.pta.tcx();
@@ -451,7 +347,8 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
                 if body.source.promoted.is_none() {
                     let local = Local::from_u32(ak.local);
                     if let Some(pos) = body.args_iter().position(|l| l == local) {
-                        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
+                        let typing_env =
+                            TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
                         let ty = crate::util::safe_instantiate_mir_ty(
                             tcx,
                             inst,
@@ -493,9 +390,14 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(tp_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
-                    } else if let Some(proj_key) =
-                        derive_indirect_resource_group_key(tcx, inst, body, local, ak.field)
-                    {
+                    } else if let Some(proj_key) = derive_indirect_resource_group_key(
+                        tcx,
+                        inst,
+                        body,
+                        local,
+                        &ak.proj,
+                        self.pta.expansion_policy(),
+                    ) {
                         let next_tp = tparam_intern.len() as u32;
                         let gid = *tparam_intern.entry(proj_key).or_insert(next_tp);
                         out.insert_type_param_group(ak, gid);
@@ -503,9 +405,118 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
                 }
             }
         }
+
+        // Order-independent reconciliation between wildcard `Index` objects and
+        // `ConstIndex(k)` sibling objects on the same base (covers virtual scalar
+        // array projections that were never interned into `LocArena`).
+        if any_wildcard_obj {
+            for (ak, objs) in &exported_records {
+                let mut extra: Vec<u32> = Vec::new();
+                for obj in objs {
+                    if !obj.path.iter().any(|e| matches!(e, ProjElem::Index)) {
+                        continue;
+                    }
+                    if let Some(siblings) = exported_by_base.get(&obj.base) {
+                        for (sib_path, sib_id) in siblings {
+                            if sib_path.len() == obj.path.len()
+                                && *sib_path != obj.path
+                                && pta_path_wildcard_subsumes(&obj.path, sib_path)
+                            {
+                                extra.push(*sib_id);
+                            }
+                        }
+                    }
+                }
+                if !extra.is_empty() {
+                    let bm = out.points_to.entry(*ak).or_default();
+                    for id in extra {
+                        bm.insert(id);
+                    }
+                }
+            }
+        }
+
+        // Scoped prefix-to-descendant `AllocId` propagation strictly for
+        // `SharedMemAccess` keys: if a shared-memory access touches `(base, parent)`
+        // and another shared-memory access touches `(base, child)` where `parent`
+        // is a strict overlapping prefix of `child`, include `AllocId(base, child)`
+        // in the parent's bitmap. Sibling fields stay 100% disjoint, and non-shared-mem
+        // lock/sync-container keys are never widened.
+        if !shared_mem_records.is_empty() {
+            for (ak, objs) in &shared_mem_records {
+                let mut extra: Vec<u32> = Vec::new();
+                for obj in objs {
+                    if let Some(cands) = shared_by_base.get(&obj.base) {
+                        for (child_path, child_id) in cands {
+                            if obj.path.len() < child_path.len()
+                                && pta_path_is_overlapping_prefix(&obj.path, child_path)
+                            {
+                                extra.push(*child_id);
+                            }
+                        }
+                    }
+                }
+                if !extra.is_empty() {
+                    let bm = out.points_to.entry(*ak).or_default();
+                    for id in extra {
+                        bm.insert(id);
+                    }
+                }
+            }
+        }
+
         self.export_us = t_export.elapsed().as_micros() as u64;
         out
     }
+}
+
+fn alias_path_to_pta_elems(path: &AliasPath) -> (SmallVec<[ProjElem; 8]>, bool) {
+    let mut out = SmallVec::new();
+    let mut truncated = false;
+    for &elem in path.as_slice() {
+        match elem {
+            AliasProj::Field(f) => out.push(ProjElem::Field(f)),
+            AliasProj::ConstIndex(k) => out.push(ProjElem::ConstIndex(k)),
+            AliasProj::Index => out.push(ProjElem::Index),
+            AliasProj::Deref => out.push(ProjElem::Deref),
+            AliasProj::CoroutineSlot(_) => break,
+            AliasProj::Truncated => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (out, truncated)
+}
+
+fn pta_elem_overlaps(a: ProjElem, b: ProjElem) -> bool {
+    match (a, b) {
+        (x, y) if x == y => true,
+        (ProjElem::Index, ProjElem::ConstIndex(_))
+        | (ProjElem::ConstIndex(_), ProjElem::Index) => true,
+        _ => false,
+    }
+}
+
+fn pta_path_is_overlapping_prefix(prefix: &[ProjElem], full: &[ProjElem]) -> bool {
+    if prefix.len() > full.len() {
+        return false;
+    }
+    prefix
+        .iter()
+        .zip(full.iter())
+        .all(|(&a, &b)| pta_elem_overlaps(a, b))
+}
+
+fn pta_path_wildcard_subsumes(wild: &[ProjElem], concrete: &[ProjElem]) -> bool {
+    if wild.len() != concrete.len() {
+        return false;
+    }
+    wild.iter().zip(concrete.iter()).all(|(&w, &c)| match (w, c) {
+        (a, b) if a == b => true,
+        (ProjElem::Index, ProjElem::ConstIndex(_)) => true,
+        _ => false,
+    })
 }
 
 /// Trace an unresolved `AliasKey` local up to 6 intraprocedural MIR assignment/deref steps
@@ -516,10 +527,12 @@ fn derive_indirect_resource_group_key<'tcx>(
     inst: Instance<'tcx>,
     body: &rustc_middle::mir::Body<'tcx>,
     start_local: Local,
-    tail_field: Option<u32>,
+    tail_proj: &AliasPath,
+    expansion_policy: &CrateExpansionPolicy,
 ) -> Option<String> {
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
     let mut cur = start_local;
-    let mut field_path: Vec<u32> = Vec::new();
+    let mut proj_steps: Vec<AliasProj> = Vec::new();
     let mut found_static: Option<String> = None;
 
     for _ in 0..6 {
@@ -554,16 +567,16 @@ fn derive_indirect_resource_group_key<'tcx>(
                         break 'bb_scan;
                     }
                     if let Some(p) = place {
-                        let mut prefix: Vec<u32> = p
-                            .projection
-                            .iter()
-                            .filter_map(|elem| match elem {
-                                ProjectionElem::Field(f, _) => Some(f.as_u32()),
-                                _ => None,
-                            })
-                            .collect();
-                        prefix.extend(field_path);
-                        field_path = prefix;
+                        let mut prefix = extract_mir_proj_steps(
+                            tcx,
+                            inst,
+                            body,
+                            typing_env,
+                            p,
+                            expansion_policy,
+                        );
+                        prefix.extend(proj_steps);
+                        proj_steps = prefix;
                         cur = p.local;
                         stepped = true;
                         break 'bb_scan;
@@ -591,16 +604,16 @@ fn derive_indirect_resource_group_key<'tcx>(
                         _ => None,
                     };
                     if let Some(p) = p {
-                        let mut prefix: Vec<u32> = p
-                            .projection
-                            .iter()
-                            .filter_map(|elem| match elem {
-                                ProjectionElem::Field(f, _) => Some(f.as_u32()),
-                                _ => None,
-                            })
-                            .collect();
-                        prefix.extend(field_path);
-                        field_path = prefix;
+                        let mut prefix = extract_mir_proj_steps(
+                            tcx,
+                            inst,
+                            body,
+                            typing_env,
+                            p,
+                            expansion_policy,
+                        );
+                        prefix.extend(proj_steps);
+                        proj_steps = prefix;
                         cur = p.local;
                         stepped = true;
                         break 'bb_scan;
@@ -613,19 +626,20 @@ fn derive_indirect_resource_group_key<'tcx>(
         }
     }
 
-    if let Some(f) = tail_field {
-        field_path.push(f);
+    for &e in tail_proj.as_slice() {
+        if !matches!(e, AliasProj::CoroutineSlot(_) | AliasProj::Truncated) {
+            proj_steps.push(e);
+        }
     }
 
     if let Some(static_path) = found_static {
-        return Some(format!("static:{static_path}:{field_path:?}"));
+        return Some(format!("static:{static_path}:{proj_steps:?}"));
     }
 
     let pos = body.args_iter().position(|l| l == cur)?;
-    if field_path.is_empty() {
+    if proj_steps.is_empty() {
         return None;
     }
-    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, inst.def_id());
     let arg_ty = crate::util::safe_instantiate_mir_ty(
         tcx,
         inst,
@@ -640,5 +654,45 @@ fn derive_indirect_resource_group_key<'tcx>(
         TyKind::Adt(adt, _) => tcx.def_path_str(adt.did()),
         _ => format!("{:?}", tcx.erase_and_anonymize_regions(inner_ty)),
     };
-    Some(format!("arg:{pos}:{canon_ty}:{field_path:?}"))
+    Some(format!("arg:{pos}:{canon_ty}:{proj_steps:?}"))
+}
+
+fn extract_mir_proj_steps<'tcx>(
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    inst: Instance<'tcx>,
+    body: &rustc_middle::mir::Body<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    place: &rustc_middle::mir::Place<'tcx>,
+    expansion_policy: &CrateExpansionPolicy,
+) -> Vec<AliasProj> {
+    place
+        .iter_projections()
+        .filter_map(|(base, elem)| match elem {
+            ProjectionElem::Field(f, _) => Some(AliasProj::Field(f.as_u32())),
+            ProjectionElem::ConstantIndex {
+                offset,
+                from_end: false,
+                ..
+            } => {
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    tcx,
+                    inst,
+                    typing_env,
+                    base.ty(body, tcx).ty,
+                );
+                if let Some(arr_len) =
+                    const_indexable_array_len(tcx, typing_env, base_ty, expansion_policy)
+                    && offset < arr_len as u64
+                {
+                    Some(AliasProj::ConstIndex(offset as u32))
+                } else {
+                    Some(AliasProj::Index)
+                }
+            }
+            ProjectionElem::ConstantIndex { .. } | ProjectionElem::Index(_) => {
+                Some(AliasProj::Index)
+            }
+            _ => None,
+        })
+        .collect()
 }

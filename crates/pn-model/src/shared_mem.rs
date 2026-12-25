@@ -26,15 +26,50 @@ impl PrimitiveModel for SharedMemModel {
             return;
         }
         let mut shared_vars = Vec::new();
+        let mut seen_keys = rustc_hash::FxHashSet::default();
         for func in &prog.funcs {
+            let mut local_meta: FxHashMap<u32, (bool, Option<pn_ir::Spur>, SourceAnchorId)> =
+                FxHashMap::default();
             for local in &func.locals {
                 if let Some(PrimitiveLocalTag::RawPtrOrShared { is_static_mut }) = local.tag {
-                    shared_vars.push((
-                        AliasKey::new(func.id, local.idx),
-                        is_static_mut,
-                        local.var_name,
-                        local.anchor,
-                    ));
+                    local_meta.insert(local.idx, (is_static_mut, local.var_name, local.anchor));
+                }
+            }
+            let mut locals_with_projected_ops = rustc_hash::FxHashSet::default();
+            for blk in &func.blocks {
+                for op in &blk.ops {
+                    if let CirStmtOp::SharedMemAccess { alias, anchor, .. } = op {
+                        if !alias.proj.is_empty() {
+                            locals_with_projected_ops.insert(alias.local);
+                        }
+                        if seen_keys.insert(*alias) {
+                            let (is_static_mut, var_name, local_anchor) = local_meta
+                                .get(&alias.local)
+                                .copied()
+                                .unwrap_or((false, None, *anchor));
+                            shared_vars.push((
+                                *alias,
+                                is_static_mut,
+                                var_name,
+                                if local_anchor.is_valid() {
+                                    local_anchor
+                                } else {
+                                    *anchor
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            for local in &func.locals {
+                if let Some(PrimitiveLocalTag::RawPtrOrShared { is_static_mut }) = local.tag {
+                    if locals_with_projected_ops.contains(&local.idx) {
+                        continue;
+                    }
+                    let ak = AliasKey::new(func.id, local.idx);
+                    if seen_keys.insert(ak) {
+                        shared_vars.push((ak, is_static_mut, local.var_name, local.anchor));
+                    }
                 }
             }
         }

@@ -29,7 +29,9 @@ impl PrimitiveModel for TokioAsyncModel {
         let mut guards = Vec::new();
         let mut seen_guards = rustc_hash::FxHashSet::default();
         let mut notifies = Vec::new();
+        let mut seen_notifies = rustc_hash::FxHashSet::default();
         let mut sems = Vec::new();
+        let mut seen_sems = rustc_hash::FxHashSet::default();
         let mut permits = Vec::new();
 
         for func in &prog.funcs {
@@ -49,11 +51,15 @@ impl PrimitiveModel for TokioAsyncModel {
                     }
                     Some(PrimitiveLocalTag::TokioNotify) => {
                         let nk = AliasKey::new(func.id, local.idx);
-                        notifies.push((nk, local.var_name, local.anchor));
+                        if seen_notifies.insert(nk) {
+                            notifies.push((nk, local.var_name, local.anchor));
+                        }
                     }
                     Some(PrimitiveLocalTag::Semaphore { initial_permits }) => {
                         let sk = AliasKey::new(func.id, local.idx);
-                        sems.push((sk, local.var_name, local.anchor, *initial_permits));
+                        if seen_sems.insert(sk) {
+                            sems.push((sk, local.var_name, local.anchor, *initial_permits));
+                        }
                     }
                     Some(PrimitiveLocalTag::SemaphorePermit {
                         permits: count,
@@ -63,7 +69,39 @@ impl PrimitiveModel for TokioAsyncModel {
                         let pk = AliasKey::with_field(func.id, local.idx, *field);
                         let sk = receiver.unwrap_or(pk);
                         permits.push((pk, sk, *count, local.var_name, local.anchor));
-                        sems.push((sk, local.var_name, local.anchor, None));
+                        if seen_sems.insert(sk) {
+                            sems.push((sk, local.var_name, local.anchor, None));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for blk in &func.blocks {
+                match &blk.term {
+                    CirTerminator::TokioNotifyWait {
+                        notify_key, anchor, ..
+                    }
+                    | CirTerminator::TokioNotifySignal {
+                        notify_key, anchor, ..
+                    } => {
+                        if seen_notifies.insert(*notify_key) {
+                            let var_name = func
+                                .locals
+                                .get(notify_key.local as usize)
+                                .and_then(|l| l.var_name);
+                            notifies.push((*notify_key, var_name, *anchor));
+                        }
+                    }
+                    CirTerminator::SemaphoreAcquire {
+                        sem_key, anchor, ..
+                    } => {
+                        if seen_sems.insert(*sem_key) {
+                            let var_name = func
+                                .locals
+                                .get(sem_key.local as usize)
+                                .and_then(|l| l.var_name);
+                            sems.push((*sem_key, var_name, *anchor, None));
+                        }
                     }
                     _ => {}
                 }

@@ -24,12 +24,31 @@ use super::builder::{PendingCall, build_body, compute_mir_loop_bbs};
 use super::constraint::{Constraint, ConstraintSet};
 use super::context::{CallSite, Context, ContextPolicy, KCallSite};
 use super::interproc::FuncMap;
-use super::loc::{AbstractLoc, CiKey, ContextId, FieldPath, LocArena, LocId, ProjElem};
+use super::loc::{
+    AbstractLoc, AllocSite, CiKey, ContextId, FIELD_DEPTH_CAP, FieldPath, LocArena, LocId, ProjElem,
+};
 use super::model::{CallNodes, ModelRegistry};
 use super::result::PointsToResult;
 use super::solver::SolverState;
 use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
+
+/// Base object identity (context-collapsed for `Var`, k-CFA context-preserving
+/// for `Heap`, item-keyed for `Global`), independent of access-path suffix.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CiBase {
+    Var { func: u32, base: u32 },
+    Heap { ctx: ContextId, site: AllocSite },
+    Global { def_index: u64 },
+}
+
+/// Export-only canonical object identity `(base, path)` produced read-only from
+/// a solved [`LocArena`] without mutating or interning new locations during export.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ExportObjKey {
+    pub base: CiBase,
+    pub path: SmallVec<[ProjElem; 4]>,
+}
 
 /// Reserved synthetic function id for interprocedural temporary `LocId`s created
 /// by [`PointerAnalysis::fresh_temp_loc`]. Keeping this disjoint from real
@@ -116,6 +135,9 @@ pub struct PointerAnalysis<'tcx> {
     /// Instances with exactly one direct static incoming call site in the
     /// call graph, eligible for single-callsite context tunneling under `k >= 1`.
     single_callsite_instances: FxHashSet<Instance<'tcx>>,
+    /// Active intra-procedural SSA version of reassigned `Ref`/`RawPtr` locals at
+    /// each basic-block terminator: `(func_id, orig_local, bb) -> ssa_local`.
+    ssa_term_ver: FxHashMap<(u32, u32, u32), u32>,
     expansion_policy: CrateExpansionPolicy,
 }
 
@@ -171,6 +193,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             solver: SolverState::default(),
             synced_constraints: 0,
             single_callsite_instances: FxHashSet::default(),
+            ssa_term_ver: FxHashMap::default(),
             expansion_policy,
         }
     }
@@ -253,6 +276,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.model_cache,
                 &mut self.def_path_cache,
                 &mut self.unsize_sites,
+                &mut self.ssa_term_ver,
             );
             if Self::is_closure(self.tcx, inst) && self.built_closures_seen.insert((ctx_id, func)) {
                 self.built_closures.push((inst, ctx_id, func));
@@ -1023,107 +1047,577 @@ impl<'tcx> PointerAnalysis<'tcx> {
         !sa.is_disjoint(&sb)
     }
 
-    /// Collapsed points-to for a receiver that may carry a single field
-    /// projection (an `AliasId.field`), covering every MIR access shape:
-    /// - the direct field slot `V_local.field`,
-    /// - the offset into every pointee of the base slot, `*V_local.field`.
+    /// Read-only access to the active crate expansion policy (shared with the
+    /// adapter so frontend/export type predicates match PTA 100%).
+    pub fn expansion_policy(&self) -> &CrateExpansionPolicy {
+        &self.expansion_policy
+    }
+
+    /// Convert an interned `LocId` into its export-only `(CiBase, path)` key.
+    pub fn export_obj_of_loc(&self, id: LocId) -> ExportObjKey {
+        match *self.arena.loc(id) {
+            AbstractLoc::Var {
+                func, base, path, ..
+            } => ExportObjKey {
+                base: CiBase::Var { func, base },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+            AbstractLoc::Heap { ctx, site, path } => ExportObjKey {
+                base: CiBase::Heap { ctx, site },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+            AbstractLoc::Global { def_index, path } => ExportObjKey {
+                base: CiBase::Global { def_index },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+        }
+    }
+
+    /// Read-only collapsed object set for a receiver carrying an arbitrary-depth
+    /// access path (`Field`, `ConstIndex`, `Index`, `Deref`), an overflow flag
+    /// (`truncated`), and an optional SSA call-site basic block (`site_bb`).
     ///
-    /// The last shape is what resolves closure upvar receivers (`(*env).field`
-    /// where `env` points at the captured environment heap) and `&(*self).mu`
-    /// receivers to the object stored at the field.
-    ///
-    /// With a field projection, only the *field-specific* slots/pointees are
-    /// emitted. Including the base var slot or the whole base pointee would
-    /// make every field of the same base alias each other (e.g. `self.mu1`
-    /// aliasing `self.rw1`), collapsing distinct locks into one resource.
-    pub fn collapsed_receiver_points_to(
-        &mut self,
+    /// Strictly `&self`: never mutates `LocArena`, so export results are 100%
+    /// independent of key iteration order.
+    pub fn collapsed_receiver_objects(
+        &self,
         result: &PointsToResult,
         instance: Instance<'tcx>,
         local: u32,
-        field: Option<u32>,
-    ) -> FxHashSet<CiKey> {
+        proj: &[ProjElem],
+        truncated: bool,
+        site_bb: Option<u32>,
+    ) -> FxHashSet<ExportObjKey> {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Node {
+            Real(LocId),
+            Virtual(ExportObjKey),
+        }
+
         let mut keys = FxHashSet::default();
         let Some(func) = self.funcs.get_id(&instance) else {
             return keys;
         };
-        let field_path = field.map(|f| {
-            let empty = self.arena.empty_path();
-            self.arena.extend_path(empty, ProjElem::Field(f))
-        });
 
-        // O(1) lookup of base var node ids via `LocArena::var_empty_locs`.
-        let base_nodes: SmallVec<[LocId; 4]> =
-            SmallVec::from_slice(self.arena.var_empty_locs(func, local));
+        let ssa_local = site_bb.and_then(|bb| self.ssa_term_ver.get(&(func, local, bb)).copied());
+        let mut base_nodes: SmallVec<[LocId; 4]> = match ssa_local {
+            Some(ver) => SmallVec::from_slice(self.arena.var_empty_locs(func, ver)),
+            None => SmallVec::from_slice(self.arena.var_empty_locs(func, local)),
+        };
         let mut base_pointees: Vec<LocId> = Vec::new();
         for &id in &base_nodes {
             base_pointees.extend(result.points_to(id).iter());
         }
+        // If an SSA version has no resolved pointees (e.g. an uncalled function),
+        // fall back to the original local so soundness is preserved.
+        if ssa_local.is_some() && base_pointees.is_empty() {
+            base_nodes = SmallVec::from_slice(self.arena.var_empty_locs(func, local));
+            for &id in &base_nodes {
+                base_pointees.extend(result.points_to(id).iter());
+            }
+        }
 
-        match field_path {
-            Some(fpath) => {
-                for &id in &base_nodes {
-                    if let Some(projected) = self.arena.project(id, fpath) {
-                        keys.extend(
-                            result
-                                .points_to(projected)
-                                .iter()
-                                .map(|p| self.arena.ci_key(p)),
-                        );
-                    }
-                }
-                for &pointee in &base_pointees {
-                    if let Some(projected) = self.arena.project(pointee, fpath) {
-                        keys.insert(self.arena.ci_key(projected));
-                        keys.extend(
-                            result
-                                .points_to(projected)
-                                .iter()
-                                .map(|p| self.arena.ci_key(p)),
-                        );
+        if proj.is_empty() && !truncated {
+            for &id in &base_nodes {
+                keys.insert(self.export_obj_of_loc(id));
+                if base_pointees.is_empty() && result.points_to(id).is_empty() {
+                    for ck in self.stored_into(id) {
+                        keys.insert(self.export_obj_of_cikey(ck));
                     }
                 }
             }
-            None => {
-                for &id in &base_nodes {
-                    keys.insert(self.arena.ci_key(id));
-                    // A value local (no pointees) has no forward points-to;
-                    // its identity is the heap slots it is stored into. Include
-                    // those destinations so e.g. a `Condvar::new()` result can
-                    // be matched to the `&Condvar` reference inside a spawned
-                    // closure that dereferences the shared `Arc`.
-                    // Only fall back to `stored_into` when no calling context resolved
-                    // a real pointee; otherwise an empty `Context::empty()` stub leaks
-                    // value-flow into shared callees (e.g. `Mutex::lock`) and merges
-                    // distinct parameters.
-                    if base_pointees.is_empty() && result.points_to(id).is_empty() {
-                        keys.extend(self.stored_into(id));
+            for &p in &base_pointees {
+                keys.insert(self.export_obj_of_loc(p));
+            }
+            return keys;
+        }
+
+        let node_depth = |n: &Node| -> usize {
+            match n {
+                Node::Real(loc) => match *self.arena.loc(*loc) {
+                    AbstractLoc::Var { path, .. }
+                    | AbstractLoc::Heap { path, .. }
+                    | AbstractLoc::Global { path, .. } => self.arena.path(path).len(),
+                },
+                Node::Virtual(vk) => vk.path.len(),
+            }
+        };
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum SubNode {
+            Real(LocId),
+            /// Real arena origin plus accumulated projection steps not yet found
+            /// as an interned intermediate `LocId`. Every subsequent step re-probes
+            /// `arena.get_projected(origin, &suffix)` so multi-field terminals
+            /// (e.g. `O.0.1` when `O.0` was never separately interned) upgrade back
+            /// to `SubNode::Real(O.0.1)`.
+            Pending {
+                origin: LocId,
+                suffix: SmallVec<[ProjElem; 8]>,
+            },
+            Virtual(ExportObjKey),
+        }
+
+        let extend_virtual = |n: &ExportObjKey, elem: ProjElem| -> ExportObjKey {
+            let mut obj = n.clone();
+            obj.path.push(elem);
+            obj
+        };
+
+        let materialize_pending = |origin: LocId, suffix: &[ProjElem]| -> ExportObjKey {
+            let mut obj = self.export_obj_of_loc(origin);
+            obj.path.extend_from_slice(suffix);
+            obj
+        };
+
+        // Advance a frontier across a contiguous non-`Deref` projection chunk,
+        // matching `LocArena::project`'s all-or-nothing `FIELD_DEPTH_CAP` rule.
+        let apply_chunk = |frontier: &[Node],
+                           chunk: &[ProjElem],
+                           allow_virtual: bool,
+                           chunk_truncated: bool|
+         -> (Vec<Node>, Vec<Node>) {
+            let mut out_primary: Vec<Node> = Vec::new();
+            let mut seen_primary: FxHashSet<Node> = FxHashSet::default();
+            let mut out_wild: Vec<Node> = Vec::new();
+            let mut seen_wild: FxHashSet<Node> = FxHashSet::default();
+
+            for start in frontier {
+                if chunk.is_empty() {
+                    if seen_primary.insert(start.clone()) {
+                        out_primary.push(start.clone());
+                    }
+                    continue;
+                }
+                // Match `LocArena::project`: overflow returns the base unprojected.
+                if chunk_truncated || node_depth(start) + chunk.len() > FIELD_DEPTH_CAP {
+                    if seen_primary.insert(start.clone()) {
+                        out_primary.push(start.clone());
+                    }
+                    continue;
+                }
+
+                let init = match start {
+                    Node::Real(loc) => SubNode::Real(*loc),
+                    Node::Virtual(vk) => SubNode::Virtual(vk.clone()),
+                };
+                let mut sub_primary: Vec<SubNode> = vec![init];
+                let mut sub_wild: Vec<SubNode> = Vec::new();
+
+                for &elem in chunk {
+                    let mut next_primary: Vec<SubNode> = Vec::new();
+                    let mut seen_sp: FxHashSet<SubNode> = FxHashSet::default();
+                    let mut next_wild: Vec<SubNode> = Vec::new();
+                    let mut seen_sw: FxHashSet<SubNode> = FxHashSet::default();
+
+                    let mut push_p = |n: SubNode| {
+                        if seen_sp.insert(n.clone()) {
+                            next_primary.push(n);
+                        }
+                    };
+                    let mut push_w = |n: SubNode| {
+                        if seen_sw.insert(n.clone()) {
+                            next_wild.push(n);
+                        }
+                    };
+
+                    for cur in &sub_primary {
+                        match (cur, elem) {
+                            (SubNode::Real(loc), ProjElem::Field(f)) => {
+                                if let Some(p) =
+                                    self.arena.get_projected(*loc, &[ProjElem::Field(f)])
+                                {
+                                    push_p(SubNode::Real(p));
+                                } else {
+                                    let mut suffix = SmallVec::new();
+                                    suffix.push(ProjElem::Field(f));
+                                    push_p(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix,
+                                    });
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::Field(f)) => {
+                                let mut next_suffix = suffix.clone();
+                                next_suffix.push(ProjElem::Field(f));
+                                if let Some(p) = self.arena.get_projected(*origin, &next_suffix) {
+                                    push_p(SubNode::Real(p));
+                                } else {
+                                    push_p(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: next_suffix,
+                                    });
+                                }
+                            }
+                            (SubNode::Virtual(vk), ProjElem::Field(f)) if allow_virtual => {
+                                push_p(SubNode::Virtual(extend_virtual(vk, ProjElem::Field(f))));
+                            }
+                            (SubNode::Real(loc), ProjElem::ConstIndex(k)) => {
+                                let exact =
+                                    self.arena.get_projected(*loc, &[ProjElem::ConstIndex(k)]);
+                                let wild = self.arena.get_projected(*loc, &[ProjElem::Index]);
+                                if let Some(p) = exact {
+                                    push_p(SubNode::Real(p));
+                                    if let Some(wp) = wild {
+                                        push_w(SubNode::Real(wp));
+                                    } else {
+                                        let mut ws = SmallVec::new();
+                                        ws.push(ProjElem::Index);
+                                        push_w(SubNode::Pending {
+                                            origin: *loc,
+                                            suffix: ws,
+                                        });
+                                    }
+                                } else if let Some(wp) = wild {
+                                    // Array elements live strictly under wildcard `O[*]`.
+                                    push_p(SubNode::Real(wp));
+                                } else {
+                                    let mut es = SmallVec::new();
+                                    es.push(ProjElem::ConstIndex(k));
+                                    push_p(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: es,
+                                    });
+                                    let mut ws = SmallVec::new();
+                                    ws.push(ProjElem::Index);
+                                    push_w(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::ConstIndex(k)) => {
+                                let mut es = suffix.clone();
+                                es.push(ProjElem::ConstIndex(k));
+                                let mut ws = suffix.clone();
+                                ws.push(ProjElem::Index);
+                                let exact = self.arena.get_projected(*origin, &es);
+                                let wild = self.arena.get_projected(*origin, &ws);
+                                if let Some(p) = exact {
+                                    push_p(SubNode::Real(p));
+                                    if let Some(wp) = wild {
+                                        push_w(SubNode::Real(wp));
+                                    } else {
+                                        push_w(SubNode::Pending {
+                                            origin: *origin,
+                                            suffix: ws,
+                                        });
+                                    }
+                                } else if let Some(wp) = wild {
+                                    push_p(SubNode::Real(wp));
+                                } else {
+                                    push_p(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: es,
+                                    });
+                                    push_w(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            (SubNode::Virtual(vk), ProjElem::ConstIndex(k)) if allow_virtual => {
+                                push_p(SubNode::Virtual(extend_virtual(
+                                    vk,
+                                    ProjElem::ConstIndex(k),
+                                )));
+                            }
+                            (SubNode::Real(loc), ProjElem::Index) => {
+                                if let Some(wp) = self.arena.get_projected(*loc, &[ProjElem::Index])
+                                {
+                                    push_p(SubNode::Real(wp));
+                                } else {
+                                    let mut ws = SmallVec::new();
+                                    ws.push(ProjElem::Index);
+                                    push_p(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: ws,
+                                    });
+                                }
+                                for &child in self.arena.const_index_children(*loc) {
+                                    push_p(SubNode::Real(child));
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::Index) => {
+                                let mut ws = suffix.clone();
+                                ws.push(ProjElem::Index);
+                                if let Some(wp) = self.arena.get_projected(*origin, &ws) {
+                                    push_p(SubNode::Real(wp));
+                                } else {
+                                    push_p(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            (SubNode::Virtual(vk), ProjElem::Index) if allow_virtual => {
+                                push_p(SubNode::Virtual(extend_virtual(vk, ProjElem::Index)));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Advance wildcard siblings (both `Real` and `Pending`) so
+                    // multi-field paths under `O[*]` (e.g. `O[*].0.1`) recover
+                    // their real interned `LocId`s cleanly.
+                    for cur in &sub_wild {
+                        match (cur, elem) {
+                            (SubNode::Real(loc), ProjElem::Field(f)) => {
+                                if let Some(p) =
+                                    self.arena.get_projected(*loc, &[ProjElem::Field(f)])
+                                {
+                                    push_w(SubNode::Real(p));
+                                } else {
+                                    let mut suffix = SmallVec::new();
+                                    suffix.push(ProjElem::Field(f));
+                                    push_w(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix,
+                                    });
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::Field(f)) => {
+                                let mut next_suffix = suffix.clone();
+                                next_suffix.push(ProjElem::Field(f));
+                                if let Some(p) = self.arena.get_projected(*origin, &next_suffix) {
+                                    push_w(SubNode::Real(p));
+                                } else {
+                                    push_w(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: next_suffix,
+                                    });
+                                }
+                            }
+                            (SubNode::Real(loc), ProjElem::ConstIndex(k)) => {
+                                if let Some(p) =
+                                    self.arena.get_projected(*loc, &[ProjElem::ConstIndex(k)])
+                                {
+                                    push_w(SubNode::Real(p));
+                                } else {
+                                    let mut es = SmallVec::new();
+                                    es.push(ProjElem::ConstIndex(k));
+                                    push_w(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: es,
+                                    });
+                                }
+                                if let Some(wp) = self.arena.get_projected(*loc, &[ProjElem::Index])
+                                {
+                                    push_w(SubNode::Real(wp));
+                                } else {
+                                    let mut ws = SmallVec::new();
+                                    ws.push(ProjElem::Index);
+                                    push_w(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::ConstIndex(k)) => {
+                                let mut es = suffix.clone();
+                                es.push(ProjElem::ConstIndex(k));
+                                if let Some(p) = self.arena.get_projected(*origin, &es) {
+                                    push_w(SubNode::Real(p));
+                                } else {
+                                    push_w(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: es,
+                                    });
+                                }
+                                let mut ws = suffix.clone();
+                                ws.push(ProjElem::Index);
+                                if let Some(wp) = self.arena.get_projected(*origin, &ws) {
+                                    push_w(SubNode::Real(wp));
+                                } else {
+                                    push_w(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            (SubNode::Real(loc), ProjElem::Index) => {
+                                if let Some(wp) = self.arena.get_projected(*loc, &[ProjElem::Index])
+                                {
+                                    push_w(SubNode::Real(wp));
+                                } else {
+                                    let mut ws = SmallVec::new();
+                                    ws.push(ProjElem::Index);
+                                    push_w(SubNode::Pending {
+                                        origin: *loc,
+                                        suffix: ws,
+                                    });
+                                }
+                                for &child in self.arena.const_index_children(*loc) {
+                                    push_w(SubNode::Real(child));
+                                }
+                            }
+                            (SubNode::Pending { origin, suffix }, ProjElem::Index) => {
+                                let mut ws = suffix.clone();
+                                ws.push(ProjElem::Index);
+                                if let Some(wp) = self.arena.get_projected(*origin, &ws) {
+                                    push_w(SubNode::Real(wp));
+                                } else {
+                                    push_w(SubNode::Pending {
+                                        origin: *origin,
+                                        suffix: ws,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    sub_primary = next_primary;
+                    sub_wild = next_wild;
+                }
+
+                let has_real_primary = sub_primary.iter().any(|n| matches!(n, SubNode::Real(_)));
+                for n in sub_primary {
+                    let resolved = match n {
+                        SubNode::Real(loc) => Some(Node::Real(loc)),
+                        SubNode::Pending { origin, suffix } if allow_virtual => {
+                            Some(Node::Virtual(materialize_pending(origin, &suffix)))
+                        }
+                        SubNode::Virtual(vk) if allow_virtual => Some(Node::Virtual(vk)),
+                        _ => None,
+                    };
+                    if let Some(rn) = resolved
+                        && seen_primary.insert(rn.clone())
+                    {
+                        out_primary.push(rn);
                     }
                 }
-                for &p in &base_pointees {
-                    keys.insert(self.arena.ci_key(p));
+                for n in sub_wild {
+                    if let SubNode::Real(loc) = n {
+                        let rn = Node::Real(loc);
+                        if !has_real_primary {
+                            // Non-const-indexable array: `O[*].field` IS the canonical slot.
+                            if seen_primary.insert(rn.clone()) {
+                                out_primary.push(rn);
+                            }
+                        } else if seen_wild.insert(rn.clone()) {
+                            out_wild.push(rn);
+                        }
+                    }
                 }
             }
+            (out_primary, out_wild)
+        };
+
+        let apply_deref = |frontier: &[Node]| -> Vec<Node> {
+            let mut next = Vec::new();
+            let mut seen = FxHashSet::default();
+            for n in frontier {
+                if let Node::Real(loc) = n {
+                    for pt in result.points_to(*loc).iter() {
+                        let pn = Node::Real(pt);
+                        if seen.insert(pn.clone()) {
+                            next.push(pn);
+                        }
+                    }
+                }
+            }
+            next
+        };
+
+        // Split `proj` into non-`Deref` chunks separated by explicit `ProjElem::Deref` steps.
+        let mut chunks: SmallVec<[&[ProjElem]; 4]> = SmallVec::new();
+        let mut start_idx = 0usize;
+        for (i, elem) in proj.iter().enumerate() {
+            if matches!(elem, ProjElem::Deref) {
+                chunks.push(&proj[start_idx..i]);
+                start_idx = i + 1;
+            }
+        }
+        chunks.push(&proj[start_idx..]);
+
+        let mut direct_frontier: Vec<Node> = base_nodes.iter().copied().map(Node::Real).collect();
+        let mut deref_frontier: Vec<Node> = base_pointees.iter().copied().map(Node::Real).collect();
+        let mut direct_wildcards: Vec<Node> = Vec::new();
+        let mut deref_wildcards: Vec<Node> = Vec::new();
+        let allow_direct_virtual = base_pointees.is_empty();
+
+        for (ci, &chunk) in chunks.iter().enumerate() {
+            let is_last = ci + 1 == chunks.len();
+            let (next_d, wc_d) =
+                apply_chunk(&direct_frontier, chunk, allow_direct_virtual, truncated && is_last);
+            let (next_p, wc_p) = apply_chunk(&deref_frontier, chunk, true, truncated && is_last);
+            if !is_last {
+                // Crossing an explicit `ProjElem::Deref` follows solved pointees
+                // from both primary nodes and wildcard sibling nodes.
+                let mut d_in = next_d;
+                d_in.extend(wc_d);
+                let mut p_in = next_p;
+                p_in.extend(wc_p);
+                direct_frontier = apply_deref(&d_in);
+                deref_frontier = apply_deref(&p_in);
+            } else {
+                direct_frontier = next_d;
+                deref_frontier = next_p;
+                direct_wildcards = wc_d;
+                deref_wildcards = wc_p;
+            }
+        }
+
+        let mut emit_node = |n: Node, emit_self: bool| match n {
+            Node::Real(loc) => {
+                if emit_self {
+                    keys.insert(self.export_obj_of_loc(loc));
+                }
+                for pt in result.points_to(loc).iter() {
+                    keys.insert(self.export_obj_of_loc(pt));
+                }
+            }
+            Node::Virtual(vk) => {
+                if emit_self {
+                    keys.insert(vk);
+                }
+            }
+        };
+
+        for n in direct_frontier {
+            emit_node(n, true);
+        }
+        for n in direct_wildcards {
+            emit_node(n, false);
+        }
+        for n in deref_frontier {
+            emit_node(n, true);
+        }
+        for n in deref_wildcards {
+            emit_node(n, false);
         }
 
         keys
     }
 
-    /// Returns `true` if `local` in `instance` has at least one resolved PTA pointee
-    /// (as opposed to only its own `CiKey::Var` / `stored_into` fallback entries).
-    pub fn local_has_resolved_pointee(
-        &self,
-        result: &PointsToResult,
-        instance: Instance<'tcx>,
-        local: u32,
-    ) -> bool {
-        let Some(func) = self.funcs.get_id(&instance) else {
-            return false;
-        };
-        self.arena
-            .var_empty_locs(func, local)
-            .iter()
-            .any(|&id| !result.points_to(id).is_empty())
+    fn export_obj_of_cikey(&self, ck: CiKey) -> ExportObjKey {
+        match ck {
+            CiKey::Var { func, base, path } => ExportObjKey {
+                base: CiBase::Var { func, base },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+            CiKey::Heap { ctx, site, path } => ExportObjKey {
+                base: CiBase::Heap { ctx, site },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+            CiKey::Global { def_index, path } => ExportObjKey {
+                base: CiBase::Global { def_index },
+                path: SmallVec::from_slice(self.arena.path(path)),
+            },
+        }
+    }
+
+    /// Summary `ExportObjKey`s derived from loop allocations and indexed container elements.
+    pub fn compute_summary_objects(&self, result: &PointsToResult) -> FxHashSet<ExportObjKey> {
+        let mut out = FxHashSet::default();
+        for &loc in &self.summary_nodes {
+            out.insert(self.export_obj_of_loc(loc));
+            for pt in result.points_to(loc).iter() {
+                out.insert(self.export_obj_of_loc(pt));
+            }
+        }
+        out
     }
 
     /// Locations a value at `start` (transitively, through copies/moves) is
@@ -1145,66 +1639,6 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
         keys
-    }
-
-    /// May-alias for receivers that may carry a single field projection.
-    pub fn compute_summary_cikeys(&self, result: &PointsToResult) -> FxHashSet<CiKey> {
-        let mut out = FxHashSet::default();
-        for &loc in &self.summary_nodes {
-            out.insert(self.arena.ci_key(loc));
-            for pt in result.points_to(loc).iter() {
-                out.insert(self.arena.ci_key(pt));
-            }
-        }
-        out
-    }
-
-    /// May-alias for receivers that may carry a single field projection.
-    pub fn collapsed_may_alias_receiver(
-        &mut self,
-        result: &PointsToResult,
-        a: Instance<'tcx>,
-        a_local: u32,
-        a_field: Option<u32>,
-        b: Instance<'tcx>,
-        b_local: u32,
-        b_field: Option<u32>,
-    ) -> bool {
-        let sa = self.collapsed_receiver_points_to(result, a, a_local, a_field);
-        if sa.is_empty() {
-            return false;
-        }
-        let sb = self.collapsed_receiver_points_to(result, b, b_local, b_field);
-        !sa.is_disjoint(&sb)
-    }
-
-    /// Whether `pointer` may point to a location whose context-insensitive
-    /// identity matches one of `pointee`'s own collapsed locations.
-    pub fn collapsed_points_to_local(
-        &self,
-        result: &PointsToResult,
-        pointer: Instance<'tcx>,
-        pointer_local: u32,
-        pointee: Instance<'tcx>,
-        pointee_local: u32,
-    ) -> bool {
-        let targets = self.collapsed_points_to(result, pointer, pointer_local);
-        if targets.is_empty() {
-            return false;
-        }
-        // The pointee local's own context-insensitive identity (empty path).
-        let Some(func) = self.funcs.get_id(&pointee) else {
-            return false;
-        };
-        let Some(empty) = self.arena.empty_path_id() else {
-            return false;
-        };
-        let key = CiKey::Var {
-            func,
-            base: pointee_local,
-            path: empty,
-        };
-        targets.contains(&key)
     }
 
     pub fn arena(&self) -> &LocArena {

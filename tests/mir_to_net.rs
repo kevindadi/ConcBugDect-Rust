@@ -1633,3 +1633,466 @@ fn mir_pt_soundness_and_boundedness_detectors() {
         "expected P-invariant / relaxed LP to algebraically certify race-freedom on real MIR mutex-protected accesses"
     );
 }
+
+#[test]
+fn mir_pta_interface_nested_fields_array_ssa_range_and_raw_ptr_fields() {
+    // 7.1 Direct in-function nested struct locks (`outer.left.m1` + `outer.right.m1`)
+    //     held simultaneously must stay 2 distinct SyncMutex resources with 0 false PN001.
+    let art_nested = compile_std_mir_fixture(
+        "mir_pta_nested_struct_direct_locks",
+        r#"
+        use std::sync::Mutex;
+        struct Inner { m1: Mutex<i32>, m2: Mutex<i32> }
+        struct Outer { left: Inner, right: Inner }
+        #[inline(never)]
+        fn lock_both(o: &Outer) {
+            let _g1 = o.left.m1.lock().unwrap();
+            let _g2 = o.right.m1.lock().unwrap();
+        }
+        fn main() {
+            let o = Outer {
+                left: Inner { m1: Mutex::new(1), m2: Mutex::new(2) },
+                right: Inner { m1: Mutex::new(3), m2: Mutex::new(4) },
+            };
+            lock_both(&o);
+        }
+        "#,
+        "",
+        false,
+    );
+    let sync_mutexes = art_nested
+        .diag
+        .resources
+        .iter()
+        .filter(|r| matches!(r.kind, ResourceKind::SyncMutex))
+        .count();
+    assert_eq!(
+        sync_mutexes, 2,
+        "outer.left.m1 and outer.right.m1 must produce 2 distinct SyncMutex resources, got {:?}",
+        art_nested.diag.resources
+    );
+    let db_nested = art_nested.diag.to_diagnostic_db();
+    let g_nested = explore(&art_nested.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_nested = run_checks(
+        &art_nested.net_reduced,
+        &db_nested,
+        &g_nested,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_nested.findings.is_empty(),
+        "nested struct direct locks must have 0 PN001 false positives, got {:?}",
+        rep_nested.findings
+    );
+
+    // 7.2 Direct in-function fixed-array locks (`arr[0]` + `arr[1]`) held
+    //     simultaneously must stay 2 distinct SyncMutex resources with 0 false PN001.
+    let art_arr = compile_std_mir_fixture(
+        "mir_pta_fixed_array_direct_locks",
+        r#"
+        use std::sync::Mutex;
+        #[inline(never)]
+        fn lock_pair(arr: &[Mutex<i32>; 2]) {
+            let _g0 = arr[0].lock().unwrap();
+            let _g1 = arr[1].lock().unwrap();
+        }
+        fn main() {
+            let arr = [Mutex::new(1), Mutex::new(2)];
+            lock_pair(&arr);
+        }
+        "#,
+        "",
+        false,
+    );
+    let arr_mutexes = art_arr
+        .diag
+        .resources
+        .iter()
+        .filter(|r| matches!(r.kind, ResourceKind::SyncMutex))
+        .count();
+    assert_eq!(
+        arr_mutexes, 2,
+        "arr[0] and arr[1] must produce 2 distinct SyncMutex resources, got {:?}",
+        art_arr.diag.resources
+    );
+    let db_arr = art_arr.diag.to_diagnostic_db();
+    let g_arr = explore(&art_arr.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_arr = run_checks(
+        &art_arr.net_reduced,
+        &db_arr,
+        &g_arr,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_arr.findings.is_empty(),
+        "arr[0] and arr[1] locks must have 0 PN001 false positives, got {:?}",
+        rep_arr.findings
+    );
+
+    // 7.3 Direct in-function reassigned `&Mutex<i32>` (`let mut r = &m1; r.lock(); r = &m2; r.lock()`)
+    //     must preserve intra-procedural PTA SSA precision and avoid false PN001.
+    let art_ssa = compile_std_mir_fixture(
+        "mir_pta_reassigned_ref_direct_locks",
+        r#"
+        use std::sync::Mutex;
+        fn main() {
+            let m1 = Mutex::new(1);
+            let m2 = Mutex::new(2);
+            let mut r: &Mutex<i32> = &m1;
+            let _g1 = Mutex::lock(r).unwrap();
+            r = &m2;
+            let _g2 = Mutex::lock(r).unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let ssa_mutexes = art_ssa
+        .diag
+        .resources
+        .iter()
+        .filter(|r| matches!(r.kind, ResourceKind::SyncMutex))
+        .count();
+    assert_eq!(
+        ssa_mutexes, 2,
+        "reassigned ref direct locks must produce 2 distinct SyncMutex resources via SSA, got {:?}",
+        art_ssa.diag.resources
+    );
+    let db_ssa = art_ssa.diag.to_diagnostic_db();
+    let g_ssa = explore(&art_ssa.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_ssa = run_checks(
+        &art_ssa.net_reduced,
+        &db_ssa,
+        &g_ssa,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_ssa.findings.is_empty(),
+        "reassigned ref direct locks must have 0 PN001 false positives, got {:?}",
+        rep_ssa.findings
+    );
+
+    // 7.4 Range subslice soundness (`let sub = &arr[1..];`): `sub[0]` must alias `arr[1]`
+    //     rather than double-indexing to `[*][*]`, detecting the real double-lock!
+    let art_sub = compile_std_mir_fixture(
+        "mir_pta_range_subslice_alias_soundness",
+        r#"
+        use std::sync::Mutex;
+        fn main() {
+            let arr = [Mutex::new(1), Mutex::new(2)];
+            let sub = &arr[1..];
+            let _g1 = arr[1].lock().unwrap();
+            let _g2 = sub[0].lock().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_sub = art_sub.diag.to_diagnostic_db();
+    let g_sub = explore(&art_sub.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_sub = run_checks(
+        &art_sub.net_reduced,
+        &db_sub,
+        &g_sub,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_sub.findings.iter().any(|f| f.kind.code() == "PN001"),
+        "sub[0] must alias arr[1] and detect PN001 double-lock, got {:?}",
+        rep_sub.findings
+    );
+
+    // 7.5 Field-sensitive raw-pointer derefs: disjoint fields `(*p).a` vs `(*p).b`
+    //     have 0 PN010 races, while whole-struct `*p = Pair { .. }` vs `(*p).a`
+    //     soundly detects PN010 DataRace!
+    let art_disjoint_raw = compile_std_mir_fixture(
+        "mir_pta_raw_ptr_disjoint_fields_race_free",
+        r#"
+        use std::thread;
+        struct Pair { a: i32, b: i32 }
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut Pair);
+        unsafe impl Send for Ptr {}
+        fn main() {
+            let mut pair = Pair { a: 0, b: 0 };
+            let p = Ptr(&mut pair as *mut Pair);
+            let t = thread::spawn(move || unsafe {
+                let pc = p;
+                (*pc.0).a = 1;
+            });
+            unsafe {
+                (*p.0).b = 2;
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_dr = art_disjoint_raw.diag.to_diagnostic_db();
+    let g_dr = explore(&art_disjoint_raw.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_dr = run_checks(
+        &art_disjoint_raw.net_reduced,
+        &db_dr,
+        &g_dr,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_dr.findings.is_empty(),
+        "disjoint raw-pointer struct fields (*p).a vs (*p).b must report 0 PN010 races, got {:?}",
+        rep_dr.findings
+    );
+
+    let art_whole_vs_field = compile_std_mir_fixture(
+        "mir_pta_raw_ptr_whole_struct_vs_field_race",
+        r#"
+        use std::thread;
+        struct Pair { a: i32, b: i32 }
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut Pair);
+        unsafe impl Send for Ptr {}
+        fn main() {
+            let mut pair = Pair { a: 0, b: 0 };
+            let p = Ptr(&mut pair as *mut Pair);
+            let t = thread::spawn(move || unsafe {
+                let pc = p;
+                *pc.0 = Pair { a: 1, b: 2 };
+            });
+            unsafe {
+                let _v = (*p.0).a;
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_wf = art_whole_vs_field.diag.to_diagnostic_db();
+    let g_wf = explore(&art_whole_vs_field.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_wf = run_checks(
+        &art_whole_vs_field.net_reduced,
+        &db_wf,
+        &g_wf,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_wf.findings.iter().any(|f| f.kind.code() == "PN010"),
+        "whole-struct write *p = Pair vs field read (*p).a must soundly detect PN010, got {:?}",
+        rep_wf.findings
+    );
+
+    // 7.6 `Vec` range subslice (`&vec[1..]`) via `RangeIndexModel` (`Copy + Load`)
+    //     must preserve `H_vec[*]` so `sub[0]` soundly aliases `vec[1]` (even through `&mut vec[1]`).
+    let art_vec_sub = compile_std_mir_fixture(
+        "mir_pta_vec_range_subslice_and_index_mut",
+        r#"
+        use std::sync::{Arc, Mutex};
+        fn main() {
+            let mut v: Vec<Arc<Mutex<i32>>> = Vec::new();
+            v.push(Arc::new(Mutex::new(1)));
+            v.push(Arc::new(Mutex::new(2)));
+            let slot_mut: &mut Arc<Mutex<i32>> = &mut v[1];
+            let m_copy = Arc::clone(slot_mut);
+            let sub = &v[1..];
+            let _g1 = m_copy.lock().unwrap();
+            let _g2 = sub[0].lock().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_vs = art_vec_sub.diag.to_diagnostic_db();
+    let g_vs = explore(&art_vec_sub.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_vs = run_checks(
+        &art_vec_sub.net_reduced,
+        &db_vs,
+        &g_vs,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    // Note: `Vec` elements are summary resources (`cap = 2`) so PN001 double-lock is
+    // intentionally suppressed on summary locks; verify directly in `PointsToIndex`
+    // that the two lock receiver keys share a common `AllocId` (sound aliasing!).
+    let vec_lock_receivers: Vec<pn_ir::AliasKey> = art_vec_sub
+        .all_terms()
+        .iter()
+        .filter_map(|t| match t {
+            CirTerminator::LockAcquire { receiver_key, .. } => Some(*receiver_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vec_lock_receivers.len(), 2, "expected 2 LockAcquire terminators");
+    assert!(
+        art_vec_sub
+            .cir
+            .pts
+            .may_alias(&vec_lock_receivers[0], &vec_lock_receivers[1], false),
+        "Vec IndexMut + range subslice `sub[0]` must soundly alias `v[1]` in PointsToIndex, got {:?}",
+        art_vec_sub.cir.pts
+    );
+    let _ = rep_vs;
+
+    // 7.7 Double-indirection raw pointer (`(**pp).a` vs `(*p).a` races; `(**pp).a` vs `(*p).b` is race-free).
+    let art_dbl_deref = compile_std_mir_fixture(
+        "mir_pta_double_deref_raw_ptr_race",
+        r#"
+        use std::thread;
+        struct Pair { a: i32, b: i32 }
+        #[derive(Clone, Copy)]
+        struct PtrPtr(*mut *mut Pair);
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut Pair);
+        unsafe impl Send for PtrPtr {}
+        unsafe impl Send for Ptr {}
+        fn main() {
+            let mut pair = Pair { a: 0, b: 0 };
+            let mut p: *mut Pair = &mut pair as *mut Pair;
+            let pp = PtrPtr(&mut p as *mut *mut Pair);
+            let p_wrap = Ptr(p);
+            let t = thread::spawn(move || unsafe {
+                let ppc = pp;
+                (**ppc.0).a = 7;
+            });
+            unsafe {
+                let _v = (*p_wrap.0).a;
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_dd = art_dbl_deref.diag.to_diagnostic_db();
+    let g_dd = explore(&art_dbl_deref.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_dd = run_checks(
+        &art_dbl_deref.net_reduced,
+        &db_dd,
+        &g_dd,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_dd.findings.iter().any(|f| f.kind.code() == "PN010"),
+        "double-indirection (**pp).a vs (*p).a must soundly detect PN010, got {:?}",
+        rep_dd.findings
+    );
+
+    // 7.8 Nested sub-struct write `(*p).inner = Inner { .. }` vs `(*p).inner.x` AND
+    //     1-field wrapper `*w = Wrap(..)` vs `(*w).0.a` soundly detect PN010 via
+    //     scoped SharedMemAccess prefix-to-descendant propagation.
+    let art_nested_sub = compile_std_mir_fixture(
+        "mir_pta_nested_substruct_raw_ptr_prefix_race",
+        r#"
+        use std::thread;
+        struct Inner { x: i32, y: i32 }
+        struct Wrap(Inner);
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut Wrap);
+        unsafe impl Send for Ptr {}
+        fn main() {
+            let mut w = Wrap(Inner { x: 0, y: 0 });
+            let p = Ptr(&mut w as *mut Wrap);
+            let t = thread::spawn(move || unsafe {
+                let pc = p;
+                (*pc.0).0 = Inner { x: 1, y: 2 };
+            });
+            unsafe {
+                let _v = (*p.0).0.x;
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_ns = art_nested_sub.diag.to_diagnostic_db();
+    let g_ns = explore(&art_nested_sub.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_ns = run_checks(
+        &art_nested_sub.net_reduced,
+        &db_ns,
+        &g_ns,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_ns.findings.iter().any(|f| f.kind.code() == "PN010"),
+        "nested sub-struct write (*p).0 = Inner vs (*p).0.x must soundly detect PN010, got {:?}",
+        rep_ns.findings
+    );
+
+    // 7.9 Multi-field pointer deref `(*((*p).inner.ptr)).x` where intermediate `O.0`
+    //     is never separately interned in `LocArena`: read-only `apply_chunk` must
+    //     recover `Real(O.0.1)` via `Pending { origin, suffix }` and follow its pointee.
+    let art_mf_deref = compile_std_mir_fixture(
+        "mir_pta_multifield_intermediate_deref_race",
+        r#"
+        use std::thread;
+        struct Target { x: i32, y: i32 }
+        struct Inner { _pad: i32, ptr: *mut Target }
+        struct Outer { inner: Inner }
+        #[derive(Clone, Copy)]
+        struct OuterPtr(*mut Outer);
+        #[derive(Clone, Copy)]
+        struct TargetPtr(*mut Target);
+        unsafe impl Send for OuterPtr {}
+        unsafe impl Send for TargetPtr {}
+        fn main() {
+            let mut tgt = Target { x: 0, y: 0 };
+            let tptr = &mut tgt as *mut Target;
+            let mut outer = Outer { inner: Inner { _pad: 0, ptr: tptr } };
+            let op = OuterPtr(&mut outer as *mut Outer);
+            let tp = TargetPtr(tptr);
+            let t = thread::spawn(move || unsafe {
+                let opc = op;
+                (*((*opc.0).inner.ptr)).x = 99;
+            });
+            unsafe {
+                let _v = (*tp.0).x;
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_mf = art_mf_deref.diag.to_diagnostic_db();
+    let g_mf = explore(&art_mf_deref.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_mf = run_checks(
+        &art_mf_deref.net_reduced,
+        &db_mf,
+        &g_mf,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_mf.findings.iter().any(|f| f.kind.code() == "PN010"),
+        "multi-field pointer deref (*((*p).inner.ptr)).x vs (*tp).x must recover Real(O.0.1) and detect PN010, got {:?}",
+        rep_mf.findings
+    );
+}

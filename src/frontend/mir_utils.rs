@@ -1,4 +1,11 @@
-use rustc_middle::mir::{Operand, Place, Rvalue};
+use rustc_data_structures::fx::FxHashMap;
+use rustc_middle::mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue};
+use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
+
+use pn_ir::{AliasPath, AliasProj};
+
+use crate::frontend::crate_scope::CrateExpansionPolicy;
+use crate::memory::pta::typeutil::const_indexable_array_len;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomicApi {
@@ -55,4 +62,148 @@ pub fn rvalue_read_places<'a, 'tcx>(rvalue: &'a Rvalue<'tcx>) -> Vec<&'a Place<'
         Rvalue::Aggregate(_, operands) => operands.iter().filter_map(operand_place).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Convert a MIR `Place` projection list (in forward order) into a compiler-independent
+/// [`AliasPath`], using PTA's exact `const_indexable_array_len` predicate so frontend
+/// `ConstIndex`/`Index` decisions agree 100% with `PlaceWalk` and `flatten`.
+///
+/// The initial leading `Deref` of a pointer/reference receiver is absorbed by
+/// `collapsed_receiver_objects`'s `base_pointees`, while any inner or repeated
+/// `Deref` (e.g. `(**pp).field`, `(*((*self).0)).field`) is preserved explicitly
+/// as `AliasProj::Deref`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_to_alias_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    place: &Place<'tcx>,
+    const_usize_locals: &FxHashMap<Local, u32>,
+    expansion_policy: &CrateExpansionPolicy,
+) -> AliasPath {
+    place_projections_to_alias_path(
+        tcx,
+        body,
+        instance,
+        typing_env,
+        place,
+        const_usize_locals,
+        expansion_policy,
+        false,
+    )
+}
+
+/// Like [`place_to_alias_path`], but retains ONLY projections appearing after
+/// the first `ProjectionElem::Deref` (used for raw-pointer dereference events
+/// like `(*ptr).a.b`, `**pp`, and `(**pp).a`). Any subsequent `Deref` beyond
+/// the first is preserved explicitly as `AliasProj::Deref`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_to_post_deref_alias_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    place: &Place<'tcx>,
+    const_usize_locals: &FxHashMap<Local, u32>,
+    expansion_policy: &CrateExpansionPolicy,
+) -> AliasPath {
+    place_projections_to_alias_path(
+        tcx,
+        body,
+        instance,
+        typing_env,
+        place,
+        const_usize_locals,
+        expansion_policy,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_projections_to_alias_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    place: &Place<'tcx>,
+    const_usize_locals: &FxHashMap<Local, u32>,
+    expansion_policy: &CrateExpansionPolicy,
+    after_first_deref: bool,
+) -> AliasPath {
+    let mut path = AliasPath::EMPTY;
+    let mut seen_first_deref = !after_first_deref;
+    let mut seen_non_deref = false;
+    let mut leading_derefs = 0usize;
+
+    for (base, elem) in place.iter_projections() {
+        if !seen_first_deref {
+            if matches!(elem, ProjectionElem::Deref) {
+                seen_first_deref = true;
+            }
+            continue;
+        }
+        match elem {
+            ProjectionElem::Field(f, _) => {
+                seen_non_deref = true;
+                path.push(AliasProj::Field(f.as_u32()));
+            }
+            ProjectionElem::Index(idx_local) => {
+                seen_non_deref = true;
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    tcx,
+                    instance,
+                    typing_env,
+                    base.ty(body, tcx).ty,
+                );
+                if let Some(arr_len) =
+                    const_indexable_array_len(tcx, typing_env, base_ty, expansion_policy)
+                    && let Some(&k) = const_usize_locals.get(&idx_local)
+                    && k < arr_len
+                {
+                    path.push(AliasProj::ConstIndex(k));
+                } else {
+                    path.push(AliasProj::Index);
+                }
+            }
+            ProjectionElem::ConstantIndex {
+                offset,
+                from_end: false,
+                ..
+            } => {
+                seen_non_deref = true;
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    tcx,
+                    instance,
+                    typing_env,
+                    base.ty(body, tcx).ty,
+                );
+                if let Some(arr_len) =
+                    const_indexable_array_len(tcx, typing_env, base_ty, expansion_policy)
+                    && offset < arr_len as u64
+                {
+                    path.push(AliasProj::ConstIndex(offset as u32));
+                } else {
+                    path.push(AliasProj::Index);
+                }
+            }
+            ProjectionElem::ConstantIndex { from_end: true, .. } => {
+                seen_non_deref = true;
+                path.push(AliasProj::Index);
+            }
+            ProjectionElem::Deref => {
+                if after_first_deref || seen_non_deref || leading_derefs >= 1 {
+                    path.push(AliasProj::Deref);
+                } else {
+                    leading_derefs += 1;
+                }
+            }
+            ProjectionElem::PhantomDeref
+            | ProjectionElem::Downcast(_, _)
+            | ProjectionElem::Subslice { .. }
+            | ProjectionElem::OpaqueCast(_)
+            | ProjectionElem::UnwrapUnsafeBinder(_) => {}
+        }
+    }
+    path
 }
