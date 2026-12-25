@@ -291,7 +291,7 @@ fn is_modeled_primitive_boundary(fn_path: &str, key_api_regex: &KeyApiRegex) -> 
 /// Walks upward at most 8 levels looking for the first `Cargo.toml` with a
 /// `[workspace]` table. If `start_dir` is an isolated sub-project (i.e. excluded
 /// by `[workspace].exclude` or not included in `[workspace].members`), returns an
-/// empty set so isolated test crates (e.g. `bench/`, `real-bugs/`) do not pull
+/// empty set so isolated test crates (e.g. `bench/`) do not pull
 /// ancestor workspaces into their expansion set.
 pub fn discover_workspace_crates(start_dir: &Path) -> FxHashSet<String> {
     let mut cur = Some(start_dir);

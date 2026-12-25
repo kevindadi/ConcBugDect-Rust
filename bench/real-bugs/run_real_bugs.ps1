@@ -3,9 +3,9 @@
 Run ConcBugDect-Rust over the categorized real-bugs catalog on Windows.
 
 .EXAMPLE
-.\real-bugs\run_real_bugs.ps1
-.\real-bugs\run_real_bugs.ps1 double-lock
-.\real-bugs\run_real_bugs.ps1 -Filter rand-911 --out-dir tmp\real-bugs-results
+.\bench\real-bugs\run_real_bugs.ps1
+.\bench\real-bugs\run_real_bugs.ps1 double-lock
+.\bench\real-bugs\run_real_bugs.ps1 -Filter rand-911 --out-dir tmp\real-bugs-results
 #>
 
 [CmdletBinding()]
@@ -42,7 +42,7 @@ if ($TierFilter -notin @("all", "core", "stretch")) {
     throw "Invalid --tier value '$TierFilter' (expected: all, core, stretch)"
 }
 
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $CatalogPath = Join-Path $PSScriptRoot "catalog.toml"
 $EvalScript = Join-Path $PSScriptRoot "eval_sarif.py"
 

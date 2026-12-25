@@ -1,4 +1,4 @@
-# Real-World Concurrency Bug Suite (`real-bugs/`)
+# Real-World Concurrency Bug Suite (`bench/real-bugs/`)
 
 This directory contains a categorized collection of **39 real-world Rust concurrency bugs** (**39 entry-function binary drivers**) sourced from open-source GitHub issues/PRs, the [LockBud](https://github.com/BurtonQin/lockbud) benchmark, and the [RustSec Advisory Database](https://rustsec.org/).
 
@@ -14,7 +14,7 @@ The suite is aligned with ConcBugDect-Rust's **soundness-first, entry-function-o
 - **`stretch` (8 binary drivers across 3 categories)** — Low-level lock-free algorithms, memory-ordering defects, and unsound `unsafe` `Send`/`Sync` traits from RustSec. Tracked separately so out-of-scope UB gaps do not distort core protocol recall.
 
 ```text
-real-bugs/
+bench/real-bugs/
 ├── catalog.toml                  # schema_version = 3 manifest (39 cases: 31 core, 8 stretch)
 ├── eval_sarif.py                 # Strict SARIF evaluator (DETECTED_CLEAN vs DETECTED_NOISY)
 ├── run_real_bugs.ps1             # Windows PowerShell runner (binary drivers + --expand-crates)
@@ -53,23 +53,23 @@ Each case is a standalone Cargo binary package (carrying its own `[workspace]` t
 
 ```powershell
 # Windows PowerShell (all 39 binary drivers -> tmp/real-bugs-results/)
-.\real-bugs\run_real_bugs.ps1
+.\bench\real-bugs\run_real_bugs.ps1
 
 # Filter by tier, category, case ID, or fn_tag
-.\real-bugs\run_real_bugs.ps1 --tier core
-.\real-bugs\run_real_bugs.ps1 --tier stretch
-.\real-bugs\run_real_bugs.ps1 FN-F1
-.\real-bugs\run_real_bugs.ps1 channel-deadlock
+.\bench\real-bugs\run_real_bugs.ps1 --tier core
+.\bench\real-bugs\run_real_bugs.ps1 --tier stretch
+.\bench\real-bugs\run_real_bugs.ps1 FN-F1
+.\bench\real-bugs\run_real_bugs.ps1 channel-deadlock
 
 # Re-print summary breakdown (add --strict to fail on unexpected rules)
-python real-bugs/eval_sarif.py summarize --results tmp/real-bugs-results/results.json --strict
+python bench/real-bugs/eval_sarif.py summarize --results tmp/real-bugs-results/results.json --strict
 ```
 
 ```bash
 # Linux / macOS
-./real-bugs/run_real_bugs.sh
-./real-bugs/run_real_bugs.sh --tier core
-./real-bugs/run_real_bugs.sh cancel-safety
+./bench/real-bugs/run_real_bugs.sh
+./bench/real-bugs/run_real_bugs.sh --tier core
+./bench/real-bugs/run_real_bugs.sh cancel-safety
 ```
 
 ---
