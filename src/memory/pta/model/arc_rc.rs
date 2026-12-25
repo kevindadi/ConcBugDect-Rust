@@ -2,29 +2,17 @@
 //! pointee. Modeled as `dest ⊇ *arg` (a `Load`), which is sound: `dest` gains
 //! every object the source pointer can reach.
 
-extern crate rustc_hir;
-extern crate rustc_middle;
-
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
-
-use super::{CallModel, CallNodes};
+use super::{CallModel, CallNodes, CallSig};
 use crate::memory::ownership;
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 
 pub struct CloneModel;
 
 impl CallModel for CloneModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args == 1
-            && (ownership::is_arc_or_rc_clone(def_id, substs, tcx)
-                || ownership::is_ptr_read(def_id, tcx))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && (ownership::is_arc_or_rc_clone(sig.def_id, sig.substs, sig.tcx)
+                || ownership::is_ptr_read(sig.def_id, sig.tcx))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -45,14 +33,8 @@ impl CallModel for CloneModel {
 pub struct ArcRcDerefModel;
 
 impl CallModel for ArcRcDerefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args == 1 && ownership::is_arc_rc_deref(def_id, substs, tcx)
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1 && ownership::is_arc_rc_deref(sig.def_id, sig.substs, sig.tcx)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {

@@ -1,7 +1,5 @@
-use rustc_data_structures::fx::FxHashSet;
-
 use super::loc::LocId;
-use super::solver::PointsTo;
+use super::solver::{PointsTo, PtsSet};
 
 /// Read-only query facade over a solved points-to relation.
 ///
@@ -16,15 +14,13 @@ impl PointsToResult {
         Self { pts }
     }
 
-    pub fn points_to(&self, n: LocId) -> &FxHashSet<LocId> {
+    pub fn points_to(&self, n: LocId) -> &PtsSet {
         self.pts.points_to(n)
     }
 
     /// Two nodes may alias if their points-to sets intersect.
     pub fn may_alias(&self, a: LocId, b: LocId) -> bool {
-        let pa = self.pts.points_to(a);
-        let pb = self.pts.points_to(b);
-        !pa.is_disjoint(pb)
+        self.pts.may_alias(a, b)
     }
 
     pub fn raw(&self) -> &PointsTo {

@@ -2,27 +2,15 @@
 //! container. Modeled as `dest ⊇ container` (a `Copy`), matching the legacy
 //! analysis behavior.
 
-extern crate rustc_hir;
-extern crate rustc_middle;
-
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
-
-use super::{CallModel, CallNodes};
+use super::{CallModel, CallNodes, CallSig};
 use crate::memory::ownership;
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 
 pub struct IndexModel;
 
 impl CallModel for IndexModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args == 2 && ownership::is_index(def_id, tcx)
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && ownership::is_index(sig.def_id, sig.tcx)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {

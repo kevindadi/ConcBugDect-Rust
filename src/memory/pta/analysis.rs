@@ -27,7 +27,7 @@ use super::interproc::FuncMap;
 use super::loc::{AbstractLoc, CiKey, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
 use super::result::PointsToResult;
-use super::solver::Solver;
+use super::solver::SolverState;
 use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 
@@ -108,6 +108,11 @@ pub struct PointerAnalysis<'tcx> {
     model_cache: FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     /// Cached `tcx.def_path_str(def_id)` strings.
     def_path_cache: FxHashMap<DefId, Rc<str>>,
+    /// Persistent incremental Andersen solver state reused across indirect/virtual
+    /// call fixed-point rounds and CallGraph expansion passes.
+    solver: SolverState,
+    /// Number of constraints already ingested into `solver`.
+    synced_constraints: usize,
     expansion_policy: CrateExpansionPolicy,
 }
 
@@ -160,6 +165,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
             leaf_cache: FxHashMap::default(),
             model_cache: FxHashMap::default(),
             def_path_cache: FxHashMap::default(),
+            solver: SolverState::default(),
+            synced_constraints: 0,
             expansion_policy,
         }
     }
@@ -652,15 +659,23 @@ impl<'tcx> PointerAnalysis<'tcx> {
         self.registry.apply_unknown(&nodes, &mut self.constraints);
     }
 
+    fn solve_incremental(&mut self) {
+        let new_cs = self.constraints.slice_from(self.synced_constraints);
+        self.solver.add_constraints(new_cs, self.arena.loc_count());
+        self.synced_constraints = self.constraints.len();
+        self.solver.solve(&mut self.arena);
+    }
+
     /// Solve the accumulated constraints and return a query facade.
     ///
     /// Resolves indirect (`fn` ptr / closure) and virtual (`&dyn Trait` / `Box<dyn Trait>`)
-    /// call targets iteratively up to fixed point. Callers running an outer
-    /// CallGraph+PTA expansion loop should invoke [`Self::finalize_unresolved_virtual_fallbacks`]
-    /// once expansion converges so unresolved virtual sites receive sound `UnknownModel`
-    /// fallback without prematurely polluting later expansion rounds.
+    /// call targets iteratively up to fixed point using the persistent incremental
+    /// [`SolverState`]. Callers running an outer CallGraph+PTA expansion loop should
+    /// invoke [`Self::finalize_unresolved_virtual_fallbacks`] once expansion converges
+    /// so unresolved virtual sites receive sound `UnknownModel` fallback without
+    /// prematurely polluting later expansion rounds.
     pub fn solve(&mut self) -> PointsToResult {
-        let mut pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+        self.solve_incremental();
 
         for _round in 0..16 {
             let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
@@ -671,11 +686,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     continue;
                 };
                 let mut resolved_insts: Vec<Instance<'tcx>> = Vec::new();
-                for &pt in pts.points_to(cnode) {
+                for pt in self.solver.points_to(cnode).iter() {
                     if let Some(&inst) = self.fn_targets.get(&self.arena.ci_key(pt)) {
                         resolved_insts.push(inst);
                     }
-                    for &pt2 in pts.points_to(pt) {
+                    for pt2 in self.solver.points_to(pt).iter() {
                         if let Some(&inst) = self.fn_targets.get(&self.arena.ci_key(pt2)) {
                             resolved_insts.push(inst);
                         }
@@ -724,7 +739,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 let mut obj_concrete_tys: FxHashMap<CiKey, SmallVec<[(Ty<'tcx>, Ty<'tcx>); 2]>> =
                     FxHashMap::default();
                 for &(src_loc, concrete_ty, dyn_ty) in &self.unsize_sites {
-                    for &pt in pts.points_to(src_loc) {
+                    for pt in self.solver.points_to(src_loc).iter() {
                         let ck = self.arena.ci_key(pt);
                         let entry = obj_concrete_tys.entry(ck).or_default();
                         if !entry.contains(&(concrete_ty, dyn_ty)) {
@@ -754,9 +769,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             }
                         }
                     };
-                    for &pt in pts.points_to(vc.recv_node) {
+                    for pt in self.solver.points_to(vc.recv_node).iter() {
                         consider_obj(self.arena.ci_key(pt));
-                        for &pt2 in pts.points_to(pt) {
+                        for pt2 in self.solver.points_to(pt).iter() {
                             consider_obj(self.arena.ci_key(pt2));
                         }
                     }
@@ -827,9 +842,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
             if !new_targets.is_empty() {
                 self.build_queue(new_targets);
             }
-            pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+            self.solve_incremental();
         }
 
+        let pts = self.solver.snapshot();
         self.rebuild_value_flow_succ(&pts);
         PointsToResult::new(pts)
     }
@@ -851,7 +867,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
         if !added {
             return None;
         }
-        let pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+        self.solve_incremental();
+        let pts = self.solver.snapshot();
         self.rebuild_value_flow_succ(&pts);
         Some(PointsToResult::new(pts))
     }
@@ -871,7 +888,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     value_flow_succ.entry(src).or_default().insert(dst);
                 }
                 Constraint::Store { dst, src } => {
-                    for &storage in pts.points_to(dst) {
+                    for storage in pts.points_to(dst).iter() {
                         value_flow_succ.entry(src).or_default().insert(storage);
                     }
                 }
@@ -905,14 +922,14 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let mut out: Vec<Instance<'tcx>> = Vec::new();
         let mut seen: FxHashSet<Instance<'tcx>> = FxHashSet::default();
         for node in self.var_nodes(caller, local) {
-            for &pt in result.points_to(node) {
+            for pt in result.points_to(node).iter() {
                 let ck1 = self.arena.ci_key(pt);
                 if let Some(&inst) = self.fn_targets.get(&ck1)
                     && seen.insert(inst)
                 {
                     out.push(inst);
                 }
-                for &pt2 in result.points_to(pt) {
+                for pt2 in result.points_to(pt).iter() {
                     let ck2 = self.arena.ci_key(pt2);
                     if let Some(&inst) = self.fn_targets.get(&ck2)
                         && seen.insert(inst)
@@ -948,7 +965,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
     ) -> FxHashSet<CiKey> {
         let mut keys = FxHashSet::default();
         for node in self.var_nodes(instance, local) {
-            for &pointee in result.points_to(node) {
+            for pointee in result.points_to(node).iter() {
                 keys.insert(self.arena.ci_key(pointee));
             }
         }
@@ -1007,7 +1024,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             SmallVec::from_slice(self.arena.var_empty_locs(func, local));
         let mut base_pointees: Vec<LocId> = Vec::new();
         for &id in &base_nodes {
-            base_pointees.extend(result.points_to(id).iter().copied());
+            base_pointees.extend(result.points_to(id).iter());
         }
 
         match field_path {
@@ -1018,7 +1035,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             result
                                 .points_to(projected)
                                 .iter()
-                                .map(|&p| self.arena.ci_key(p)),
+                                .map(|p| self.arena.ci_key(p)),
                         );
                     }
                 }
@@ -1029,7 +1046,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             result
                                 .points_to(projected)
                                 .iter()
-                                .map(|&p| self.arena.ci_key(p)),
+                                .map(|p| self.arena.ci_key(p)),
                         );
                     }
                 }
@@ -1102,7 +1119,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let mut out = FxHashSet::default();
         for &loc in &self.summary_nodes {
             out.insert(self.arena.ci_key(loc));
-            for &pt in result.points_to(loc) {
+            for pt in result.points_to(loc).iter() {
                 out.insert(self.arena.ci_key(pt));
             }
         }
@@ -1183,18 +1200,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
     /// Render the solved points-to relation as a deterministic, human-readable
     /// report. Used for differential comparison against the legacy engine.
     pub fn format_report(&self, result: &PointsToResult) -> String {
-        let mut entries: Vec<(LocId, Vec<LocId>)> = result
-            .raw()
-            .raw()
-            .iter()
-            .filter(|(_, set)| !set.is_empty())
-            .map(|(node, set)| {
-                let mut pointees: Vec<LocId> = set.iter().copied().collect();
-                pointees.sort_unstable();
-                (*node, pointees)
-            })
-            .collect();
-        entries.sort_unstable_by_key(|(node, _)| *node);
+        let entries: Vec<(LocId, &super::solver::PtsSet)> =
+            result.raw().iter_non_empty().collect();
 
         let mut out = String::from("=== PTA Points-To Report (new engine) ===\n");
         out.push_str(&format!("total-locs: {}\n", self.arena.loc_count()));
@@ -1202,7 +1209,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         out.push_str(&format!("nodes-with-pointees: {}\n", entries.len()));
         for (node, pointees) in &entries {
             let lhs = self.fmt_loc(*node);
-            let rhs: Vec<String> = pointees.iter().map(|p| self.fmt_loc(*p)).collect();
+            let rhs: Vec<String> = pointees.iter().map(|p| self.fmt_loc(p)).collect();
             out.push_str(&format!("  {} -> {{ {} }}\n", lhs, rhs.join(", ")));
         }
         out.push_str("=== End ===\n");

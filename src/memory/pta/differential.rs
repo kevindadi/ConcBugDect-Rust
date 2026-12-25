@@ -133,7 +133,7 @@ mod tests {
         let watch = [dest, arg_ptr, heap, pointee];
         assert!(points_to_is_superset(&baseline, &candidate, &watch));
         assert!(alias_relation_is_superset(&baseline, &candidate, &watch));
-        assert!(candidate.points_to(dest).contains(&heap));
+        assert!(candidate.points_to(dest).contains(heap));
     }
 
     #[test]
@@ -170,7 +170,7 @@ mod tests {
         let result = solve(&cs, arena.loc_count());
 
         assert!(result.may_alias(p0, p1));
-        assert!(result.points_to(p0).contains(&arr_idx));
+        assert!(result.points_to(p0).contains(arr_idx));
     }
 
     #[test]
@@ -201,8 +201,8 @@ mod tests {
         });
         let result = solve(&cs, 7);
 
-        assert!(result.points_to(dest).contains(&heap));
-        assert!(result.points_to(ret).contains(&heap));
+        assert!(result.points_to(dest).contains(heap));
+        assert!(result.points_to(ret).contains(heap));
     }
 
     #[test]
@@ -214,7 +214,7 @@ mod tests {
         cs.add(Constraint::Copy { dst: c, src: b });
         let mut arena = crate::memory::pta::loc::LocArena::default();
         let pts = Solver::new(4).solve(&cs, &mut arena);
-        assert!(pts.points_to(c).contains(&obj));
+        assert!(pts.points_to(c).contains(obj));
     }
 
     use super::super::context::{CallSite, Context, ContextPolicy, KCallSite};
@@ -295,8 +295,8 @@ mod tests {
         let s1 = result.points_to(dest1);
         let s2 = result.points_to(dest2);
         // Each dest must keep its own heap (soundness for both k).
-        assert!(s1.contains(&ha));
-        assert!(s2.contains(&hb));
+        assert!(s1.contains(ha));
+        assert!(s2.contains(hb));
         s1.is_disjoint(s2)
     }
 
@@ -340,8 +340,8 @@ mod tests {
         }
         let pts = Solver::new(0).solve(&cs, &mut a);
         // Both receivers must contain the SAME object field O·0.
-        assert!(pts.points_to(r_a).contains(&o_f0));
-        assert!(pts.points_to(r_b).contains(&o_f0));
+        assert!(pts.points_to(r_a).contains(o_f0));
+        assert!(pts.points_to(r_b).contains(o_f0));
         // And therefore share a pointee (the alias-query basis).
         assert!(!pts.points_to(r_a).is_disjoint(pts.points_to(r_b)));
     }

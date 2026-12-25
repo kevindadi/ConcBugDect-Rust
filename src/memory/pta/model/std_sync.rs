@@ -7,14 +7,9 @@
 //! and lock/guard/RefCell/OnceLock/LazyLock accessors (`SyncLockAndDerefModel`) emit
 //! `Copy + Load`, avoiding spurious transitive `Load` chains in the solver.
 
-extern crate rustc_hir;
-extern crate rustc_middle;
-
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
 use smallvec::SmallVec;
 
-use super::{CallModel, CallNodes};
+use super::{CallModel, CallNodes, CallSig};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 use crate::memory::pta::loc::LocId;
 
@@ -479,14 +474,8 @@ fn is_std_iter_next_path(path: &str, first_subst_ty: Option<&str>) -> bool {
 pub struct SyncValueNewModel;
 
 impl CallModel for SyncValueNewModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        _n_args: usize,
-    ) -> bool {
-        is_sync_value_new_path(&tcx.def_path_str(def_id))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        is_sync_value_new_path(sig.path)
     }
 
     fn emit(&self, _nodes: &CallNodes, _out: &mut ConstraintSet) {}
@@ -499,14 +488,8 @@ impl CallModel for SyncValueNewModel {
 pub struct SyncContainerNewModel;
 
 impl CallModel for SyncContainerNewModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        _n_args: usize,
-    ) -> bool {
-        is_sync_container_new_path(&tcx.def_path_str(def_id))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        is_sync_container_new_path(sig.path)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -530,18 +513,11 @@ impl CallModel for SyncContainerNewModel {
 pub struct TransparentWrapperCopyModel;
 
 impl CallModel for TransparentWrapperCopyModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        if n_args < 1 {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args < 1 {
             return false;
         }
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_transparent_wrapper_copy_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+        is_transparent_wrapper_copy_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -560,18 +536,11 @@ impl CallModel for TransparentWrapperCopyModel {
 pub struct PointerRefDerefModel;
 
 impl CallModel for PointerRefDerefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        if n_args < 1 {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args < 1 {
             return false;
         }
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_pointer_ref_deref_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+        is_pointer_ref_deref_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -590,18 +559,11 @@ impl CallModel for PointerRefDerefModel {
 pub struct SyncLockAndDerefModel;
 
 impl CallModel for SyncLockAndDerefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        if n_args < 1 {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args < 1 {
             return false;
         }
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_sync_lock_or_deref_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+        is_sync_lock_or_deref_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -623,14 +585,8 @@ impl CallModel for SyncLockAndDerefModel {
 pub struct CondvarWaitModel;
 
 impl CallModel for CondvarWaitModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args >= 2 && is_condvar_wait_path(&tcx.def_path_str(def_id))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 2 && is_condvar_wait_path(sig.path)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -651,15 +607,8 @@ impl CallModel for CondvarWaitModel {
 pub struct CellSetModel;
 
 impl CallModel for CellSetModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_plain_cell(&path) && method_of(&path) == "set"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_plain_cell(sig.path) && method_of(sig.path) == "set"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -678,15 +627,8 @@ impl CallModel for CellSetModel {
 pub struct CellReplaceModel;
 
 impl CallModel for CellReplaceModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_plain_cell(&path) && method_of(&path) == "replace"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_plain_cell(sig.path) && method_of(sig.path) == "replace"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -709,15 +651,10 @@ impl CallModel for CellReplaceModel {
 pub struct CellGetTakeModel;
 
 impl CallModel for CellGetTakeModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 1 && is_plain_cell(&path) && matches!(method_of(&path), "get" | "take")
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && is_plain_cell(sig.path)
+            && matches!(method_of(sig.path), "get" | "take")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -734,15 +671,8 @@ impl CallModel for CellGetTakeModel {
 pub struct CellSwapModel;
 
 impl CallModel for CellSwapModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_plain_cell(&path) && method_of(&path) == "swap"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_plain_cell(sig.path) && method_of(sig.path) == "swap"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -777,15 +707,8 @@ impl CallModel for CellSwapModel {
 pub struct CollectionNewModel;
 
 impl CallModel for CollectionNewModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        _n_args: usize,
-    ) -> bool {
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_collection_new_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        is_collection_new_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -806,18 +729,11 @@ impl CallModel for CollectionNewModel {
 pub struct ContainerIterCreateModel;
 
 impl CallModel for ContainerIterCreateModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        if n_args != 1 {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args != 1 {
             return false;
         }
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_container_iter_create_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+        is_container_iter_create_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -842,21 +758,15 @@ impl CallModel for ContainerIterCreateModel {
 pub struct VecPushModel;
 
 impl CallModel for VecPushModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        let method = method_of(&path);
-        if is_vec_path(&path) {
-            return (n_args == 2 && method == "push") || (n_args == 3 && method == "insert");
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        let method = method_of(sig.path);
+        if is_vec_path(sig.path) {
+            return (sig.n_args == 2 && method == "push")
+                || (sig.n_args == 3 && method == "insert");
         }
-        if is_vec_deque_path(&path) {
-            return (n_args == 2 && matches!(method, "push_back" | "push_front"))
-                || (n_args == 3 && method == "insert");
+        if is_vec_deque_path(sig.path) {
+            return (sig.n_args == 2 && matches!(method, "push_back" | "push_front"))
+                || (sig.n_args == 3 && method == "insert");
         }
         false
     }
@@ -882,15 +792,8 @@ impl CallModel for VecPushModel {
 pub struct MapInsertModel;
 
 impl CallModel for MapInsertModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 3 && is_map_path(&path) && method_of(&path) == "insert"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 3 && is_map_path(sig.path) && method_of(sig.path) == "insert"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -917,6 +820,10 @@ impl CallModel for MapInsertModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -927,15 +834,8 @@ impl CallModel for MapInsertModel {
 pub struct MapTryInsertModel;
 
 impl CallModel for MapTryInsertModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 3 && is_map_path(&path) && method_of(&path) == "try_insert"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 3 && is_map_path(sig.path) && method_of(sig.path) == "try_insert"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -960,6 +860,10 @@ impl CallModel for MapTryInsertModel {
                 });
             }
         }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
     }
 
     fn needs_container_elem_addr(&self) -> bool {
@@ -975,15 +879,10 @@ impl CallModel for MapTryInsertModel {
 pub struct MapGetRefModel;
 
 impl CallModel for MapGetRefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_map_path(&path) && matches!(method_of(&path), "get" | "get_mut")
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_map_path(sig.path)
+            && matches!(method_of(sig.path), "get" | "get_mut")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1004,6 +903,10 @@ impl CallModel for MapGetRefModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -1014,15 +917,8 @@ impl CallModel for MapGetRefModel {
 pub struct MapRemoveModel;
 
 impl CallModel for MapRemoveModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_map_path(&path) && method_of(&path) == "remove"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_map_path(sig.path) && method_of(sig.path) == "remove"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1043,6 +939,10 @@ impl CallModel for MapRemoveModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -1055,15 +955,8 @@ impl CallModel for MapRemoveModel {
 pub struct MapEntryModel;
 
 impl CallModel for MapEntryModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2 && is_map_path(&path) && method_of(&path) == "entry"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_map_path(sig.path) && method_of(sig.path) == "entry"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1084,6 +977,10 @@ impl CallModel for MapEntryModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -1094,18 +991,11 @@ impl CallModel for MapEntryModel {
 pub struct MapEntryOrInsertModel;
 
 impl CallModel for MapEntryOrInsertModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2
-            && is_map_entry_type_path(&path)
-            && ((path.contains("::Entry::") && method_of(&path) == "or_insert")
-                || (path.contains("::VacantEntry::") && method_of(&path) == "insert"))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_map_entry_type_path(sig.path)
+            && ((sig.path.contains("::Entry::") && method_of(sig.path) == "or_insert")
+                || (sig.path.contains("::VacantEntry::") && method_of(sig.path) == "insert"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1131,18 +1021,11 @@ impl CallModel for MapEntryOrInsertModel {
 pub struct MapEntryOrInsertWithModel;
 
 impl CallModel for MapEntryOrInsertWithModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2
-            && is_map_entry_type_path(&path)
-            && path.contains("::Entry::")
-            && matches!(method_of(&path), "or_insert_with" | "or_insert_with_key")
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_map_entry_type_path(sig.path)
+            && sig.path.contains("::Entry::")
+            && matches!(method_of(sig.path), "or_insert_with" | "or_insert_with_key")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1166,18 +1049,11 @@ impl CallModel for MapEntryOrInsertWithModel {
 pub struct MapEntryPassThroughModel;
 
 impl CallModel for MapEntryPassThroughModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 1
-            && is_map_entry_type_path(&path)
-            && ((path.contains("::Entry::") && method_of(&path) == "or_default")
-                || (path.contains("::OccupiedEntry::") && method_of(&path) == "into_mut"))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && is_map_entry_type_path(sig.path)
+            && ((sig.path.contains("::Entry::") && method_of(sig.path) == "or_default")
+                || (sig.path.contains("::OccupiedEntry::") && method_of(sig.path) == "into_mut"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1196,18 +1072,11 @@ impl CallModel for MapEntryPassThroughModel {
 pub struct OccupiedEntryRefModel;
 
 impl CallModel for OccupiedEntryRefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 1
-            && is_map_entry_type_path(&path)
-            && path.contains("::OccupiedEntry::")
-            && matches!(method_of(&path), "get" | "get_mut" | "remove")
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && is_map_entry_type_path(sig.path)
+            && sig.path.contains("::OccupiedEntry::")
+            && matches!(method_of(sig.path), "get" | "get_mut" | "remove")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1226,18 +1095,11 @@ impl CallModel for OccupiedEntryRefModel {
 pub struct OccupiedEntryInsertModel;
 
 impl CallModel for OccupiedEntryInsertModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        let path = tcx.def_path_str(def_id);
-        n_args == 2
-            && is_map_entry_type_path(&path)
-            && path.contains("::OccupiedEntry::")
-            && method_of(&path) == "insert"
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_map_entry_type_path(sig.path)
+            && sig.path.contains("::OccupiedEntry::")
+            && method_of(sig.path) == "insert"
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1267,14 +1129,8 @@ impl CallModel for OccupiedEntryInsertModel {
 pub struct SliceOrDequeGetRefModel;
 
 impl CallModel for SliceOrDequeGetRefModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args >= 1 && is_slice_or_deque_get_ref_path(&tcx.def_path_str(def_id))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 1 && is_slice_or_deque_get_ref_path(sig.path)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1292,6 +1148,10 @@ impl CallModel for SliceOrDequeGetRefModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -1302,14 +1162,8 @@ impl CallModel for SliceOrDequeGetRefModel {
 pub struct VecPopModel;
 
 impl CallModel for VecPopModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args == 1 && is_vec_or_deque_pop_path(&tcx.def_path_str(def_id))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1 && is_vec_or_deque_pop_path(sig.path)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1327,6 +1181,10 @@ impl CallModel for VecPopModel {
         }
     }
 
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
@@ -1341,18 +1199,11 @@ impl CallModel for VecPopModel {
 pub struct StdIteratorNextModel;
 
 impl CallModel for StdIteratorNextModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        if n_args != 1 {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args != 1 {
             return false;
         }
-        let first_ty = substs.iter().next().map(|a| format!("{:?}", a));
-        is_std_iter_next_path(&tcx.def_path_str(def_id), first_ty.as_deref())
+        is_std_iter_next_path(sig.path, sig.first_subst_arg())
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1371,6 +1222,10 @@ impl CallModel for StdIteratorNextModel {
             out.add(Constraint::Copy { dst, src: elem_ref });
             out.add(Constraint::Load { dst, src: elem_ref });
         }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
     }
 
     fn needs_deref_arg0(&self) -> bool {
@@ -1513,10 +1368,10 @@ mod tests {
         );
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(res.points_to(outer).contains(&outer_heap));
-        assert!(!res.points_to(outer).contains(&inner_heap));
-        assert!(res.points_to(guard).contains(&outer_heap));
-        assert!(res.points_to(guard).contains(&inner_heap));
+        assert!(res.points_to(outer).contains(outer_heap));
+        assert!(!res.points_to(outer).contains(inner_heap));
+        assert!(res.points_to(guard).contains(outer_heap));
+        assert!(res.points_to(guard).contains(inner_heap));
     }
 
     #[test]
@@ -1620,7 +1475,7 @@ mod tests {
         );
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(res.points_to(out_b).contains(&target));
+        assert!(res.points_to(out_b).contains(target));
 
         let mut repl_cs = ConstraintSet::default();
         CellReplaceModel.emit(
@@ -1751,7 +1606,7 @@ mod tests {
         );
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(res.points_to(item_f0).contains(&elem_obj));
+        assert!(res.points_to(item_f0).contains(elem_obj));
     }
 
     #[test]
@@ -1998,16 +1853,16 @@ mod tests {
         );
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(res.points_to(cloned_arc).contains(&arc_heap));
-        assert!(res.points_to(opt_remove_f0).contains(&arc_heap));
-        assert!(res.points_to(opt_remove_f0).contains(&new_arc_heap));
-        assert!(res.points_to(opt_remove_f0).contains(&entry_arc_heap));
-        assert!(!res.points_to(opt_remove_f0).contains(&unrelated_heap));
+        assert!(res.points_to(cloned_arc).contains(arc_heap));
+        assert!(res.points_to(opt_remove_f0).contains(arc_heap));
+        assert!(res.points_to(opt_remove_f0).contains(new_arc_heap));
+        assert!(res.points_to(opt_remove_f0).contains(entry_arc_heap));
+        assert!(!res.points_to(opt_remove_f0).contains(unrelated_heap));
         // Moved-map `.values()` iteration still yields `arc_heap`:
-        assert!(res.points_to(vals_next_f0).contains(&arc_heap));
+        assert!(res.points_to(vals_next_f0).contains(arc_heap));
         // `entry().or_insert(entry_arc)` must NOT corrupt `arc_heap` or create self-loop on `entry_arc_heap`:
-        assert!(!res.points_to(arc_heap).contains(&entry_arc_heap));
-        assert!(!res.points_to(entry_arc_heap).contains(&entry_arc_heap));
+        assert!(!res.points_to(arc_heap).contains(entry_arc_heap));
+        assert!(!res.points_to(entry_arc_heap).contains(entry_arc_heap));
 
         // `Arc<Mutex<HashMap<K, Arc<Mutex<V>>>>>` outer-vs-inner lock isolation for BOTH `.get()` AND `.values()`:
         let outer_mu = arena.heap(AllocSite { func: 0, bb: 5, idx: 1 }, empty);
@@ -2105,11 +1960,11 @@ mod tests {
             &mut cs2,
         );
         let res2 = Solver::new(arena.loc_count()).solve(&cs2, &mut arena);
-        assert!(res2.points_to(inner_deref).contains(&arc_heap));
-        assert!(!res2.points_to(inner_deref).contains(&outer_mu));
-        assert!(!res2.points_to(outer_mu).contains(&arc_heap));
-        assert!(res2.points_to(g_vals_item_f0).contains(&arc_heap));
-        assert!(!res2.points_to(g_vals_item_f0).contains(&outer_mu));
+        assert!(res2.points_to(inner_deref).contains(arc_heap));
+        assert!(!res2.points_to(inner_deref).contains(outer_mu));
+        assert!(!res2.points_to(outer_mu).contains(arc_heap));
+        assert!(res2.points_to(g_vals_item_f0).contains(arc_heap));
+        assert!(!res2.points_to(g_vals_item_f0).contains(outer_mu));
     }
 
     #[test]

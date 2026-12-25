@@ -1538,21 +1538,30 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     .model_cache
                     .entry((def_id, substs, arg_nodes.len()))
                     .or_insert_with(|| {
-                        registry.find_model_index(self.tcx, def_id, substs, arg_nodes.len())
+                        registry.find_model_index_with_path(
+                            self.tcx,
+                            def_id,
+                            &def_path,
+                            substs,
+                            arg_nodes.len(),
+                        )
                     })
             };
             if let Some(idx) = model_idx {
-                let (dest_field0, dest_field0_1, f0_path, f0_1_path) = {
-                    let empty = self.arena.empty_path();
-                    let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
-                    let f0_1 = self.arena.extend_path(f0, ProjElem::Field(1));
-                    (
-                        self.arena.project(dest, f0),
-                        self.arena.project(dest, f0_1),
-                        f0,
-                        f0_1,
-                    )
-                };
+                let (dest_field0, dest_field0_1, f0_path, f0_1_path) =
+                    if registry.needs_dest_fields(idx) {
+                        let empty = self.arena.empty_path();
+                        let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                        let f0_1 = self.arena.extend_path(f0, ProjElem::Field(1));
+                        (
+                            self.arena.project(dest, f0),
+                            self.arena.project(dest, f0_1),
+                            Some(f0),
+                            Some(f0_1),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
                 let container_elem_addr = if registry.needs_container_elem_addr(idx)
                     && let Some(Some(container_arg)) = arg_nodes.first().copied()
                 {
@@ -1603,24 +1612,24 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 };
                 registry.emit_by_index(idx, &nodes, self.constraints);
                 if let Some(addr) = dest_proj_addr {
-                    if let Some(f0) = nodes.dest_field0 {
+                    if let (Some(f0), Some(f0_p)) = (nodes.dest_field0, f0_path) {
                         let addr_f0 = self.walk().fresh();
                         self.constraints.add(Constraint::Offset {
                             dst: addr_f0,
                             src: addr,
-                            suffix: f0_path,
+                            suffix: f0_p,
                         });
                         self.constraints.add(Constraint::Store {
                             dst: addr_f0,
                             src: f0,
                         });
                     }
-                    if let Some(f0_1) = nodes.dest_field0_1 {
+                    if let (Some(f0_1), Some(f0_1_p)) = (nodes.dest_field0_1, f0_1_path) {
                         let addr_f0_1 = self.walk().fresh();
                         self.constraints.add(Constraint::Offset {
                             dst: addr_f0_1,
                             src: addr,
-                            suffix: f0_1_path,
+                            suffix: f0_1_p,
                         });
                         self.constraints.add(Constraint::Store {
                             dst: addr_f0_1,
@@ -1773,7 +1782,7 @@ mod place_tests {
             f0,
         );
         let pts = Solver::new(0).solve(&cs, &mut arena);
-        assert!(pts.points_to(r).contains(&o_f0));
+        assert!(pts.points_to(r).contains(o_f0));
     }
 
     #[test]
@@ -1823,8 +1832,8 @@ mod place_tests {
         );
         let pts = Solver::new(0).solve(&cs, &mut arena);
         // dest points at the heap, and heap.0 carries the lock (shared content).
-        assert!(pts.points_to(dest).contains(&heap));
-        assert!(pts.points_to(heap_f0).contains(&lock));
+        assert!(pts.points_to(dest).contains(heap));
+        assert!(pts.points_to(heap_f0).contains(lock));
         // Base slot also copies `value` into `heap` so scalar / by-value
         // primitives (empty path) connect to `heap` via value-flow.
         assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: heap, src: value }));
@@ -1973,30 +1982,27 @@ mod place_tests {
 
         // Verify: closure's field 0 points to lock0 (through struct_f0)
         assert!(
-            pts.points_to(clo_f0).contains(&lock0),
+            pts.points_to(clo_f0).contains(lock0),
             "closure field 0 should point to lock0 (struct's mu)"
         );
 
         // Verify: closure's field 1 points to lock1
         assert!(
-            pts.points_to(clo_f1).contains(&lock1),
+            pts.points_to(clo_f1).contains(lock1),
             "closure field 1 should point to lock1 (struct's rw1)"
         );
 
         // Verify: closure's field 2 points to lock2
         assert!(
-            pts.points_to(clo_f2).contains(&lock2),
+            pts.points_to(clo_f2).contains(lock2),
             "closure field 2 should point to lock2 (struct's rw2)"
         );
 
         // All fields should point to DISTINCT locks (not the same)
         // This is the key property that fixes the 6-lock bug
-        let pts_to_f0: std::collections::HashSet<_> =
-            pts.points_to(clo_f0).iter().copied().collect();
-        let pts_to_f1: std::collections::HashSet<_> =
-            pts.points_to(clo_f1).iter().copied().collect();
-        let pts_to_f2: std::collections::HashSet<_> =
-            pts.points_to(clo_f2).iter().copied().collect();
+        let pts_to_f0: std::collections::HashSet<_> = pts.points_to(clo_f0).iter().collect();
+        let pts_to_f1: std::collections::HashSet<_> = pts.points_to(clo_f1).iter().collect();
+        let pts_to_f2: std::collections::HashSet<_> = pts.points_to(clo_f2).iter().collect();
 
         assert!(
             pts_to_f0.is_disjoint(&pts_to_f1),
@@ -2065,7 +2071,7 @@ mod place_tests {
             .place_value(4, &[ProjKind::Deref, ProjKind::Field(0)]);
         let pts = Solver::new(0).solve(&cs, &mut arena);
         assert!(
-            pts.points_to(out_ptr).contains(&alloc_rc),
+            pts.points_to(out_ptr).contains(alloc_rc),
             "field-wise store through &mut deref must survive into downcast/field read"
         );
     }

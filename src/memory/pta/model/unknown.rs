@@ -4,25 +4,13 @@
 //! alias any pointer argument (`dest ⊇ arg`). Write-through `&mut` arguments
 //! under the conservative alias policy is layered on in a later task.
 
-extern crate rustc_hir;
-extern crate rustc_middle;
-
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
-
-use super::{CallModel, CallNodes};
+use super::{CallModel, CallNodes, CallSig};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 
 pub struct UnknownModel;
 
 impl CallModel for UnknownModel {
-    fn matches<'tcx>(
-        &self,
-        _tcx: TyCtxt<'tcx>,
-        _def_id: DefId,
-        _substs: GenericArgs<'tcx>,
-        _n_args: usize,
-    ) -> bool {
+    fn matches<'tcx>(&self, _sig: &CallSig<'_, 'tcx>) -> bool {
         true
     }
 
@@ -154,8 +142,8 @@ mod tests {
         });
 
         let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(pts.points_to(out_slot).contains(&target_obj));
-        assert!(pts.points_to(loaded_out).contains(&target_obj));
+        assert!(pts.points_to(out_slot).contains(target_obj));
+        assert!(pts.points_to(loaded_out).contains(target_obj));
     }
 
     #[test]
@@ -190,7 +178,7 @@ mod tests {
         model.emit(&nodes, &mut cs);
         let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
         assert!(
-            pts.points_to(out_slot).contains(&fresh_heap),
+            pts.points_to(out_slot).contains(fresh_heap),
             "1-arg &mut *mut T unknown call must write fresh_heap into *out"
         );
     }

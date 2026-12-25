@@ -31,4 +31,4 @@ pub use context::{CallSite, Context, ContextPolicy, KCallSite};
 pub use loc::{AbstractLoc, AllocSite, CiKey, ContextId, FieldPath, LocArena, LocId, ProjElem};
 pub use model::{CallModel, CallNodes, ModelRegistry};
 pub use result::PointsToResult;
-pub use solver::{PointsTo, Solver};
+pub use solver::{PointsTo, PtsSet, Solver, SolverState};

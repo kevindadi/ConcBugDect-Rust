@@ -1,22 +1,11 @@
 //! `AtomicPtr::{store, load, swap}` models: propagate stored pointers through
 //! both direct value nodes (`Copy`) and pointee cell locations (`Store`/`Load`).
 
-extern crate rustc_hir;
-extern crate rustc_middle;
-
-use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
-
-use super::{CallModel, CallNodes};
+use super::{CallModel, CallNodes, CallSig};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 
-fn is_atomic_ptr_method<'tcx>(
-    def_id: DefId,
-    substs: GenericArgs<'tcx>,
-    tcx: TyCtxt<'tcx>,
-    method_suffix: &str,
-) -> bool {
-    let path = tcx.def_path_str_with_args(def_id, substs);
+#[inline]
+fn is_atomic_ptr_method(path: &str, method_suffix: &str) -> bool {
     (path.starts_with("std::sync::atomic::AtomicPtr::")
         || path.starts_with("core::sync::atomic::AtomicPtr::"))
         && path.ends_with(method_suffix)
@@ -25,14 +14,8 @@ fn is_atomic_ptr_method<'tcx>(
 pub struct AtomicPtrStoreModel;
 
 impl CallModel for AtomicPtrStoreModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        n_args == 3 && is_atomic_ptr_method(def_id, substs, tcx, "::store")
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 3 && is_atomic_ptr_method(sig.path, "::store")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -54,15 +37,9 @@ impl CallModel for AtomicPtrStoreModel {
 pub struct AtomicPtrLoadModel;
 
 impl CallModel for AtomicPtrLoadModel {
-    fn matches<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        def_id: DefId,
-        substs: GenericArgs<'tcx>,
-        n_args: usize,
-    ) -> bool {
-        (n_args == 2 && is_atomic_ptr_method(def_id, substs, tcx, "::load"))
-            || (n_args == 3 && is_atomic_ptr_method(def_id, substs, tcx, "::swap"))
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        (sig.n_args == 2 && is_atomic_ptr_method(sig.path, "::load"))
+            || (sig.n_args == 3 && is_atomic_ptr_method(sig.path, "::swap"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -179,6 +156,6 @@ mod tests {
         AtomicPtrLoadModel.emit(&load_nodes, &mut cs);
 
         let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(pts.points_to(loaded_ptr).contains(&target_obj));
+        assert!(pts.points_to(loaded_ptr).contains(target_obj));
     }
 }

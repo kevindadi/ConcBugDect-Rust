@@ -17,28 +17,43 @@ pub enum Constraint {
     Offset { dst: LocId, src: LocId, suffix: super::loc::FieldPath },
 }
 
-/// A deduplicated set of constraints.
+/// A deduplicated, insertion-ordered set of constraints.
+///
+/// Storing a contiguous append log alongside the dedup hash set keeps solver
+/// iteration deterministic/cache-friendly and enables O(ΔC) incremental
+/// constraint ingestion via [`Self::slice_from`].
 #[derive(Clone, Default)]
 pub struct ConstraintSet {
     set: FxHashSet<Constraint>,
+    order: Vec<Constraint>,
 }
 
 impl ConstraintSet {
     /// Returns `true` if the constraint was newly inserted.
     pub fn add(&mut self, c: Constraint) -> bool {
-        self.set.insert(c)
+        if self.set.insert(c) {
+            self.order.push(c);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.set.len()
+        self.order.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.set.is_empty()
+        self.order.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Constraint> {
-        self.set.iter()
+    pub fn iter(&self) -> std::slice::Iter<'_, Constraint> {
+        self.order.iter()
+    }
+
+    /// Returns constraints inserted at or after `offset` for incremental solving.
+    pub fn slice_from(&self, offset: usize) -> &[Constraint] {
+        self.order.get(offset..).unwrap_or(&[])
     }
 }
 
