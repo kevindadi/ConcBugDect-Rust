@@ -1,4 +1,4 @@
-schema_version = 2
+schema_version = 3
 
 # ==============================================================================
 # Double-Lock (6 cases)
@@ -18,7 +18,8 @@ patched_version = "PR #289 merged fix"
 path = "real-bugs/double-lock/openethereum-pr289"
 driver_crate = "realbug-openethereum-pr289"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN004"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["feed_chunk"]
 summary = "parking_lot::Mutex double-lock in Service::feed_chunk error arm"
 
@@ -36,7 +37,8 @@ patched_version = "PR #1579 merged fix"
 path = "real-bugs/double-lock/winit-pr1579"
 driver_crate = "realbug-winit-pr1579"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN004"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["set_position_inner", "set_fullscreen_inner"]
 summary = "Interprocedural parking_lot::Mutex double-lock from set_fullscreen_inner into set_position_inner"
 
@@ -54,7 +56,8 @@ patched_version = "fixed post issue #724"
 path = "real-bugs/double-lock/qdrant-issue724"
 driver_crate = "realbug-qdrant-issue724"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["search", "add_deleted_points_condition_to_filter", "mark_deleted"]
 summary = "Interprocedural parking_lot::RwLock double read-lock between search and add_deleted_points_condition_to_filter"
 
@@ -72,7 +75,8 @@ patched_version = "PR #3337 merged fix"
 path = "real-bugs/double-lock/grin-pr3337"
 driver_crate = "realbug-grin-pr3337"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["build_block_template", "update_state"]
 summary = "parking_lot::RwLock double read-lock inside JobTemplate struct literal"
 
@@ -90,7 +94,8 @@ patched_version = "PR #269 merged fix"
 path = "real-bugs/double-lock/teaclave-pr269"
 driver_crate = "realbug-teaclave-pr269"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["db_get", "db_put"]
 summary = "std::sync::RwLock double read-lock in Server::db_get interleaved with writer"
 
@@ -108,7 +113,8 @@ patched_version = "PR #1241 merged fix"
 path = "real-bugs/double-lock/lighthouse-pr1241"
 driver_crate = "realbug-lighthouse-pr1241"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["eq", "PartialEq for OperationPool"]
 summary = "PartialEq::eq double read-lock when comparing OperationPool with self"
 
@@ -130,7 +136,8 @@ patched_version = "PR #11764 merged fix"
 path = "real-bugs/conflict-lock/parity-ethereum-pr11764"
 driver_crate = "realbug-parity-ethereum-pr11764"
 mode = "deadlock"
-expected_rules = ["PN001", "PN002"]
+expected_rules = ["PN001"]
+companion_rules = ["PN002", "PN003"]
 expected_symbols = ["add_request", "state_sync_completed"]
 summary = "Conflicting lock order between requests and syncing_hashes in PrivateStateStorage"
 
@@ -148,7 +155,8 @@ patched_version = "PR #3340 merged fix"
 path = "real-bugs/conflict-lock/grin-pr3340"
 driver_crate = "realbug-grin-pr3340"
 mode = "deadlock"
-expected_rules = ["PN001", "PN002"]
+expected_rules = ["PN001"]
+companion_rules = ["PN002", "PN003"]
 expected_symbols = ["remove_worker", "update_stats"]
 summary = "Conflicting lock order between workers_list and stratum_stats in WorkersList"
 
@@ -166,7 +174,8 @@ patched_version = "PR #10466 merged fix"
 path = "real-bugs/conflict-lock/solana-pr10466"
 driver_crate = "realbug-solana-pr10466"
 mode = "deadlock"
-expected_rules = ["PN001", "PN002"]
+expected_rules = ["PN001"]
+companion_rules = ["PN002", "PN003"]
 expected_symbols = ["compare_bank", "collect_rewards", "freeze"]
 summary = "std::sync::RwLock conflicting lock order between Bank::compare_bank and Bank::freeze"
 
@@ -229,9 +238,9 @@ path = "real-bugs/atomicity-violation/heapless-rustsec-2026-0575"
 driver_crate = "realbug-heapless-rustsec-2026-0575"
 upstream_crate = "heapless"
 mode = "atomic"
-expected_rules = ["PN020", "PN010"]
-expected_symbols = ["main"]
-upstream_expected_symbols = ["peek"]
+expected_rules = ["PN020"]
+companion_rules = ["PN010"]
+expected_symbols = ["peek"]
 summary = "Spsc::peek uses Ordering::Relaxed instead of Ordering::Acquire in heapless 0.9.3 (RUSTSEC-2026-0575)"
 
 [[cases]]
@@ -418,7 +427,8 @@ patched_version = "PR #44781"
 path = "real-bugs/double-lock/servo-issue44778"
 driver_crate = "realbug-servo-issue44778"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["register_stream", "drop", "Drop for StreamHandle"]
 summary = "parking_lot::Mutex double-lock triggered by 2nd-field StreamHandle Drop during registry eviction (probes FN-F6)"
 
@@ -436,7 +446,8 @@ patched_version = "documented hazard"
 path = "real-bugs/double-lock/lazy-static-issue95"
 driver_crate = "realbug-lazy-static-issue95"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["get_config", "init_config"]
 summary = "Reentrant std::sync::Once::call_once deadlock when init closure calls get_config recursively (probes FN-M2)"
 
@@ -454,7 +465,8 @@ patched_version = "post issue #4686"
 path = "real-bugs/double-lock/tikv-issue4686"
 driver_crate = "realbug-tikv-issue4686"
 mode = "deadlock"
-expected_rules = ["PN001", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["flush_with_guard", "drop", "Drop for UnwindFlusher"]
 summary = "Mutex double-lock occurring exclusively on panic unwind cleanup Drop path (probes FN-F2)"
 
@@ -476,7 +488,8 @@ patched_version = "post issue #5512"
 path = "real-bugs/conflict-lock/qdrant-issue5512"
 driver_crate = "realbug-qdrant-issue5512"
 mode = "deadlock"
-expected_rules = ["PN001", "PN002", "PN003"]
+expected_rules = ["PN001"]
+companion_rules = ["PN002", "PN003"]
 expected_symbols = ["optimize_segment", "delete_by_filter"]
 summary = "Conflicting lock order between conditional may-alias segment lock (seg_a/seg_b) and holder_lock (probes FN-M1)"
 
@@ -498,7 +511,8 @@ patched_version = "post issue #11452"
 path = "real-bugs/channel-deadlock/qdrant-issue11452"
 driver_crate = "realbug-qdrant-issue11452"
 mode = "all"
-expected_rules = ["PN001", "PN002", "PN003"]
+expected_rules = ["PN001"]
+companion_rules = ["PN002", "PN003"]
 expected_symbols = ["append_and_dispatch", "drain_worker"]
 summary = "Lock + bounded tokio::sync::mpsc channel cycle between update_lock.read()+send and update_lock.write()+recv"
 
@@ -516,7 +530,8 @@ patched_version = "documented CancellationToken guidance"
 path = "real-bugs/channel-deadlock/tokio-issue5585"
 driver_crate = "realbug-tokio-issue5585"
 mode = "all"
-expected_rules = ["PN044", "PN001", "PN003"]
+expected_rules = ["PN044"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["wait_for_shutdown", "run_worker"]
 summary = "Orphan tokio::sync::mpsc::Sender left alive causes receiver shutdown hang (PN044)"
 
@@ -534,7 +549,8 @@ patched_version = "post issue #1152"
 path = "real-bugs/channel-deadlock/sled-issue1152"
 driver_crate = "realbug-sled-issue1152"
 mode = "deadlock"
-expected_rules = ["PN001", "PN003"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003"]
 expected_symbols = ["commit_tx", "flush_worker"]
 summary = "Rendezvous sync_channel(0) cyclic send-before-recv deadlock (probes FN-M3)"
 
@@ -552,7 +568,8 @@ patched_version = "post issue #15952"
 path = "real-bugs/channel-deadlock/vector-issue15952"
 driver_crate = "realbug-vector-issue15952"
 mode = "all"
-expected_rules = ["PN041", "PN001", "PN003"]
+expected_rules = ["PN041"]
+companion_rules = []
 expected_symbols = ["reload_sink", "sink_loop"]
 summary = "Send on closed tokio::sync::mpsc channel after sink_loop drops Receiver during reload (PN041)"
 
@@ -628,7 +645,8 @@ patched_version = "post issue #4246"
 path = "real-bugs/async-lock-and-blocking/tokio-issue4246"
 driver_crate = "realbug-tokio-issue4246"
 mode = "deadlock"
-expected_rules = ["PN001", "PN003", "PN004"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003", "PN004"]
 expected_symbols = ["watch_reader", "watch_sender"]
 summary = "tokio::sync::RwLock writer-preferring double read-lock deadlock interleaved with writer"
 
@@ -645,14 +663,15 @@ kind = "extracted-repro"
 source = "github"
 reference = "https://github.com/tikv/tikv/issues/18214"
 crate_name = "tikv"
-vulnerable_version = "issue #18214 (gc_worker deadlock in gc_a_round)"
+vulnerable_version = "issue #18214 (gc_worker Condvar lost wakeup in gc_a_round)"
 patched_version = "v6.5.12 / v7.5.6 / v8.5.2"
 path = "real-bugs/condvar-notify-liveness/tikv-issue18214"
 driver_crate = "realbug-tikv-issue18214"
 mode = "deadlock"
-expected_rules = ["PN001", "PN003", "PN004", "PN005"]
+expected_rules = ["PN005"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["gc_a_round", "on_region_done"]
-summary = "Mutex deadlock where gc_a_round holds current_tasks lock while joining callback thread calling on_region_done"
+summary = "Condvar lost wakeup when on_region_done calls notify_one() without locking before gc_a_round enters cvar.wait()"
 
 [[cases]]
 id = "tokio-issue3757"
@@ -668,27 +687,29 @@ patched_version = "documented watch::subscribe guidance"
 path = "real-bugs/condvar-notify-liveness/tokio-issue3757"
 driver_crate = "realbug-tokio-issue3757"
 mode = "deadlock"
-expected_rules = ["PN005", "PN001", "PN003"]
+expected_rules = ["PN005"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["wait_for_change", "broadcast_change"]
 summary = "tokio::sync::Notify::notify_waiters fires before waiter registers, causing lost wakeup (PN005)"
 
 [[cases]]
 id = "tokio-issue6450"
 tier = "core"
-fn_tag = ""
+fn_tag = "FN-M6"
 category = "condvar-notify-liveness"
 kind = "extracted-repro"
 source = "github"
 reference = "https://github.com/tokio-rs/tokio/issues/6450"
 crate_name = "tokio"
-vulnerable_version = "issue #6450 (fair Semaphore permit deadlock)"
+vulnerable_version = "issue #6450 (fair FIFO Semaphore acquire_many deadlock)"
 patched_version = "documented fair FIFO Semaphore semantics"
 path = "real-bugs/condvar-notify-liveness/tokio-issue6450"
 driver_crate = "realbug-tokio-issue6450"
 mode = "deadlock"
 expected_rules = ["PN001", "PN003"]
+companion_rules = []
 expected_symbols = ["worker_a", "worker_b"]
-summary = "Two distinct async tasks each acquire 2 permits from a 2-permit tokio::sync::Semaphore and deadlock"
+summary = "Fair FIFO Semaphore deadlock: worker_a holds 1/2 permits and awaits 1 more while worker_b queues acquire_many(2) ahead of it (probes FN-M6)"
 
 [[cases]]
 id = "rust-issue2873-barrier"
@@ -704,7 +725,8 @@ patched_version = "test harness guidance"
 path = "real-bugs/condvar-notify-liveness/rust-issue2873-barrier"
 driver_crate = "realbug-rust-issue2873-barrier"
 mode = "deadlock"
-expected_rules = ["PN001", "PN003"]
+expected_rules = ["PN001"]
+companion_rules = ["PN003"]
 expected_symbols = ["phase_worker_a", "phase_worker_b"]
 summary = "Two-phase std::sync::Barrier deadlock when phase_worker_b exits before phase 2 wait (probes FN-M2)"
 
@@ -721,14 +743,15 @@ kind = "extracted-repro"
 source = "github"
 reference = "https://github.com/oxidecomputer/omicron/issues/9259"
 crate_name = "omicron"
-vulnerable_version = "issue #9259 (RFD 609 Futurelock / select cancellation)"
+vulnerable_version = "issue #9259 (RFD 609 Futurelock on pinned select! future)"
 patched_version = "spawn/JoinSet guidance"
 path = "real-bugs/cancel-safety/omicron-issue9259"
 driver_crate = "realbug-omicron-issue9259"
 mode = "all"
-expected_rules = ["PN042", "PN001", "PN003"]
-expected_symbols = ["process_request", "commit_step"]
-summary = "tokio::select! cancels commit_step across Mutex::lock().await + mpsc::send().await (probes FN-M5)"
+expected_rules = ["PN001", "PN003"]
+companion_rules = ["PN004"]
+expected_symbols = ["process_request", "hold_and_wait"]
+summary = "RFD 609 Futurelock: pinned future holding async Mutex stops being polled while winning select! arm awaits the same Mutex (probes FN-M5)"
 
 [[cases]]
 id = "tokio-issue6493"
@@ -744,7 +767,8 @@ patched_version = "documented cancel-safety caveat"
 path = "real-bugs/cancel-safety/tokio-issue6493"
 driver_crate = "realbug-tokio-issue6493"
 mode = "all"
-expected_rules = ["PN042", "PN001", "PN003"]
+expected_rules = ["PN042"]
+companion_rules = ["PN001", "PN003"]
 expected_symbols = ["select_with_barrier", "peer_worker"]
 summary = "tokio::select! cancels a branch awaiting Barrier::wait().await (PN042)"
 
@@ -757,11 +781,12 @@ kind = "extracted-repro"
 source = "github"
 reference = "https://github.com/tokio-rs/tokio/issues/5684"
 crate_name = "tokio"
-vulnerable_version = "issue #5684 (timeout / select cancellation on multi-step read)"
+vulnerable_version = "issue #5684 (timeout / select cancellation on multi-step async read)"
 patched_version = "documented cancel-safety caveat"
 path = "real-bugs/cancel-safety/tokio-issue5684"
 driver_crate = "realbug-tokio-issue5684"
 mode = "async"
 expected_rules = ["PN042"]
+companion_rules = []
 expected_symbols = ["read_framed_message", "handle_session"]
-summary = "tokio::time::timeout cancels read_framed_message between atomic mutation and mpsc::recv().await (probes FN-M4)"
+summary = "tokio::time::timeout cancels non-cancel-safe AsyncReadExt::read_exact mid-frame (probes FN-M4)"

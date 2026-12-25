@@ -11,7 +11,7 @@ patched_version = ">= 0.9.4"
 driver_crate = "realbug-heapless-rustsec-2026-0575"
 upstream_crate = "heapless"
 mode = "atomic"
-expected_rules = ["PN020", "PN010"]
-expected_symbols = ["main"]
-upstream_expected_symbols = ["peek"]
+expected_rules = ["PN020"]
+companion_rules = ["PN010"]
+expected_symbols = ["peek"]
 summary = "Spsc::peek uses Ordering::Relaxed instead of Ordering::Acquire in heapless 0.9.3 (RUSTSEC-2026-0575)"

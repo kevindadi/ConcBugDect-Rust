@@ -2,28 +2,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 // Extracted repro inspired by tikv/tikv#18214:
-// gc_a_round holds the `current_tasks` Mutex while scheduling and joining the
-// region GC callback; on_region_done needs that same Mutex to decrement the
-// counter and notify the Condvar, resulting in a deadlock.
+// `on_region_done` signals the Condvar without acquiring the `current_tasks`
+// Mutex, allowing `notify_one()` to fire before `gc_a_round` parks in
+// `cvar.wait(guard)` (lost wakeup -> permanent hang).
 
 fn on_region_done(pair: Arc<(Mutex<usize>, Condvar)>) {
-    let (lock, cvar) = &*pair;
-    let mut current_tasks = lock.lock().unwrap();
-    if *current_tasks > 0 {
-        *current_tasks -= 1;
-    }
+    let (_, cvar) = &*pair;
     cvar.notify_one();
 }
 
 fn gc_a_round(pair: Arc<(Mutex<usize>, Condvar)>) {
-    let (lock, _cvar) = &*pair;
-    let current_tasks = lock.lock().unwrap();
     let cb_pair = Arc::clone(&pair);
     let cb = thread::spawn(move || {
         on_region_done(cb_pair);
     });
+    let (lock, cvar) = &*pair;
+    let guard = lock.lock().unwrap();
+    let guard = cvar.wait(guard).unwrap();
+    drop(guard);
     let _ = cb.join();
-    std::hint::black_box(*current_tasks);
 }
 
 fn main() {

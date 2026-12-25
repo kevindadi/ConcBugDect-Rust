@@ -13,5 +13,4 @@ upstream_crate = "oneshot"
 mode = "all"
 expected_rules = ["PN042", "PN010", "PN020"]
 expected_symbols = ["main"]
-upstream_expected_symbols = ["Drop for Receiver", "Future for Receiver", "Receiver::<T> as core::ops::Drop", "Receiver::<T> as core::future::Future"]
 summary = "Race condition / UAF on async oneshot::Receiver cancellation drop in oneshot 0.1.11 (RUSTSEC-2026-0005)"

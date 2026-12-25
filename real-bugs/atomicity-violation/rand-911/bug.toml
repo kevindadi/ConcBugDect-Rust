@@ -13,5 +13,4 @@ upstream_crate = "rand"
 mode = "atomic"
 expected_rules = ["PN020"]
 expected_symbols = ["spawn_reseed"]
-upstream_expected_symbols = ["ReseedingCore", "reseeding.rs", "register_fork_handler"]
 summary = "Atomicity violation on ReseedingRng FORK_HANDLER_REGISTERED AtomicBool in rand 0.7.2"

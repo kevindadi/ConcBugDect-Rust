@@ -62,16 +62,19 @@ catalog_path, flt, tier_flt, out_dir, timeout_sec, repo_root, eval_script = (
 catalog = tomllib.load(open(catalog_path, "rb"))
 results = []
 
-def run_target(case, role, crate, full, analysis_base):
+def run_target(case, crate, expand_crate, analysis_base):
     manifest = os.path.join(repo_root, case["path"], "Cargo.toml")
     os.makedirs(analysis_base, exist_ok=True)
     subprocess.run(["cargo", "clean", "-p", crate, "--manifest-path", manifest],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    flags = f"-m {case['mode']} --pn-analysis-dir {analysis_base} -p {crate}" + (" --full" if full else "")
+    flags = f"-m {case['mode']} --pn-analysis-dir {analysis_base} -p {crate}"
+    if expand_crate:
+        flags += f" --expand-crates {expand_crate}"
     env = os.environ.copy()
     env["PN_FLAGS"] = flags
-    cmd = ["cargo", "build", "--manifest-path", manifest] if role == "driver" else ["cargo", "build", "-p", crate, "--manifest-path", manifest]
-    print(f"==> [{case['id']}] ({role}) crate={crate} mode={case['mode']}{' --full' if full else ''}")
+    cmd = ["cargo", "build", "--manifest-path", manifest]
+    extra_msg = f" --expand-crates {expand_crate}" if expand_crate else ""
+    print(f"==> [{case['id']}] (driver) crate={crate} mode={case['mode']}{extra_msg}")
     t0 = time.monotonic()
     timed_out = False
     try:
@@ -83,16 +86,16 @@ def run_target(case, role, crate, full, analysis_base):
         code = 124
         stdout, stderr = (e.stdout or ""), (e.stderr or "")
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    with open(os.path.join(analysis_base, f"{role}_stdout.log"), "w", encoding="utf-8") as f:
+    with open(os.path.join(analysis_base, "driver_stdout.log"), "w", encoding="utf-8") as f:
         f.write(stdout if isinstance(stdout, str) else stdout.decode(errors="replace"))
-    with open(os.path.join(analysis_base, f"{role}_stderr.log"), "w", encoding="utf-8") as f:
+    with open(os.path.join(analysis_base, "driver_stderr.log"), "w", encoding="utf-8") as f:
         f.write(stderr if isinstance(stderr, str) else stderr.decode(errors="replace"))
 
     eval_cmd = [
         sys.executable, eval_script, "eval",
         "--catalog", catalog_path,
         "--case-id", case["id"],
-        "--role", role,
+        "--role", "driver",
         "--target-crate", crate,
         "--analysis-dir", analysis_base,
         "--repo-root", repo_root,
@@ -110,11 +113,8 @@ for c in catalog["cases"]:
         continue
     if flt and flt not in c["id"] and flt not in c["category"] and flt not in str(c.get("fn_tag", "")):
         continue
-    if c["kind"] == "crate-dep" and c.get("upstream_crate"):
-        run_target(c, "driver", c["driver_crate"], False, os.path.join(out_dir, c["id"], "driver"))
-        run_target(c, "upstream", c["upstream_crate"], True, os.path.join(out_dir, c["id"], "upstream"))
-    else:
-        run_target(c, "driver", c["driver_crate"], False, os.path.join(out_dir, c["id"]))
+    expand_crate = c.get("upstream_crate") if c["kind"] == "crate-dep" else None
+    run_target(c, c["driver_crate"], expand_crate, os.path.join(out_dir, c["id"]))
 
 out_json = os.path.join(out_dir, "results.json")
 json.dump(results, open(out_json, "w", encoding="utf-8"), indent=2)

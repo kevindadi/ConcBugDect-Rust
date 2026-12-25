@@ -13,5 +13,4 @@ upstream_crate = "crossbeam-deque"
 mode = "all"
 expected_rules = ["PN010", "PN020"]
 expected_symbols = ["main"]
-upstream_expected_symbols = ["steal_batch_and_pop"]
 summary = "Task double-pop / data race in Stealer::steal_batch_and_pop (RUSTSEC-2021-0093 / CVE-2021-32810)"

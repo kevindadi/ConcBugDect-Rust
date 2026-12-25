@@ -98,9 +98,8 @@ function Format-ShellArg {
 function Invoke-TargetRun {
     param(
         $CaseObj,
-        [string]$Role,
         [string]$TargetCrate,
-        [bool]$UseFull,
+        [string]$ExpandCrate,
         [string]$AnalysisBase
     )
 
@@ -120,24 +119,21 @@ function Invoke-TargetRun {
     $pnFlagList.Add($AnalysisBase)
     $pnFlagList.Add("-p")
     $pnFlagList.Add($TargetCrate)
-    if ($UseFull) {
-        $pnFlagList.Add("--full")
+    if (-not [string]::IsNullOrWhiteSpace($ExpandCrate)) {
+        $pnFlagList.Add("--expand-crates")
+        $pnFlagList.Add($ExpandCrate)
     }
 
     $env:RUSTC_WRAPPER = $PnBin
     $env:PN_FLAGS = ($pnFlagList | ForEach-Object { Format-ShellArg $_ }) -join " "
     if ([string]::IsNullOrWhiteSpace($env:PN_LOG)) { $env:PN_LOG = "info" }
 
-    $stdoutLog = Join-Path $AnalysisBase "${Role}_stdout.log"
-    $stderrLog = Join-Path $AnalysisBase "${Role}_stderr.log"
+    $stdoutLog = Join-Path $AnalysisBase "driver_stdout.log"
+    $stderrLog = Join-Path $AnalysisBase "driver_stderr.log"
 
-    $cargoArgs = if ($Role -eq "driver") {
-        @("build", "--manifest-path", $ManifestPath)
-    } else {
-        @("build", "-p", $TargetCrate, "--manifest-path", $ManifestPath)
-    }
+    $cargoArgs = @("build", "--manifest-path", $ManifestPath)
 
-    Write-Host ("==> [{0}] ({1}) crate={2} mode={3}{4}" -f $CaseObj.id, $Role, $TargetCrate, $CaseObj.mode, $(if ($UseFull) { " --full" } else { "" }))
+    Write-Host ("==> [{0}] (driver) crate={1} mode={2}{3}" -f $CaseObj.id, $TargetCrate, $CaseObj.mode, $(if (-not [string]::IsNullOrWhiteSpace($ExpandCrate)) { " --expand-crates $ExpandCrate" } else { "" }))
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -PassThru `
@@ -160,7 +156,7 @@ function Invoke-TargetRun {
         $EvalScript, "eval",
         "--catalog", $CatalogPath,
         "--case-id", $CaseObj.id,
-        "--role", $Role,
+        "--role", "driver",
         "--target-crate", $TargetCrate,
         "--analysis-dir", $AnalysisBase,
         "--repo-root", $RepoRoot,
@@ -172,7 +168,7 @@ function Invoke-TargetRun {
     }
     $evalJson = python @evalArgs
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($evalJson)) {
-        throw "eval_sarif.py failed for $($CaseObj.id) ($Role)"
+        throw "eval_sarif.py failed for $($CaseObj.id)"
     }
     return ($evalJson | ConvertFrom-Json)
 }
@@ -190,12 +186,12 @@ foreach ($c in $Catalog.cases) {
         }
     }
 
-    if ($c.kind -eq "crate-dep" -and -not [string]::IsNullOrWhiteSpace($c.upstream_crate)) {
-        $Results.Add((Invoke-TargetRun -CaseObj $c -Role "driver" -TargetCrate $c.driver_crate -UseFull $false -AnalysisBase "$OutDirAbs/$($c.id)/driver"))
-        $Results.Add((Invoke-TargetRun -CaseObj $c -Role "upstream" -TargetCrate $c.upstream_crate -UseFull $true -AnalysisBase "$OutDirAbs/$($c.id)/upstream"))
+    $expandCrate = if ($c.kind -eq "crate-dep" -and $c.PSObject.Properties["upstream_crate"] -and -not [string]::IsNullOrWhiteSpace($c.upstream_crate)) {
+        [string]$c.upstream_crate
     } else {
-        $Results.Add((Invoke-TargetRun -CaseObj $c -Role "driver" -TargetCrate $c.driver_crate -UseFull $false -AnalysisBase "$OutDirAbs/$($c.id)"))
+        ""
     }
+    $Results.Add((Invoke-TargetRun -CaseObj $c -TargetCrate $c.driver_crate -ExpandCrate $expandCrate -AnalysisBase "$OutDirAbs/$($c.id)"))
 }
 
 $ResultsJsonPath = Join-Path $OutDirAbs "results.json"

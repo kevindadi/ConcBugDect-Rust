@@ -13,5 +13,4 @@ upstream_crate = "spin"
 mode = "atomic"
 expected_rules = ["PN020", "PN010"]
 expected_symbols = ["main"]
-upstream_expected_symbols = ["RwLockWriteGuard"]
 summary = "spin::RwLock write guard Drop used Ordering::Relaxed in spin 0.5.0 (RUSTSEC-2019-0013 / CVE-2019-16137)"

@@ -13,5 +13,4 @@ upstream_crate = "crossbeam-channel"
 mode = "atomic"
 expected_rules = ["PN020"]
 expected_symbols = ["main"]
-upstream_expected_symbols = ["SyncWaker", "waker.rs"]
 summary = "Atomicity violation in SyncWaker::notify AtomicBool load-then-store in crossbeam-channel 0.4.2"

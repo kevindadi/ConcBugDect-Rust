@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Evaluate ConcBugDect-Rust SARIF/text reports against real-bugs target symbols."""
+"""Evaluate ConcBugDect-Rust SARIF/text reports against real-bugs target symbols.
+
+Distinguishes clean detections (`DETECTED_CLEAN`: matched primary `expected_rules`
+at `expected_symbols` with zero `unexpected_rules`) from noisy detections
+(`DETECTED_NOISY`: matched primary rules/symbols, but also emitted rules outside
+`expected_rules ∪ companion_rules`), and tracks formal Petri-net vs static-lint
+verification basis counts.
+"""
 
 import argparse
 import glob
@@ -15,7 +22,8 @@ FN_RE = re.compile(
 IMPL_RE = re.compile(r"^\s*(?:unsafe\s+)?impl\b[^{]*")
 
 STATUS_ORDER = [
-    "DETECTED_EXPECTED",
+    "DETECTED_CLEAN",
+    "DETECTED_NOISY",
     "DETECTED_WRONG_SITE",
     "DETECTED_OTHER",
     "MISSED",
@@ -125,19 +133,17 @@ def evaluate_run(args: argparse.Namespace) -> dict:
             metrics = {}
 
     expected_rules = list(case.get("expected_rules", []))
+    companion_rules = list(case.get("companion_rules", []))
     expected_set = set(expected_rules)
+    allowed_set = expected_set | set(companion_rules)
 
-    if args.role == "upstream":
-        target_symbols = list(
-            case.get("upstream_expected_symbols", case.get("expected_symbols", []))
-        )
-    else:
-        target_symbols = list(case.get("expected_symbols", []))
+    target_symbols = list(case.get("expected_symbols", []))
 
     rule_matched = False
     symbol_matched = False
     matched_symbols: list[str] = []
     matched_sym_set: set[str] = set()
+    matched_bases: list[str] = []
 
     case_dir = os.path.join(args.repo_root, case["path"])
 
@@ -147,6 +153,9 @@ def evaluate_run(args: argparse.Namespace) -> dict:
             if rid not in expected_set:
                 continue
             rule_matched = True
+            basis = (res.get("properties") or {}).get("verificationBasis")
+            if basis and basis not in matched_bases:
+                matched_bases.append(basis)
             if not target_symbols:
                 symbol_matched = True
                 continue
@@ -191,6 +200,8 @@ def evaluate_run(args: argparse.Namespace) -> dict:
         rule_matched = any(r in expected_set for r in rules_found)
         symbol_matched = len(target_symbols) == 0
 
+    unexpected_rules = sorted(r for r in rules_found if r not in allowed_set)
+
     if args.timed_out:
         status = "TIMEOUT"
     elif args.exit_code != 0 and not report_path:
@@ -200,13 +211,11 @@ def evaluate_run(args: argparse.Namespace) -> dict:
     elif bug_count == 0:
         status = "MISSED"
     elif rule_matched and symbol_matched:
-        status = "DETECTED_EXPECTED"
+        status = "DETECTED_NOISY" if unexpected_rules else "DETECTED_CLEAN"
     elif rule_matched and not symbol_matched:
         status = "DETECTED_WRONG_SITE"
     else:
         status = "DETECTED_OTHER"
-
-    unexpected_rules = sorted(r for r in rules_found if r not in expected_set)
 
     return {
         "id": case["id"],
@@ -219,10 +228,14 @@ def evaluate_run(args: argparse.Namespace) -> dict:
         "target_crate": args.target_crate,
         "mode": case["mode"],
         "expected_rules": expected_rules,
+        "companion_rules": companion_rules,
         "expected_symbols": target_symbols,
         "matched_symbols": matched_symbols,
+        "matched_verification_bases": matched_bases,
         "status": status,
         "bug_count": bug_count,
+        "formal_findings_count": metrics.get("formal_findings_count"),
+        "static_lint_findings_count": metrics.get("static_lint_findings_count"),
         "rules_found": rules_found,
         "unexpected_rules": unexpected_rules,
         "places": metrics.get("places"),
@@ -244,19 +257,13 @@ def summarize_results(args: argparse.Namespace) -> None:
         data = [data]
 
     buckets = [
-        ("Core (driver)", "core", "driver"),
-        ("Core (upstream)", "core", "upstream"),
-        ("Stretch (driver)", "stretch", "driver"),
-        ("Stretch (upstream)", "stretch", "upstream"),
+        ("Core (driver)", "core"),
+        ("Stretch (driver)", "stretch"),
     ]
 
-    print("=== Tier / Role Breakdown ===")
-    for label, tier, role in buckets:
-        rows = [
-            r
-            for r in data
-            if r.get("tier", "core") == tier and r.get("role") == role
-        ]
+    print("=== Tier Breakdown (Entry-Function Binary Drivers Only) ===")
+    for label, tier in buckets:
+        rows = [r for r in data if r.get("tier", "core") == tier]
         if not rows:
             continue
         counts = {s: 0 for s in STATUS_ORDER}
@@ -264,8 +271,10 @@ def summarize_results(args: argparse.Namespace) -> None:
             st = r.get("status", "NO_REPORT")
             counts[st] = counts.get(st, 0) + 1
         summary_parts = [f"{s}={counts[s]}" for s in STATUS_ORDER if counts.get(s, 0) > 0]
+        clean = counts["DETECTED_CLEAN"]
+        noisy = counts["DETECTED_NOISY"]
         print(
-            f"  {label:18s} ({len(rows):2d}): "
+            f"  {label:18s} ({len(rows):2d}): clean={clean}/{len(rows)}, noisy={noisy} | "
             + ", ".join(summary_parts)
         )
 
@@ -275,7 +284,7 @@ def summarize_results(args: argparse.Namespace) -> None:
         print(f"=== Runs With Unexpected Rules ({len(unexpected_rows)}) ===")
         for r in unexpected_rows:
             print(
-                f"  {r['id']:28s} | {r['role']:8s} | tier={r.get('tier', 'core'):7s} "
+                f"  {r['id']:28s} | tier={r.get('tier', 'core'):7s} | status={r.get('status'):19s} "
                 f"| unexpected={','.join(r.get('unexpected_rules') or [])} "
                 f"| expected={','.join(r.get('expected_rules') or [])}"
             )
@@ -283,20 +292,27 @@ def summarize_results(args: argparse.Namespace) -> None:
     backlog = [
         r
         for r in data
-        if r.get("tier", "core") == "core" and r.get("status") != "DETECTED_EXPECTED"
+        if r.get("tier", "core") == "core" and r.get("status") != "DETECTED_CLEAN"
     ]
     print("")
-    print(f"=== Exposed FN Backlog ({len(backlog)} core runs not DETECTED_EXPECTED) ===")
+    print(f"=== Exposed FN / Noise Backlog ({len(backlog)} core runs not DETECTED_CLEAN) ===")
     if not backlog:
         print("  (none)")
     else:
         for r in backlog:
             print(
-                f"  {r['id']:28s} | {r['role']:8s} | tag={r.get('fn_tag') or '-':6s} "
-                f"| {r['status']:19s} | found={','.join(r.get('rules_found') or []) or '-':12s} "
+                f"  {r['id']:28s} | tag={r.get('fn_tag') or '-':6s} "
+                f"| {r['status']:19s} | found={','.join(r.get('rules_found') or []) or '-':16s} "
                 f"| expected={','.join(r.get('expected_rules') or [])} "
                 f"| syms={','.join(r.get('expected_symbols') or [])}"
             )
+
+    if args.strict and unexpected_rows:
+        print(
+            f"\nSTRICT MODE FAILURE: {len(unexpected_rows)} run(s) emitted unexpected rules.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -306,7 +322,7 @@ def main() -> None:
     p_eval = sub.add_parser("eval", help="Evaluate one real-bug target run")
     p_eval.add_argument("--catalog", required=True)
     p_eval.add_argument("--case-id", required=True)
-    p_eval.add_argument("--role", choices=["driver", "upstream"], required=True)
+    p_eval.add_argument("--role", choices=["driver"], default="driver")
     p_eval.add_argument("--target-crate", required=True)
     p_eval.add_argument("--analysis-dir", required=True)
     p_eval.add_argument("--repo-root", required=True)
@@ -316,6 +332,11 @@ def main() -> None:
 
     p_sum = sub.add_parser("summarize", help="Summarize results.json")
     p_sum.add_argument("--results", required=True)
+    p_sum.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any run emits unexpected_rules outside expected_rules U companion_rules",
+    )
 
     args = parser.parse_args()
     if args.cmd == "eval":

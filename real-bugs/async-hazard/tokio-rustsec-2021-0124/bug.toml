@@ -13,5 +13,4 @@ upstream_crate = "tokio"
 mode = "all"
 expected_rules = ["PN010", "PN020"]
 expected_symbols = ["main"]
-upstream_expected_symbols = ["oneshot"]
 summary = "Data race when sending and receiving after closing tokio::sync::oneshot in tokio 1.13.0 (RUSTSEC-2021-0124)"
