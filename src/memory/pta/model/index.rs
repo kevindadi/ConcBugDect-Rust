@@ -26,12 +26,25 @@ impl CallModel for IndexModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        if let Some(Some(container)) = nodes.args.first().copied() {
+        if let Some(elem_addr) = nodes.container_elem_addr {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: elem_addr,
+            });
+        } else if let Some(Some(container)) = nodes.args.first().copied() {
             out.add(Constraint::Copy {
                 dst: nodes.dest,
                 src: container,
             });
         }
+    }
+
+    fn marks_dest_summary(&self) -> bool {
+        true
+    }
+
+    fn needs_container_elem_addr(&self) -> bool {
+        true
     }
 }
 
@@ -46,6 +59,11 @@ mod tests {
         let model = IndexModel;
         let nodes = CallNodes {
             dest: 5,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(2u32), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap: 9,

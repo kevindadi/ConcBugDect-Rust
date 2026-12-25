@@ -91,6 +91,11 @@ mod tests {
         let model = UnknownModel;
         let nodes = CallNodes {
             dest: 0,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(1u32), None, Some(2u32)],
             mut_ref_args: smallvec![false, false, false],
             fresh_heap: 9,
@@ -132,6 +137,11 @@ mod tests {
 
         let nodes = CallNodes {
             dest,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(out_ref), Some(src_ptr)],
             mut_ref_args: smallvec![true, false],
             fresh_heap,
@@ -167,6 +177,11 @@ mod tests {
         });
         let nodes = CallNodes {
             dest,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(out_ref)],
             mut_ref_args: smallvec![true],
             fresh_heap,

@@ -47,6 +47,12 @@ impl<'tcx> AliasEngine<'tcx> {
         self.pta.extend_from_callgraph(callgraph);
     }
 
+    /// Apply conservative fallback to any virtual call sites still unresolved
+    /// after CallGraph+PTA fixed-point expansion completes.
+    pub fn finalize_virtual_fallbacks(&mut self) {
+        self.pta.finalize_virtual_fallbacks();
+    }
+
     pub fn alias(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {
         self.pta.alias(aid1, aid2)
     }
@@ -65,6 +71,14 @@ impl<'tcx> AliasEngine<'tcx> {
         local: rustc_middle::mir::Local,
     ) -> Vec<Instance<'tcx>> {
         self.pta.resolve_indirect_callees(caller, local)
+    }
+
+    pub fn resolve_virtual_callees(
+        &self,
+        caller: Instance<'tcx>,
+        bb: u32,
+    ) -> Vec<Instance<'tcx>> {
+        self.pta.resolve_virtual_callees(caller, bb)
     }
 
     /// The PTA engine is built whole-program, so no lazy pre-fill is needed.

@@ -106,6 +106,11 @@ mod tests {
         let model = AtomicPtrStoreModel;
         let nodes = CallNodes {
             dest: 0,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(3u32), Some(4u32), None],
             mut_ref_args: smallvec![false, true, false],
             fresh_heap: 9,
@@ -147,6 +152,11 @@ mod tests {
 
         let store_nodes = CallNodes {
             dest,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(atomic_ref), Some(stored_ptr), None],
             mut_ref_args: smallvec![false, true, false],
             fresh_heap,
@@ -156,6 +166,11 @@ mod tests {
 
         let load_nodes = CallNodes {
             dest: loaded_ptr,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(atomic_ref), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap,

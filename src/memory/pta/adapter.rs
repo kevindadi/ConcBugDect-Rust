@@ -139,6 +139,16 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         self.solve_us += t_solve.elapsed().as_micros() as u64;
     }
 
+    /// Apply conservative fallback for any virtual call site that still has
+    /// zero resolved concrete targets after CallGraph+PTA expansion converges.
+    pub fn finalize_virtual_fallbacks(&mut self) {
+        let t_solve = std::time::Instant::now();
+        if let Some(updated) = self.pta.finalize_unresolved_virtual_fallbacks() {
+            self.result = Some(updated);
+            self.solve_us += t_solve.elapsed().as_micros() as u64;
+        }
+    }
+
     fn sync_callgraph_instances(&mut self, callgraph: &CallGraph<'tcx>) {
         for idx in callgraph.graph.node_indices() {
             if let Some(node) = callgraph.index_to_instance(idx) {
@@ -337,6 +347,15 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         };
         self.pta
             .resolve_indirect_callees(result, caller, local.as_u32())
+    }
+
+    /// Resolve concrete `impl` callees discovered for a virtual call at `(caller, bb)`.
+    pub fn resolve_virtual_callees(
+        &self,
+        caller: Instance<'tcx>,
+        bb: u32,
+    ) -> Vec<Instance<'tcx>> {
+        self.pta.resolve_virtual_callees(caller, bb)
     }
 
     /// May `pointer` point to `pointee`?

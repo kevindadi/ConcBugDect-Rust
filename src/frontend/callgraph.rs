@@ -142,25 +142,41 @@ impl<'tcx> CallGraph<'tcx> {
                     typing_env,
                     func.ty(body, tcx),
                 );
-                let query_local = match *func_ty.kind() {
-                    TyKind::FnPtr(..) => func.place().map(|p| p.local),
-                    TyKind::FnDef(did, _) => {
+                let mut targets: Vec<Instance<'tcx>> = Vec::new();
+                match *func_ty.kind() {
+                    TyKind::FnPtr(..) => {
+                        if let Some(qlocal) = func.place().map(|p| p.local) {
+                            targets = alias_engine.resolve_indirect_callees(caller, qlocal);
+                        }
+                    }
+                    TyKind::FnDef(did, substs) => {
                         let path = tcx.def_path_str(did);
                         if path.contains("Fn::call")
                             || path.contains("FnMut::call_mut")
                             || path.contains("FnOnce::call_once")
                         {
-                            args.first().and_then(|a| a.node.place()).map(|p| p.local)
-                        } else {
-                            None
+                            if let Some(qlocal) =
+                                args.first().and_then(|a| a.node.place()).map(|p| p.local)
+                            {
+                                targets = alias_engine.resolve_indirect_callees(caller, qlocal);
+                            }
+                        }
+                        if let Some(inst) = crate::util::safe_resolve_instance(
+                            tcx,
+                            typing_env,
+                            did,
+                            substs.skip_binder(),
+                        ) && matches!(inst.def, ty::InstanceKind::Virtual(..))
+                        {
+                            for vt in alias_engine.resolve_virtual_callees(caller, bb_idx.as_u32()) {
+                                if !targets.contains(&vt) {
+                                    targets.push(vt);
+                                }
+                            }
                         }
                     }
-                    _ => None,
-                };
-                let Some(qlocal) = query_local else {
-                    continue;
-                };
-                let targets = alias_engine.resolve_indirect_callees(caller, qlocal);
+                    _ => {}
+                }
                 if targets.is_empty() {
                     continue;
                 }
@@ -213,10 +229,10 @@ impl<'tcx> CallGraph<'tcx> {
                     new_instances.push(target_inst);
                 }
                 if let Some(edge_idx) = self.graph.find_edge(caller_idx, target_idx) {
-                    self.graph
-                        .edge_weight_mut(edge_idx)
-                        .unwrap()
-                        .push(CallSiteLocation::Direct(loc));
+                    let sites = self.graph.edge_weight_mut(edge_idx).unwrap();
+                    if !sites.iter().any(|s| s.location() == Some(loc)) {
+                        sites.push(CallSiteLocation::Direct(loc));
+                    }
                 } else {
                     self.graph
                         .add_edge(caller_idx, target_idx, vec![CallSiteLocation::Direct(loc)]);

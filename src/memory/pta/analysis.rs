@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{
+    GenericArg, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TypeVisitableExt, TypingEnv,
+};
 use smallvec::SmallVec;
 
 use super::builder::{PendingCall, build_body, compute_mir_loop_bbs};
@@ -34,6 +36,18 @@ use crate::frontend::crate_scope::CrateExpansionPolicy;
 /// `FuncMap` ids (`0, 1, 2, ...`) prevents collisions with per-body `PlaceWalk`
 /// temporary locals (`base >= 1_000_000`) in function `0`.
 pub(crate) const INTERPROC_TEMP_FUNC_ID: u32 = u32::MAX;
+
+#[derive(Clone)]
+struct VirtualCallSite<'tcx> {
+    caller: Instance<'tcx>,
+    caller_func: u32,
+    caller_ctx_id: ContextId,
+    caller_ctx: Context,
+    trait_method_did: DefId,
+    substs: GenericArgs<'tcx>,
+    recv_node: LocId,
+    pc: PendingCall<'tcx>,
+}
 
 pub struct PointerAnalysis<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -75,6 +89,16 @@ pub struct PointerAnalysis<'tcx> {
     fn_obj_ids: FxHashMap<Instance<'tcx>, u64>,
     /// Unresolved indirect / `dyn Fn` calls awaiting fixed-point target discovery inside `solve`.
     indirect_calls: Vec<(Instance<'tcx>, u32, ContextId, Context, PendingCall<'tcx>)>,
+    /// Trait-object `InstanceKind::Virtual` call sites resolved via `unsize_sites`.
+    virtual_calls: Vec<VirtualCallSite<'tcx>>,
+    /// `(src_value_loc, concrete_ty, dyn_ty)` tuples recorded at `PointerCoercion::Unsize` casts.
+    unsize_sites: Vec<(LocId, Ty<'tcx>, Ty<'tcx>)>,
+    /// Resolved concrete `impl` targets for virtual calls keyed by `(caller, bb)`.
+    resolved_virtual_targets: FxHashMap<(Instance<'tcx>, u32), Vec<Instance<'tcx>>>,
+    /// Indirect or virtual call sites `(caller_ctx_id, caller_func, bb)` that resolved >= 1 target.
+    bound_any_at_site: FxHashSet<(ContextId, u32, u32)>,
+    /// Virtual call sites for which conservative `UnknownModel` fallback was already emitted.
+    virtual_fallback_applied: FxHashSet<(ContextId, u32, u32)>,
     bound_indirect: FxHashSet<(ContextId, u32, u32, Instance<'tcx>)>,
     /// Per-function cached MIR loop basic blocks (reused across k-CFA contexts).
     loop_bbs_cache: FxHashMap<DefId, Rc<FxHashSet<u32>>>,
@@ -126,6 +150,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
             fn_targets: FxHashMap::default(),
             fn_obj_ids: FxHashMap::default(),
             indirect_calls: Vec::new(),
+            virtual_calls: Vec::new(),
+            unsize_sites: Vec::new(),
+            resolved_virtual_targets: FxHashMap::default(),
+            bound_any_at_site: FxHashSet::default(),
+            virtual_fallback_applied: FxHashSet::default(),
             bound_indirect: FxHashSet::default(),
             loop_bbs_cache: FxHashMap::default(),
             leaf_cache: FxHashMap::default(),
@@ -206,6 +235,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.leaf_cache,
                 &mut self.model_cache,
                 &mut self.def_path_cache,
+                &mut self.unsize_sites,
             );
             if Self::is_closure(self.tcx, inst) && self.built_closures_seen.insert((ctx_id, func)) {
                 self.built_closures.push((inst, ctx_id, func));
@@ -338,10 +368,34 @@ impl<'tcx> PointerAnalysis<'tcx> {
             let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
             let resolved =
                 crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs);
-            if let Some(callee) = resolved
-                && self.expansion_policy.allows_def_for_cir(self.tcx, callee.def_id())
-            {
-                if Self::is_user_item(self.tcx, callee) {
+            if let Some(callee) = resolved {
+                if matches!(callee.def, InstanceKind::Virtual(..))
+                    && let Some(Some(recv_node)) = pc.args.first().copied()
+                {
+                    self.virtual_calls.push(VirtualCallSite {
+                        caller,
+                        caller_func,
+                        caller_ctx_id,
+                        caller_ctx: caller_ctx.clone(),
+                        trait_method_did: def_id,
+                        substs,
+                        recv_node,
+                        pc: pc.clone(),
+                    });
+                    if pc.callee_node.is_some() {
+                        self.indirect_calls.push((
+                            caller,
+                            caller_func,
+                            caller_ctx_id,
+                            caller_ctx.clone(),
+                            pc,
+                        ));
+                    }
+                    return;
+                }
+                if self.expansion_policy.allows_def_for_cir(self.tcx, callee.def_id())
+                    && Self::is_user_item(self.tcx, callee)
+                {
                     let body = self.tcx.instance_mir(callee.def);
                     if body.source.promoted.is_none() {
                         let site = CallSite {
@@ -585,6 +639,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
             .then(|| self.fresh_temp_loc());
         let nodes = CallNodes {
             dest: pc.dest,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: pc.args,
             mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,
@@ -594,10 +653,16 @@ impl<'tcx> PointerAnalysis<'tcx> {
     }
 
     /// Solve the accumulated constraints and return a query facade.
+    ///
+    /// Resolves indirect (`fn` ptr / closure) and virtual (`&dyn Trait` / `Box<dyn Trait>`)
+    /// call targets iteratively up to fixed point. Callers running an outer
+    /// CallGraph+PTA expansion loop should invoke [`Self::finalize_unresolved_virtual_fallbacks`]
+    /// once expansion converges so unresolved virtual sites receive sound `UnknownModel`
+    /// fallback without prematurely polluting later expansion rounds.
     pub fn solve(&mut self) -> PointsToResult {
         let mut pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
 
-        for _round in 0..4 {
+        for _round in 0..16 {
             let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
             let mut any_bound = false;
             let indirect = self.indirect_calls.clone();
@@ -625,6 +690,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     {
                         continue;
                     }
+                    self.bound_any_at_site
+                        .insert((caller_ctx_id, caller_func, pc.bb));
                     if !self
                         .bound_indirect
                         .insert((caller_ctx_id, caller_func, pc.bb, callee))
@@ -647,6 +714,113 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     }
                 }
             }
+
+            // Virtual dispatch (`&dyn Trait`, `Box<dyn Trait>`, `Arc<dyn Trait>`, etc.):
+            // map `Unsize`-coerced pointee objects to `(concrete_ty, dyn_ty)` pairs,
+            // filter strictly by trait/supertrait compatibility (preventing ill-typed
+            // codegen selection ICEs and cross-trait false dispatch), and resolve
+            // concrete trait `impl` instances.
+            if !self.virtual_calls.is_empty() && !self.unsize_sites.is_empty() {
+                let mut obj_concrete_tys: FxHashMap<CiKey, SmallVec<[(Ty<'tcx>, Ty<'tcx>); 2]>> =
+                    FxHashMap::default();
+                for &(src_loc, concrete_ty, dyn_ty) in &self.unsize_sites {
+                    for &pt in pts.points_to(src_loc) {
+                        let ck = self.arena.ci_key(pt);
+                        let entry = obj_concrete_tys.entry(ck).or_default();
+                        if !entry.contains(&(concrete_ty, dyn_ty)) {
+                            entry.push((concrete_ty, dyn_ty));
+                        }
+                    }
+                }
+
+                let vcalls = self.virtual_calls.clone();
+                for vc in vcalls {
+                    let Some(call_trait_did) = self.tcx.trait_of_assoc(vc.trait_method_did) else {
+                        continue;
+                    };
+                    let mut candidate_tys: SmallVec<[Ty<'tcx>; 4]> = SmallVec::new();
+                    let mut consider_obj = |ck: CiKey| {
+                        if let Some(pairs) = obj_concrete_tys.get(&ck) {
+                            for &(concrete_ty, dyn_ty) in pairs {
+                                if dyn_ty_compatible_with_trait(
+                                    self.tcx,
+                                    dyn_ty,
+                                    call_trait_did,
+                                    vc.substs,
+                                ) && !candidate_tys.contains(&concrete_ty)
+                                {
+                                    candidate_tys.push(concrete_ty);
+                                }
+                            }
+                        }
+                    };
+                    for &pt in pts.points_to(vc.recv_node) {
+                        consider_obj(self.arena.ci_key(pt));
+                        for &pt2 in pts.points_to(pt) {
+                            consider_obj(self.arena.ci_key(pt2));
+                        }
+                    }
+                    if candidate_tys.is_empty() || vc.substs.is_empty() {
+                        continue;
+                    }
+                    let typing_env =
+                        TypingEnv::post_analysis_no_rigid_aliases(self.tcx, vc.caller.def_id());
+                    for concrete_ty in candidate_tys {
+                        let concrete_args = self.tcx.mk_args_from_iter(
+                            std::iter::once(GenericArg::from(concrete_ty))
+                                .chain(vc.substs.iter().skip(1)),
+                        );
+                        let Some(callee) = crate::util::safe_resolve_instance(
+                            self.tcx,
+                            typing_env,
+                            vc.trait_method_did,
+                            concrete_args,
+                        ) else {
+                            continue;
+                        };
+                        if !self
+                            .expansion_policy
+                            .allows_closure_or_fn_target(self.tcx, callee.def_id())
+                            || callee.args.has_non_region_param()
+                            || !Self::is_user_item(self.tcx, callee)
+                        {
+                            continue;
+                        }
+                        let r_entry = self
+                            .resolved_virtual_targets
+                            .entry((vc.caller, vc.pc.bb))
+                            .or_default();
+                        if !r_entry.contains(&callee) {
+                            r_entry.push(callee);
+                        }
+                        self.bound_any_at_site
+                            .insert((vc.caller_ctx_id, vc.caller_func, vc.pc.bb));
+                        if !self.bound_indirect.insert((
+                            vc.caller_ctx_id,
+                            vc.caller_func,
+                            vc.pc.bb,
+                            callee,
+                        )) {
+                            continue;
+                        }
+                        let body = self.tcx.instance_mir(callee.def);
+                        if body.source.promoted.is_some() {
+                            continue;
+                        }
+                        let site = CallSite {
+                            func: vc.caller_func,
+                            bb: vc.pc.bb,
+                        };
+                        let callee_ctx = self.policy.extend(vc.caller_ctx.clone(), site);
+                        self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &vc.pc);
+                        any_bound = true;
+                        if !self.built.contains(&(callee, callee_ctx.clone())) {
+                            new_targets.push_back((callee, callee_ctx));
+                        }
+                    }
+                }
+            }
+
             if !any_bound && new_targets.is_empty() {
                 break;
             }
@@ -656,6 +830,33 @@ impl<'tcx> PointerAnalysis<'tcx> {
             pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
         }
 
+        self.rebuild_value_flow_succ(&pts);
+        PointsToResult::new(pts)
+    }
+
+    /// Apply conservative `UnknownModel` fallback to any virtual call site that
+    /// still has zero resolved targets after all CallGraph+PTA expansion rounds
+    /// have converged. Returns `Some(updated_result)` if any fallback constraints
+    /// were added.
+    pub fn finalize_unresolved_virtual_fallbacks(&mut self) -> Option<PointsToResult> {
+        let mut added = false;
+        let vcalls_final = self.virtual_calls.clone();
+        for vc in vcalls_final {
+            let key = (vc.caller_ctx_id, vc.caller_func, vc.pc.bb);
+            if !self.bound_any_at_site.contains(&key) && self.virtual_fallback_applied.insert(key) {
+                self.apply_unknown(vc.pc);
+                added = true;
+            }
+        }
+        if !added {
+            return None;
+        }
+        let pts = Solver::new(self.arena.loc_count()).solve(&self.constraints, &mut self.arena);
+        self.rebuild_value_flow_succ(&pts);
+        Some(PointsToResult::new(pts))
+    }
+
+    fn rebuild_value_flow_succ(&mut self, pts: &super::solver::PointsTo) {
         // Build the reverse value-flow graph once from the constraints and the
         // solved relation:
         // - `Copy { dst, src }` carries the value at `src` to `dst` (a move is
@@ -678,8 +879,6 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
         self.value_flow_succ = value_flow_succ;
-
-        PointsToResult::new(pts)
     }
 
     /// Existing `func` id for an instance, or `None` if it was never built.
@@ -724,6 +923,19 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
         out
+    }
+
+    /// Resolve concrete `impl` callees discovered for a trait-object virtual call
+    /// at `(caller, bb)`.
+    pub fn resolve_virtual_callees(
+        &self,
+        caller: Instance<'tcx>,
+        bb: u32,
+    ) -> Vec<Instance<'tcx>> {
+        self.resolved_virtual_targets
+            .get(&(caller, bb))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Context-insensitive points-to set for a local: the union over all
@@ -1056,4 +1268,68 @@ impl<'tcx> PointerAnalysis<'tcx> {
         }
         s
     }
+}
+
+/// Checks whether a coerced trait-object type (`dyn Principal`) is compatible
+/// with a virtual call to an associated method of `call_trait_did` (either exact
+/// principal trait match with matching erased type arguments, or `call_trait_did`
+/// is a supertrait of `Principal`, supporting trait upcasting `dyn Sub -> dyn Super`).
+fn dyn_ty_compatible_with_trait<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    dyn_ty: Ty<'tcx>,
+    call_trait_did: DefId,
+    call_substs: GenericArgs<'tcx>,
+) -> bool {
+    let rustc_middle::ty::TyKind::Dynamic(preds, _) = dyn_ty.kind() else {
+        return false;
+    };
+    let Some(principal) = preds.principal() else {
+        return false;
+    };
+    let principal_did = principal.def_id();
+    if principal_did == call_trait_did {
+        // Erase higher-ranked bound regions (`dyn for<'a> Fn(&'a T)`) before comparing
+        // non-Self trait type and const arguments (`dyn Handler<u32>` vs `dyn Handler<String>`).
+        let trait_generics = tcx.generics_of(call_trait_did);
+        let trait_param_count = trait_generics.own_params.len();
+        let dyn_erased = tcx.instantiate_bound_regions_with_erased(principal);
+        for (d_arg, c_arg) in dyn_erased
+            .args
+            .iter()
+            .zip(call_substs.iter().skip(1).take(trait_param_count.saturating_sub(1)))
+        {
+            if let (Some(dt), Some(ct)) = (d_arg.as_type(), c_arg.as_type()) {
+                let dt_e = tcx.erase_and_anonymize_regions(dt);
+                let ct_e = tcx.erase_and_anonymize_regions(ct);
+                if dt_e != ct_e {
+                    return false;
+                }
+            }
+            if let (Some(dc), Some(cc)) = (d_arg.as_const(), c_arg.as_const())
+                && dc != cc
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Supertrait walk (BFS over `tcx.explicit_super_clauses_of`) for trait upcasting.
+    let mut visited: FxHashSet<DefId> = FxHashSet::default();
+    let mut queue: VecDeque<DefId> = VecDeque::new();
+    visited.insert(principal_did);
+    queue.push_back(principal_did);
+    while let Some(cur) = queue.pop_front() {
+        for (clause, _) in tcx.explicit_super_clauses_of(cur).skip_binder() {
+            if let rustc_middle::ty::ClauseKind::Trait(tr) = clause.kind().skip_binder() {
+                let sup_did = tr.def_id();
+                if sup_did == call_trait_did {
+                    return true;
+                }
+                if visited.insert(sup_did) {
+                    queue.push_back(sup_did);
+                }
+            }
+        }
+    }
+    false
 }

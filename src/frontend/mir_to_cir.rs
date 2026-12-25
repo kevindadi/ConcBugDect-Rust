@@ -3990,18 +3990,28 @@ fn lower_mir_terminator<'tcx>(
                 || callee_def_path.contains("::pin")
                 || callee_def_path.contains("tokio::time::timeout");
             let mut callee_funcs = Vec::new();
-            if let Some(&fid) = resolved_callee_def_id
-                .and_then(|d| func_id_by_def.get(&d))
-                .or_else(|| func_id_by_def.get(&callee_def_id))
-            {
-                callee_funcs.push(fid);
-            } else if !is_future_wrapper_call {
-                for cd in callgraph.get_indirect_callees(def_id, bb_idx) {
+            let pta_indirect = if !is_future_wrapper_call {
+                callgraph.get_indirect_callees(def_id, bb_idx)
+            } else {
+                &[]
+            };
+            if !pta_indirect.is_empty() {
+                for cd in pta_indirect {
                     if let Some(&fid) = func_id_by_def.get(cd) {
                         callee_funcs.push(fid);
                     }
                 }
-                if callee_funcs.is_empty() {
+                if !callee_funcs.is_empty() {
+                    *any_concurrent = true;
+                }
+            }
+            if callee_funcs.is_empty() {
+                if let Some(&fid) = resolved_callee_def_id
+                    .and_then(|d| func_id_by_def.get(&d))
+                    .or_else(|| func_id_by_def.get(&callee_def_id))
+                {
+                    callee_funcs.push(fid);
+                } else if !is_future_wrapper_call {
                     for a in args.iter() {
                         if let Some(fid) =
                             resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
@@ -4010,8 +4020,6 @@ fn lower_mir_terminator<'tcx>(
                             break;
                         }
                     }
-                } else {
-                    *any_concurrent = true;
                 }
             }
             let _ = local_var_names;

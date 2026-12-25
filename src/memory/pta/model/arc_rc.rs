@@ -85,6 +85,11 @@ mod tests {
         let model = CloneModel;
         let nodes = CallNodes {
             dest: 0,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(1u32)],
             mut_ref_args: smallvec![false],
             fresh_heap: 9,
@@ -103,6 +108,11 @@ mod tests {
         let model = CloneModel;
         let nodes = CallNodes {
             dest: 0,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![None],
             mut_ref_args: smallvec![false],
             fresh_heap: 9,
@@ -118,6 +128,11 @@ mod tests {
         let model = ArcRcDerefModel;
         let nodes = CallNodes {
             dest: 0,
+            dest_field0: None,
+            dest_field0_1: None,
+            container_elem_addr: None,
+            deref_arg0: None,
+            closure_arg_ret: None,
             args: smallvec![Some(1u32)],
             mut_ref_args: smallvec![false],
             fresh_heap: 9,

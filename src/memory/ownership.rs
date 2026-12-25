@@ -86,6 +86,11 @@ pub fn is_smart_pointer_ty<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
 /// and is correctly produced by the conservative model.
 #[inline]
 pub fn is_box_arc_rc_new_path(path: &str) -> bool {
+    if path.ends_with("::pin")
+        && (path.starts_with("std::boxed::Box::") || path.starts_with("alloc::boxed::Box::"))
+    {
+        return true;
+    }
     if !path.ends_with("::new") {
         return false;
     }
