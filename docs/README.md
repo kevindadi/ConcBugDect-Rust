@@ -20,7 +20,6 @@ ConcBugDect-Rust is a static concurrency bug detector and temporal model checker
 | [architecture.md](architecture.md) | Two-tier boundary (`src/` vs `crates/`), `PTACallbacks` dataflow, `PnConfig`, `DiagnosticDb`, output artifacts |
 | [mir-frontend-and-pta.md](mir-frontend-and-pta.md) | `CallGraph`, `CoroutineLayoutResolver`, Tokio Future provenance, `BlockingCollector`, k-CFA PTA & summary resources |
 | [petri-net-modeling.md](petri-net-modeling.md) | `pn-ir` types (`CirProgram`/`CompiledNet`), `pn-model` plugin priority order, primitive Petri net templates & capacities |
-| [mir-to-petrinet-semantics.md](mir-to-petrinet-semantics.md) | Formal two-stage $\llbracket \text{MIR} \rrbracket_{\text{CIR}} \to \llbracket \text{CIR} \rrbracket_{\text{Net}}$ translation semantics, firing rule, `CIR001`–`NET008` contracts & conformance suite |
 | [verification-and-reporting.md](verification-and-reporting.md) | `CompactMarking`, net reduction, `StaticPor`, Farkas/`microlp`, CTL/LTL/ptLTL/DFAs, `PN001`–`PN050`, `--spec` DSL, Foata refinement |
 | [false-positives-and-negatives.md](false-positives-and-negatives.md) | Untimed P/T soundness baseline plus exhaustive source-cited **FP** & **FN** root causes and triage guide |
 | [diagrams/architecture.mmd](diagrams/architecture.mmd) | High-level two-tier architecture diagram (Mermaid) |

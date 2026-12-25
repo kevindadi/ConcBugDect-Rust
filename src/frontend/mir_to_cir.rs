@@ -1,3 +1,39 @@
+//! Stage 1 translation: Rust MIR -> compiler-independent Concurrency IR (`CirProgram`).
+//!
+//! # MIR Lowering Contract
+//! - **Entry requirement**: Only executable targets with `tcx.entry_fn(())` (`fn main` or
+//!   `--example`) are lowered. Standalone library crates and `--test` harnesses are skipped.
+//! - **`TerminatorKind` mapping**:
+//!   - `Goto` -> `CirTerminator::Goto`
+//!   - `SwitchInt` -> `CirTerminator::Switch` (with optional bool/enum `predicate_guard`;
+//!     `Option::None`/`Result::Err` arms of channel receives are lifted to `ChannelRecv::eof_target`)
+//!   - `Return` -> `CirTerminator::Return` (or `is_poll_pending = true` + `suspend_resume_bb`
+//!     inside `async` coroutines)
+//!   - `Drop` -> `LockRelease` | `SemaphoreRelease` | `ChannelClose` | `DropGlueCall` | `Drop`
+//!   - `Call` -> priority-dispatched to `Panic`, lock/semaphore/condvar/notify/barrier/once/
+//!     channel/atomic/spawn/join/`AsyncCombinator`/`AsyncTimerWait`/`AsyncTimeout`/
+//!     `CancelUnsafeOp`/`BlockingSyscall`/`DropGlueCall`, or general `Call`
+//!   - `UnwindResume` -> `Unwind`; `UnwindTerminate` -> `Panic { unwind: None }`;
+//!     `CoroutineDrop` -> `CoroutineDrop`
+//!   - `Assert` / `FalseEdge` / `FalseUnwind` / `Yield` / `InlineAsm` -> `Fallthrough`
+//!     (assertion unwind edges, generator yield/drop targets, and asm side effects are abstracted)
+//!   - `Unreachable` / `TailCall` -> `Terminal`
+//! - **`StatementKind` mapping**:
+//!   - `Assign` -> copy/ref/future-origin tracking, `SharedMemRecognizerRegistry` ->
+//!     `CirStmtOp::SharedMemAccess`, and bool/enum predicate tracking -> `CirStmtOp::PredicateAssign`
+//!   - `SetDiscriminant` -> lazy enum `PredicateAssign` and `Poll::Pending` detection
+//!   - All other statements (`StorageLive`/`Dead`, `FakeRead`, `Retag`, `Nop`, etc.) are no-ops.
+//!
+//! # Explicit Approximation Boundaries
+//! - Sequentially consistent (SC) interleavings only (no hardware weak-memory store buffers).
+//! - Non-predicate `SwitchInt` branches and loop counts are abstracted non-deterministically;
+//!   pure arithmetic loops are cut under default `CycleRetentionPolicy::ResourceTouching`.
+//! - Cleanup/unwind blocks are included automatically for explicit `Panic`, unwinding callees,
+//!   and cleanup blocks containing `DropGlueCall`/`LockAcquire`/`LockRelease`; remaining omitted
+//!   cleanup edges emit `ApproximationWarning::CleanupPathSimplified`.
+//! - Structural well-formedness is verified by `pn_ir::validate_cir` (`CIR001`–`CIR006`) and
+//!   white-box MIR conformance tests in `tests/mir_to_net.rs`.
+
 extern crate rustc_abi;
 extern crate rustc_data_structures;
 extern crate rustc_hir;

@@ -1,3 +1,34 @@
+//! Stage 2 translation: Concurrency IR (`CirProgram`) -> bounded extended P/T net (`CompiledNet`).
+//!
+//! # Static Topology Invariant
+//! Each non-summarized `CirFunc` compiles to **exactly one** static subnet (`FuncStart(u)` ->
+//! basic-block `Control(u)` places -> `FuncEnd(u)`, all `capacity == Some(1)`). Static cloning or
+//! unfolding of MIR functions into multiple copies is prohibited; only balanced acyclic helper
+//! leaves may be compressed via `FuncSummary` (`Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph`).
+//!
+//! # Resource Unification & Canonical Subnet Rules
+//! - **PTA `AllocId` resources** (locks, semaphores, condvars, Tokio `Notify`, barriers, `OnceCell`,
+//!   atomics, shared memory): unified non-transitively by `resolve_alloc_resources`
+//!   (`alias_unifier.rs`); multi-target keys branch non-deterministically and track ownership with
+//!   `HeldGuard` places.
+//! - **Channels**: unified by type-paired `(ChannelKind, elem_ty)` independently of PTA `AllocId`.
+//! - **Control & calls**: `Call` forks `(wait_p, FuncStart(callee))` and joins `(wait_p, FuncEnd(callee))`;
+//!   `PredicateFlag` uses `k` complementary 1-safe places guarded by `Read(1)`.
+//! - **Primitives** (7 `PrimitiveModel` plugins in fixed priority order):
+//!   - `Mutex`: `ResourcePool(1, 1)` (summary: `2, 2`), 2-step `AcquireTry -> ContendWait -> AcquireEnter`.
+//!   - `RwLock` (write-preferring): `ResourcePool(C, C)` + `WriterWaiting(0, 16)`; writers consume `C`
+//!     and queue on `WriterWaiting`; readers carry `Inhibitor(1)` on `WriterWaiting`.
+//!   - `Semaphore(N)`: `ResourcePool(N, max(N, 16))` with weighted acquire/release.
+//!   - `Condvar` / `TokioNotify`: `waiters`/`signal`/`woke_all` pools with `BroadcastTo` transfer arcs.
+//!   - `Barrier(N)`: dual `BarrierPhase` places (`arrived`/`released`) with `Inhibitor` phase guards.
+//!   - `Once` / `OnceLock`: `idle(1,1)` / `done(0,1)` with `Read(1)` fast path.
+//!   - Channels: `items_ready`, optional `slots_free`/`rendezvous_ack`, `closed_flag`, `live_senders`,
+//!     and dual-`Inhibitor(1)` EOF transition.
+//!   - `tokio::select!` / `timeout`: `SelectWinCancel` attaches `Reset` on losing branch places and
+//!     chains deterministic `HeldGuard` release / `ParkedWaiter` unpark transitions (`Inhibitor` skip).
+//! - Any primitive terminator unhandled by plugins emits `ApproximationWarning::UnresolvedPrimitiveFallback`
+//!   rather than silently degrading to `NoopControl`.
+
 use std::collections::VecDeque;
 
 use pn_ir::{

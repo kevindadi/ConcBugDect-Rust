@@ -1,3 +1,19 @@
+//! Reachability exploration engine (`explore`) and extended P/T net firing semantics.
+//!
+//! # Enabling & Saturating-Capacity Firing Rule (`CompiledEngineNet`)
+//! A transition `t` is enabled at marking `M` iff for every arc incident to `t`:
+//! 1. `Input(w)` / `Read(w)`: `M[p] >= w`, and
+//! 2. `Inhibitor(w)`: `M[p] < w`.
+//! Output place capacities do **not** block enabling (weak / saturating capacity semantics).
+//!
+//! When enabled, `fire_enabled_checked` updates `M -> M'` in three strictly ordered phases:
+//! 1. **Consume inputs**: subtract `Input(w)` from 1-safe bitwords and multi-token slots.
+//! 2. **Apply non-linear arcs** on the post-input, pre-output marking:
+//!    - `Reset`: set `M[p] = 0`.
+//!    - `BroadcastTo(dst)`: atomically move `k = M[src]` into `dst` (clamped at `cap(dst)`).
+//! 3. **Produce outputs**: add `Output(w)` clamped to `cap(p)`. Whenever `pre + added > cap(p)`,
+//!    a [`CapacityOverflowEvent`] is recorded into `CsrStateGraph::capacity_overflows`.
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;

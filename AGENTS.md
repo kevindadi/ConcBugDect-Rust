@@ -28,7 +28,7 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 | Modeling plugin trait | `PrimitiveModel` (`crates/pn-model/src/plugin.rs`) | Not `ModelPlugin` |
 | `PN007` / `PN008` / `PN009` | `Livelock`, `ResourceLeak`, `OrphanedTask` (`CheckMode::Soundness`) | **Implemented & tested** via BSCC condensation + WF-net proper termination in `detectors.rs`, `tests/mir_to_net.rs`, & `sarif.rs` |
 | `PN011` / `PN012` / `PN031` | `CapacityOverflow`, `DeadSyncTransition`, `OverRelease` | **Implemented & tested** via `CapacityOverflowEvent`, `detect_token_pumps`, `fired_transitions`, & `over_release_events` |
-| `CIR`/`Net` contracts & MIR tests | `validate_cir`, `validate_net`, `--dump-cir-json`, `--dump-net-json`, `tests/mir_to_net.rs` | White-box MIR-to-Net conformance & differential P-invariant/reduction/POR verification (`docs/mir-to-petrinet-semantics.md`) |
+| `CIR`/`Net` contracts & MIR tests | `validate_cir`, `validate_net`, `--dump-cir-json`, `--dump-net-json`, `tests/mir_to_net.rs` | White-box MIR-to-Net conformance & differential P-invariant/reduction/POR verification (mapping specs in module doc comments of `mir_to_cir.rs`, `plugin.rs`, `net.rs`, `explore.rs`) |
 | `PN041` rule | `FindingKind::ChannelClosedSendOrDeadlock` | **Implemented & tested** in `channels.rs`, `detectors.rs`, & `sarif.rs` |
 | `PN042` / `PN043` / `PN044` | `CancelSafetyViolation`, `BlockingInAsync`, `ChannelShutdownHang` | **Implemented and tested** in `crates/pn-check` & `tests/regression.rs` |
 | `RuntimeWorkerPool` | *(Does not exist)* | Referenced in roadmap prose, **not** implemented in `pn-ir` or `pn-model` |

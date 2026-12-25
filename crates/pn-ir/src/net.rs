@@ -1,3 +1,19 @@
+//! Bounded extended Place/Transition (P/T) Petri net IR (`CompiledNet`).
+//!
+//! # Model Definition
+//! A compiled net consists of densely indexed places (`PlaceId`), transitions (`TransId`),
+//! initial marking (`PlaceMeta::initial`), optional finite place capacities (`PlaceMeta::capacity`),
+//! observability metadata (`PlaceRoleKind`, `SemanticAction`), and six arc kinds (`NetArcKind`):
+//! - `Input(w)` / `Output(w)`: weighted token consumption and production.
+//! - `Read(w)`: non-consuming test arc (`M[p] >= w`).
+//! - `Inhibitor(w)`: threshold guard (`M[p] < w`, `w >= 1`).
+//! - `Reset`: drains all tokens from `p` (`M'[p] = 0`).
+//! - `BroadcastTo(dst)`: atomically transfers all tokens from `src` to `dst` (clamped at `cap(dst)`).
+//!
+//! Structural contracts are checked by [`crate::validate::validate_net`] (`NET001`–`NET008`),
+//! including the 1-safe control-topology invariant (`capacity == Some(1)` for `FuncStart`,
+//! `FuncEnd`, `Control`, `ContendWait`, and `ParkWait`).
+
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
