@@ -148,9 +148,9 @@ impl rustc_driver::Callbacks for PTACallbacks {
             return Compilation::Stop;
         }
 
-        self.analyze_with_pta(compiler, tcx);
+        let analyzed = self.analyze_with_pta(compiler, tcx);
 
-        if self.options.stop_after != StopAfter::None {
+        if analyzed && self.options.stop_after != StopAfter::None {
             Compilation::Stop
         } else {
             Compilation::Continue
@@ -159,12 +159,12 @@ impl rustc_driver::Callbacks for PTACallbacks {
 }
 
 impl PTACallbacks {
-    fn analyze_with_pta<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) {
+    fn analyze_with_pta<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> bool {
         let mut mem_watcher = MemoryWatcher::new();
         mem_watcher.start();
 
         if tcx.sess.opts.unstable_opts.no_codegen || !tcx.sess.opts.output_types.should_codegen() {
-            return;
+            return false;
         }
 
         let current_crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
@@ -173,7 +173,7 @@ impl PTACallbacks {
             debug!(
                 "skip Petri net analysis for test harness crate `{current_crate_name}` (`--test` is not supported; an executable entry function is required)"
             );
-            return;
+            return false;
         }
 
         let has_entry_fn = tcx.entry_fn(()).is_some();
@@ -189,7 +189,7 @@ impl PTACallbacks {
                     "skip Petri net analysis for library crate `{current_crate_name}` (no entry function)"
                 );
             }
-            return;
+            return false;
         }
 
         if !self.options.targets_invocation(
@@ -205,7 +205,7 @@ impl PTACallbacks {
                 self.options.target_kind,
                 has_entry_fn,
             );
-            return;
+            return false;
         }
 
         self.output_directory = self.options.analysis_output_dir_for(&current_crate_name);
@@ -275,7 +275,7 @@ impl PTACallbacks {
 
         if self.options.stop_after == StopAfter::AfterCallGraph {
             log::info!("Stopping analysis after call graph construction");
-            return;
+            return true;
         }
 
         // Single-pass MIR -> Compiler-Independent CIR + DiagnosticDb extraction + Points-to analysis
@@ -307,7 +307,7 @@ impl PTACallbacks {
                 "Skipping crate `{current_crate_name}`: entry function MIR was not lowered into CIR."
             );
             mem_watcher.stop();
-            return;
+            return true;
         }
 
         let cir_issues = pn_ir::validate_cir(&cir);
@@ -362,7 +362,7 @@ impl PTACallbacks {
             || matches!(self.options.detector_kind, DetectorKind::PointsTo)
         {
             log::info!("Stopping analysis after pointer analysis");
-            return;
+            return true;
         }
 
         // Parse user temporal logic specs from CLI, pn.toml, and embedded `#[pn::spec(...)]`
@@ -445,7 +445,7 @@ impl PTACallbacks {
             true,
         ) else {
             mem_watcher.stop();
-            return;
+            return true;
         };
 
         if let Some(ref sym) = bundle.check_report.stats.symbolic_deadlock {
@@ -483,6 +483,7 @@ impl PTACallbacks {
         }
 
         mem_watcher.stop();
+        true
     }
 
     fn emit_cfg(&self) -> ReportEmitConfig {

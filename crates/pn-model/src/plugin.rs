@@ -396,6 +396,34 @@ pub fn compile_cir_to_net(
     }
 
     // 1. Register ExecUnit + Function Start/End places.
+    let mut scoped_callees: FxHashSet<u32> = FxHashSet::default();
+    let mut rayon_callees: FxHashSet<u32> = FxHashSet::default();
+    let mut async_spawned_callees: FxHashSet<u32> = FxHashSet::default();
+    for f in &prog.funcs {
+        for blk in &f.blocks {
+            match &blk.term {
+                CirTerminator::Spawn {
+                    kind: pn_ir::SpawnKind::ScopedThread,
+                    callee_func: Some(cid),
+                    ..
+                } => {
+                    scoped_callees.insert(*cid);
+                }
+                CirTerminator::Spawn {
+                    kind: pn_ir::SpawnKind::TokioTask,
+                    callee_func: Some(cid),
+                    ..
+                } => {
+                    async_spawned_callees.insert(*cid);
+                }
+                CirTerminator::RayonJoin { callees, .. } => {
+                    rayon_callees.extend(callees.iter().copied());
+                }
+                _ => {}
+            }
+        }
+    }
+
     for func in &prog.funcs {
         if res.func_summaries.contains_key(&func.id) {
             continue;
@@ -403,8 +431,12 @@ pub fn compile_cir_to_net(
         let fn_name = db.resolve(func.def_path).to_string();
         let unit_kind = if func.is_entry {
             ExecUnitKind::MainThread
-        } else if func.is_coroutine {
+        } else if func.is_coroutine || async_spawned_callees.contains(&func.id) {
             ExecUnitKind::AsyncTask
+        } else if scoped_callees.contains(&func.id) {
+            ExecUnitKind::ScopedThread
+        } else if rayon_callees.contains(&func.id) {
+            ExecUnitKind::RayonTask
         } else {
             ExecUnitKind::OsThread
         };
