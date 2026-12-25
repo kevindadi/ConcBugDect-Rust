@@ -247,6 +247,15 @@ impl<'a> LoweringCtx<'a> {
         if let Some(target_bb) = target {
             if let Some(p) = self.bb_start_of(target_bb) {
                 self.net.add_output(t, p, 1);
+            } else if self.excluded_bbs.contains(&target_bb)
+                && let Some(sink) = self
+                    .res
+                    .func_unwind_ends
+                    .get(&self.func.id)
+                    .copied()
+                    .or(self.res.unwind_sink)
+            {
+                self.net.add_output(t, sink, 1);
             }
         }
     }
@@ -1559,7 +1568,13 @@ fn lower_default_terminator(
                 );
                 ctx.net.add_input(bb_last, t, 1);
                 ctx.net.add_output(t, dst, 1);
-            } else if let Some(sink) = ctx.res.unwind_sink {
+            } else if let Some(sink) = ctx
+                .res
+                .func_unwind_ends
+                .get(&ctx.func.id)
+                .copied()
+                .or(ctx.res.unwind_sink)
+            {
                 let t = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_panic_goto"),
                     Some(ctx.unit),
@@ -1919,33 +1934,40 @@ fn lower_default_terminator(
         }
         CirTerminator::Terminal { .. } => {}
         other => {
-            let target = match other {
-                CirTerminator::LockAcquire { target, .. }
-                | CirTerminator::LockRelease { target, .. }
-                | CirTerminator::CondvarWait { target, .. }
-                | CirTerminator::CondvarNotify { target, .. }
-                | CirTerminator::TokioNotifyWait { target, .. }
-                | CirTerminator::TokioNotifySignal { target, .. }
-                | CirTerminator::SemaphoreAcquire { target, .. }
-                | CirTerminator::SemaphoreRelease { target, .. }
-                | CirTerminator::ChannelSend { target, .. }
-                | CirTerminator::ChannelRecv { target, .. }
-                | CirTerminator::ChannelClose { target, .. }
-                | CirTerminator::ChannelClone { target, .. }
-                | CirTerminator::BarrierWait { target, .. }
-                | CirTerminator::OnceCall { target, .. }
-                | CirTerminator::AtomicAccess { target, .. }
-                | CirTerminator::Spawn { target, .. }
-                | CirTerminator::Join { target, .. }
-                | CirTerminator::RayonJoin { target, .. }
-                | CirTerminator::AsyncCombinator { target, .. }
-                | CirTerminator::DropGlueCall { target, .. }
-                | CirTerminator::AsyncTimerWait { target, .. }
-                | CirTerminator::AsyncTimeout { target, .. }
-                | CirTerminator::CancelUnsafeOp { target, .. }
-                | CirTerminator::BlockingSyscall { target, .. } => *target,
-                _ => None,
+            let (kind_name, target) = match other {
+                CirTerminator::LockAcquire { target, .. } => ("LockAcquire", *target),
+                CirTerminator::LockRelease { target, .. } => ("LockRelease", *target),
+                CirTerminator::CondvarWait { target, .. } => ("CondvarWait", *target),
+                CirTerminator::CondvarNotify { target, .. } => ("CondvarNotify", *target),
+                CirTerminator::TokioNotifyWait { target, .. } => ("TokioNotifyWait", *target),
+                CirTerminator::TokioNotifySignal { target, .. } => ("TokioNotifySignal", *target),
+                CirTerminator::SemaphoreAcquire { target, .. } => ("SemaphoreAcquire", *target),
+                CirTerminator::SemaphoreRelease { target, .. } => ("SemaphoreRelease", *target),
+                CirTerminator::ChannelSend { target, .. } => ("ChannelSend", *target),
+                CirTerminator::ChannelRecv { target, .. } => ("ChannelRecv", *target),
+                CirTerminator::ChannelClose { target, .. } => ("ChannelClose", *target),
+                CirTerminator::ChannelClone { target, .. } => ("ChannelClone", *target),
+                CirTerminator::BarrierWait { target, .. } => ("BarrierWait", *target),
+                CirTerminator::OnceCall { target, .. } => ("OnceCall", *target),
+                CirTerminator::AtomicAccess { target, .. } => ("AtomicAccess", *target),
+                CirTerminator::Spawn { target, .. } => ("Spawn", *target),
+                CirTerminator::Join { target, .. } => ("Join", *target),
+                CirTerminator::RayonJoin { target, .. } => ("RayonJoin", *target),
+                CirTerminator::AsyncCombinator { target, .. } => ("AsyncCombinator", *target),
+                CirTerminator::CoroutineDrop { .. } => ("CoroutineDrop", None),
+                CirTerminator::DropGlueCall { target, .. } => ("DropGlueCall", *target),
+                CirTerminator::AsyncTimerWait { target, .. } => ("AsyncTimerWait", *target),
+                CirTerminator::AsyncTimeout { target, .. } => ("AsyncTimeout", *target),
+                CirTerminator::CancelUnsafeOp { target, .. } => ("CancelUnsafeOp", *target),
+                CirTerminator::BlockingSyscall { target, .. } => ("BlockingSyscall", *target),
+                _ => ("Unknown", None),
             };
+            ctx.db
+                .push_warning(pn_ir::ApproximationWarning::UnresolvedPrimitiveFallback {
+                    func_name: fn_name.clone(),
+                    bb,
+                    terminator: kind_name.to_string(),
+                });
             if target.is_some() {
                 let t = ctx.net.add_transition(
                     format!("{fn_name}_bb{bb}_fallback"),

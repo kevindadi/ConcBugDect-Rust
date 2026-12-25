@@ -180,7 +180,7 @@ impl PrimitiveModel for TaskControlModel {
                 target,
                 anchor,
             } => {
-                let (_, _, join_t) = ctx.add_wait_ret_subnet(
+                let (fork_t, _, join_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_rayon"),
                     bb_last,
                     SemanticAction::NoopControl,
@@ -192,7 +192,6 @@ impl PrimitiveModel for TaskControlModel {
                     None,
                     None,
                 );
-                let fork_t = pn_ir::TransId(join_t.0 - 1);
                 let mut seen_starts: Vec<PlaceId> = Vec::new();
                 let mut seen_done: Vec<PlaceId> = Vec::new();
                 for (ci, &fid) in callees.iter().enumerate() {

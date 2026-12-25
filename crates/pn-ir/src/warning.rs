@@ -25,6 +25,11 @@ pub enum ApproximationWarning {
     CleanupPathSimplified {
         func_name: String,
     },
+    UnresolvedPrimitiveFallback {
+        func_name: String,
+        bb: u32,
+        terminator: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

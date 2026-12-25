@@ -3,6 +3,7 @@
 pub mod cir;
 pub mod db;
 pub mod net;
+pub mod validate;
 pub mod warning;
 
 pub use lasso::Spur;
@@ -20,6 +21,7 @@ pub use net::{
     CirTraceTag, CompiledNet, NetArc, NetArcKind, NetBuilder, PlaceId, PlaceMeta, PlaceRoleKind,
     SemanticAction, SharedAccessEvent, TransId, TransMeta, UncommittedEffectKind,
 };
+pub use validate::{ValidationIssue, validate_cir, validate_net};
 pub use warning::{ApproximationWarning, ConfidenceLevel};
 
 #[cfg(test)]

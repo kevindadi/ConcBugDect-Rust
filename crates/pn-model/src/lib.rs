@@ -385,6 +385,11 @@ use pn_ir::{
         net: &pn_ir::CompiledNet,
         max_states: usize,
     ) -> (usize, bool, bool) {
+        let issues = pn_ir::validate_net(net, None);
+        assert!(
+            issues.is_empty(),
+            "CompiledNet failed structural validation: {issues:?}"
+        );
         let cfg = pn_engine::ExploreConfig {
             state_limit: Some(max_states),
             ..Default::default()
@@ -8543,5 +8548,219 @@ use pn_ir::{
 
         run_case(false); // InlineLeaf
         run_case(true); // InlineGraph
+    }
+
+    #[test]
+    fn shared_mem_model_lowers_and_validates_cir_and_net() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_t1 = db.intern("worker");
+        let ty_ptr = db.intern("*mut i32");
+        let mut pts = PointsToIndex::default();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(77);
+        let k_main = AliasKey::new(0, 1);
+        let k_t1 = AliasKey::new(1, 1);
+        pts.insert_points_to(k_main, bm.clone());
+        pts.insert_points_to(k_t1, bm);
+
+        let prog = CirProgram {
+            crate_name: "shared_mem_test".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: false,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("ptr")),
+                        ty_str: ty_ptr,
+                        tag: Some(PrimitiveLocalTag::RawPtrOrShared {
+                            is_static_mut: false,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::OsThread,
+                                callee_func: Some(1),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: vec![pn_ir::CirStmtOp::SharedMemAccess {
+                                alias: k_main,
+                                is_write: true,
+                                ty_name: ty_ptr,
+                                bb: 1,
+                                anchor: SourceAnchorId::NONE,
+                            }],
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::OsThread,
+                                handle_key: None,
+                                matching_callees: vec![1],
+                                ordered_fallback: false,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_t1,
+                    is_coroutine: false,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("ptr")),
+                        ty_str: ty_ptr,
+                        tag: Some(PrimitiveLocalTag::RawPtrOrShared {
+                            is_static_mut: false,
+                        }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: vec![pn_ir::CirStmtOp::SharedMemAccess {
+                            alias: k_t1,
+                            is_write: false,
+                            ty_name: ty_ptr,
+                            bb: 0,
+                            anchor: SourceAnchorId::NONE,
+                        }],
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        assert!(pn_ir::validate_cir(&prog).is_empty());
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        assert!(pn_ir::validate_net(&net, Some(&db)).is_empty());
+        let shared_transitions: Vec<_> = net
+            .transitions
+            .iter()
+            .filter(|t| matches!(t.action, pn_ir::SemanticAction::SharedMem(_)))
+            .collect();
+        assert_eq!(shared_transitions.len(), 2);
+        let (_states, has_dl, can_finish) = simulate_net_reachable_full(&net, 2_000);
+        assert!(!has_dl && can_finish);
+    }
+
+    #[test]
+    fn unresolved_primitive_emits_explicit_fallback_warning() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let prog = CirProgram {
+            crate_name: "fallback_warn_test".into(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_main,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: true,
+                locals: Vec::new(),
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: Vec::new(),
+                blocks: vec![
+                    CirBlock {
+                        id: 0,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::LockAcquire {
+                            kind: LockKind::StdMutex,
+                            receiver_key: AliasKey::new(0, 99),
+                            guard_key: AliasKey::new(0, 100),
+                            target: Some(1),
+                            unwind: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                    CirBlock {
+                        id: 1,
+                        is_cleanup: false,
+                        ops: Vec::new(),
+                        anchor: SourceAnchorId::NONE,
+                        term: CirTerminator::Return {
+                            is_poll_pending: false,
+                            suspend_resume_bb: None,
+                            anchor: SourceAnchorId::NONE,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        assert!(pn_ir::validate_cir(&prog).is_empty());
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        assert!(pn_ir::validate_net(&net, Some(&db)).is_empty());
+        assert!(
+            db.warnings().iter().any(|w| matches!(
+                w,
+                pn_ir::ApproximationWarning::UnresolvedPrimitiveFallback { terminator, .. }
+                    if terminator == "LockAcquire"
+            )),
+            "expected UnresolvedPrimitiveFallback warning for unresolved LockAcquire, got {:?}",
+            db.warnings()
+        );
     }
 }
