@@ -273,7 +273,9 @@ pub fn build_body<'a, 'tcx>(
         fn_obj_ids,
         pending: Vec::new(),
         call_counter: 0,
-        next_temp: 1_000_000,
+        next_temp: u32::try_from(body.local_decls.len())
+            .unwrap_or(1_000_000)
+            .max(1_000_000),
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         for stmt in &data.statements {
@@ -1112,9 +1114,11 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
                 self.call_counter += 1;
                 let empty = self.arena.empty_path();
+                let clo_ret_base = self.next_temp;
+                self.next_temp += 1;
                 let clo_ret =
                     self.arena
-                        .var_ctx(self.ctx.clone(), self.func, u32::MAX - i as u32, empty);
+                        .var_ctx(self.ctx.clone(), self.func, clo_ret_base, empty);
                 let clo_fresh = self.arena.heap_ctx(
                     self.ctx.clone(),
                     AllocSite {
@@ -1729,6 +1733,25 @@ mod place_tests {
         assert!(
             pts.points_to(out_ptr).contains(&alloc_rc),
             "field-wise store through &mut deref must survive into downcast/field read"
+        );
+    }
+
+    #[test]
+    fn interproc_temp_func_namespace_disjoint_from_func0_builder_temps() {
+        let mut arena = LocArena::default();
+        let mut cs = ConstraintSet::default();
+        let mut next_temp = 1_000_000u32;
+        let builder_temp = mk(&mut arena, &mut cs, &mut next_temp).fresh();
+        let empty = arena.empty_path();
+        let interproc_temp = arena.var_ctx(
+            crate::memory::pta::context::Context::empty(),
+            crate::memory::pta::analysis::INTERPROC_TEMP_FUNC_ID,
+            1_000_000,
+            empty,
+        );
+        assert_ne!(
+            builder_temp, interproc_temp,
+            "interprocedural temp LocId must never collide with func 0 PlaceWalk temps"
         );
     }
 }

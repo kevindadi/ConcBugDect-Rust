@@ -9,7 +9,7 @@ extern crate rustc_span;
 
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue};
+use rustc_middle::mir::{Body, BorrowKind, Local, Operand, Place, ProjectionElem, Rvalue};
 use rustc_middle::ty::{GenericArgs, TyCtxt};
 use rustc_span::Spanned;
 
@@ -177,19 +177,44 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrDerefRecognizer {
         raw_ptr_locals: &FxHashSet<Local>,
         out: &mut Vec<SharedMemEvent>,
     ) {
-        for read_p in rvalue_read_places(rvalue) {
-            if raw_ptr_locals.contains(&read_p.local)
-                && read_p
-                    .projection
-                    .iter()
-                    .any(|e| matches!(e, ProjectionElem::Deref))
-            {
-                out.push(SharedMemEvent {
-                    local: read_p.local,
-                    is_write: false,
-                    track_as_shared_local: false,
-                    ty_name: Some(format!("{:?}", read_p.ty(body, tcx).ty)),
-                });
+        match rvalue {
+            // `&mut *raw_ptr` asserts exclusive mutable access (and typically
+            // feeds a method call or subsequent `*r = val` write), whereas
+            // `&*raw_ptr` is a shared read borrow.
+            Rvalue::Ref(_, borrow_kind, place) => {
+                if raw_ptr_locals.contains(&place.local)
+                    && place
+                        .projection
+                        .iter()
+                        .any(|e| matches!(e, ProjectionElem::Deref))
+                {
+                    out.push(SharedMemEvent {
+                        local: place.local,
+                        is_write: matches!(borrow_kind, BorrowKind::Mut { .. }),
+                        track_as_shared_local: false,
+                        ty_name: Some(format!("{:?}", place.ty(body, tcx).ty)),
+                    });
+                }
+            }
+            // `&raw const (*ptr)` / `&raw mut (*ptr)` only computes an address
+            // without dereferencing memory.
+            Rvalue::RawPtr(_, _) => {}
+            _ => {
+                for read_p in rvalue_read_places(rvalue) {
+                    if raw_ptr_locals.contains(&read_p.local)
+                        && read_p
+                            .projection
+                            .iter()
+                            .any(|e| matches!(e, ProjectionElem::Deref))
+                    {
+                        out.push(SharedMemEvent {
+                            local: read_p.local,
+                            is_write: false,
+                            track_as_shared_local: false,
+                            ty_name: Some(format!("{:?}", read_p.ty(body, tcx).ty)),
+                        });
+                    }
+                }
             }
         }
         if raw_ptr_locals.contains(&dest.local)

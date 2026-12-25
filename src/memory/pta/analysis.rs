@@ -32,6 +32,12 @@ use crate::frontend::crate_scope::CrateExpansionPolicy;
 /// copies (no-ops), so a generous cap is harmless.
 const MAX_UPVAR_FIELDS: u32 = 32;
 
+/// Reserved synthetic function id for interprocedural temporary `LocId`s created
+/// by [`PointerAnalysis::fresh_temp_loc`]. Keeping this disjoint from real
+/// `FuncMap` ids (`0, 1, 2, ...`) prevents collisions with per-body `PlaceWalk`
+/// temporary locals (`base >= 1_000_000`) in function `0`.
+pub(crate) const INTERPROC_TEMP_FUNC_ID: u32 = u32::MAX;
+
 pub struct PointerAnalysis<'tcx> {
     tcx: TyCtxt<'tcx>,
     arena: LocArena,
@@ -890,13 +896,15 @@ impl<'tcx> PointerAnalysis<'tcx> {
         &self.arena
     }
 
-    /// A fresh temporary var node (never a real MIR local) for holding an
+    /// A fresh temporary var node (never a real MIR local and in a synthetic
+    /// function namespace disjoint from all real `FuncMap` ids) for holding an
     /// intermediate Offset/Load value during interprocedural binding.
     fn fresh_temp_loc(&mut self) -> LocId {
         let base = self.temp_counter;
         self.temp_counter += 1;
         let empty = self.arena.empty_path();
-        self.arena.var_ctx(Context::empty(), 0, base, empty)
+        self.arena
+            .var_ctx(Context::empty(), INTERPROC_TEMP_FUNC_ID, base, empty)
     }
 
     pub fn tcx(&self) -> TyCtxt<'tcx> {

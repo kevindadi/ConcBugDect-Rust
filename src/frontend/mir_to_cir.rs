@@ -1396,6 +1396,53 @@ fn extract_single_func<'tcx>(
         }
     }
 
+    // Propagate references derived from raw-pointer dereferences (`&(*raw)`,
+    // `&mut (*raw)`, and copies/reborrows of them) into `raw_ptr_locals` so
+    // subsequent reads/writes through `*r` emit `SharedMemAccess` at the actual
+    // access site in addition to the borrow creation site.
+    let mut derived_raw_ref_locals: FxHashSet<Local> = FxHashSet::default();
+    for _ in 0..3 {
+        for bb in body.basic_blocks.iter() {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (dest, rvalue) = &**assign;
+                    if !dest.projection.is_empty() {
+                        continue;
+                    }
+                    let derived = match rvalue {
+                        Rvalue::Ref(_, _, p) => {
+                            let has_deref = p
+                                .projection
+                                .iter()
+                                .any(|e| matches!(e, ProjectionElem::Deref));
+                            (raw_ptr_locals.contains(&p.local)
+                                || derived_raw_ref_locals.contains(&p.local))
+                                && has_deref
+                        }
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _)
+                        | Rvalue::CopyForDeref(p)
+                            if p.projection.is_empty() =>
+                        {
+                            derived_raw_ref_locals.contains(&p.local)
+                        }
+                        _ => false,
+                    };
+                    if derived {
+                        derived_raw_ref_locals.insert(dest.local);
+                    }
+                }
+            }
+        }
+    }
+    for local in &derived_raw_ref_locals {
+        raw_ptr_locals.insert(*local);
+        interior_mut_shared_locals.insert(*local);
+        all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
+    }
+
     // Main pass over basic blocks -> CirBlock
     let shared_mem_registry = crate::frontend::shared_mem::SharedMemRecognizerRegistry::builtin();
     let mut blocks = Vec::with_capacity(body.basic_blocks.len());
