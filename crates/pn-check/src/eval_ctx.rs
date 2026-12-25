@@ -22,13 +22,15 @@ pub struct HeldLockEntry {
     pub is_write: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoubleLockEvent {
     pub state: u32,
     pub trans: TransId,
     pub target_state: u32,
     pub unit: ExecUnitId,
     pub res: ResourceId,
+    /// Exact path from `graph.initial` to `state` along which `unit` holds `res`.
+    pub witness_prefix: Vec<(u32, TransId, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +44,15 @@ pub struct CoEnabledRaceEvent {
     pub ev2: SharedAccessEvent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncLockAwaitEvent {
     pub state: u32,
     pub trans: TransId,
     pub target_state: u32,
     pub unit: ExecUnitId,
     pub res: ResourceId,
+    /// Exact path from `graph.initial` to `state` along which `unit` holds sync lock `res`.
+    pub witness_prefix: Vec<(u32, TransId, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,22 +200,60 @@ impl<'a> EvalContext<'a> {
             }
         }
 
-        // BFS lock-ownership propagation across CsrStateGraph to track holds/DoubleLock/SyncLockAtAwait.
+        // Multi-path BFS lock-ownership propagation over `(state, held_locks)` product nodes so
+        // alternative paths merging at `d` with distinct lock sets never mask `DoubleLock` (`PN004`)
+        // or `SyncLockAcrossAwait` (`PN040`) (`FN-C2`). Bounded per state to avoid blowup on
+        // malformed lock-reentry cycles while preserving exact witness prefixes.
+        const MAX_HELD_SETS_PER_STATE: usize = 16;
+        struct HeldNode {
+            state: u32,
+            held: SmallVec<[HeldLockEntry; 4]>,
+            parent: Option<(usize, TransId)>,
+        }
+        fn reconstruct_prefix(nodes: &[HeldNode], mut idx: usize) -> Vec<(u32, TransId, u32)> {
+            let mut path = Vec::new();
+            while let Some((pidx, tid)) = nodes[idx].parent {
+                path.push((nodes[pidx].state, tid, nodes[idx].state));
+                idx = pidx;
+            }
+            path.reverse();
+            path
+        }
+
         let mut held_locks: Vec<SmallVec<[HeldLockEntry; 4]>> = vec![SmallVec::new(); num_states];
-        let mut visited = FixedBitSet::with_capacity(num_states);
-        let mut queue = VecDeque::new();
+        let mut seen_held_by_state: Vec<SmallVec<[SmallVec<[HeldLockEntry; 4]>; 2]>> =
+            vec![SmallVec::new(); num_states];
+        let mut state_events_checked = FixedBitSet::with_capacity(num_states);
+        let mut nodes: Vec<HeldNode> = Vec::with_capacity(num_states);
+        let mut queue: VecDeque<usize> = VecDeque::new();
         if num_states > 0 {
-            visited.insert(graph.initial as usize);
-            queue.push_back(graph.initial);
+            let init = graph.initial;
+            seen_held_by_state[init as usize].push(SmallVec::new());
+            nodes.push(HeldNode {
+                state: init,
+                held: SmallVec::new(),
+                parent: None,
+            });
+            queue.push_back(0);
         }
 
         let mut double_lock_events = Vec::new();
         let mut sync_lock_await_events = Vec::new();
         let mut cancel_safety_events = Vec::new();
         let mut blocking_in_async_events = Vec::new();
+        let mut seen_double_lock: rustc_hash::FxHashSet<(u32, TransId, ExecUnitId, ResourceId)> =
+            rustc_hash::FxHashSet::default();
+        let mut seen_sync_await: rustc_hash::FxHashSet<(u32, TransId, ExecUnitId, ResourceId)> =
+            rustc_hash::FxHashSet::default();
 
-        while let Some(s) = queue.pop_front() {
-            let cur_held = held_locks[s as usize].clone();
+        while let Some(node_idx) = queue.pop_front() {
+            let s = nodes[node_idx].state;
+            let cur_held = nodes[node_idx].held.clone();
+            let first_visit_of_state = !state_events_checked.contains(s as usize);
+            if first_visit_of_state {
+                state_events_checked.insert(s as usize);
+            }
+
             for (d, tid) in graph.out_edges(s) {
                 let action = &net.transitions[tid.index()].action;
                 match action {
@@ -240,7 +282,11 @@ impl<'a> EvalContext<'a> {
                                 }
                                 _ => true,
                             };
-                            if is_lock && conflicts && !db.is_summary_resource(*res) {
+                            if is_lock
+                                && conflicts
+                                && !db.is_summary_resource(*res)
+                                && seen_double_lock.insert((s, tid, *unit, *res))
+                            {
                                 double_lock_state.insert(s as usize);
                                 double_lock_events.push(DoubleLockEvent {
                                     state: s,
@@ -248,6 +294,7 @@ impl<'a> EvalContext<'a> {
                                     target_state: d,
                                     unit: *unit,
                                     res: *res,
+                                    witness_prefix: reconstruct_prefix(&nodes, node_idx),
                                 });
                             }
                         }
@@ -261,6 +308,7 @@ impl<'a> EvalContext<'a> {
                                     .resource(entry.res)
                                     .map(|r| r.kind.is_sync_blocking_lock())
                                     .unwrap_or(false)
+                                && seen_sync_await.insert((s, tid, *unit, entry.res))
                             {
                                 sync_lock_at_await.insert(s as usize);
                                 sync_lock_await_events.push(SyncLockAwaitEvent {
@@ -269,13 +317,17 @@ impl<'a> EvalContext<'a> {
                                     target_state: d,
                                     unit: *unit,
                                     res: entry.res,
+                                    witness_prefix: reconstruct_prefix(&nodes, node_idx),
                                 });
                             }
                         }
                     }
                     SemanticAction::SelectWinCancel {
                         cancelled_units, ..
-                    } if !cancelled_units.is_empty() && !uncommitted_effects.is_empty() => {
+                    } if first_visit_of_state
+                        && !cancelled_units.is_empty()
+                        && !uncommitted_effects.is_empty() =>
+                    {
                         let toks = graph.state_tokens(s);
                         for &cu in cancelled_units {
                             if let Some(places) = uncommitted_effects.get(&cu) {
@@ -294,7 +346,7 @@ impl<'a> EvalContext<'a> {
                             }
                         }
                     }
-                    SemanticAction::BlockingSyscall { unit, api_name } => {
+                    SemanticAction::BlockingSyscall { unit, api_name } if first_visit_of_state => {
                         if db.exec_unit(*unit).is_some_and(|u| {
                             matches!(u.kind, pn_ir::ExecUnitKind::AsyncTask)
                         }) {
@@ -311,10 +363,17 @@ impl<'a> EvalContext<'a> {
                 }
 
                 let next_held = apply_lock_action(&cur_held, action);
-                if !visited.contains(d as usize) {
-                    visited.insert(d as usize);
-                    held_locks[d as usize] = next_held;
-                    queue.push_back(d);
+                merge_held_locks(&mut held_locks[d as usize], &next_held);
+                let bucket = &mut seen_held_by_state[d as usize];
+                if bucket.len() < MAX_HELD_SETS_PER_STATE && !bucket.contains(&next_held) {
+                    bucket.push(next_held.clone());
+                    let next_idx = nodes.len();
+                    nodes.push(HeldNode {
+                        state: d,
+                        held: next_held,
+                        parent: Some((node_idx, tid)),
+                    });
+                    queue.push_back(next_idx);
                 }
             }
         }
@@ -622,7 +681,25 @@ fn apply_lock_action(
         }
         _ => {}
     }
+    next.sort_unstable_by_key(|e| (e.unit, e.res));
     next
+}
+
+fn merge_held_locks(
+    target: &mut SmallVec<[HeldLockEntry; 4]>,
+    incoming: &SmallVec<[HeldLockEntry; 4]>,
+) {
+    for &inc in incoming {
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|e| e.unit == inc.unit && e.res == inc.res)
+        {
+            existing.count = existing.count.max(inc.count);
+            existing.is_write |= inc.is_write;
+        } else {
+            target.push(inc);
+        }
+    }
 }
 
 pub fn resolve_unit_on_db(db: &DiagnosticDb, uref: &UnitRef) -> Vec<ExecUnitId> {
@@ -936,6 +1013,126 @@ mod tests {
         assert!(
             red.net.places.iter().any(|p| p.name == "mid_obs"),
             "spec-referenced Control place must survive PropertyPreservingReducer"
+        );
+    }
+
+    #[test]
+    fn multipath_held_locks_detects_double_lock_and_sync_await_on_longer_path() {
+        use crate::detectors::{CheckConfig, CheckMode, FindingKind, run_checks};
+        use pn_engine::{ExploreConfig, explore};
+        use pn_ir::ResourceKind;
+
+        let mut db = DiagnosticDb::new();
+        let fn_task = db.intern("async_task");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::AsyncTask,
+            "async_task".into(),
+            fn_task,
+            SourceAnchorId::NONE,
+        );
+        let mtx = db.add_resource(
+            "mu".into(),
+            None,
+            ResourceKind::SyncMutex,
+            SourceAnchorId::NONE,
+            1,
+            1,
+        );
+
+        // Two branches converge at the SAME Petri net marking `p_merge`:
+        // - Branch A (short, 1 step): does NOT acquire `mtx` (leaves `p_mtx` unchanged).
+        // - Branch B (longer, 2 steps): acquires `mtx` via `AcquireEnter` (leaving `p_mtx`
+        //   as a read-only/unconsumed pool or same marking via summary-style token reuse
+        //   so the markings truly collide at `p_merge`, e.g. when another unit releases/re-adds
+        //   or an abstraction merges states).
+        // Here we model a classic state-merge scenario where `p_merge` is reached with identical
+        // marking along a shorter lock-free path and a longer lock-holding path (e.g., via
+        // an auxiliary mutex release by another unit or non-consuming acquire model).
+        let mut nb = NetBuilder::new();
+        let p_start = nb.add_place("start".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_b1 = nb.add_place("b1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_merge = nb.add_place("merge".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_after_await = nb.add_place("after_await".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        // Short lock-free path: start -> merge (1 step, visited FIRST by plain BFS!)
+        let t_fast = nb.add_transition("fast_no_lock".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_start, t_fast, 1);
+        nb.add_output(t_fast, p_merge, 1);
+
+        // Longer lock-holding path: start -> b1 -> merge (2 steps, visited SECOND!)
+        let t_slow1 = nb.add_transition("slow_step".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_start, t_slow1, 1);
+        nb.add_output(t_slow1, p_b1, 1);
+
+        let t_acq = nb.add_transition(
+            "slow_acq".into(),
+            Some(u0),
+            SemanticAction::AcquireEnter {
+                unit: u0,
+                res: mtx,
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p_b1, t_acq, 1);
+        nb.add_output(t_acq, p_merge, 1);
+
+        // After merge: suspend at `.await` (triggers PN040 on Branch B) AND re-acquire `mtx` (triggers PN004 on Branch B)
+        let t_await = nb.add_transition(
+            "suspend_at_await".into(),
+            Some(u0),
+            SemanticAction::SuspendAwait { unit: u0 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p_merge, t_await, 1);
+        nb.add_output(t_await, p_after_await, 1);
+
+        let t_reacq = nb.add_transition(
+            "reacquire_mtx".into(),
+            Some(u0),
+            SemanticAction::AcquireTry {
+                unit: u0,
+                res: mtx,
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p_after_await, t_reacq, 1);
+        nb.add_output(t_reacq, p_end, 1);
+
+        let net = nb.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let report = run_checks(
+            &net,
+            &db,
+            &graph,
+            &CheckConfig {
+                modes: vec![CheckMode::Deadlock, CheckMode::Async],
+                ..CheckConfig::default()
+            },
+        );
+
+        let pn040 = report
+            .findings
+            .iter()
+            .find(|f| matches!(f.kind, FindingKind::SyncLockAcrossAwait { .. }))
+            .expect("multi-path held_locks must detect PN040 on longer lock-holding path");
+        let pn040_trace = pn040.trace.as_ref().expect("PN040 witness trace");
+        assert!(
+            pn040_trace.steps.iter().any(|st| st.trans == t_acq),
+            "PN040 witness trace must follow the lock-acquiring path, not the shorter lock-free path"
+        );
+
+        let pn004 = report
+            .findings
+            .iter()
+            .find(|f| matches!(f.kind, FindingKind::DoubleLock { .. }))
+            .expect("multi-path held_locks must detect PN004 on longer lock-holding path");
+        let pn004_trace = pn004.trace.as_ref().expect("PN004 witness trace");
+        assert!(
+            pn004_trace.steps.iter().any(|st| st.trans == t_acq),
+            "PN004 witness trace must follow the lock-acquiring path, not the shorter lock-free path"
         );
     }
 }
