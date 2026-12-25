@@ -1,7 +1,7 @@
 flowchart TD
     subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
-        MONO_FN["CGU MonoItem::Fn (local bodies)"]
-        CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_local_custom_drop_defs"]
+        MONO_FN["CGU MonoItem::Fn (+ tcx.mir_keys polymorphic lib)"]
+        CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_custom_drop_defs_matching"]
         IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
         SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]
         MONO_FN --> CS --> IND_CG --> SCOPE
@@ -11,7 +11,7 @@ flowchart TD
         BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
         MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
         SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
-        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 2-Round Indirect Call Resolution"]
+        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 4-Round Indirect Call Resolution"]
         EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
         BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
     end

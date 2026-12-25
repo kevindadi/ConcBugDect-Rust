@@ -2,7 +2,7 @@
 
 > Language: [English](README.md) | **简体中文**
 
-ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检验工具。工具以 `rustc_private` 驱动提取 MIR 控制流与全程序 k-CFA 指针指向信息（`CirProgram` + `PointsToIndex`），应用模块化函数摘要并将并发原语编译为有界 Place/Transition（P/T）Petri 网，经保性质约简、性质敏感偏序约简、线性规划与 k 步符号有界模型检验、结构化 Siphon/Trap 死锁证明与轻量级惰性谓词 CEGAR 精化后探索可达状态图，支持死锁、数据竞争、原子性违例、异步隐患及自定义时序规约验证，并提供 `pn` 驱动与 `cargo pn` 子命令。
+ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检验工具。工具以 `rustc_private` 驱动提取 MIR 控制流与全程序 k-CFA 指针指向信息（`CirProgram` + `PointsToIndex`），应用模块化函数摘要并将并发原语编译为有界 Place/Transition（P/T）Petri 网，经保性质约简、性质敏感偏序约简、线性规划剪枝、结构化 Siphon/Trap 死锁证明与轻量级惰性谓词 CEGAR 精化后探索可达状态图，支持死锁、数据竞争、原子性违例、异步隐患及自定义时序规约验证，并提供 `pn` 驱动与 `cargo pn` 子命令。
 
 ## 核心架构
 
@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **编译器前端（`src/`）**：`pn`（`RUSTC_WRAPPER`）、`cargo-pn`、`PTACallbacks`、`frontend/`（`CallGraph`、协程状态布局、Tokio Future 溯源、`BlockingCollector`）与 `memory/`（k-CFA Andersen PTA）。
-- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集、模块化 `Pure`/`InlineLeaf` 摘要与建模插件）、`pn-engine`（位压缩标记、净网约简、`PorMode` C0–C4/C3 环路条件静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、k 步符号 BMC、Siphon/Trap 死锁证明、惰性 CEGAR、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
+- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集、模块化 `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` 摘要、两阶段库审计 `lib_audit` 与 7 个建模插件）、`pn-engine`（位压缩标记、净网约简、`PorMode` C0–C4/C3 环路条件静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、Siphon/Trap 死锁证明、惰性 CEGAR、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
 
 ## 支持原语与检测规则
 
@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- | --- |
 | `PN001`–`PN004` | 全局死锁、环路死锁、局部死锁、重入加锁（`DoubleLock`） | `deadlock`, `all` |
 | `PN005` / `PN006` | 条件变量 / `Notify` 丢失唤醒（`LostWakeup`）、公平性饥饿 | `deadlock` / `starvation`, `all` |
-| `PN010` / `PN020` / `PN030` | 裸指针数据竞争、`AV1`–`AV3`/跨 `.await`/弱内存原子性违例、次序违例 | `datarace` / `atomic` / `order`, `all` |
+| `PN010` / `PN020` / `PN030` | 数据竞争（裸指针及 `Cell`/`RefCell`/`Rc`/`ptr::*`）、`AV1`–`AV3`/跨 `.await`/SC `WeakMP` 原子性违例、次序违例 | `datarace` / `atomic` / `order`, `all` |
 | `PN040`–`PN044` | 跨 `.await` 持有同步锁、已关闭通道发送/死锁、`select!` 取消安全、异步内阻塞调用、孤儿 `Sender` 关闭挂起 | `async`, `all` |
 | `PN050` | 自定义时序规约违例（`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`） | `check` 或指定 `--spec` |
 

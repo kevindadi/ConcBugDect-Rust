@@ -21,19 +21,19 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 
 | 编号 | 机制与源码位置 | 误报表现 | 精确根因 |
 | --- | --- | --- | --- |
-| **FP-F1** | 基于类型的参数别名启发式过宽（`src/memory/pta/adapter.rs:75-137, 205-210, 304-327`） | 独立锁/原子变量合并，触发假死锁或假竞争 | `type_param_groups` 将不同函数同索引、同类型参数视为可能别名；在 `same_func == true` 时更跳过索引检查，直接将同函数的两个同类型参数（如 `fn f(a: &Mutex<T>, b: &Mutex<T>)`）合并。 |
-| **FP-F2** | k-CFA 堆分配上下文不敏感（`src/memory/pta/loc.rs:110-116`、`builder.rs:985-992`） | 工厂函数创建的多把锁合并成一把锁 | 即使 `pta_k >= 1`，`LocArena::heap` 始终使用 `Context::empty()`；多次调用 `make_mutex()` 生成的堆对象全部指向同一摘要节点之外的单例堆，造成自死锁。 |
-| **FP-F3** | 数组/切片索引折叠与投影深度上限（`src/memory/pta/builder.rs:410-420`、`model/index.rs:28-35`、`loc.rs:20`） | `arr[0]` 与 `arr[1]` 混淆，引发假读写锁死锁或数据竞争 | `Index`/`ConstantIndex`/`Subslice` 统一折叠为 `ProjKind::Index`；`IndexModel` 直接将容器复制给返回值；`FIELD_DEPTH_CAP = 8` 截断更深路径。此外 `RwLock` 即使被标为摘要资源也未放宽写锁权重。 |
-| **FP-F4** | 过程内循环检测漏掉跨函数工厂调用（`src/memory/pta/builder.rs:299-357`） | 循环内调用工厂构造多把锁时出现假自死锁 | `compute_mir_loop_bbs` 仅标记**当前函数循环块内部直接分配**的堆为 `summary_nodes`，在 `for` 循环中调用辅助构造函数不会置位 `is_summary_resource`（容量保持为 `1`）。 |
-| **FP-F5** | 通道仅按 `(ChannelKind, elem_ty)` 配对及全局首个容量（`mir_to_cir.rs:214-252, 3197-3289`） | 无关通道混用令牌，或大缓冲通道被限流死锁 | `pair_key` 仅由通道种类与元素类型拼接（如 `"tokio_mpsc:i32"`），忽略 PTA 身份；`detect_mpsc_bound` 取整个 crate 内找到的**第一个**常量容量全局套用。 |
-| **FP-F6** | 未建模的算术值比较与复杂表达式（`mir_to_cir.rs`） | 复杂整数/堆状态分支仍可能探索不可行路径 | 取反布尔、`2..=8` 变体 `enum` 判别式以及跨 `.await` 保存在协程状态中的 `bool` 现已按惰性谓词提取并接入 CEGAR（`--cegar-iters`，默认 `4`）；其余通用算术值仍抽象为非确定分支。 |
-| **FP-F7** | `BarrierWait` 硬编码 `parties: 2`（`mir_to_cir.rs:2665-2676`） | `Barrier::new(1)` 必报假死锁 | 前端未提取 `Barrier::new(n)` 的实际参数，统一硬编码为 2 参与方。 |
-| **FP-F8** | 单字段投影截断（`src/frontend/blocking.rs:373-379`、`src/memory/pointsto.rs:53-61`） | 嵌套结构体锁（如 `self.a.mu` 与 `self.b.mu`）误合并 | `DefSource::Borrow` 只保留最后一个 `Field` 索引，而 `AliasId::from_place` 只保留第一个，深层嵌套字段辨识度丢失。 |
-| **FP-F9** | `UnknownModel` 全参污染返回值与 `&mut` 形参（`src/memory/pta/model/unknown.rs:29-55`） | 外部未知调用导致无关指针与 `&mut` 参数发生别名 | 保守将所有参数拷贝至返回值 `dest ⊇ arg_i`，并将兄弟指针参数与 `fresh_heap` `Store` 写回 `mut_ref_args`。 |
-| **FP-F10** | `spawn_blocking` 误匹配为 `TokioTask`（`src/config.rs:231`、`mir_to_cir.rs:2837`） | `spawn_blocking` 内阻塞操作触发 `PN043` 误报 | `default_async_spawn` 正则 `tokio...::spawn` 缺少词尾边界，将 `tokio::task::spawn_blocking` 归类为 `SpawnKind::TokioTask`。 |
-| **FP-F11** | 循环内 `Interval::tick()` 恒取 `duration_ns = 0`（`mir_to_cir.rs:948-956`） | `--timer-order` 下周期滴答始终抢占其他定时器 | `interval_tick_site_ord` 按 `(iv_slot, bb_idx)` 计数，循环内单处调用点永远处于 `ord == 0`。 |
-| **FP-F12** | 裸名匹配原子操作 & `compare_exchange` 错取 `failure_ord`（`mir_utils.rs:10-19`、`mir_to_cir.rs:2934-2944`） | 非原子类型函数误标或合法 CAS 报弱内存违例 | `atomic_api_from_name` 仅比对路径末段（如 `mem::swap`）；`ReadWrite` 取末参导致 `compare_exchange` 读取 `failure_ord` 而非 `success_ord`。 |
-| **FP-F13** | `select!` 非协程/非 `Sleep` 分支降级为 `ExternalReady`（`mir_to_cir.rs:2768-2812, 3743-3773`） | 永久阻塞的 `mpsc::recv` / `Notify` 分支在 `select!` 中无条件获胜 | 未识别为子协程或 `Sleep` 的分支无阻塞前置，可任意抢先取消其余分支。 |
+| **FP-F1** | `type_param_groups` / `may_alias_via_type_param`（`src/memory/pta/adapter.rs`） | *（已缓解）* 仅限未解析的多态参数 | `type_param_groups` 现已限制仅对指向为空/未解析局部生效，且保留 `Arc`/`Rc`/`Box` 包装内层 ADT 名；`collapsed_receiver_points_to` 仅在 `base_pointees.is_empty()` 时回退 `stored_into`。无具体指向对象的多态泛型辅助函数仍可能合并同位置参数。 |
+| **FP-F2** | k-CFA 堆分配上下文不敏感（`src/memory/pta/loc.rs:110-116`、`builder.rs:985-992`） | 工厂函数创建的多把锁合并成一把锁 | 即使 `pta_k >= 1`，`LocArena::heap` 始终使用 `Context::empty()`；多次调用 `make_mutex()` 共享同一个堆节点。 |
+| **FP-F3** | 数组/切片索引折叠与投影深度上限（`builder.rs:410-420`、`model/index.rs:28-35`、`loc.rs:20`） | `arr[0]` 与 `arr[1]` 混淆，引发假读写锁死锁或数据竞争 | `Index`/`ConstantIndex`/`Subslice` 统一折叠为 `ProjKind::Index`；`IndexModel` 直接将容器复制给返回值；`FIELD_DEPTH_CAP = 8` 截断更深路径。 |
+| **FP-F4** | 过程内循环检测漏掉跨函数工厂调用（`src/memory/pta/builder.rs:299-357`） | 循环内调用工厂构造多把锁时出现假自死锁 | `compute_mir_loop_bbs` 仅标记当前函数循环体内部直接分配的堆为 `summary_nodes`，工厂返回的锁容量保持为 `1`。 |
+| **FP-F5** | 通道按 `(ChannelKind, elem_ty)` 配对与分家族容量（`mir_to_cir.rs`） | 相同元素类型的独立通道混用令牌 | `detect_mpsc_bound` 现已区分 `tokio_mpsc`、`std_sync` 与 `has_std_unbounded`（忽略 `crossbeam_channel` 并用 `u16::try_from` 饱和转换），但 `pair_key` 仍基于 `(ChannelKind, elem_ty)` 而非 PTA 分配身份。 |
+| **FP-F6** | 未建模的算术值比较与复杂表达式（`mir_to_cir.rs`） | 关联整数/堆条件（如 `Condvar` 的 `while !*started`）仍可能探索不可行路径 | 取反布尔、`2..=8` 变体 `enum` 判别式以及跨 `.await` 保存在协程状态中的 `bool` 现已按惰性谓词提取并接入 CEGAR（`--cegar-iters`，默认 `4`）；受锁保护的数据条件仍过近似为非确定分支。 |
+| **FP-F7** | 动态 `Barrier::new(n)` 参与方（`mir_to_cir.rs`、`condvar_sync.rs`） | *（常量 `n` 已缓解）* | 常量 `Barrier::new(n)` 参与方现已传播至 `PrimitiveLocalTag::Barrier` 与 `BarrierWait`（分组内取 `.max().unwrap_or(2).max(1)`）；动态/运行时 `n` 仍默认按 `2` 建模。 |
+| **FP-F8** | 单字段投影截断（`src/frontend/blocking.rs:373-379`、`src/memory/pointsto.rs:53-61`） | 嵌套结构体锁（如 `self.a.mu` 与 `self.b.mu`）误合并 | `DefSource::Borrow` 只保留最后一个 `Field` 索引，而 `AliasId::from_place` 只保留第一个。 |
+| **FP-F9** | `UnknownModel` 将指针实参传播到返回值与兄弟 `&mut` 形参（`pta/model/unknown.rs`） | 无关实参污染返回值或 `&mut` 指向集 | 将指针实参拷贝至 `dest`、把兄弟指针实参写回 `mut_ref_args`，并通过专用 `CallNodes::fresh_ptr` 写入 `fresh_heap`（避免了 `nodes.dest` 自环回流）。 |
+| **FP-F10** | `spawn_blocking` 归类（`src/config.rs`） | *（已修复）* | `default_async_spawn` 现匹配 `tokio...::spawn(?:_local)?\b`，不再将 `tokio::task::spawn_blocking` 误判为 `TokioTask`（`PN043`）。 |
+| **FP-F11** | 循环内 `Interval::tick()` 恒取 `duration_ns = 0`（`mir_to_cir.rs`） | `--timer-order` 下周期滴答始终抢占其他定时器 | 按 `(iv_slot, bb_idx)` 计数，循环体内单处 `.tick().await` 永远处于 `tick_ord == 0`。 |
+| **FP-F12** | 原子操作匹配与 `compare_exchange` 内存序（`mir_utils.rs`、`mir_to_cir.rs`） | *（已修复）* | Step 10 现要求 `::atomic::` 或 `is_atomic_ty` 接收者，5 参 `compare_exchange` 在 `ord_idx = 3` 读取 `success` 序；并已覆盖 `compare_exchange_weak` 与 `fetch_max`/`min`/`nand`/`update`。 |
+| **FP-F13** | `select!` 非协程/非 `Sleep` 分支降级为 `ExternalReady`（`mir_to_cir.rs:2768-2812, 3743-3773`） | 阻塞的 `mpsc::recv` / `Notify` 分支无条件获胜 | `ExternalReady` 无阻塞前置，可任意抢先取消兄弟分支。 |
 
 ### 2.2 Petri 网建模层（`crates/pn-model/`）
 
@@ -45,10 +45,10 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FP-M4** | `ScopedThread` 延后至 `FuncReturn` 才 join（`tasks.rs:69-90`） | 条件 spawn 线程分支导致函数返回阻塞，或作用域外假竞争 | 将所有作用域线程的 `c_end` 挂到 `ensure_return_exit`，而非作用域退出点。 |
 | **FP-M5** | 循环内 `Vec<JoinHandle>` 仅弹出首个句柄（`tasks.rs:104-110`） | 循环 `for h in handles { h.await }` 误报死锁 | `vec_spawn_ends.pop_front()` 在降维期静态执行一次，循环体仅绑定第一个子任务 `c_end`。 |
 | **FP-M6** | 单线程协作式异步与 `select!` 分支抢占交错（`tokio_async.rs:751-930`） | 单线程执行器上仅在 `.await` 间持有的同步锁被判竞争或假死锁 | 模型假定所有并发单元和 `select!` 分支均可在任意变迁处抢占交错，无单线程非抢占调度约束。 |
-| **FP-M7** | `--timer-order` 死锁误报（`plugin.rs:1256-1262, 1310-1335`） | 阻塞在满通道、`Barrier` 或写者优先 `RwLock` 读锁上的任务卡死慢定时器 | 这些阻塞点未重置 `TimerEpoch`；`PendingContendYield` 未检查 `WriterWaiting`，且遗漏了 `TokioRwLockWrite` 的 `ParkedWaiter` 输入。 |
-| **FP-M8** | `AsyncTimeout` 未中止悬挂子 Future & `UncommittedEffect` 过度标记（`tokio_async.rs:689-722`、`plugin.rs:1655-1707`） | `timeout(d, hang_fut)` 仍报死锁；最后 `.await` 之后才发生的副作用误报 `PN042` | `timeout` 分支要么完整执行 `inner_func` 要么直接跳过；`attach_uncommitted_effects_for_unit` 按单元全局判断 `has_suspend` 而非副作用之后的路径可达性。 |
+| **FP-M7** | `--timer-order` 死锁误报（`plugin.rs:1443-1486`） | 阻塞在满通道或 `Barrier` 上的任务卡死慢定时器；`TokioRwLockWrite` yield 遗漏 `ParkedWaiter` | 通道与 `Barrier` 等待未重置 `TimerEpoch`；`PendingContendYield` 现已接入 `writer_waiting_in`/`writer_waiting_inhibitor`，但仍遗漏 `TokioRwLockWrite` 的 `ParkedWaiter` 输入。 |
+| **FP-M8** | `AsyncTimeout` 与 `UncommittedEffect`（`tokio_async.rs`、`plugin.rs`） | *（已缓解）* 非超时路径仍按无墙钟期限探索 `inner_func` | `AsyncTimeout` 现经 `PendingSelectCancel`/`SelectWinCancel` 与合成定时器竞速（可中段取消 `inner_func` 并释放卫兵）；`attach_uncommitted_effects_for_unit` 改用前向 BFS 检查副作用后是否可达挂起点，消除末次 `.await` 之后写入的 `PN042` 误报。 |
 | **FP-M9** | 跨函数未知别名的保守合并（`alias_unifier.rs`） | 在 `--alias-unknown-policy conservative` 下，无 PTA 信息的跨函数同类原语被合并 | 当不存在 `field` / `array_idx` 冲突时合并不同函数内的未知来源键（可用 `--alias-unknown-policy optimistic` 关闭）。 |
-| **FP-M10** | 无界通道在 16 处饱和、空 `CoroutineDrop` 死角与 `by_local`/`by_alloc` 过合并 | 发送 >16 条消息后接收端卡死；空析构成终结死点；同局部跨字段传递合并 | `DEFAULT_CHANNEL_CAPACITY = 16`；`CoroutineDrop` 空释放列表无出边；`unify_alias_keys` 的 `by_local` 未投影键（`field: None`）会传递桥接不同字段。 |
+| **FP-M10** | 无界通道在 16 处饱和 & `by_local` 字段规则 | >16 条未消费发送丢失 | `DEFAULT_CHANNEL_CAPACITY = 16`。空 `CoroutineDrop` 现直接发出 noop 连至 `func_end` 且以 `Inhibitor` 跳过弧串联 `step_p`；`by_local` 已禁止 `field: None` 桥接多个不同 `Some(f)` 字段。 |
 
 ### 2.3 状态空间引擎、检测器与报告层（`pn-engine/`, `pn-check/`, `pn-report/`）
 
@@ -68,23 +68,23 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 
 | 编号 | 机制与源码位置 | 漏报表现 | 精确根因 |
 | --- | --- | --- | --- |
-| **FN-F1** | **`std::sync::Mutex::lock().unwrap()` 跨 `.await` 漏登记投影卫兵**（`src/frontend/blocking.rs:423-461`） | 标准库 `MutexGuard` 经 `.unwrap()` 存入协程状态后漏掉 `Drop` 释放或 `PN040` | `lock()` 返回 `LockResult` 而非卫兵；后续 `Result::unwrap()` 写入协程状态字段时被 `destination.projection.is_empty()` 条件跳过。 |
-| **FN-F2** | **Unwind / Cleanup 路径未接通**（`callback.rs:614-618`、`mir_to_cir.rs:2071-2077`、`plugin.rs:486-500`） | Panic 栈展开期间在 `Drop` 中二次加锁或释放 `Sender` 的缺陷漏报 | `unwind_enabled_compat()` 硬编码返回 `false`；前端仅保留部分 `unwind` 字段且抑制 cleanup 内 `ChannelClose`；`pn-model` 会发出 `CleanupPathSimplified` 警告但不连出 `unwind` 迁移边。 |
+| **FN-F1** | **`std::sync::Mutex::lock().unwrap()` 跨 `.await`**（`blocking.rs`） | *（已修复）* | 投影 `Assign` 移动（`!place.projection.is_empty()`）现入队 `pending_projected`，待全部基本块填充 `def_source` 后统一解析。 |
+| **FN-F2** | **Unwind / Cleanup 覆盖不完整**（`callback.rs`、`mir_to_cir.rs`、`plugin.rs`） | `Assert` / 普通 `Drop` 隐式 panic 展开边与非锁 cleanup 路径被跳过 | 显式 `Panic`、`Call`、`LockAcquire`、`DropGlueCall` 现已保留 `unwind`，`plugin.rs` 对显式 panic、`can_unwind_funcs` 及含 `DropGlueCall`/`LockAcquire`/`LockRelease` 的 cleanup 块自动接通清理路径与 `func_unwind_ends`（`tikv-issue4686` 已修复）。`UnwindCompat::unwind_enabled_compat()` 仍默认返回 `false`，故 `Assert`/`Drop` 隐式展开与其余 cleanup 块仍被简化（发出 `CleanupPathSimplified`）。 |
 | **FN-F3** | **按 `DefId` 单态化去重与多态泛型边界**（`mir_to_cir.rs`、`callback.rs`） | 泛型辅助函数第 2 个及以上实例被丢弃；纯多态模式下 trait 约束回调、泛型 `T::drop` 及泛型 `async fn<T>` 协程布局不可解析 | `seen_defs.insert(def_id)` 仅保留第 1 个单态化 `Instance`。独立 `lib` 现已默认补充 `tcx.mir_keys(())` 多态泛型 MIR（可用 `--no-polymorphic-lib` 关闭，经 `safe_*` 安全归一化/解析并跳过非具体参数的 `coroutine_layout`），同时支持通过 `--tests` / `--examples` / `--example <NAME>` 利用真实单态化测试与示例目标进行高精度验证。 |
-| **FN-F4** | **间接调用与动态分发覆盖有限**（`callgraph.rs`、`pta/builder.rs`、`analysis.rs`） | `dyn Trait` 虚表方法、泛型函数指针、外部闭包的跨调用回调漏报 | 已支持经 `Instance::try_resolve` 解析具体 trait 实现、`std::thread::Scope::spawn`、本地 `Fn*` 闭包元组解包及 4 轮求解器推导；但 `dyn Trait` 虚表、泛型函数指针及非本地/泛型项仍会跳过。 |
-| **FN-F5** | **`BlockingCollector` 单路径返回 & 残留别名识别缺口**（`blocking.rs`、`ownership.rs`、`pta/builder.rs`） | 条件分支选择锁、`&Condvar`、`parking_lot::Condvar`、`IndexMut` 漏识别 | 已补齐 `Arc::clone` / `core::clone` 接收者链路追踪、聚合返回值/参数前缀字段传播、投影闭包捕获字段及 `mem::replace`/`ptr::read` PTA；`resolve_guard_receiver` 仍只取首条链，`Condvar` 仍跳过引用与 `parking_lot`。 |
-| **FN-F6** | **复合结构体多自定义 `Drop` 仅取首个 & 深度上限 3**（`mir_to_cir.rs`、`callgraph.rs`） | 第 2 个及以上字段上的自定义 `Drop::drop` 锁操作漏报 | 循环发现首个可展开析构器即 `return`；`--expand-scope workspace` 下同 workspace 成员析构器已可自动展开，未通过 `--expand-crates` / `-l` 显式穿透的第三方依赖析构器仍被跳过。 |
+| **FN-F4** | **间接调用与动态分发覆盖有限**（`callgraph.rs`、`pta/builder.rs`、`analysis.rs`） | 非 `Fn*` 的 `dyn Trait` 虚表方法、泛型函数指针、外部闭包的跨调用回调漏报 | 已支持经 `Instance::try_resolve` 解析具体 trait 实现、`std::thread::Scope::spawn`、本地 `Fn*` 闭包元组解包及 4 轮 PTA 间接求解；但 `dyn Trait` 虚表、泛型函数指针及非本地/泛型项仍会跳过。 |
+| **FN-F5** | **`BlockingCollector` 单接收者链 & 残留别名缺口**（`blocking.rs`、`ownership.rs`、`pta/builder.rs`） | 条件分支选择锁、`IndexMut` 漏识别 | 已补齐 `Arc::clone` / `core::clone` 接收者追踪、聚合返回值/参数前缀字段传播、投影闭包捕获字段、`mem::replace`/`ptr::read` PTA，以及 `&Condvar` / `parking_lot::Condvar`（剥离 `TyKind::Ref`）；`resolve_guard_receiver` 仍只取首条链。 |
+| **FN-F6** | **复合结构体 `Drop` 深度上限 8 & 第三方析构器**（`mir_to_cir.rs`、`callgraph.rs`） | 第三方 crate 析构器（或嵌套 > 深度 8）默认跳过 | `collect_custom_drop_defs_matching`（`MAX_CUSTOM_DROP_DEPTH = 8`）现遍历所有复合字段（并接入 `core::mem::drop`/`std::mem::drop`，生成 `DropGlueCall { callee_funcs: Vec<u32> }`）；`--expand-scope workspace` 下同 workspace 成员析构器已自动展开，第三方依赖析构器仍需 `--expand-crates` / `-l` 穿透。 |
 | **FN-F7** | **共享内存与原子/通道/外部 crate 覆盖缺口** | 直接 `static mut`、原始 `UnsafeCell::get`、`NonNull`、`compare_exchange_weak`/`fence`/`fetch_update`、`flume`/`broadcast`/`watch`、>32 个捕获字段、以及未显式展开的第三方依赖内部并发逻辑 | `Cell`、`RefCell`、`Rc::clone`、`core::ptr::{read*,write*,replace,swap}` 与 `std::thread::Scope::spawn`/`join` 已接通，且默认 `--expand-scope workspace` 自动展开同 workspace 成员（遇建模原语 API 边界停止，亦可通过 `--expand-crates` / `-l` 穿透第三方 crate 并以 `-b` 排除）；其余路径仍未建模或被 `should_ignore_function` 跳过。 |
 
 ### 3.2 Petri 网建模层（`crates/pn-model/`）
 
 | 编号 | 机制与源码位置 | 漏报表现 | 精确根因 |
 | --- | --- | --- | --- |
-| **FN-M1** | **锁/条件变量/通道仅取首个 alias 匹配**（`sync_locks.rs:145`、`tokio_async.rs:238`、`condvar_sync.rs:194`、`channels.rs:301`） | 多目标 may-alias 场景（如条件选锁 `if c { &m1 } else { &m2 }`）漏掉第 2 个目标竞争 | 使用 `.find_matches(...).into_iter().next()` 只取首个资源，未像 `AtomicModel`/`SharedMemModel` 那样扇出非确定分支。 |
-| **FN-M2** | **单阶段 `Barrier` 不重置 & `OnceCall` 无闭包体**（`condvar_sync.rs`） | 第 2 轮 `Barrier` 死锁与 `Once` 重入死锁漏报 | `Barrier` 使用 `Read(parties)` 不消耗令牌；`OnceCall` 原子步过，未展开初始化闭包体。 |
-| **FN-M3** | **摘要 `Mutex` 容量 2 & `sync_channel(0)` 钳位 1**（`sync_locks.rs:72`、`channels.rs:61`） | 集合内**同一个**元素上的 2 线程 AB-BA/自死锁或零容量交会通道死锁漏报 | 容量 `2` 允许两线程同时持同一把摘要互斥锁；交会通道容量 `1` 允许无接收方先发 1 条。 |
-| **FN-M4** | **单实例并发闭包 & `AsyncTimeout` 未入可取消集**（`plugin.rs:342-360, 702`） | 同一工作闭包被 spawn 两次时的自竞争漏报；`timeout` 内的 `PN042` 漏报 | `FuncStart(cap=1)` 无法实例化同一闭包的两个并行副本；`prepare_select_cancellable_resources` 未将 `AsyncTimeout::inner_func` 纳入 `cancellable_funcs`。 |
-| **FN-M5** | **`UncommittedEffect` 漏掉子协程挂起与 `AcquireTry` 挂起**（`plugin.rs:1664-1688`） | 副作用在父分支而 `.await` 在子函数或仅 `Mutex::lock().await` 时漏报 `PN042` | 仅检查本函数体是否含 `SuspendAwait`/`TimerWait`/`WaitPark`。 |
+| **FN-M1** | **多目标 may-alias 锁与 Tokio 接线**（`plugin.rs`、`sync_locks.rs`、`tokio_async.rs`） | *（锁与信号量已缓解）* | `multi_guard_held` / `multi_permit_held` 现跨 `LockAcquire`/`LockRelease`/`SemaphoreAcquire`/`SemaphoreRelease`/`Drop` 与 `select!` 取消跟踪多目标/兜底加解锁；`Condvar` / `Channel` 在部分路径仍取首个匹配。 |
+| **FN-M2** | **可复用 `Barrier` 与 `OnceCall::init_func`**（`condvar_sync.rs`、`lib_audit.rs`） | *（常量/可解析情形已修复）* 动态 `Barrier::new(n)` 默认为 `2` | `Barrier` 现实现可复用多阶段重置语义（`arrived`/`released` + `trip_t`）并使用提取的常量 `parties`；`OnceCall` 展开 `init_func` 且在初始化期间阻塞重入调用，并纳入 `lib_audit` 可达性。 |
+| **FN-M3** | **摘要 `Mutex` 容量 2 & 零容量/已关闭通道**（`sync_locks.rs`、`channels.rs`） | 集合内**同一个**元素上的 2 线程 AB-BA 死锁漏报 | 零容量 `sync_channel(0)` / `bounded(0)` 现已实现真交会握手（`rendezvous_ack`）并带有接收端关闭非阻塞边 `closed_t`（`Read(closed_flag, 1)`）；摘要 `Mutex` 容量 `2` 仍允许两线程同时持有同一索引元素锁。 |
+| **FN-M4** | **单实例并发闭包 & `AsyncTimeout`**（`plugin.rs`、`summary.rs`、`tokio_async.rs`） | 同一工作闭包被 spawn 两次时的自竞争漏报 | `AsyncTimeout::inner_func` 现与合成定时器竞速并支持中段 `SelectWinCancel` 取消（`PN042` 已修复）；未摘要闭包仍共享 `FuncStart(cap=1)`。 |
+| **FN-M5** | **`select!` 中 `UncommittedEffect` 覆盖**（`plugin.rs`） | `select!` 内 `tokio::sync::Barrier::wait()` 取消不安全漏报（`tokio-issue6493`） | 从副作用输出出发的前向 BFS 已覆盖含异步 `AcquireTry`（`AsyncMutex`/`AsyncRwLock`/`Semaphore`/`ChannelBounded`）的挂起可达性；`Barrier::wait()` 尚未标注为 `UncommittedEffect`。 |
 | **FN-M6** | **缺少 `RuntimeWorkerPool` & 不透明回退** | Tokio/Rayon 线程池耗尽死锁漏报 | 尚未对执行器工作线程数建模（未知调用与未解析 `Join` 现已发出 `OpaqueCalleeSkipped` / `UnresolvedJoinTarget` 警告）。 |
 | **FN-M7** | **`--timer-order` 时间语义简化与仅 SC 原子语义** | 顺序 `sleep` 累加超时、主任务前置定时器及硬件弱内存重排不在范围内 | `--timer-order` 比较单次字面时长而非累计墙钟截止时间；工具仅验证 SC 交错语义，已移除硬件弱内存写缓冲建模。 |
 
@@ -97,9 +97,9 @@ ConcBugDect-Rust 的基础形式化模型是**无时间 Place/Transition（P/T�
 | **FN-E3** | 开启 `--por` 时的局部约简受限（`por.rs`） | 含非标准弧时会回退放弃部分 Ample 收缩 | 性质定制 `PorMode` 现已为 `Branching` 补齐单元素 C4 条件、为 `Branching`/`Liveness` 实施强 C3 环路条件，并将 Sleep-set 限定在 `Safety` 模式。 |
 | **FN-C1** | **`PN001` 抑制 `PN002` & `PN003` 单证过滤**（`detectors.rs:393, 478, 533`） | 存在任意全局死锁时 `PN002`（以及同含全局死锁的 `PN003`）漏报 | 命中 `deadlock_states` 直接跳过 `PN002`；`PN002` 找到首个 `ContendWait` 即 `break`；`PN004` 忽略写者优先 RwLock 读-读重入。 |
 | **FN-C2** | **`EvalContext` 单次访问 BFS 覆盖替代持锁路径**（`eval_ctx.rs:196-321`） | 多路径汇聚到同一状态时，第 2 条路径携带的锁漏报 `PN004` / `PN040` | `held_locks[d]` 仅记录 BFS 首次到达时的锁集合。 |
-| **FN-C3** | **`PN020`/`PN030` 覆盖局限**（`detectors.rs`、`trace_automata.rs`） | SB/LB 硬件弱内存、跨线程释放漏报 | `WeakMP` 仅在 SC 迹上检查 2 线程 MP 的 Release/Acquire 标注；`PN030` 的 `O(lock)` 不区分执行单元与重入次数。 |
+| **FN-C3** | **`PN020`/`PN030` 覆盖局限**（`detectors.rs`、`trace_automata.rs`） | SB/LB 硬件弱内存、按单元区分的次序违例漏报 | `PN044` 现已扩展 `AG(waiting -> EF(!waiting))` 扫描且 `run_async_await_av_dfa` 要求 `op2` 严格在挂起之后；`WeakMP` 仅在 SC 迹上检查 2 线程 MP 的 Release/Acquire 标注；`PN030` 的 `O(lock)` 不区分执行单元与重入次数。 |
 | **FN-C4** | GBA/ptLTL 上限与 Fair-CTL 状态原子局限（`ltl.rs`、`ctl.rs`） | Fair-CTL 边公平性与超限 `--spec` 公式被跳过 | `ltl.rs` 中 `Nnf::X` 未写入 `old` 集合的缺陷已修复；Fair-CTL 仍仅支持状态原子命题，且 GBA（>512 状态、>48 `U`/`F`）/ ptLTL（>64 节点或混合过去/将来算子）超限时仍会跳过并警告。 |
-| **FN-R1** | **Foata 反例精化重排跨库所关键步**（`refiner.rs:128-160`） | `report.txt`/`report.html` 中的 `AsyncAwaitAV`/`WeakMP` 反例顺序失真且 state ID 断档 | `commute_for_min_switches` 仅基于 Petri 网库所静态独立性交换相邻步，既未更新 `from_state`/`to_state`，也可能重排涉及其它资源库所的关键因果事件。 |
+| **FN-R1** | **Foata `commute_for_min_switches` 迹失真**（`refiner.rs`） | *（已修复）* | 绝不交换两个可观测事件，并在 `graph` 上重放重排后的序列验证边存在性与同步更新 `(from_state, to_state)`。 |
 
 ---
 
