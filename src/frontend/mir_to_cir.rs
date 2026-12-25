@@ -62,7 +62,7 @@ use rustc_middle::ty::{
 use rustc_span::{BytePos, Span};
 
 use crate::config::CycleRetentionPolicy;
-use crate::frontend::api_regex::KeyApiRegex;
+use crate::frontend::api_regex::{ChannelCtorKind, ChannelEndpointFamily, KeyApiRegex};
 use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
 use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
@@ -96,9 +96,15 @@ pub fn extract_mir_cir<'tcx>(
         inst_by_func_id.insert(idx.index() as u32, *node.instance());
     }
 
-    let reachable = compute_reachable_instances(tcx, callgraph, options, expansion_policy);
-    let detected_channel_bounds =
-        detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), expansion_policy);
+    let reachable =
+        compute_reachable_instances(tcx, callgraph, options, key_api_regex, expansion_policy);
+    let detected_channel_bounds = detect_mpsc_bound(
+        tcx,
+        callgraph,
+        reachable.as_ref(),
+        key_api_regex,
+        expansion_policy,
+    );
 
     // Collect only functions that actually produce translated MIR bodies so external/WithoutBody
     // callees (e.g. `std::thread::scope`) do not mask higher-order closure arguments.
@@ -209,6 +215,7 @@ fn compute_reachable_instances<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     options: &Options,
+    key_api_regex: &KeyApiRegex,
     expansion_policy: &CrateExpansionPolicy,
 ) -> Option<FxHashSet<InstanceId>> {
     if !options.config.entry_reachable {
@@ -227,13 +234,20 @@ fn compute_reachable_instances<'tcx>(
                 continue;
             }
             let body = tcx.instance_mir(instance.def);
-            let mut blocking = BlockingCollector::new(inst_id, instance, body, tcx, expansion_policy);
+            let mut blocking = BlockingCollector::new(
+                inst_id,
+                instance,
+                body,
+                tcx,
+                key_api_regex,
+                expansion_policy,
+            );
             blocking.analyze();
             if !blocking.lockguards.is_empty() || !blocking.condvars.is_empty() {
                 roots.insert(inst_id);
                 continue;
             }
-            if body_uses_concurrency_apis(tcx, body) {
+            if body_uses_concurrency_apis(tcx, body, key_api_regex) {
                 roots.insert(inst_id);
             }
         }
@@ -243,18 +257,14 @@ fn compute_reachable_instances<'tcx>(
     Some(reachable)
 }
 
-fn body_uses_concurrency_apis<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+fn body_uses_concurrency_apis<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     for decl in &body.local_decls {
         let ty_str = format!("{:?}", decl.ty);
-        if ty_str.contains("::sync::atomic::")
-            || ty_str.contains("mpsc::")
-            || ty_str.contains("oneshot::")
-            || ty_str.contains("tokio::sync::")
-            || ty_str.contains("Barrier")
-            || ty_str.contains("Once")
-            || ty_str.contains("MutexGuard")
-            || ty_str.contains("RwLock")
-        {
+        if key_api_regex.is_concurrent_root_type(&ty_str) {
             return true;
         }
     }
@@ -263,10 +273,7 @@ fn body_uses_concurrency_apis<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> boo
         if let TerminatorKind::Call { func, .. } = &term.kind {
             if let Some((def_id, _)) = func.const_fn_def() {
                 let path = tcx.def_path_str(def_id);
-                if path.contains("tokio::")
-                    || path.contains("std::thread")
-                    || path.contains("sync::")
-                {
+                if key_api_regex.is_concurrent_root_call(&path) {
                     return true;
                 }
             }
@@ -286,6 +293,7 @@ fn detect_mpsc_bound<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     reachable: Option<&FxHashSet<InstanceId>>,
+    key_api_regex: &KeyApiRegex,
     expansion_policy: &CrateExpansionPolicy,
 ) -> DetectedChannelBounds {
     let mut bounds = DetectedChannelBounds::default();
@@ -310,24 +318,26 @@ fn detect_mpsc_bound<'tcx>(
                 && let Some((cdef, _)) = func.const_fn_def()
             {
                 let p = tcx.def_path_str(cdef);
-                let is_tokio_mpsc = p.contains("tokio::sync::mpsc") && p.ends_with("::channel");
-                let is_std_sync = p.starts_with("std::sync::mpsc::sync_channel");
-                let is_std_unbounded = p.starts_with("std::sync::mpsc::channel");
-                if is_std_unbounded {
-                    bounds.has_std_unbounded = true;
-                }
-                if is_tokio_mpsc || is_std_sync {
-                    if let Some(arg) = args.first()
-                        && let Operand::Constant(c) = &arg.node
-                        && let Some(s) = c.const_.try_to_scalar_int()
-                    {
-                        let raw = u16::try_from(s.to_bits(s.size())).unwrap_or(u16::MAX);
-                        if is_std_sync {
-                            // Preserve capacity 0 for synchronous rendezvous channels.
-                            bounds.std_sync.get_or_insert(raw);
-                        } else {
-                            // Tokio panics on capacity 0 so clamp only Tokio channels.
-                            bounds.tokio_mpsc.get_or_insert(raw.max(1));
+                let Some(ctor_kind) = key_api_regex.classify_channel_constructor(&p) else {
+                    continue;
+                };
+                match ctor_kind {
+                    ChannelCtorKind::StdMpscUnbounded => {
+                        bounds.has_std_unbounded = true;
+                    }
+                    ChannelCtorKind::StdSyncChannel | ChannelCtorKind::TokioMpscBounded => {
+                        if let Some(arg) = args.first()
+                            && let Operand::Constant(c) = &arg.node
+                            && let Some(s) = c.const_.try_to_scalar_int()
+                        {
+                            let raw = u16::try_from(s.to_bits(s.size())).unwrap_or(u16::MAX);
+                            if ctor_kind == ChannelCtorKind::StdSyncChannel {
+                                // Preserve capacity 0 for synchronous rendezvous channels.
+                                bounds.std_sync.get_or_insert(raw);
+                            } else {
+                                // Tokio panics on capacity 0 so clamp only Tokio channels.
+                                bounds.tokio_mpsc.get_or_insert(raw.max(1));
+                            }
                         }
                     }
                 }
@@ -472,7 +482,14 @@ fn extract_single_func<'tcx>(
     }
 
     // Collect sync blocking primitives via existing proven BlockingCollector.
-    let mut blocking = BlockingCollector::new(instance_id, &instance, body, tcx, expansion_policy);
+    let mut blocking = BlockingCollector::new(
+        instance_id,
+        &instance,
+        body,
+        tcx,
+        key_api_regex,
+        expansion_policy,
+    );
     blocking.analyze();
 
     // Track local copies/refs for JoinHandle Vecs and receiver/future/guard forwarding.
@@ -548,27 +565,33 @@ fn extract_single_func<'tcx>(
         {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Condvar);
-        } else if let Some(ch_tag) = classify_channel_local(tcx, db, peel_refs(ty), detected_channel_bounds) {
+        } else if let Some(ch_tag) = classify_channel_local(
+            tcx,
+            db,
+            peel_refs(ty),
+            detected_channel_bounds,
+            key_api_regex,
+        ) {
             if let PrimitiveLocalTag::ChannelEndpoint { pair_key, .. } = &ch_tag {
                 channel_pair_by_local.insert(local, *pair_key);
             }
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(ch_tag);
-        } else if is_tokio_notify_ty(tcx, peel_refs(ty)) {
+        } else if is_tokio_notify_ty(tcx, peel_refs(ty), key_api_regex) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::TokioNotify);
-        } else if is_tokio_semaphore_ty(tcx, peel_refs(ty)) {
+        } else if is_tokio_semaphore_ty(tcx, peel_refs(ty), key_api_regex) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Semaphore {
                 initial_permits: None,
             });
-        } else if is_barrier_ty(tcx, peel_refs(ty)) {
+        } else if is_barrier_ty(tcx, peel_refs(ty), key_api_regex) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Barrier { parties: None });
-        } else if is_once_ty(tcx, peel_refs(ty)) {
+        } else if is_once_ty(tcx, peel_refs(ty), key_api_regex) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::OnceCell);
-        } else if is_atomic_ty(tcx, peel_refs(ty)) && !ty_debug.contains("Ordering") {
+        } else if is_atomic_ty(tcx, peel_refs(ty), key_api_regex) {
             all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::Atomic);
         } else if matches!(ty.kind(), TyKind::RawPtr(..)) {
@@ -601,9 +624,9 @@ fn extract_single_func<'tcx>(
             let v_spur = var_sym.map(|s| db.intern(s.as_str()));
             let sl_anchor = intern_span(tcx, db, def_id, span, v_spur);
             saved_local_meta.insert(enc, (v_spur, sl_anchor));
-            if is_tokio_guard_ty(tcx, ty) {
+            if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                 known_tokio_guard_slots.insert((self_local, Some(enc)));
-            } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+            } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
                 known_sem_permit_slots.insert((self_local, Some(enc)));
             }
         }
@@ -649,9 +672,9 @@ fn extract_single_func<'tcx>(
     // Pre-scan local_decls and coroutine/statement places for Tokio guards & semaphore permits.
     for (local, decl) in body.local_decls.iter_enumerated() {
         let ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, decl.ty);
-        if is_tokio_guard_ty(tcx, ty) {
+        if is_tokio_guard_ty(tcx, ty, key_api_regex) {
             known_tokio_guard_slots.insert((local, None));
-        } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+        } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
             known_sem_permit_slots.insert((local, None));
         }
     }
@@ -667,9 +690,9 @@ fn extract_single_func<'tcx>(
                     _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), dest.ty(body, tcx).ty),
                 };
                 let f = canonical_place_field(coro_layout.as_ref(), &dest);
-                if is_tokio_guard_ty(tcx, ty) {
+                if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                     known_tokio_guard_slots.insert((dest.local, f));
-                } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
                     known_sem_permit_slots.insert((dest.local, f));
                 }
             }
@@ -685,10 +708,10 @@ fn extract_single_func<'tcx>(
                     _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), place.ty(body, tcx).ty),
                 };
                 let f = canonical_place_field(coro_layout.as_ref(), &place);
-                if is_tokio_guard_ty(tcx, ty) {
+                if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                     known_tokio_guard_slots.insert((place.local, f));
                     dropped_guard_slots.insert((place.local, f));
-                } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
                     known_sem_permit_slots.insert((place.local, f));
                     dropped_guard_slots.insert((place.local, f));
                 }
@@ -706,10 +729,10 @@ fn extract_single_func<'tcx>(
                         _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), p.ty(body, tcx).ty),
                     };
                     let f = canonical_place_field(coro_layout.as_ref(), &p);
-                    if is_tokio_guard_ty(tcx, ty) {
+                    if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                         known_tokio_guard_slots.insert((p.local, f));
                         dropped_guard_slots.insert((p.local, f));
-                    } else if is_tokio_semaphore_permit_ty(tcx, ty) {
+                    } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
                         known_sem_permit_slots.insert((p.local, f));
                         dropped_guard_slots.insert((p.local, f));
                     }
@@ -969,10 +992,7 @@ fn extract_single_func<'tcx>(
                     ) {
                         local_duration_ns.insert(destination.local, dur_ns);
                     }
-                    if callee_path.contains("tokio::time::")
-                        && (callee_path.ends_with("::interval")
-                            || callee_path.ends_with("::interval_at"))
-                    {
+                    if key_api_regex.is_tokio_interval(&callee_path) {
                         let dur_arg_idx = usize::from(callee_path.ends_with("::interval_at"));
                         if let Some(period_ns) = args.get(dur_arg_idx).and_then(|a| {
                             extract_duration_operand(
@@ -987,9 +1007,7 @@ fn extract_single_func<'tcx>(
                             interval_period_ns.insert((destination.local, None, None), period_ns);
                         }
                     }
-                    if (callee_path.contains("tokio::sync::Semaphore")
-                        || callee_path.contains("tokio::sync::semaphore::Semaphore"))
-                        && (callee_path.ends_with("::new") || callee_path.ends_with("::const_new"))
+                    if key_api_regex.is_tokio_semaphore_new(&callee_path)
                         && let Some(n) = args
                             .first()
                             .and_then(|a| extract_u64_operand(&a.node, &local_u64_const))
@@ -997,10 +1015,7 @@ fn extract_single_func<'tcx>(
                         semaphore_init_permits
                             .insert(destination.local, n.min(u16::MAX as u64) as u16);
                     }
-                    if (callee_path.contains("std::sync::Barrier")
-                        || callee_path.contains("tokio::sync::barrier::Barrier")
-                        || callee_path.contains("tokio::sync::Barrier"))
-                        && callee_path.ends_with("::new")
+                    if key_api_regex.is_barrier_new(&callee_path)
                         && let Some(n) = args
                             .first()
                             .and_then(|a| extract_u64_operand(&a.node, &local_u64_const))
@@ -1041,7 +1056,7 @@ fn extract_single_func<'tcx>(
                             }
                         }
                     } else if let Some((kind, recv_arg_idx)) =
-                        classify_tokio_future_create(&callee_path)
+                        key_api_regex.classify_tokio_future_create(&callee_path)
                     {
                         let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
                         match kind {
@@ -1206,6 +1221,7 @@ fn extract_single_func<'tcx>(
                                             db,
                                             peeled,
                                             detected_channel_bounds,
+                                            key_api_regex,
                                         ) {
                                             pair_key = Some(pk);
                                         }
@@ -2811,7 +2827,8 @@ fn lower_mir_terminator<'tcx>(
                 .copied()
                 .filter(|&b| {
                     !matches!(body.basic_blocks[b].terminator.kind, TerminatorKind::Unreachable)
-                        && (!is_select_switch || !is_select_disabled_panic_block(tcx, body, b))
+                        && (!is_select_switch
+                            || !is_select_disabled_panic_block(tcx, body, b, key_api_regex))
                 })
                 .map(|b| b.as_u32())
                 .collect();
@@ -2922,7 +2939,7 @@ fn lower_mir_terminator<'tcx>(
                     anchor,
                 };
             }
-            if is_tokio_guard_ty(tcx, drop_ty) {
+            if is_tokio_guard_ty(tcx, drop_ty, key_api_regex) {
                 let (cl, cf) = guard_canonical_slot
                     .get(&(place.local, field))
                     .copied()
@@ -2942,7 +2959,7 @@ fn lower_mir_terminator<'tcx>(
                     };
                 }
             }
-            if is_tokio_semaphore_permit_ty(tcx, drop_ty) {
+            if is_tokio_semaphore_permit_ty(tcx, drop_ty, key_api_regex) {
                 let (cl, cf) = guard_canonical_slot
                     .get(&(place.local, field))
                     .copied()
@@ -2967,7 +2984,13 @@ fn lower_mir_terminator<'tcx>(
                     endpoint,
                     pair_key,
                     ..
-                }) = classify_channel_local(tcx, db, drop_ty, DetectedChannelBounds::default())
+                }) = classify_channel_local(
+                    tcx,
+                    db,
+                    drop_ty,
+                    DetectedChannelBounds::default(),
+                    key_api_regex,
+                )
             {
                 *any_concurrent = true;
                 return CirTerminator::ChannelClose {
@@ -3122,9 +3145,8 @@ fn lower_mir_terminator<'tcx>(
                 handle_vec_source,
             );
 
-            if callee_fmt.contains("core::panic")
-                || callee_fmt.contains("std::panicking::begin_panic")
-                || callee_fmt.contains("std::rt::begin_panic")
+            if key_api_regex.is_panic_call(&callee_fmt)
+                || key_api_regex.is_panic_call(&callee_def_path)
             {
                 return CirTerminator::Panic {
                     unwind: unwind_bb,
@@ -3189,7 +3211,7 @@ fn lower_mir_terminator<'tcx>(
                             anchor,
                         };
                     }
-                    if is_tokio_guard_ty(tcx, arg_ty) {
+                    if is_tokio_guard_ty(tcx, arg_ty, key_api_regex) {
                         let (cl, cf) = guard_canonical_slot
                             .get(&(arg0.local, f))
                             .copied()
@@ -3208,7 +3230,7 @@ fn lower_mir_terminator<'tcx>(
                             };
                         }
                     }
-                    if is_tokio_semaphore_permit_ty(tcx, arg_ty) {
+                    if is_tokio_semaphore_permit_ty(tcx, arg_ty, key_api_regex) {
                         let (cl, cf) = guard_canonical_slot
                             .get(&(arg0.local, f))
                             .copied()
@@ -3231,8 +3253,13 @@ fn lower_mir_terminator<'tcx>(
                         endpoint,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, arg_ty, DetectedChannelBounds::default())
-                    {
+                    }) = classify_channel_local(
+                        tcx,
+                        db,
+                        arg_ty,
+                        DetectedChannelBounds::default(),
+                        key_api_regex,
+                    ) {
                         *any_concurrent = true;
                         return CirTerminator::ChannelClose {
                             chan_key: AliasKey::with_field(func_id, arg0.local.as_u32(), f),
@@ -3289,8 +3316,13 @@ fn lower_mir_terminator<'tcx>(
                         endpoint: ChannelEndpoint::Receiver,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
-                    {
+                    }) = classify_channel_local(
+                        tcx,
+                        db,
+                        peel_refs(raw_arg_ty),
+                        DetectedChannelBounds::default(),
+                        key_api_regex,
+                    ) {
                         let ck = place_alias_key(
                             tcx,
                             body,
@@ -3327,8 +3359,13 @@ fn lower_mir_terminator<'tcx>(
                         endpoint: ChannelEndpoint::Sender,
                         pair_key,
                         ..
-                    }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
-                    {
+                    }) = classify_channel_local(
+                        tcx,
+                        db,
+                        peel_refs(raw_arg_ty),
+                        DetectedChannelBounds::default(),
+                        key_api_regex,
+                    ) {
                         let ck = place_alias_key(
                             tcx,
                             body,
@@ -3503,53 +3540,51 @@ fn lower_mir_terminator<'tcx>(
             }
 
             // 4. Tokio Notify direct signal calls
-            if callee_def_path.contains("tokio::sync::Notify") {
-                if callee_def_path.ends_with("::notify_one") {
-                    if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                        let nk = place_alias_key(
-                            tcx,
-                            body,
-                            *instance,
-                            call_typing_env,
-                            func_id,
-                            &arg0,
-                            bb_idx.as_u32(),
-                            ssa_eligible_locals,
-                            const_usize_locals,
-                            expansion_policy,
-                        );
-                        all_alias_keys.push(nk);
-                        *any_concurrent = true;
-                        return CirTerminator::TokioNotifySignal {
-                            notify_key: nk,
-                            notify_all: false,
-                            target: target_bb,
-                            anchor,
-                        };
-                    }
-                } else if callee_def_path.ends_with("::notify_waiters") {
-                    if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                        let nk = place_alias_key(
-                            tcx,
-                            body,
-                            *instance,
-                            call_typing_env,
-                            func_id,
-                            &arg0,
-                            bb_idx.as_u32(),
-                            ssa_eligible_locals,
-                            const_usize_locals,
-                            expansion_policy,
-                        );
-                        all_alias_keys.push(nk);
-                        *any_concurrent = true;
-                        return CirTerminator::TokioNotifySignal {
-                            notify_key: nk,
-                            notify_all: true,
-                            target: target_bb,
-                            anchor,
-                        };
-                    }
+            if key_api_regex.is_tokio_notify_one(&callee_def_path) {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let nk = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
+                    all_alias_keys.push(nk);
+                    *any_concurrent = true;
+                    return CirTerminator::TokioNotifySignal {
+                        notify_key: nk,
+                        notify_all: false,
+                        target: target_bb,
+                        anchor,
+                    };
+                }
+            } else if key_api_regex.is_tokio_notify_waiters(&callee_def_path) {
+                if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
+                    let nk = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
+                    all_alias_keys.push(nk);
+                    *any_concurrent = true;
+                    return CirTerminator::TokioNotifySignal {
+                        notify_key: nk,
+                        notify_all: true,
+                        target: target_bb,
+                        anchor,
+                    };
                 }
             }
 
@@ -3634,10 +3669,7 @@ fn lower_mir_terminator<'tcx>(
 
             // 6. Barrier / Once (sync Barrier::wait blocks immediately; async tokio::sync::Barrier::wait
             // is lowered at Future::poll or inside tokio::select!)
-            if callee_def_path.contains("Barrier")
-                && callee_def_path.ends_with("::wait")
-                && !callee_def_path.contains("tokio::")
-            {
+            if key_api_regex.is_sync_barrier_wait(&callee_def_path) {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let bk = place_alias_key(
                         tcx,
@@ -3676,10 +3708,7 @@ fn lower_mir_terminator<'tcx>(
                     };
                 }
             }
-            if (callee_def_path.contains("::Once::call_once")
-                || callee_def_path.contains("::OnceLock::get_or_init"))
-                && !callee_def_path.contains("FnOnce::call_once")
-            {
+            if key_api_regex.is_once_call(&callee_def_path) {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let ok = place_alias_key(
                         tcx,
@@ -3737,7 +3766,7 @@ fn lower_mir_terminator<'tcx>(
             // 7. Channels (sync send/recv + tokio oneshot::Sender::send)
             if has_pn_attribute(tcx, callee_def_id, "pn_channel_send")
                 || key_api_regex.channel_send.is_match(&callee_fmt)
-                || (callee_def_path.contains("oneshot::Sender") && callee_def_path.ends_with("::send"))
+                || key_api_regex.is_tokio_oneshot_send(&callee_def_path)
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let ck = AliasKey::new(func_id, arg0.local.as_u32());
@@ -4013,9 +4042,9 @@ fn lower_mir_terminator<'tcx>(
                         call_typing_env,
                         arg0.ty(body, tcx).ty,
                     ));
-                    if callee_def_path.contains("::atomic::")
-                        || callee_fmt.contains("::atomic::")
-                        || is_atomic_ty(tcx, arg0_ty)
+                    if key_api_regex.is_atomic_type(&callee_def_path)
+                        || key_api_regex.is_atomic_type(&callee_fmt)
+                        || is_atomic_ty(tcx, arg0_ty, key_api_regex)
                     {
                         let ak = place_alias_key(
                             tcx,
@@ -4237,76 +4266,6 @@ fn map_sync_lock_kind(ty: &LockGuardTy<'_>) -> LockKind {
     }
 }
 
-fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind, usize)> {
-    if (callee_path.contains("tokio::sync::Mutex")
-        || callee_path.contains("tokio::sync::mutex::Mutex"))
-        && (callee_path.ends_with("::lock") || callee_path.ends_with("::lock_owned"))
-    {
-        return Some((FutureAcquireKind::TokioMutexLock, 0));
-    }
-    if callee_path.contains("tokio::sync::RwLock")
-        || callee_path.contains("tokio::sync::rwlock::RwLock")
-    {
-        if callee_path.ends_with("::read") || callee_path.ends_with("::read_owned") {
-            return Some((FutureAcquireKind::TokioRwLockRead, 0));
-        }
-        if callee_path.ends_with("::write") || callee_path.ends_with("::write_owned") {
-            return Some((FutureAcquireKind::TokioRwLockWrite, 0));
-        }
-    }
-    if (callee_path.contains("tokio::sync::Semaphore")
-        || callee_path.contains("tokio::sync::semaphore::Semaphore"))
-        && (callee_path.ends_with("::acquire")
-            || callee_path.ends_with("::acquire_owned")
-            || callee_path.ends_with("::acquire_many")
-            || callee_path.ends_with("::acquire_many_owned"))
-    {
-        return Some((FutureAcquireKind::TokioSemaphoreAcquire { permits: 1 }, 0));
-    }
-    if (callee_path.contains("tokio::sync::Notify")
-        || callee_path.contains("tokio::sync::notify::Notify"))
-        && callee_path.ends_with("::notified")
-    {
-        return Some((FutureAcquireKind::TokioNotified, 0));
-    }
-    if (callee_path.contains("tokio::sync::Barrier")
-        || callee_path.contains("tokio::sync::barrier::Barrier"))
-        && callee_path.ends_with("::wait")
-    {
-        return Some((FutureAcquireKind::TokioBarrierWait, 0));
-    }
-    if callee_path.contains("tokio::sync::mpsc") && callee_path.ends_with("::send") {
-        return Some((FutureAcquireKind::TokioMpscSend, 0));
-    }
-    if callee_path.contains("tokio::sync::mpsc") && callee_path.ends_with("::recv") {
-        return Some((FutureAcquireKind::TokioMpscRecv, 0));
-    }
-    if callee_path.contains("tokio::time::timeout") {
-        return Some((FutureAcquireKind::Timeout, 1));
-    }
-    if callee_path.contains("tokio::time::")
-        && (callee_path.ends_with("::sleep") || callee_path.ends_with("::sleep_until"))
-    {
-        return Some((FutureAcquireKind::TokioSleep, 0));
-    }
-    if (callee_path.contains("tokio::time::Interval")
-        || callee_path.contains("tokio::time::interval::Interval"))
-        && callee_path.ends_with("::tick")
-    {
-        return Some((FutureAcquireKind::TokioIntervalTick, 0));
-    }
-    if callee_path.contains("tokio::io::")
-        && (callee_path.ends_with("::read_exact")
-            || callee_path.ends_with("::read_until")
-            || callee_path.ends_with("::read_line")
-            || callee_path.ends_with("::write_all")
-            || callee_path.ends_with("::flush"))
-    {
-        return Some((FutureAcquireKind::CancelUnsafeIo, 0));
-    }
-    None
-}
-
 fn extract_into_future_forward<'tcx>(
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
     callee_path: &str,
@@ -4328,29 +4287,35 @@ fn extract_into_future_forward<'tcx>(
     None
 }
 
-fn is_tokio_guard_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_tokio_guard_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.contains("tokio::sync")
-            && (p.contains("MutexGuard")
-                || p.contains("RwLockReadGuard")
-                || p.contains("RwLockWriteGuard"));
+        return key_api_regex.is_tokio_guard_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
 
-fn is_tokio_semaphore_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_tokio_semaphore_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p == "tokio::sync::Semaphore" || p == "tokio::sync::semaphore::Semaphore";
+        return key_api_regex.is_tokio_semaphore_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
 
-fn is_tokio_semaphore_permit_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_tokio_semaphore_permit_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.contains("tokio::sync") && p.contains("SemaphorePermit");
+        return key_api_regex.is_tokio_semaphore_permit_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
@@ -4367,124 +4332,98 @@ fn classify_channel_local<'tcx>(
     db: &mut DiagnosticDb,
     ty: ty::Ty<'tcx>,
     detected_bounds: DetectedChannelBounds,
+    key_api_regex: &KeyApiRegex,
 ) -> Option<PrimitiveLocalTag> {
     let TyKind::Adt(adt, substs) = ty.kind() else {
         return None;
     };
     let path = tcx.def_path_str(adt.did());
+    let (family, endpoint) = key_api_regex.classify_channel_endpoint(&path)?;
     let elem_ty = substs
         .types()
         .next()
         .map(|t| format!("{t:?}"))
         .unwrap_or_default();
 
-    if path.starts_with("std::sync::mpsc::Sender") {
-        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::StdMpsc,
-            endpoint: ChannelEndpoint::Sender,
-            pair_key,
-        })
-    } else if path.starts_with("std::sync::mpsc::SyncSender") {
-        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::StdSyncChannel {
+    let (pair_prefix, channel_kind) = match (family, endpoint) {
+        (ChannelEndpointFamily::StdMpsc, ChannelEndpoint::Sender) => {
+            ("std_mpsc", ChannelKind::StdMpsc)
+        }
+        (ChannelEndpointFamily::StdSyncChannel, _) => (
+            "std_mpsc",
+            ChannelKind::StdSyncChannel {
                 bound: detected_bounds.std_sync.unwrap_or(1),
             },
-            endpoint: ChannelEndpoint::Sender,
-            pair_key,
-        })
-    } else if path.starts_with("std::sync::mpsc::Receiver") {
-        let pair_key = db.intern(&format!("std_mpsc:{elem_ty}"));
-        let channel_kind = match detected_bounds.std_sync {
-            Some(b) if !detected_bounds.has_std_unbounded => ChannelKind::StdSyncChannel { bound: b },
-            _ => ChannelKind::StdMpsc,
-        };
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind,
-            endpoint: ChannelEndpoint::Receiver,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::mpsc") && path.ends_with("UnboundedSender") {
-        let pair_key = db.intern(&format!("tokio_mpsc_unbounded:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioMpsc { bound: None },
-            endpoint: ChannelEndpoint::Sender,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::mpsc") && path.ends_with("UnboundedReceiver") {
-        let pair_key = db.intern(&format!("tokio_mpsc_unbounded:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioMpsc { bound: None },
-            endpoint: ChannelEndpoint::Receiver,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::mpsc") && path.ends_with("Sender") {
-        let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioMpsc {
+        ),
+        (ChannelEndpointFamily::StdMpsc, ChannelEndpoint::Receiver) => {
+            let ck = match detected_bounds.std_sync {
+                Some(b) if !detected_bounds.has_std_unbounded => {
+                    ChannelKind::StdSyncChannel { bound: b }
+                }
+                _ => ChannelKind::StdMpsc,
+            };
+            ("std_mpsc", ck)
+        }
+        (ChannelEndpointFamily::TokioMpscUnbounded, _) => (
+            "tokio_mpsc_unbounded",
+            ChannelKind::TokioMpsc { bound: None },
+        ),
+        (ChannelEndpointFamily::TokioMpscBounded, _) => (
+            "tokio_mpsc",
+            ChannelKind::TokioMpsc {
                 bound: Some(detected_bounds.tokio_mpsc.unwrap_or(4)),
             },
-            endpoint: ChannelEndpoint::Sender,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::mpsc") && path.ends_with("Receiver") {
-        let pair_key = db.intern(&format!("tokio_mpsc:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioMpsc {
-                bound: Some(detected_bounds.tokio_mpsc.unwrap_or(4)),
-            },
-            endpoint: ChannelEndpoint::Receiver,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::oneshot::Sender") {
-        let pair_key = db.intern(&format!("tokio_oneshot:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioOneshot,
-            endpoint: ChannelEndpoint::Sender,
-            pair_key,
-        })
-    } else if path.contains("tokio::sync::oneshot::Receiver") {
-        let pair_key = db.intern(&format!("tokio_oneshot:{elem_ty}"));
-        Some(PrimitiveLocalTag::ChannelEndpoint {
-            channel_kind: ChannelKind::TokioOneshot,
-            endpoint: ChannelEndpoint::Receiver,
-            pair_key,
-        })
-    } else {
-        None
-    }
+        ),
+        (ChannelEndpointFamily::TokioOneshot, _) => ("tokio_oneshot", ChannelKind::TokioOneshot),
+    };
+    let pair_key = db.intern(&format!("{pair_prefix}:{elem_ty}"));
+    Some(PrimitiveLocalTag::ChannelEndpoint {
+        channel_kind,
+        endpoint,
+        pair_key,
+    })
 }
 
-fn is_tokio_notify_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_tokio_notify_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = peel_refs(ty).kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.contains("tokio::sync::Notify") || p.contains("tokio::sync::notify::Notify");
+        return key_api_regex.is_tokio_notify_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
 
-fn is_barrier_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_barrier_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p == "std::sync::Barrier"
-            || p == "tokio::sync::Barrier"
-            || p.contains("tokio::sync::barrier::Barrier");
+        return key_api_regex.is_barrier_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
 
-fn is_once_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_once_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.contains("std::sync::Once") || p.contains("std::sync::OnceLock");
+        return key_api_regex.is_once_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
 
-fn is_atomic_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+fn is_atomic_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    key_api_regex: &KeyApiRegex,
+) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        return tcx.def_path_str(adt.did()).contains("::sync::atomic::");
+        return key_api_regex.is_atomic_type(&tcx.def_path_str(adt.did()));
     }
     false
 }
@@ -4796,6 +4735,7 @@ fn is_select_disabled_panic_block<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     start_bb: BasicBlock,
+    key_api_regex: &KeyApiRegex,
 ) -> bool {
     let mut cur = start_bb;
     for _ in 0..8 {
@@ -4804,10 +4744,7 @@ fn is_select_disabled_panic_block<'tcx>(
             TerminatorKind::Call { func, target, .. } => {
                 if let Some((callee_def, _)) = func.const_fn_def() {
                     let path = tcx.def_path_str(callee_def);
-                    if path.contains("core::panicking::")
-                        || path.contains("core::panic")
-                        || path.contains("begin_panic")
-                    {
+                    if key_api_regex.is_panic_call(&path) {
                         return true;
                     }
                     if path.contains("core::fmt::") || path.contains("Arguments::") {
