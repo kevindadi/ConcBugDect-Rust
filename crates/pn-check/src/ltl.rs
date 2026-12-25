@@ -109,7 +109,7 @@ pub fn check_ltl(
             .out_edges(s)
             .map(|(d, tid)| (d, Some(tid)))
             .collect();
-        if model_steps.is_empty() {
+        if model_steps.is_empty() && !ctx.graph.is_truncated_frontier(s) {
             model_steps.push((s, None));
         }
 

@@ -12,3 +12,6 @@ ena = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
 log = { workspace = true }
+
+[dev-dependencies]
+pn-engine = { workspace = true }

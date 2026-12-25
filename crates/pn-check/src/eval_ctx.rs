@@ -486,6 +486,9 @@ impl<'a> EvalContext<'a> {
             }
             AtomPred::UnitFinished(uref) => {
                 let units = self.resolve_unit(uref);
+                if units.is_empty() {
+                    return bs;
+                }
                 let active: Vec<PlaceId> = units
                     .iter()
                     .filter_map(|u| self.unit_places.get(u))
@@ -503,7 +506,7 @@ impl<'a> EvalContext<'a> {
                     self.graph.states[s].unpack_into(&self.graph.layout, &mut buf);
                     let any_active = active.iter().any(|&p| buf[p.index()] > 0);
                     let any_term = term.iter().any(|&p| buf[p.index()] > 0);
-                    if !any_active && (any_term || !units.is_empty()) {
+                    if !any_active && any_term {
                         bs.insert(s);
                     }
                 }
@@ -1137,6 +1140,69 @@ mod tests {
         assert!(
             pn004_trace.steps.iter().any(|st| st.trans == t_acq),
             "PN004 witness trace must follow the lock-acquiring path, not the shorter lock-free path"
+        );
+    }
+
+    #[test]
+    fn unit_finished_is_false_before_spawn_in_both_ctl_and_ltl() {
+        use pn_engine::{ExploreConfig, explore};
+        use pn_ir::{ExecUnitKind, NetBuilder};
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_child = db.intern("child");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            f_main,
+            SourceAnchorId::NONE,
+        );
+        let u1 = db.add_exec_unit(
+            ExecUnitKind::OsThread,
+            "child".into(),
+            f_child,
+            SourceAnchorId::NONE,
+        );
+        let mut nb = NetBuilder::new();
+        let p_m0 = nb.add_place("m0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_m1 = nb.add_place("m_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_c0 = nb.add_place("c0".into(), PlaceRoleKind::FuncStart(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p_c1 = nb.add_place("c_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t_spawn = nb.add_transition(
+            "spawn".into(),
+            Some(u0),
+            SemanticAction::Spawn { parent: u0, child: u1 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p_m0, t_spawn, 1);
+        nb.add_output(t_spawn, p_m1, 1);
+        nb.add_output(t_spawn, p_c0, 1);
+
+        let t_cdone = nb.add_transition(
+            "cdone".into(),
+            Some(u1),
+            SemanticAction::FuncReturn { unit: u1 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p_c0, t_cdone, 1);
+        nb.add_output(t_cdone, p_c1, 1);
+
+        let net = nb.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let atom = AtomPred::UnitFinished(UnitRef::Id(u1.0));
+        let bs = ctx.eval_state_atom(&atom);
+        for s in 0..graph.state_count() {
+            assert_eq!(
+                bs.contains(s),
+                ctx.eval_state_atom_single(&atom, s as u32),
+                "CTL and LTL evaluation of UnitFinished must match at state {s}"
+            );
+        }
+        assert!(
+            !bs.contains(graph.initial as usize),
+            "unspawned child unit must NOT be considered finished at initial state"
         );
     }
 }

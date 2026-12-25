@@ -162,7 +162,7 @@ impl ExprNode {
     fn contains_ltl(&self) -> bool {
         match self {
             Self::Atom(_) => false,
-            Self::Not(a) => a.contains_ctl() || a.contains_ltl(),
+            Self::Not(a) => a.contains_ltl(),
             Self::And(a, b) | Self::Or(a, b) | Self::Implies(a, b) | Self::Iff(a, b) => {
                 a.contains_ltl() || b.contains_ltl()
             }
@@ -189,6 +189,9 @@ impl ExprNode {
 
     fn into_ctl(self) -> Result<CtlFormula, &'static str> {
         Ok(match self {
+            Self::Atom(AtomPred::Fired(_) | AtomPred::Stepped(_)) => {
+                return Err("edge predicates fired(...)/stepped(...) are only supported in LTL; use enabled(...) in INV/CTL");
+            }
             Self::Atom(a) => CtlFormula::Atom(a),
             Self::Not(x) => CtlFormula::Not(Box::new(x.into_ctl()?)),
             Self::And(l, r) => CtlFormula::And(Box::new(l.into_ctl()?), Box::new(r.into_ctl()?)),
@@ -733,8 +736,16 @@ mod tests {
         let inv = parse_spec("INV: !deadlocked").unwrap();
         assert!(matches!(inv, SpecFormula::Invariant { .. }));
 
-        let ctl = parse_spec(r#"CTL "no-lost-wake": AG(waiting(0, 1) -> AF(unit_finished(0) || fired(verb=wake)))"#).unwrap();
+        let ctl = parse_spec(r#"CTL "no-lost-wake": AG(waiting(0, 1) -> AF(unit_finished(0) || enabled(verb=wake)))"#).unwrap();
         assert!(matches!(ctl, SpecFormula::Ctl { name, .. } if name == "no-lost-wake"));
+        assert!(
+            parse_spec("CTL: AG(fired(verb=wake))").is_err(),
+            "edge predicate fired(...) must be rejected inside CTL"
+        );
+        assert!(
+            parse_spec("INV: !stepped(verb=lock)").is_err(),
+            "edge predicate stepped(...) must be rejected inside INV"
+        );
 
         let fair_ltl = parse_spec(
             "FAIR(J(enabled(any) -> fired(any)), C(enabled(unit=0), fired(unit=0))) => LTL: G(contends(0, mtx) -> F(holds(0, mtx)))",

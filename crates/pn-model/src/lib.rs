@@ -385,83 +385,18 @@ use pn_ir::{
         net: &pn_ir::CompiledNet,
         max_states: usize,
     ) -> (usize, bool, bool) {
-        use std::collections::{HashSet, VecDeque};
-
-        let init = net.initial_marking_vec();
-        let mut seen: HashSet<Vec<u16>> = HashSet::new();
-        let mut queue = VecDeque::new();
-        let mut any_all_finished = net.all_units_finished(&init);
-        seen.insert(init.clone());
-        queue.push_back(init);
-        let mut found_deadlock = false;
-
-        while let Some(m) = queue.pop_front() {
-            if net.all_units_finished(&m) {
-                any_all_finished = true;
-            }
-            let mut any_enabled = false;
-            for t in &net.transitions {
-                let mut enabled = true;
-                for arc in net.arcs_of_trans(t.id) {
-                    let cur = m[arc.place.index()];
-                    match arc.kind {
-                        NetArcKind::Input(w) | NetArcKind::Read(w) => {
-                            if cur < w {
-                                enabled = false;
-                                break;
-                            }
-                        }
-                        NetArcKind::Inhibitor(w) => {
-                            if cur >= w {
-                                enabled = false;
-                                break;
-                            }
-                        }
-                        NetArcKind::Output(_) | NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {}
-                    }
-                }
-                if !enabled {
-                    continue;
-                }
-                any_enabled = true;
-                let mut next = m.clone();
-                for arc in net.arcs_of_trans(t.id) {
-                    if let NetArcKind::Input(w) = arc.kind {
-                        next[arc.place.index()] -= w;
-                    }
-                }
-                for arc in net.arcs_of_trans(t.id) {
-                    if let NetArcKind::Output(w) = arc.kind {
-                        let p = &net.places[arc.place.index()];
-                        let sum = next[arc.place.index()].saturating_add(w);
-                        next[arc.place.index()] = p.capacity.map_or(sum, |c| sum.min(c));
-                    }
-                }
-                for arc in net.arcs_of_trans(t.id) {
-                    if let NetArcKind::Reset = arc.kind {
-                        next[arc.place.index()] = 0;
-                    }
-                }
-                for arc in net.arcs_of_trans(t.id) {
-                    if let NetArcKind::BroadcastTo(dst) = arc.kind {
-                        let moved = next[arc.place.index()];
-                        if moved > 0 {
-                            next[arc.place.index()] = 0;
-                            let dp = &net.places[dst.index()];
-                            let sum = next[dst.index()].saturating_add(moved);
-                            next[dst.index()] = dp.capacity.map_or(sum, |c| sum.min(c));
-                        }
-                    }
-                }
-                if seen.insert(next.clone()) && seen.len() < max_states {
-                    queue.push_back(next);
-                }
-            }
-            if !any_enabled && net.is_deadlock_marking(&m) {
-                found_deadlock = true;
-            }
-        }
-        (seen.len(), found_deadlock, any_all_finished)
+        let cfg = pn_engine::ExploreConfig {
+            state_limit: Some(max_states),
+            ..Default::default()
+        };
+        let graph = pn_engine::explore(net, &cfg, &[]);
+        let found_deadlock = !graph.deadlock_states.is_empty();
+        let mut buf = vec![0u16; net.places.len()];
+        let any_all_finished = graph.states.iter().any(|m| {
+            m.unpack_into(&graph.layout, &mut buf);
+            net.all_units_finished(&buf)
+        });
+        (graph.state_count(), found_deadlock, any_all_finished)
     }
 
     #[test]

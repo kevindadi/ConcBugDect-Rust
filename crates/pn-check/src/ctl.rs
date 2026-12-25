@@ -233,8 +233,8 @@ fn pre_exists(ctx: &EvalContext<'_>, target: &FixedBitSet) -> FixedBitSet {
     let mut pre = FixedBitSet::with_capacity(n);
     for t in target.ones() {
         let tu = t as u32;
-        if ctx.graph.out_degree(tu) == 0 {
-            // Terminal state stutters at itself.
+        if ctx.graph.out_degree(tu) == 0 && !ctx.graph.is_truncated_frontier(tu) {
+            // Non-truncated terminal state stutters at itself.
             pre.insert(t);
         }
         for (pred, _) in ctx.graph.in_edges(tu) {
