@@ -10,6 +10,7 @@ use rustc_span::Span;
 
 use pn_ir::AliasPath;
 
+use crate::frontend::api_regex::KeyApiRegex;
 use crate::frontend::callgraph::InstanceId;
 use crate::frontend::coroutine_layout::CoroutineLayoutResolver;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
@@ -202,6 +203,7 @@ pub struct BlockingCollector<'a, 'b, 'tcx> {
     instance: &'a Instance<'tcx>,
     body: &'b Body<'tcx>,
     tcx: TyCtxt<'tcx>,
+    key_api_regex: &'a KeyApiRegex,
     expansion_policy: &'a CrateExpansionPolicy,
     coro_layout: Option<CoroutineLayoutResolver<'tcx>>,
     pub lockguards: LockGuardMap<'tcx>,
@@ -218,6 +220,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         instance: &'a Instance<'tcx>,
         body: &'b Body<'tcx>,
         tcx: TyCtxt<'tcx>,
+        key_api_regex: &'a KeyApiRegex,
         expansion_policy: &'a CrateExpansionPolicy,
     ) -> Self {
         let coro_layout = CoroutineLayoutResolver::new(tcx, *instance, body);
@@ -226,6 +229,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             instance,
             body,
             tcx,
+            key_api_regex,
             expansion_policy,
             coro_layout,
             lockguards: Default::default(),
@@ -271,12 +275,9 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                     );
                 } else {
                     let path = self.tcx.def_path_str(def_id);
-                    if path.starts_with("std::sync::Condvar")
-                        || path.starts_with("parking_lot::Condvar")
-                        || path.starts_with("parking_lot::condvar::Condvar")
-                    {
+                    if self.key_api_regex.is_condvar_type(&path) {
                         log::debug!(
-                            "[condvar-detect] std/parking_lot match: instance={:?} local={:?} ty={} path={} span={:?}",
+                            "[condvar-detect] config match: instance={:?} local={:?} ty={} path={} span={:?}",
                             self.instance.def_id(),
                             local,
                             local_ty,

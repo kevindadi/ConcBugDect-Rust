@@ -1,3 +1,25 @@
+# =============================================================================
+# ConcBugDect-Rust Configuration (`pn.toml`)
+# =============================================================================
+# Auto-loaded from the current working directory unless `--config <PATH>` is
+# specified. Every omitted key falls back to the built-in defaults in
+# `src/config.rs`.
+#
+# Why MIR path regexes are configured here:
+#   1. Rust MIR resolves public re-exports to crate-internal definition paths
+#      (e.g. `std::sync::Condvar::wait` lowers to
+#      `std::sync::poison::condvar::{impl}::wait`, and
+#      `tokio::sync::Mutex::lock` lowers to `tokio::sync::mutex::Mutex::lock`).
+#   2. Third-party concurrency crates (`tokio`, `parking_lot`, `spin`, `rayon`,
+#      `crossbeam`, or custom internal wrappers) have no rustc lang-items or
+#      diagnostic-items. Keeping path-matching rules in this configuration file
+#      makes every string-matching assumption explicit, auditable, and
+#      extensible without modifying compiler-frontend Rust code.
+#
+# Note on TOML syntax:
+#   Write regexes as single-quoted TOML literal strings (`'...'`) without a
+#   leading `r` prefix so escapes such as `\b`, `\{`, `\}` are preserved verbatim.
+
 # ===== State exploration =====
 # Upper bound on states explored when building the state graph.
 # 0 / omitted means unlimited (risk of OOM on large crates).
@@ -6,25 +28,24 @@ state_limit = 50000
 # ===== Pipeline switches =====
 # Translate only entry-reachable functions (shrinks nets on large crates).
 entry_reachable = true
-# Break CFG back edges at MIR level (remove simple cycles).
+# Break CFG back edges at MIR level (legacy flag; `true` uses `cycle_retention_policy`).
 break_cfg_cycles = true
 # Reduce the Petri net before state-graph construction.
 reduce_net = true
 # Enable partial-order reduction (skip redundant interleavings).
 por_enabled = false
-# Also translate functions using locks/atomics/semaphores/condvars and their callees.
+# Also translate local functions touching concurrency primitives (discovered via
+# `[api_patterns.concurrent_roots]`) and their callees.
 translate_concurrent_roots = true
 
 # ===== Alias analysis =====
-# Policy when alias results are Unknown: conservative (default, treat as Possibly) / optimistic (treat as Unlikely).
+# Policy when alias results are Unknown: `conservative` (sound default) or `optimistic`.
 alias_unknown_policy = "conservative"
-# Call-site sensitivity depth (k-CFA) for the pointer-analysis engine; 0 = context-insensitive, 1 = default.
+# Call-site sensitivity depth (k-CFA) for the pointer-analysis engine; 0 = insensitive, 1 = default.
 pta_k = 1
 
-# ===== Concurrency API identification (regex lists) =====
-# Note: regexes contain `\{` / `\}` escapes which are invalid in TOML basic
-# strings, so they must be written as single-quoted literal strings.
-# Thread spawn / join
+# ===== Core concurrency API identification (regex lists) =====
+# Thread / task spawn and join boundaries used by CallGraph and CIR lowering.
 thread_spawn = [
     'std::thread[:a-zA-Z0-9_#\{\}]*::spawn',
     'rayon::spawn',
@@ -33,7 +54,6 @@ thread_join = [
     'std::thread[:a-zA-Z0-9_#\{\}]*::join',
     'std::thread::JoinHandle::try_join',
 ]
-# Scoped thread spawn / join
 scope_spawn = [
     'std::thread::scoped[:a-zA-Z0-9_#\{\}]*::spawn',
     'std::thread::Scope[:a-zA-Z0-9_#\{\}]*::spawn',
@@ -48,7 +68,18 @@ scope_join = [
     'crossbeam::scope::Scope::join',
     'rayon::scope::Scope::join',
 ]
-# Condition variables (std Condvar delegates to poison::condvar; parking_lot to parking_lot::condvar)
+async_spawn = [
+    'tokio[:a-zA-Z0-9_#\{\}]*::spawn(?:_local)?\b',
+    'async_std[:a-zA-Z0-9_#\{\}]*::spawn',
+    'smol[:a-zA-Z0-9_#\{\}]*::spawn',
+]
+async_join = [
+    'tokio::task::JoinHandle[:a-zA-Z0-9_#\{\}]*::poll',
+    'async_std::task::JoinHandle[:a-zA-Z0-9_#\{\}]*::poll',
+]
+
+# Condition variables: `std::sync::Condvar` delegates to internal
+# `poison::condvar` impls in MIR; `parking_lot::Condvar` delegates to `parking_lot::condvar`.
 condvar_notify = [
     'std::sync::(?:Condvar|poison::condvar)[:a-zA-Z0-9_#\{\}]*::notify',
     'parking_lot::(?:Condvar|condvar)[:a-zA-Z0-9_#\{\}]*::notify_(?:one|all)\b',
@@ -57,9 +88,186 @@ condvar_wait = [
     'std::sync::(?:Condvar|poison::condvar)[:a-zA-Z0-9_#\{\}]*::wait',
     'parking_lot::(?:Condvar|condvar)[:a-zA-Z0-9_#\{\}]*::wait(?:_(?:for|until|while(?:_(?:for|until))?))?\b',
 ]
-# Channels
+
+# Sync channel send/receive operations and atomic load/store boundaries.
 channel_send = ['mpsc[:a-zA-Z0-9_#\{\}]*::send']
 channel_recv = ['mpsc[:a-zA-Z0-9_#\{\}]*::recv']
-# Atomic operations
 atomic_load  = ['atomic[:a-zA-Z0-9]*::load']
 atomic_store = ['atomic[:a-zA-Z0-9]*::store']
+
+# Synchronous blocking syscalls flagged by `PN043` (`BlockingInAsync`) when
+# invoked inside an async task/coroutine context.
+blocking_syscall = [
+    'std::thread::sleep\b',
+    'std::fs::(?:read|read_to_string|write|File::open|File::create|metadata|copy|remove_file|create_dir)',
+    'std::net::(?:TcpStream::connect|TcpListener::bind|TcpListener::accept|UdpSocket::bind)',
+    'std::process::Command::(?:output|status)',
+]
+
+# =============================================================================
+# [api_patterns.concurrent_roots]
+# =============================================================================
+# Purpose: When `translate_concurrent_roots = true`, selects local MIR bodies
+#          that contain concurrency types or calls as additional translation
+#          roots so detached/indirect concurrency routines are not pruned.
+# Why needed: `CallGraph` reachability alone may miss functions invoked only via
+#             dynamic dispatch or runtime callbacks; matching MIR local type
+#             paths and call paths identifies concurrency-bearing functions cheaply.
+[api_patterns.concurrent_roots]
+local_types = [
+    '::sync::atomic::',
+    '\bmpsc::',
+    '\boneshot::',
+    'tokio::sync::',
+    '\bBarrier\b',
+    '\bOnce(?:Lock)?\b',
+    'MutexGuard',
+    'RwLock',
+]
+call_paths = [
+    'tokio::',
+    'std::thread',
+    'sync::',
+]
+
+# =============================================================================
+# [api_patterns.channels]
+# =============================================================================
+# Purpose: Identifies channel constructor calls (to statically extract bounded
+#          channel capacities / rendezvous bound 0) and classifies channel
+#          endpoint ADT types (`Sender` / `SyncSender` / `Receiver`) into
+#          type-paired `ChannelModel` families (`StdMpsc`, `StdSyncChannel`,
+#          `TokioMpsc`, `TokioOneshot`).
+# Why needed: Channel bounds are passed as integer arguments to constructor
+#             functions (`sync_channel(N)`, `mpsc::channel(N)`), and endpoint
+#             types are distinguished by crate/module path in MIR.
+[api_patterns.channels]
+tokio_mpsc_bounded_ctor = ['tokio::sync::mpsc.*::channel$']
+std_sync_channel_ctor   = ['^std::sync::mpsc::sync_channel\b']
+std_mpsc_unbounded_ctor = ['^std::sync::mpsc::channel\b']
+
+std_mpsc_sender         = ['^std::sync::mpsc::Sender\b']
+std_mpsc_sync_sender    = ['^std::sync::mpsc::SyncSender\b']
+std_mpsc_receiver       = ['^std::sync::mpsc::Receiver\b']
+tokio_mpsc_unbounded_sender   = ['tokio::sync::mpsc.*UnboundedSender$']
+tokio_mpsc_unbounded_receiver = ['tokio::sync::mpsc.*UnboundedReceiver$']
+tokio_mpsc_sender       = ['tokio::sync::mpsc.*::Sender$']
+tokio_mpsc_receiver     = ['tokio::sync::mpsc.*::Receiver$']
+tokio_oneshot_sender    = ['tokio::sync::oneshot.*::Sender\b']
+tokio_oneshot_receiver  = ['tokio::sync::oneshot.*::Receiver\b']
+tokio_oneshot_send      = ['tokio::sync::oneshot::Sender.*::send$']
+
+# =============================================================================
+# [api_patterns.sync_primitives]
+# =============================================================================
+# Purpose: Classifies synchronous primitive types (for on-demand `AliasKey`
+#          collection and resource registration) and lowers barrier/once/panic
+#          call terminators into CIR primitives.
+# Why needed: Only synchronization-primitive locals and ops are registered into
+#             `CirProgram` and exported through `PointsToIndex`; centralizing
+#             type/API paths here lets users add custom sync wrappers easily.
+[api_patterns.sync_primitives]
+condvar_types = [
+    '^std::sync::(?:poison::condvar::)?Condvar\b',
+    '^parking_lot::(?:condvar::)?Condvar\b',
+]
+barrier_types = [
+    '^std::sync::(?:barrier::)?Barrier$',
+    '^tokio::sync::(?:barrier::)?Barrier$',
+]
+barrier_new = [
+    '^std::sync::(?:barrier::)?Barrier.*::new$',
+    '^tokio::sync::(?:barrier::)?Barrier.*::new$',
+]
+sync_barrier_wait = [
+    '^std::sync::(?:barrier::)?Barrier.*::wait$',
+]
+once_types = [
+    '^std::sync::(?:(?:once|once_lock)::)?(?:Once|OnceLock)\b',
+]
+once_call = [
+    '::Once::call_once$',
+    '::OnceLock.*::get_or_init$',
+]
+atomic_types = [
+    '::sync::atomic::Atomic',
+]
+panic_calls = [
+    'core::panicking::',
+    'core::panic',
+    'std::panicking::begin_panic',
+    'std::rt::begin_panic',
+]
+
+# =============================================================================
+# [api_patterns.async_primitives]
+# =============================================================================
+# Purpose: Tracks 2-hop async primitive `Future` creation (`lock()` / `read()` /
+#          `write()` / `acquire()` / `notified()` / `wait()` / `send()` / `recv()`
+#          / `sleep()` / `tick()` / `timeout()` / cancel-unsafe I/O) and async
+#          guard/permit/notify/semaphore types so `Future::poll` and `select!`
+#          lowering maps them to exact Petri-net transitions.
+# Why needed: Async primitives split into a future-construction call followed by
+#             a generic `Future::poll` call in MIR; recognizing the constructor
+#             and guard/permit ADT paths bridges the 2-hop lowering gap.
+[api_patterns.async_primitives]
+mutex_lock = [
+    'tokio::sync::(?:mutex::)?Mutex.*::lock(?:_owned)?$',
+]
+rwlock_read = [
+    'tokio::sync::(?:rwlock::)?RwLock.*::read(?:_owned)?$',
+]
+rwlock_write = [
+    'tokio::sync::(?:rwlock::)?RwLock.*::write(?:_owned)?$',
+]
+guard_types = [
+    'tokio::sync::.*(?:MutexGuard|RwLockReadGuard|RwLockWriteGuard)',
+]
+semaphore_types = [
+    '^tokio::sync::(?:semaphore::)?Semaphore$',
+]
+semaphore_permit_types = [
+    'tokio::sync::.*SemaphorePermit',
+]
+semaphore_new = [
+    'tokio::sync::(?:semaphore::)?Semaphore.*::(?:const_)?new$',
+]
+semaphore_acquire = [
+    'tokio::sync::(?:semaphore::)?Semaphore.*::acquire(?:_many)?(?:_owned)?$',
+]
+notify_types = [
+    'tokio::sync::(?:notify::)?Notify\b',
+]
+notify_wait = [
+    'tokio::sync::(?:notify::)?Notify.*::notified$',
+]
+notify_signal_one = [
+    'tokio::sync::(?:notify::)?Notify.*::notify_one$',
+]
+notify_signal_all = [
+    'tokio::sync::(?:notify::)?Notify.*::notify_waiters$',
+]
+barrier_wait = [
+    'tokio::sync::(?:barrier::)?Barrier.*::wait$',
+]
+mpsc_send = [
+    'tokio::sync::mpsc.*::send$',
+]
+mpsc_recv = [
+    'tokio::sync::mpsc.*::recv$',
+]
+timer_sleep = [
+    'tokio::time::(?:.*::)?sleep(?:_until)?$',
+]
+timer_interval = [
+    'tokio::time::(?:.*::)?interval(?:_at)?$',
+]
+timer_interval_tick = [
+    'tokio::time::(?:interval::)?Interval.*::tick$',
+]
+timer_timeout = [
+    'tokio::time::timeout',
+]
+cancel_unsafe_io = [
+    'tokio::io::(?:.*::)?(?:read_exact|read_until|read_line|write_all|flush)$',
+]
