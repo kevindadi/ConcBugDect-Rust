@@ -12,7 +12,9 @@ extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_middle;
 
-use rustc_data_structures::fx::FxHashSet;
+use std::rc::Rc;
+
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use smallvec::SmallVec;
 
@@ -26,9 +28,9 @@ use rustc_span::Spanned;
 
 use super::constraint::{Constraint, ConstraintSet};
 use super::context::Context;
-use super::loc::{AllocSite, FieldPath, LocArena, LocId, ProjElem};
+use super::loc::{AllocSite, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
-use super::typeutil::leaf_field_paths;
+use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::ownership;
 
@@ -114,7 +116,7 @@ pub struct PlaceWalk<'a> {
     arena: &'a mut LocArena,
     cs: &'a mut ConstraintSet,
     func: u32,
-    ctx: Context,
+    ctx_id: ContextId,
     /// Shared monotonic temp counter owned by the builder, so every fresh temp
     /// in a function body is distinct across statements (no cross-statement
     /// node collisions / spurious aliasing).
@@ -128,11 +130,12 @@ impl<'a> PlaceWalk<'a> {
         func: u32,
         next_temp: &'a mut u32,
     ) -> Self {
+        let ctx_id = arena.empty_context_id();
         Self {
             arena,
             cs,
             func,
-            ctx: Context::empty(),
+            ctx_id,
             next_temp,
         }
     }
@@ -144,11 +147,28 @@ impl<'a> PlaceWalk<'a> {
         ctx: Context,
         next_temp: &'a mut u32,
     ) -> Self {
+        let ctx_id = arena.intern_context(ctx);
         Self {
             arena,
             cs,
             func,
-            ctx,
+            ctx_id,
+            next_temp,
+        }
+    }
+
+    pub fn with_ctx_id(
+        arena: &'a mut LocArena,
+        cs: &'a mut ConstraintSet,
+        func: u32,
+        ctx_id: ContextId,
+        next_temp: &'a mut u32,
+    ) -> Self {
+        Self {
+            arena,
+            cs,
+            func,
+            ctx_id,
             next_temp,
         }
     }
@@ -158,7 +178,7 @@ impl<'a> PlaceWalk<'a> {
     }
 
     fn slot(&mut self, base: u32, path: FieldPath) -> LocId {
-        self.arena.var_ctx(self.ctx.clone(), self.func, base, path)
+        self.arena.var_ctx_id(self.ctx_id, self.func, base, path)
     }
 
     fn fresh(&mut self) -> LocId {
@@ -244,29 +264,33 @@ impl<'a> PlaceWalk<'a> {
 /// model is applied, otherwise the call is recorded for interprocedural
 /// binding by the driver (it owns the cross-function `FuncMap`); see
 /// [`super::interproc`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_body<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
     func: u32,
-    ctx: Context,
+    ctx_id: ContextId,
     caller: Instance<'tcx>,
     registry: &ModelRegistry,
     expansion_policy: &'a CrateExpansionPolicy,
+    loop_bbs: &'a FxHashSet<u32>,
     arena: &mut LocArena,
     constraints: &mut ConstraintSet,
-    closure_envs: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
-    closure_env_paths: &mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
-    summary_nodes: &mut rustc_data_structures::fx::FxHashSet<LocId>,
-    fn_targets: &mut rustc_data_structures::fx::FxHashMap<super::loc::CiKey, Instance<'tcx>>,
-    fn_obj_ids: &mut rustc_data_structures::fx::FxHashMap<Instance<'tcx>, u64>,
+    closure_envs: &mut FxHashMap<DefId, SmallVec<[LocId; 2]>>,
+    closure_env_paths: &mut FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
+    summary_nodes: &mut FxHashSet<LocId>,
+    fn_targets: &mut FxHashMap<super::loc::CiKey, Instance<'tcx>>,
+    fn_obj_ids: &mut FxHashMap<Instance<'tcx>, u64>,
+    leaf_cache: &mut LeafFieldCache<'tcx>,
+    model_cache: &mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
+    def_path_cache: &mut FxHashMap<DefId, Rc<str>>,
 ) -> Vec<PendingCall<'tcx>> {
-    let loop_bbs = compute_mir_loop_bbs(body);
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
     let mut builder = ConstraintBuilder {
         tcx,
         body,
         func,
-        ctx,
+        ctx_id,
         caller,
         typing_env,
         expansion_policy,
@@ -278,6 +302,9 @@ pub fn build_body<'a, 'tcx>(
         loop_bbs,
         fn_targets,
         fn_obj_ids,
+        leaf_cache,
+        model_cache,
+        def_path_cache,
         pending: Vec::new(),
         call_counter: 0,
         next_temp: u32::try_from(body.local_decls.len())
@@ -307,7 +334,7 @@ pub fn build_body<'a, 'tcx>(
     builder.pending
 }
 
-fn compute_mir_loop_bbs<'tcx>(body: &Body<'tcx>) -> FxHashSet<u32> {
+pub(crate) fn compute_mir_loop_bbs<'tcx>(body: &Body<'tcx>) -> FxHashSet<u32> {
     let n = body.basic_blocks.len();
     if n == 0 {
         return FxHashSet::default();
@@ -371,9 +398,9 @@ struct ConstraintBuilder<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
     func: u32,
-    /// Calling context this body is being built under (k-CFA). Tags every
+    /// Calling context id this body is being built under (k-CFA). Tags every
     /// local/place node so the same instance can be cloned per context.
-    ctx: Context,
+    ctx_id: ContextId,
     caller: Instance<'tcx>,
     typing_env: TypingEnv<'tcx>,
     expansion_policy: &'a CrateExpansionPolicy,
@@ -381,18 +408,20 @@ struct ConstraintBuilder<'a, 'tcx> {
     constraints: &'a mut ConstraintSet,
     /// Closure DefId → def-site environment heaps, threaded up to the driver so
     /// closure bodies can be bound to the environment that captured their upvars.
-    closure_envs: &'a mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[LocId; 2]>>,
+    closure_envs: &'a mut FxHashMap<DefId, SmallVec<[LocId; 2]>>,
     /// Closure DefId → environment field paths that were actually captured
     /// (base upvar slot and nested leaf paths of aggregate upvars). Threaded up
     /// to the driver so it can bind the closure body's env slots to the heap.
-    closure_env_paths:
-        &'a mut rustc_data_structures::fx::FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
+    closure_env_paths: &'a mut FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
     /// LocIds allocated inside loops or returned from indexed container lookups.
-    summary_nodes: &'a mut rustc_data_structures::fx::FxHashSet<LocId>,
-    /// Basic blocks belonging to natural loops in `body`.
-    loop_bbs: rustc_data_structures::fx::FxHashSet<u32>,
-    fn_targets: &'a mut rustc_data_structures::fx::FxHashMap<super::loc::CiKey, Instance<'tcx>>,
-    fn_obj_ids: &'a mut rustc_data_structures::fx::FxHashMap<Instance<'tcx>, u64>,
+    summary_nodes: &'a mut FxHashSet<LocId>,
+    /// Basic blocks belonging to natural loops in `body` (precomputed per DefId).
+    loop_bbs: &'a FxHashSet<u32>,
+    fn_targets: &'a mut FxHashMap<super::loc::CiKey, Instance<'tcx>>,
+    fn_obj_ids: &'a mut FxHashMap<Instance<'tcx>, u64>,
+    leaf_cache: &'a mut LeafFieldCache<'tcx>,
+    model_cache: &'a mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
+    def_path_cache: &'a mut FxHashMap<DefId, Rc<str>>,
     /// Call sites awaiting interprocedural resolution by the driver.
     pending: Vec<PendingCall<'tcx>>,
     /// Monotonic counter giving each call site a distinct fresh heap object.
@@ -445,13 +474,21 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     /// MUST be scoped in its own block and dropped before any other `self.*`
     /// access.
     fn walk(&mut self) -> PlaceWalk<'_> {
-        PlaceWalk::with_ctx(
+        PlaceWalk::with_ctx_id(
             self.arena,
             self.constraints,
             self.func,
-            self.ctx.clone(),
+            self.ctx_id,
             &mut self.next_temp,
         )
+    }
+
+    fn cached_def_path(&mut self, def_id: DefId) -> Rc<str> {
+        let tcx = self.tcx;
+        self.def_path_cache
+            .entry(def_id)
+            .or_insert_with(|| Rc::from(tcx.def_path_str(def_id)))
+            .clone()
     }
 
     /// Value node for a Move/Copy operand; `None` for constants.
@@ -571,7 +608,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let empty = self.arena.empty_path();
         let dst_slot = self
             .arena
-            .var_ctx(self.ctx.clone(), self.func, dst_local, empty);
+            .var_ctx_id(self.ctx_id, self.func, dst_local, empty);
         // Base copy is always sound. (Type-driven field expansion for aggregate
         // local-to-local moves is wired in the driver task; base Copy preserves
         // soundness here.)
@@ -660,7 +697,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             None
         };
 
-        let paths = leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
+        let paths = leaf_field_paths_cached(
+            self.tcx,
+            self.typing_env,
+            ty,
+            self.arena,
+            self.expansion_policy,
+            self.leaf_cache,
+        );
         let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
         let empty = self.arena.empty_path();
         for p in paths {
@@ -705,7 +749,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         combined
                     };
                     self.arena
-                        .var_ctx(self.ctx.clone(), self.func, src_local, src_slot_path)
+                        .var_ctx_id(self.ctx_id, self.func, src_local, src_slot_path)
                 };
 
                 if let Some(la) = lhs_addr {
@@ -741,7 +785,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     };
                     let dst = self
                         .arena
-                        .var_ctx(self.ctx.clone(), self.func, lhs_local, lhs_slot_path);
+                        .var_ctx_id(self.ctx_id, self.func, lhs_local, lhs_slot_path);
                     self.constraints.add(Constraint::Copy {
                         dst,
                         src: src_val,
@@ -869,8 +913,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
         // Create a heap for the closure/coroutine environment
         self.call_counter += 1;
-        let clo_heap = self.arena.heap_ctx(
-            self.ctx.clone(),
+        let clo_heap = self.arena.heap_ctx_id(
+            self.ctx_id,
             AllocSite {
                 func: self.func,
                 bb: 0, // A closure definition is not a call site; use 0
@@ -940,7 +984,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                             }
                         }
                     }
-                    let paths = leaf_field_paths(self.tcx, self.typing_env, ty, &mut self.arena);
+                    let paths = leaf_field_paths_cached(
+                        self.tcx,
+                        self.typing_env,
+                        ty,
+                        self.arena,
+                        self.expansion_policy,
+                        self.leaf_cache,
+                    );
                     for p in paths {
                         if self.arena.path(p).is_empty() {
                             continue;
@@ -953,8 +1004,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         if let Some(dst) = self.arena.project(clo_heap, combined) {
                             let src = if !has_deref {
                                 let src_path = self.extend_path_with(base_path, p);
-                                self.arena.var_ctx(
-                                    self.ctx.clone(),
+                                self.arena.var_ctx_id(
+                                    self.ctx_id,
                                     self.func,
                                     place.local.as_u32(),
                                     src_path,
@@ -998,7 +1049,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         // Point dst_local (the closure variable) at this heap
         let dst_slot = self
             .arena
-            .var_ctx(self.ctx.clone(), self.func, dst_local, empty);
+            .var_ctx_id(self.ctx_id, self.func, dst_local, empty);
         self.constraints.add(Constraint::AddressOf {
             dst: dst_slot,
             obj: clo_heap,
@@ -1035,8 +1086,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             };
             self.call_counter += 1;
             let empty = self.arena.empty_path();
-            let fresh_heap = self.arena.heap_ctx(
-                self.ctx.clone(),
+            let fresh_heap = self.arena.heap_ctx_id(
+                self.ctx_id,
                 AllocSite {
                     func: self.func,
                     bb,
@@ -1071,8 +1122,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             let proj = self.place_proj_kinds(destination);
             if proj.is_empty() {
                 let empty = self.arena.empty_path();
-                self.arena.var_ctx(
-                    self.ctx.clone(),
+                self.arena.var_ctx_id(
+                    self.ctx_id,
                     self.func,
                     destination.local.as_u32(),
                     empty,
@@ -1125,9 +1176,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 self.next_temp += 1;
                 let clo_ret =
                     self.arena
-                        .var_ctx(self.ctx.clone(), self.func, clo_ret_base, empty);
-                let clo_fresh = self.arena.heap_ctx(
-                    self.ctx.clone(),
+                        .var_ctx_id(self.ctx_id, self.func, clo_ret_base, empty);
+                let clo_fresh = self.arena.heap_ctx_id(
+                    self.ctx_id,
                     AllocSite {
                         func: self.func,
                         bb,
@@ -1150,8 +1201,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
         self.call_counter += 1;
         let empty = self.arena.empty_path();
-        let fresh_heap = self.arena.heap_ctx(
-            self.ctx.clone(),
+        let fresh_heap = self.arena.heap_ctx_id(
+            self.ctx_id,
             AllocSite {
                 func: self.func,
                 bb,
@@ -1185,7 +1236,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // object.
                 let box_ty = self.body.local_decls[destination.local].ty;
                 let box_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, box_ty);
-                let box_paths = leaf_field_paths(self.tcx, self.typing_env, box_ty, self.arena);
+                let box_paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    box_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
                 for p in box_paths {
                     let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
                     let mut prefix = self.arena.empty_path();
@@ -1201,7 +1259,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 }
                 if let Some(Some(value)) = arg_nodes.first().copied() {
                     let boxed_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, args[0].node.ty(self.body, self.tcx));
-                    let paths = leaf_field_paths(self.tcx, self.typing_env, boxed_ty, self.arena);
+                    let paths = leaf_field_paths_cached(
+                        self.tcx,
+                        self.typing_env,
+                        boxed_ty,
+                        self.arena,
+                        self.expansion_policy,
+                        self.leaf_cache,
+                    );
                     emit_boxed_value(
                         self.arena,
                         self.constraints,
@@ -1227,10 +1292,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 return;
             }
 
-            let def_path = self.tcx.def_path_str(def_id);
+            let def_path = self.cached_def_path(def_id);
             let method = def_path.rsplit("::").next().unwrap_or("");
             let is_mem_replace =
-                def_path == "core::mem::replace" || def_path == "std::mem::replace";
+                def_path.as_ref() == "core::mem::replace" || def_path.as_ref() == "std::mem::replace";
             let is_ptr_read_any = (def_path.starts_with("core::ptr::")
                 || def_path.starts_with("std::ptr::"))
                 && matches!(method, "read" | "read_volatile" | "read_unaligned");
@@ -1243,7 +1308,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 });
                 let ret_ty = self.body.local_decls[destination.local].ty;
                 let ret_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ret_ty);
-                let paths = leaf_field_paths(self.tcx, self.typing_env, ret_ty, self.arena);
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    ret_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
                 let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
                 let empty = self.arena.empty_path();
                 let arg1 = if is_mem_replace {
@@ -1318,7 +1390,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     self.typing_env,
                     ret_ty,
                 );
-                let paths = leaf_field_paths(self.tcx, self.typing_env, ret_ty, self.arena);
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    ret_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
                 let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
                 for p in paths {
                     let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
@@ -1362,7 +1441,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     self.summary_nodes.insert(container);
                 }
             }
-            if registry.try_specialized(self.tcx, def_id, substs, &nodes, self.constraints) {
+            let model_idx = *self
+                .model_cache
+                .entry((def_id, substs, nodes.args.len()))
+                .or_insert_with(|| {
+                    registry.find_model_index(self.tcx, def_id, substs, nodes.args.len())
+                });
+            if let Some(idx) = model_idx {
+                registry.emit_by_index(idx, &nodes, self.constraints);
                 return;
             }
             let is_fn_trait_call = def_path.contains("Fn::call")

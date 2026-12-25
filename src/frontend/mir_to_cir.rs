@@ -79,10 +79,10 @@ use crate::options::Options;
 use crate::util::{format_name, has_pn_attribute};
 
 /// Extract compiler-independent `CirProgram` + `DiagnosticDb` from the monomorphized CallGraph.
-pub fn extract_mir_cir<'analysis, 'tcx>(
+pub fn extract_mir_cir<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
-    alias_engine: &mut AliasEngine<'analysis, 'tcx>,
+    alias_engine: &mut AliasEngine<'tcx>,
     options: &Options,
     key_api_regex: &KeyApiRegex,
     expansion_policy: &CrateExpansionPolicy,

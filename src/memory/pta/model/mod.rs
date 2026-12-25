@@ -92,6 +92,25 @@ impl ModelRegistry {
         self.models.push(model);
     }
 
+    /// Find the index of the first matching specialized model without emitting
+    /// constraints, allowing callers to cache `(DefId, GenericArgs, arity) -> Option<usize>`.
+    pub fn find_model_index<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        def_id: DefId,
+        substs: GenericArgs<'tcx>,
+        n_args: usize,
+    ) -> Option<usize> {
+        self.models
+            .iter()
+            .position(|m| m.matches(tcx, def_id, substs, n_args))
+    }
+
+    /// Emit constraints for the specialized model at `idx`.
+    pub fn emit_by_index(&self, idx: usize, nodes: &CallNodes, out: &mut ConstraintSet) {
+        self.models[idx].emit(nodes, out);
+    }
+
     /// Apply the first matching specialized model. Returns `true` if a model
     /// handled the call; `false` means the caller should fall back to
     /// interprocedural binding or [`Self::apply_unknown`].
@@ -103,12 +122,9 @@ impl ModelRegistry {
         nodes: &CallNodes,
         out: &mut ConstraintSet,
     ) -> bool {
-        let n = nodes.args.len();
-        for m in &self.models {
-            if m.matches(tcx, def_id, substs, n) {
-                m.emit(nodes, out);
-                return true;
-            }
+        if let Some(idx) = self.find_model_index(tcx, def_id, substs, nodes.args.len()) {
+            self.emit_by_index(idx, nodes, out);
+            return true;
         }
         false
     }

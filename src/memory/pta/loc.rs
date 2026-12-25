@@ -1,3 +1,6 @@
+use rustc_data_structures::fx::FxHashMap;
+use smallvec::SmallVec;
+
 use super::context::Context;
 use super::intern::Interner;
 
@@ -32,16 +35,19 @@ pub struct AllocSite {
 }
 
 /// The universe of abstract memory locations / pointer nodes.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+///
+/// Contexts are stored by interned [`ContextId`] so `AbstractLoc` is `Copy`,
+/// compact, and avoids cloning `SmallVec<[CallSite; 2]>` on every projection.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AbstractLoc {
     Var {
-        ctx: Context,
+        ctx: ContextId,
         func: u32,
         base: u32,
         path: FieldPath,
     },
     Heap {
-        ctx: Context,
+        ctx: ContextId,
         site: AllocSite,
         path: FieldPath,
     },
@@ -68,12 +74,14 @@ pub enum CiKey {
     Global { def_index: u64, path: FieldPath },
 }
 
-/// Owns the interners for field paths, heap contexts, and abstract locations.
+/// Owns the interners for field paths, heap/var contexts, and abstract locations,
+/// plus an O(1) secondary index from `(func, base)` to empty-path `Var` nodes.
 #[derive(Default)]
 pub struct LocArena {
     paths: Interner<Vec<ProjElem>>,
     contexts: Interner<Context>,
     locs: Interner<AbstractLoc>,
+    var_empty_index: FxHashMap<(u32, u32), SmallVec<[LocId; 4]>>,
 }
 
 impl LocArena {
@@ -96,30 +104,60 @@ impl LocArena {
         self.paths.get_id(&Vec::new())
     }
 
+    pub fn intern_context(&mut self, ctx: Context) -> ContextId {
+        self.contexts.intern(ctx)
+    }
+
+    pub fn empty_context_id(&mut self) -> ContextId {
+        self.contexts.intern(Context::empty())
+    }
+
     pub fn var(&mut self, func: u32, base: u32, path: FieldPath) -> LocId {
-        self.locs.intern(AbstractLoc::Var {
-            ctx: Context::empty(),
-            func,
-            base,
-            path,
-        })
+        let ctx_id = self.empty_context_id();
+        self.var_ctx_id(ctx_id, func, base, path)
     }
 
     pub fn var_ctx(&mut self, ctx: Context, func: u32, base: u32, path: FieldPath) -> LocId {
-        self.locs.intern(AbstractLoc::Var {
+        let ctx_id = self.contexts.intern(ctx);
+        self.var_ctx_id(ctx_id, func, base, path)
+    }
+
+    pub fn var_ctx_id(&mut self, ctx: ContextId, func: u32, base: u32, path: FieldPath) -> LocId {
+        let loc = AbstractLoc::Var {
             ctx,
             func,
             base,
             path,
-        })
+        };
+        if let Some(existing) = self.locs.get_id(&loc) {
+            return existing;
+        }
+        let id = self.locs.intern(loc);
+        if self.paths.get(path).is_empty() {
+            self.var_empty_index.entry((func, base)).or_default().push(id);
+        }
+        id
+    }
+
+    /// O(1) lookup of all context-qualified empty-path `Var` nodes for `(func, base)`.
+    pub fn var_empty_locs(&self, func: u32, base: u32) -> &[LocId] {
+        self.var_empty_index
+            .get(&(func, base))
+            .map(SmallVec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn heap(&mut self, site: AllocSite, path: FieldPath) -> LocId {
-        self.heap_ctx(Context::empty(), site, path)
+        let ctx_id = self.empty_context_id();
+        self.heap_ctx_id(ctx_id, site, path)
     }
 
     pub fn heap_ctx(&mut self, ctx: Context, site: AllocSite, path: FieldPath) -> LocId {
-        let _ = self.contexts.intern(ctx.clone());
+        let ctx_id = self.contexts.intern(ctx);
+        self.heap_ctx_id(ctx_id, site, path)
+    }
+
+    pub fn heap_ctx_id(&mut self, ctx: ContextId, site: AllocSite, path: FieldPath) -> LocId {
         self.locs.intern(AbstractLoc::Heap { ctx, site, path })
     }
 
@@ -139,10 +177,11 @@ impl LocArena {
         if suffix_elems.is_empty() {
             return Some(loc);
         }
-        let base_path = match self.locs.get(loc) {
+        let base_loc = *self.locs.get(loc);
+        let base_path = match base_loc {
             AbstractLoc::Var { path, .. }
             | AbstractLoc::Heap { path, .. }
-            | AbstractLoc::Global { path, .. } => *path,
+            | AbstractLoc::Global { path, .. } => path,
         };
         if self.paths.get(base_path).len() + suffix_elems.len() > FIELD_DEPTH_CAP {
             return Some(loc);
@@ -151,20 +190,22 @@ impl LocArena {
         for e in suffix_elems {
             new_path = self.extend_path(new_path, e);
         }
-        let projected = match self.locs.get(loc) {
-            AbstractLoc::Var { ctx, func, base, .. } => AbstractLoc::Var {
-                ctx: ctx.clone(),
-                func: *func,
-                base: *base,
+        let projected = match base_loc {
+            AbstractLoc::Var {
+                ctx, func, base, ..
+            } => AbstractLoc::Var {
+                ctx,
+                func,
+                base,
                 path: new_path,
             },
             AbstractLoc::Heap { ctx, site, .. } => AbstractLoc::Heap {
-                ctx: ctx.clone(),
-                site: *site,
+                ctx,
+                site,
                 path: new_path,
             },
             AbstractLoc::Global { def_index, .. } => AbstractLoc::Global {
-                def_index: *def_index,
+                def_index,
                 path: new_path,
             },
         };
@@ -187,21 +228,12 @@ impl LocArena {
     /// Canonical identity of a location id (collapsing `Var` contexts while
     /// preserving k-CFA allocation contexts on `Heap`).
     pub fn ci_key(&self, id: LocId) -> CiKey {
-        match self.locs.get(id) {
-            AbstractLoc::Var { func, base, path, .. } => CiKey::Var {
-                func: *func,
-                base: *base,
-                path: *path,
-            },
-            AbstractLoc::Heap { ctx, site, path } => CiKey::Heap {
-                ctx: self.contexts.get_id(ctx).unwrap_or(0),
-                site: *site,
-                path: *path,
-            },
-            AbstractLoc::Global { def_index, path } => CiKey::Global {
-                def_index: *def_index,
-                path: *path,
-            },
+        match *self.locs.get(id) {
+            AbstractLoc::Var {
+                func, base, path, ..
+            } => CiKey::Var { func, base, path },
+            AbstractLoc::Heap { ctx, site, path } => CiKey::Heap { ctx, site, path },
+            AbstractLoc::Global { def_index, path } => CiKey::Global { def_index, path },
         }
     }
 }
@@ -303,5 +335,28 @@ mod tests {
         let h1_f0 = arena.project(h1, field0).expect("projected h1");
         let h2_f0 = arena.project(h2, field0).expect("projected h2");
         assert_ne!(arena.ci_key(h1_f0), arena.ci_key(h2_f0));
+    }
+
+    #[test]
+    fn var_empty_index_tracks_empty_path_vars_across_contexts() {
+        use super::super::context::{CallSite, ContextPolicy, KCallSite};
+
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let policy = KCallSite::new(1);
+        let ctx1 = policy.extend(Context::empty(), CallSite { func: 0, bb: 1 });
+        let ctx2 = policy.extend(Context::empty(), CallSite { func: 0, bb: 2 });
+
+        let v0 = arena.var(3, 1, empty);
+        let v1 = arena.var_ctx(ctx1.clone(), 3, 1, empty);
+        let v1_dup = arena.var_ctx(ctx1.clone(), 3, 1, empty);
+        let v2 = arena.var_ctx(ctx2, 3, 1, empty);
+        let _vf = arena.var_ctx(ctx1, 3, 1, f0);
+
+        assert_eq!(v1, v1_dup);
+        let indexed = arena.var_empty_locs(3, 1);
+        assert_eq!(indexed, &[v0, v1, v2]);
+        assert!(arena.var_empty_locs(3, 2).is_empty());
     }
 }

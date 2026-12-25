@@ -17,29 +17,34 @@ use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 use crate::memory::pta::PtaAliasAnalysis;
 
-pub struct AliasEngine<'a, 'tcx> {
+pub struct AliasEngine<'tcx> {
     /// Whole-program field-sensitive / k-CFA engine (already solved).
-    pta: PtaAliasAnalysis<'a, 'tcx>,
+    pta: PtaAliasAnalysis<'tcx>,
 }
 
-impl<'a, 'tcx> AliasEngine<'a, 'tcx> {
+impl<'tcx> AliasEngine<'tcx> {
     /// Construct the engine with the configured call-site sensitivity (`k`) and
     /// cross-crate expansion policy. The PTA is built (constraints solved)
     /// eagerly here so subsequent queries are cheap.
     pub fn new(
         tcx: TyCtxt<'tcx>,
-        callgraph: &'a CallGraph<'tcx>,
+        callgraph: &CallGraph<'tcx>,
         config: &PnConfig,
         expansion_policy: &CrateExpansionPolicy,
     ) -> Self {
         let mut pta = PtaAliasAnalysis::with_policy(
             tcx,
-            callgraph,
             config.pta_k,
             expansion_policy.clone(),
         );
-        pta.build();
+        pta.build_from_callgraph(callgraph);
         Self { pta }
+    }
+
+    /// Incrementally build any newly discovered call-graph instances (e.g.
+    /// after indirect-call resolution) without rebuilding existing constraints.
+    pub fn extend_from_callgraph(&mut self, callgraph: &CallGraph<'tcx>) {
+        self.pta.extend_from_callgraph(callgraph);
     }
 
     pub fn alias(&mut self, aid1: AliasId, aid2: AliasId) -> ApproximateAliasKind {

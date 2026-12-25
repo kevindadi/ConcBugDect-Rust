@@ -11,6 +11,7 @@
 
 extern crate rustc_middle;
 
+use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::mir::{
     Const, ConstValue, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
@@ -19,44 +20,39 @@ use rustc_middle::ty::{Instance, TyKind, TypeVisitableExt, TypingEnv};
 
 use super::analysis::PointerAnalysis;
 use super::result::PointsToResult;
-use crate::frontend::callgraph::CallGraph;
+use crate::frontend::callgraph::{CallGraph, CallGraphNode, InstanceId};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 
-pub struct PtaAliasAnalysis<'a, 'tcx> {
+pub struct PtaAliasAnalysis<'tcx> {
     pta: PointerAnalysis<'tcx>,
-    callgraph: &'a CallGraph<'tcx>,
+    cg_instances: FxHashMap<InstanceId, Instance<'tcx>>,
     result: Option<PointsToResult>,
     build_us: u64,
     solve_us: u64,
     export_us: u64,
 }
 
-impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
+impl<'tcx> PtaAliasAnalysis<'tcx> {
     /// Context-insensitive (`k = 0`) shim. Prefer [`Self::with_k`].
-    pub fn new(tcx: rustc_middle::ty::TyCtxt<'tcx>, callgraph: &'a CallGraph<'tcx>) -> Self {
-        Self::with_k(tcx, callgraph, 0)
+    pub fn new(tcx: rustc_middle::ty::TyCtxt<'tcx>) -> Self {
+        Self::with_k(tcx, 0)
     }
 
     /// Shim using call-site sensitivity depth `k` (k-CFA).
-    pub fn with_k(
-        tcx: rustc_middle::ty::TyCtxt<'tcx>,
-        callgraph: &'a CallGraph<'tcx>,
-        k: usize,
-    ) -> Self {
-        Self::with_policy(tcx, callgraph, k, CrateExpansionPolicy::local_only(""))
+    pub fn with_k(tcx: rustc_middle::ty::TyCtxt<'tcx>, k: usize) -> Self {
+        Self::with_policy(tcx, k, CrateExpansionPolicy::local_only(""))
     }
 
     /// Shim using call-site sensitivity depth `k` and a layered crate expansion policy.
     pub fn with_policy(
         tcx: rustc_middle::ty::TyCtxt<'tcx>,
-        callgraph: &'a CallGraph<'tcx>,
         k: usize,
         expansion_policy: CrateExpansionPolicy,
     ) -> Self {
         Self {
             pta: PointerAnalysis::with_k_and_policy(tcx, k, expansion_policy),
-            callgraph,
+            cg_instances: FxHashMap::default(),
             result: None,
             build_us: 0,
             solve_us: 0,
@@ -64,31 +60,95 @@ impl<'a, 'tcx> PtaAliasAnalysis<'a, 'tcx> {
         }
     }
 
-    /// Build constraints for all call-graph instances and solve. Idempotent-ish:
-    /// re-solving simply recomputes from the accumulated constraints.
-    pub fn build(&mut self) {
-        let roots: Vec<Instance<'tcx>> = self
-            .callgraph
-            .graph
-            .node_indices()
-            .filter_map(|idx| self.callgraph.index_to_instance(idx))
-            .map(|node| *node.instance())
-            .collect();
+    /// Build constraints for all call-graph instances and solve.
+    ///
+    /// Uses two-stage root seeding to avoid redundant `Context::empty()` clones:
+    /// 1. Seed true entry / zero-in-degree `WithBody` call-graph roots (putting
+    ///    `tcx.entry_fn(())` first) so reachable callees are built strictly under
+    ///    their real k-CFA calling contexts.
+    /// 2. Seed only any remaining unreached `WithBody` nodes (e.g. detached SCCs
+    ///    or closures whose spawn edge wasn't reached via direct MIR calls).
+    pub fn build_from_callgraph(&mut self, callgraph: &CallGraph<'tcx>) {
+        self.sync_callgraph_instances(callgraph);
         let t_build = std::time::Instant::now();
-        self.pta.build_reachable(roots);
-        self.build_us = t_build.elapsed().as_micros() as u64;
+
+        let entry_def = self.pta.tcx().entry_fn(()).map(|(def_id, _)| def_id);
+        let mut primary_roots: Vec<Instance<'tcx>> = Vec::new();
+        let mut all_with_body: Vec<Instance<'tcx>> = Vec::new();
+
+        for idx in callgraph.graph.node_indices() {
+            if let Some(CallGraphNode::WithBody(inst)) = callgraph.index_to_instance(idx) {
+                all_with_body.push(*inst);
+                let is_entry = entry_def == Some(inst.def_id());
+                let in_deg = callgraph
+                    .graph
+                    .edges_directed(idx, petgraph::Direction::Incoming)
+                    .count();
+                if is_entry {
+                    primary_roots.insert(0, *inst);
+                } else if in_deg == 0 {
+                    primary_roots.push(*inst);
+                }
+            }
+        }
+
+        self.pta.build_reachable(primary_roots);
+
+        let stragglers: Vec<Instance<'tcx>> = all_with_body
+            .into_iter()
+            .filter(|inst| !self.pta.has_built_any_context(*inst))
+            .collect();
+        if !stragglers.is_empty() {
+            self.pta.build_reachable(stragglers);
+        }
+
+        self.build_us += t_build.elapsed().as_micros() as u64;
         let t_solve = std::time::Instant::now();
         self.result = Some(self.pta.solve());
-        self.solve_us = t_solve.elapsed().as_micros() as u64;
+        self.solve_us += t_solve.elapsed().as_micros() as u64;
+    }
+
+    /// Incrementally build any newly discovered call-graph `WithBody` instances
+    /// (e.g. after indirect-call resolution expands `CallGraph`) without
+    /// discarding previously built constraints.
+    pub fn extend_from_callgraph(&mut self, callgraph: &CallGraph<'tcx>) {
+        self.sync_callgraph_instances(callgraph);
+        let new_roots: Vec<Instance<'tcx>> = callgraph
+            .graph
+            .node_indices()
+            .filter_map(|idx| match callgraph.index_to_instance(idx) {
+                Some(CallGraphNode::WithBody(inst))
+                    if !self.pta.has_built_any_context(*inst) =>
+                {
+                    Some(*inst)
+                }
+                _ => None,
+            })
+            .collect();
+        if new_roots.is_empty() {
+            return;
+        }
+        let t_build = std::time::Instant::now();
+        let newly_built = self.pta.build_reachable(new_roots);
+        self.build_us += t_build.elapsed().as_micros() as u64;
+        if newly_built == 0 {
+            return;
+        }
+        let t_solve = std::time::Instant::now();
+        self.result = Some(self.pta.solve());
+        self.solve_us += t_solve.elapsed().as_micros() as u64;
+    }
+
+    fn sync_callgraph_instances(&mut self, callgraph: &CallGraph<'tcx>) {
+        for idx in callgraph.graph.node_indices() {
+            if let Some(node) = callgraph.index_to_instance(idx) {
+                self.cg_instances.insert(idx, *node.instance());
+            }
+        }
     }
 
     fn instance_of(&self, aid: AliasId) -> Option<Instance<'tcx>> {
-        Some(
-            *self
-                .callgraph
-                .index_to_instance(aid.instance_id)?
-                .instance(),
-        )
+        self.cg_instances.get(&aid.instance_id).copied()
     }
 
     /// Check if two locals may alias via the type-parameter heuristic: if both

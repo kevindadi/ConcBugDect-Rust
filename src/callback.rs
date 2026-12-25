@@ -283,20 +283,19 @@ impl PTACallbacks {
         }
 
         // Single-pass MIR -> Compiler-Independent CIR + DiagnosticDb extraction + Points-to analysis
-        let (discovered_indirect, mut alias_engine) = {
-            let engine = AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
-            let d = callgraph.collect_indirect_callees_via_pta(tcx, &engine);
-            (d, engine)
-        };
+        let mut alias_engine =
+            AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
+        let discovered_indirect = callgraph.collect_indirect_callees_via_pta(tcx, &alias_engine);
         if !discovered_indirect.is_empty() {
-            drop(alias_engine);
-            callgraph.resolve_indirect_callees_via_pta(
+            let added_new = callgraph.resolve_indirect_callees_via_pta(
                 tcx,
                 discovered_indirect,
                 &key_api_regex,
                 &expansion_policy,
             );
-            alias_engine = AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
+            if added_new {
+                alias_engine.extend_from_callgraph(&callgraph);
+            }
         }
         let (cir, mut db) = crate::frontend::mir_to_cir::extract_mir_cir(
             tcx,

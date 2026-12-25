@@ -117,10 +117,10 @@ impl<'tcx> CallGraph<'tcx> {
             .unwrap_or(&[])
     }
 
-    pub fn collect_indirect_callees_via_pta<'a>(
+    pub fn collect_indirect_callees_via_pta(
         &self,
         tcx: TyCtxt<'tcx>,
-        alias_engine: &crate::memory::alias_engine::AliasEngine<'a, 'tcx>,
+        alias_engine: &crate::memory::alias_engine::AliasEngine<'tcx>,
     ) -> Vec<(InstanceId, DefId, BasicBlock, Location, Vec<Instance<'tcx>>)> {
         let mut results = Vec::new();
         for idx in self.graph.node_indices() {
@@ -200,13 +200,16 @@ impl<'tcx> CallGraph<'tcx> {
                 let expand = matches!(target_inst.def, ty::InstanceKind::Item(_))
                     && !target_inst.args.has_non_region_param()
                     && expansion_policy.should_expand_def(tcx, tdef, key_api_regex);
-                let was_new = !self.instance_index.contains_key(&target_inst);
+                let was_with_body = self
+                    .instance_index
+                    .get(&target_inst)
+                    .is_some_and(|&idx| matches!(self.graph[idx], CallGraphNode::WithBody(_)));
                 let target_idx = self.insert_instance(if expand {
                     CallGraphNode::WithBody(target_inst)
                 } else {
                     CallGraphNode::WithoutBody(target_inst)
                 });
-                if expand && was_new {
+                if expand && !was_with_body {
                     new_instances.push(target_inst);
                 }
                 if let Some(edge_idx) = self.graph.find_edge(caller_idx, target_idx) {

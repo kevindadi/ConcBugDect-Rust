@@ -11,26 +11,23 @@
 extern crate rustc_middle;
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
 use smallvec::SmallVec;
 
-use super::builder::{PendingCall, build_body};
+use super::builder::{PendingCall, build_body, compute_mir_loop_bbs};
 use super::constraint::{Constraint, ConstraintSet};
 use super::context::{CallSite, Context, ContextPolicy, KCallSite};
 use super::interproc::FuncMap;
-use super::loc::{AbstractLoc, CiKey, FieldPath, LocArena, LocId, ProjElem};
+use super::loc::{AbstractLoc, CiKey, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
 use super::result::PointsToResult;
 use super::solver::Solver;
+use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
-
-/// Upper bound on closure environment fields eagerly bound per closure. Only
-/// fields that were actually captured have heap entries; unused slots get empty
-/// copies (no-ops), so a generous cap is harmless.
-const MAX_UPVAR_FIELDS: u32 = 32;
 
 /// Reserved synthetic function id for interprocedural temporary `LocId`s created
 /// by [`PointerAnalysis::fresh_temp_loc`]. Keeping this disjoint from real
@@ -47,14 +44,21 @@ pub struct PointerAnalysis<'tcx> {
     policy: KCallSite,
     /// `(instance, context)` pairs already translated.
     built: FxHashSet<(Instance<'tcx>, Context)>,
+    /// Instances translated in at least one calling context.
+    built_instances: FxHashSet<Instance<'tcx>>,
     /// Closure DefId → def-site environment heaps (from each construction site).
     closure_envs: FxHashMap<DefId, SmallVec<[LocId; 2]>>,
     /// Closure DefId → captured environment field paths (base slots + nested
     /// leaf paths of aggregate upvars).
     closure_env_paths: FxHashMap<DefId, SmallVec<[FieldPath; 16]>>,
-    /// Closure instances built under a context, awaiting env binding after the
-    /// main build loop (the capturing function may be built later in the queue).
-    built_closures: Vec<(Instance<'tcx>, Context, u32)>,
+    /// Closure instances built under a context, kept persistent across all
+    /// `build_queue` passes so newly discovered construction-site heaps in
+    /// later seeding, `extend_from_callgraph`, or indirect-call rounds still
+    /// bind cleanly.
+    built_closures: Vec<(Instance<'tcx>, ContextId, u32)>,
+    built_closures_seen: FxHashSet<(ContextId, u32)>,
+    bound_closure_heaps: FxHashSet<(ContextId, u32, LocId)>,
+    bound_closure_paths: FxHashSet<(ContextId, u32, LocId, FieldPath)>,
     /// Monotonic counter for temporary loc ids used by interprocedural binding.
     temp_counter: u32,
     /// LocIds belonging to loop allocations or container-indexed elements.
@@ -70,8 +74,16 @@ pub struct PointerAnalysis<'tcx> {
     fn_targets: FxHashMap<CiKey, Instance<'tcx>>,
     fn_obj_ids: FxHashMap<Instance<'tcx>, u64>,
     /// Unresolved indirect / `dyn Fn` calls awaiting fixed-point target discovery inside `solve`.
-    indirect_calls: Vec<(Instance<'tcx>, u32, Context, PendingCall<'tcx>)>,
-    bound_indirect: FxHashSet<(u32, u32, Instance<'tcx>)>,
+    indirect_calls: Vec<(Instance<'tcx>, u32, ContextId, Context, PendingCall<'tcx>)>,
+    bound_indirect: FxHashSet<(ContextId, u32, u32, Instance<'tcx>)>,
+    /// Per-function cached MIR loop basic blocks (reused across k-CFA contexts).
+    loop_bbs_cache: FxHashMap<DefId, Rc<FxHashSet<u32>>>,
+    /// Per-type cached leaf field paths (reused across assignments/calls/contexts).
+    leaf_cache: LeafFieldCache<'tcx>,
+    /// Per-call-signature cached `ModelRegistry` match index.
+    model_cache: FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
+    /// Cached `tcx.def_path_str(def_id)` strings.
+    def_path_cache: FxHashMap<DefId, Rc<str>>,
     expansion_policy: CrateExpansionPolicy,
 }
 
@@ -101,9 +113,13 @@ impl<'tcx> PointerAnalysis<'tcx> {
             registry: ModelRegistry::builtin(),
             policy: KCallSite::new(k),
             built: FxHashSet::default(),
+            built_instances: FxHashSet::default(),
             closure_envs: FxHashMap::default(),
             closure_env_paths: FxHashMap::default(),
             built_closures: Vec::new(),
+            built_closures_seen: FxHashSet::default(),
+            bound_closure_heaps: FxHashSet::default(),
+            bound_closure_paths: FxHashSet::default(),
             temp_counter: 1_000_000,
             summary_nodes: FxHashSet::default(),
             value_flow_succ: FxHashMap::default(),
@@ -111,28 +127,42 @@ impl<'tcx> PointerAnalysis<'tcx> {
             fn_obj_ids: FxHashMap::default(),
             indirect_calls: Vec::new(),
             bound_indirect: FxHashSet::default(),
+            loop_bbs_cache: FxHashMap::default(),
+            leaf_cache: FxHashMap::default(),
+            model_cache: FxHashMap::default(),
+            def_path_cache: FxHashMap::default(),
             expansion_policy,
         }
     }
 
+    /// Returns `true` if `instance` has already been translated in at least one
+    /// calling context.
+    pub fn has_built_any_context(&self, instance: Instance<'tcx>) -> bool {
+        self.built_instances.contains(&instance)
+    }
+
     /// Mutable access to the model registry for registering extra models.
+    /// Clears the match cache so newly registered models take effect immediately.
     pub fn registry_mut(&mut self) -> &mut ModelRegistry {
+        self.model_cache.clear();
         &mut self.registry
     }
 
     /// Build constraints for every function reachable by direct calls from
     /// `roots` (entered under the empty context). Safe to call multiple times;
-    /// already-built `(instance, context)` pairs are skipped.
-    pub fn build_reachable<I>(&mut self, roots: I)
+    /// already-built `(instance, context)` pairs are skipped. Returns the
+    /// number of newly translated user MIR bodies.
+    pub fn build_reachable<I>(&mut self, roots: I) -> usize
     where
         I: IntoIterator<Item = Instance<'tcx>>,
     {
         let queue: VecDeque<(Instance<'tcx>, Context)> =
             roots.into_iter().map(|i| (i, Context::empty())).collect();
-        self.build_queue(queue);
+        self.build_queue(queue)
     }
 
-    fn build_queue(&mut self, mut queue: VecDeque<(Instance<'tcx>, Context)>) {
+    fn build_queue(&mut self, mut queue: VecDeque<(Instance<'tcx>, Context)>) -> usize {
+        let mut newly_built = 0usize;
         while let Some((inst, ctx)) = queue.pop_front() {
             if !self.built.insert((inst, ctx.clone())) {
                 continue;
@@ -140,21 +170,32 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // Only user `Item` instances have safely-materializable MIR;
             // intrinsics / shims / virtual dispatch would ICE in `instance_mir`.
             if !Self::is_user_item(self.tcx, inst) {
+                self.built_instances.insert(inst);
                 continue;
             }
             let body = self.tcx.instance_mir(inst.def);
             if body.source.promoted.is_some() {
+                self.built_instances.insert(inst);
                 continue;
             }
+            self.built_instances.insert(inst);
+            newly_built += 1;
             let func = self.funcs.intern(inst);
+            let ctx_id = self.arena.intern_context(ctx.clone());
+            let loop_bbs = self
+                .loop_bbs_cache
+                .entry(inst.def_id())
+                .or_insert_with(|| Rc::new(compute_mir_loop_bbs(body)))
+                .clone();
             let pending = build_body(
                 self.tcx,
                 body,
                 func,
-                ctx.clone(),
+                ctx_id,
                 inst,
                 &self.registry,
                 &self.expansion_policy,
+                &loop_bbs,
                 &mut self.arena,
                 &mut self.constraints,
                 &mut self.closure_envs,
@@ -162,29 +203,32 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.summary_nodes,
                 &mut self.fn_targets,
                 &mut self.fn_obj_ids,
+                &mut self.leaf_cache,
+                &mut self.model_cache,
+                &mut self.def_path_cache,
             );
-            if Self::is_closure(self.tcx, inst) {
-                self.built_closures.push((inst, ctx.clone(), func));
+            if Self::is_closure(self.tcx, inst) && self.built_closures_seen.insert((ctx_id, func)) {
+                self.built_closures.push((inst, ctx_id, func));
             }
             for pc in pending {
-                self.resolve_pending(inst, func, &ctx, pc, &mut queue);
+                self.resolve_pending(inst, func, ctx_id, &ctx, pc, &mut queue);
             }
         }
 
-        // Phase 2: bind every closure's env param (`_1`) to the environment
-        // heap created at its definition site. Without this, upvars captured by
-        // a closure are unbound when the closure is built as a whole-program
-        // root, so aliasing through the capture (e.g. an `Arc<Mutex>` moved
-        // into a spawned thread) is lost. Constraints dedupe, so rebinding on a
-        // second `build_reachable` is harmless.
-        for (inst, ctx, func) in std::mem::take(&mut self.built_closures) {
-            let heaps = self.closure_envs.get(&inst.def_id()).cloned();
+        // Phase 2: bind every built closure's env param (`_1`) to any newly
+        // discovered environment heaps / captured paths across all passes.
+        let closures_snapshot = self.built_closures.clone();
+        for (inst, ctx_id, func) in closures_snapshot {
+            let Some(heaps) = self.closure_envs.get(&inst.def_id()).cloned() else {
+                continue;
+            };
             let paths = self.closure_env_paths.get(&inst.def_id()).cloned();
-            if let Some(heaps) = heaps {
-                let empty = self.arena.empty_path();
-                let env_node = self.arena.var_ctx(ctx.clone(), func, 1, empty);
-                let is_coroutine = self.tcx.is_coroutine(inst.def_id());
-                for heap in heaps {
+            let empty = self.arena.empty_path();
+            let env_node = self.arena.var_ctx_id(ctx_id, func, 1, empty);
+            let is_coroutine = self.tcx.is_coroutine(inst.def_id());
+            let mut upvar_count_cache: Option<u32> = None;
+            for heap in heaps {
+                if self.bound_closure_heaps.insert((ctx_id, func, heap)) {
                     if is_coroutine {
                         // Async-fn coroutine: `_1` is `Pin<&mut State>` and the
                         // captured upvars are read through the state pointer
@@ -196,44 +240,80 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             self.arena.extend_path(empty, ProjElem::Field(0));
                         let state_ptr = self
                             .arena
-                            .var_ctx(ctx.clone(), func, 1, state_ptr_path);
+                            .var_ctx_id(ctx_id, func, 1, state_ptr_path);
                         self.constraints
                             .add(Constraint::AddressOf { dst: state_ptr, obj: heap });
                         continue;
                     }
                     self.constraints
                         .add(Constraint::AddressOf { dst: env_node, obj: heap });
-                    // Bind the base upvar slots (`_1.field_i`); the MAX probing
-                    // covers every plausible field index, not just captured ones.
-                    for i in 0..MAX_UPVAR_FIELDS {
+                    let upvar_count = *upvar_count_cache.get_or_insert_with(|| {
+                        if self.tcx.is_closure_like(inst.def_id())
+                            && let Some(env_ty) = self
+                                .tcx
+                                .instance_mir(inst.def)
+                                .local_decls
+                                .get(rustc_middle::mir::Local::from_usize(1))
+                                .map(|d| {
+                                    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(
+                                        self.tcx,
+                                        inst.def_id(),
+                                    );
+                                    crate::util::safe_instantiate_mir_ty(
+                                        self.tcx,
+                                        inst,
+                                        typing_env,
+                                        d.ty,
+                                    )
+                                })
+                        {
+                            match env_ty.peel_refs().kind() {
+                                rustc_middle::ty::TyKind::Closure(_, args) => {
+                                    args.as_closure().upvar_tys().len() as u32
+                                }
+                                rustc_middle::ty::TyKind::CoroutineClosure(_, args) => {
+                                    args.as_coroutine_closure().upvar_tys().len() as u32
+                                }
+                                _ => paths.as_ref().map_or(0, |ps| ps.len() as u32),
+                            }
+                        } else {
+                            paths.as_ref().map_or(0, |ps| ps.len() as u32)
+                        }
+                    });
+                    // Bind the exact captured base upvar slots (`_1.field_i`).
+                    for i in 0..upvar_count {
                         let field_path =
-                            self.arena.extend_path(empty, ProjElem::Field(i as u32));
-                        let env_field = self.arena.var_ctx(ctx.clone(), func, 1, field_path);
+                            self.arena.extend_path(empty, ProjElem::Field(i));
+                        let env_field = self.arena.var_ctx_id(ctx_id, func, 1, field_path);
                         if let Some(heap_field) = self.arena.project(heap, field_path) {
                             self.constraints
                                 .add(Constraint::Copy { dst: env_field, src: heap_field });
                         }
                     }
-                    // Nested leaf paths of aggregate upvars (e.g. `SharedPtr`
-                    // copied by value) so `_1.0.field_0` keeps its raw-pointer
-                    // value.
-                    if let Some(paths) = &paths {
-                        for &p in paths {
-                            if self.arena.path(p).is_empty() {
-                                continue;
-                            }
-                            let env_field = self.arena.var_ctx(ctx.clone(), func, 1, p);
-                            if let Some(heap_field) = self.arena.project(heap, p) {
-                                self.constraints.add(Constraint::Copy {
-                                    dst: env_field,
-                                    src: heap_field,
-                                });
-                            }
+                }
+                if is_coroutine {
+                    continue;
+                }
+                // Bind any newly discovered nested leaf paths of aggregate upvars.
+                if let Some(paths) = &paths {
+                    for &p in paths {
+                        if self.arena.path(p).is_empty()
+                            || !self.bound_closure_paths.insert((ctx_id, func, heap, p))
+                        {
+                            continue;
+                        }
+                        let env_field = self.arena.var_ctx_id(ctx_id, func, 1, p);
+                        if let Some(heap_field) = self.arena.project(heap, p) {
+                            self.constraints.add(Constraint::Copy {
+                                dst: env_field,
+                                src: heap_field,
+                            });
                         }
                     }
                 }
             }
         }
+        newly_built
     }
 
     /// Whether `inst` is a closure (or coroutine) instance whose body reads its
@@ -246,6 +326,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         &mut self,
         caller: Instance<'tcx>,
         caller_func: u32,
+        caller_ctx_id: ContextId,
         caller_ctx: &Context,
         pc: PendingCall<'tcx>,
         queue: &mut VecDeque<(Instance<'tcx>, Context)>,
@@ -284,7 +365,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         // so `solve()` can bind resolved `fn_targets` iteratively, plus apply conservative fallback.
         if pc.callee_node.is_some() {
             self.indirect_calls
-                .push((caller, caller_func, caller_ctx.clone(), pc.clone()));
+                .push((caller, caller_func, caller_ctx_id, caller_ctx.clone(), pc.clone()));
         }
         self.apply_unknown(pc);
     }
@@ -342,23 +423,24 @@ impl<'tcx> PointerAnalysis<'tcx> {
         pc: &PendingCall<'tcx>,
     ) {
         let callee_func = self.funcs.intern(callee);
+        let callee_ctx_id = self.arena.intern_context(callee_ctx);
         let body = self.tcx.instance_mir(callee.def);
         let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, callee.def_id());
         let empty = self.arena.empty_path();
 
         // return: dest ⊇ callee._0 (plus prefix-inclusive field expansion for aggregate returns).
-        let ret = self
-            .arena
-            .var_ctx(callee_ctx.clone(), callee_func, 0, empty);
+        let ret = self.arena.var_ctx_id(callee_ctx_id, callee_func, 0, empty);
         self.constraints
             .add(Constraint::Copy { dst: pc.dest, src: ret });
         let ret_ty = body.local_decls[rustc_middle::mir::Local::from_usize(0)].ty;
         let ret_ty = crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, ret_ty);
-        let ret_paths = crate::memory::pta::typeutil::leaf_field_paths(
+        let ret_paths = leaf_field_paths_cached(
             self.tcx,
             typing_env,
             ret_ty,
             &mut self.arena,
+            &self.expansion_policy,
+            &mut self.leaf_cache,
         );
         let mut copied_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
         for p in ret_paths {
@@ -387,7 +469,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             };
             let param = self
                 .arena
-                .var_ctx(callee_ctx.clone(), callee_func, i as u32, empty);
+                .var_ctx_id(callee_ctx_id, callee_func, i as u32, empty);
             self.constraints
                 .add(Constraint::Copy { dst: param, src: arg });
 
@@ -402,11 +484,13 @@ impl<'tcx> PointerAnalysis<'tcx> {
             let param_ty = body.local_decls[rustc_middle::mir::Local::from_usize(i)].ty;
             let param_ty =
                 crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, param_ty);
-            let paths = crate::memory::pta::typeutil::leaf_field_paths(
+            let paths = leaf_field_paths_cached(
                 self.tcx,
                 typing_env,
                 param_ty,
                 &mut self.arena,
+                &self.expansion_policy,
+                &mut self.leaf_cache,
             );
             for p in paths {
                 if self.arena.path(p).is_empty() {
@@ -428,15 +512,15 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     // By-value aggregate arg: the struct *is* the arg value, so
                     // its fields live in the arg's own field slots (`arg·p`).
                     // Copy those directly (a no-op when the arg is a reference).
-                    if let crate::memory::pta::loc::AbstractLoc::Var {
+                    if let AbstractLoc::Var {
                         ctx: actx,
                         func: afunc,
                         base: abase,
                         path: apath,
-                    } = self.arena.loc(arg).clone()
+                    } = *self.arena.loc(arg)
                     {
                         if self.arena.path(apath).is_empty() {
-                            let arg_field = self.arena.var_ctx(actx, afunc, abase, p);
+                            let arg_field = self.arena.var_ctx_id(actx, afunc, abase, p);
                             self.constraints.add(Constraint::Copy {
                                 dst: pj,
                                 src: arg_field,
@@ -517,7 +601,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
             let mut any_bound = false;
             let indirect = self.indirect_calls.clone();
-            for (_caller, caller_func, caller_ctx, pc) in indirect {
+            for (_caller, caller_func, caller_ctx_id, caller_ctx, pc) in indirect {
                 let Some(cnode) = pc.callee_node else {
                     continue;
                 };
@@ -541,7 +625,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     {
                         continue;
                     }
-                    if !self.bound_indirect.insert((caller_func, pc.bb, callee)) {
+                    if !self
+                        .bound_indirect
+                        .insert((caller_ctx_id, caller_func, pc.bb, callee))
+                    {
                         continue;
                     }
                     let body = self.tcx.instance_mir(callee.def);
@@ -604,24 +691,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
     /// itself, empty field path), across every calling context that was built.
     /// `local = 0` is the return place; `1..=arg_count` are parameters.
     pub fn var_nodes(&self, instance: Instance<'tcx>, local: u32) -> SmallVec<[LocId; 4]> {
-        let mut out = SmallVec::new();
         let Some(func) = self.funcs.get_id(&instance) else {
-            return out;
+            return SmallVec::new();
         };
-        for (id, loc) in self.arena.iter_locs() {
-            if let AbstractLoc::Var {
-                func: f,
-                base,
-                path,
-                ..
-            } = loc
-            {
-                if *f == func && *base == local && self.arena.path(*path).is_empty() {
-                    out.push(id);
-                }
-            }
-        }
-        out
+        SmallVec::from_slice(self.arena.var_empty_locs(func, local))
     }
 
     pub fn resolve_indirect_callees(
@@ -717,25 +790,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
             self.arena.extend_path(empty, ProjElem::Field(f))
         });
 
-        // Collect base var node ids and their pointees first (this borrows the
-        // arena immutably); projection runs afterwards.
-        let mut base_nodes: Vec<LocId> = Vec::new();
+        // O(1) lookup of base var node ids via `LocArena::var_empty_locs`.
+        let base_nodes: SmallVec<[LocId; 4]> =
+            SmallVec::from_slice(self.arena.var_empty_locs(func, local));
         let mut base_pointees: Vec<LocId> = Vec::new();
-        for (id, loc) in self.arena.iter_locs() {
-            if let AbstractLoc::Var {
-                func: f,
-                base,
-                path,
-                ..
-            } = loc
-            {
-                if *f == func && *base == local && self.arena.path(*path).is_empty() {
-                    base_nodes.push(id);
-                    for &p in result.points_to(id) {
-                        base_pointees.push(p);
-                    }
-                }
-            }
+        for &id in &base_nodes {
+            base_pointees.extend(result.points_to(id).iter().copied());
         }
 
         match field_path {
@@ -798,17 +858,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let Some(func) = self.funcs.get_id(&instance) else {
             return false;
         };
-        self.arena.iter_locs().any(|(id, loc)| {
-            matches!(
-                loc,
-                AbstractLoc::Var {
-                    func: f,
-                    base,
-                    path,
-                    ..
-                } if *f == func && *base == local && self.arena.path(*path).is_empty()
-            ) && !result.points_to(id).is_empty()
-        })
+        self.arena
+            .var_empty_locs(func, local)
+            .iter()
+            .any(|&id| !result.points_to(id).is_empty())
     }
 
     /// Locations a value at `start` (transitively, through copies/moves) is
@@ -945,30 +998,32 @@ impl<'tcx> PointerAnalysis<'tcx> {
     }
 
     fn fmt_loc(&self, id: LocId) -> String {
-        match self.arena.loc(id) {
+        match *self.arena.loc(id) {
             AbstractLoc::Var {
                 ctx,
                 func,
                 base,
                 path,
             } => {
-                let cx = if ctx.is_empty() {
+                let c = self.arena.context(ctx);
+                let cx = if c.is_empty() {
                     String::new()
                 } else {
-                    let sites: Vec<String> = ctx
+                    let sites: Vec<String> = c
                         .as_slice()
                         .iter()
                         .map(|s| format!("{}:{}", s.func, s.bb))
                         .collect();
                     format!("@[{}]", sites.join(","))
                 };
-                format!("f{}::_{}{}{}", func, base, self.fmt_path(*path), cx)
+                format!("f{}::_{}{}{}", func, base, self.fmt_path(path), cx)
             }
             AbstractLoc::Heap { ctx, site, path } => {
-                let cx = if ctx.is_empty() {
+                let c = self.arena.context(ctx);
+                let cx = if c.is_empty() {
                     String::new()
                 } else {
-                    let sites: Vec<String> = ctx
+                    let sites: Vec<String> = c
                         .as_slice()
                         .iter()
                         .map(|s| format!("{}:{}", s.func, s.bb))
@@ -980,12 +1035,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     site.func,
                     site.bb,
                     site.idx,
-                    self.fmt_path(*path),
+                    self.fmt_path(path),
                     cx
                 )
             }
             AbstractLoc::Global { def_index, path } => {
-                format!("Global({}){}", def_index, self.fmt_path(*path))
+                format!("Global({}){}", def_index, self.fmt_path(path))
             }
         }
     }
