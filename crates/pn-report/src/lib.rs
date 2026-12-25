@@ -69,6 +69,12 @@ pub fn emit_all_outputs(
         if modes_lower.contains("order") || modes_lower.contains("all") {
             emit_pair("order_report.txt", Some("order"), "OrderViolation")?;
         }
+        if modes_lower.contains("soundness") || modes_lower.contains("all") {
+            emit_pair("soundness_report.txt", Some("soundness"), "Soundness")?;
+        }
+        if modes_lower.contains("boundedness") {
+            emit_pair("boundedness_report.txt", Some("boundedness"), "Boundedness")?;
+        }
         if modes_lower.contains("check") {
             emit_pair("spec_report.txt", Some("spec"), "CustomSpec")?;
         }

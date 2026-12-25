@@ -62,6 +62,8 @@ impl PTACallbacks {
                 DetectorKind::Async => out.push(CheckMode::Async),
                 DetectorKind::Starvation => out.push(CheckMode::Starvation),
                 DetectorKind::Order => out.push(CheckMode::Order),
+                DetectorKind::Soundness => out.push(CheckMode::Soundness),
+                DetectorKind::Boundedness => out.push(CheckMode::Boundedness),
                 DetectorKind::Check => out.push(CheckMode::Check),
                 DetectorKind::All => out.push(CheckMode::All),
                 DetectorKind::PointsTo => {}
@@ -85,6 +87,8 @@ impl PTACallbacks {
                 DetectorKind::Async => "Async",
                 DetectorKind::Starvation => "Starvation",
                 DetectorKind::Order => "Order",
+                DetectorKind::Soundness => "Soundness",
+                DetectorKind::Boundedness => "Boundedness",
                 DetectorKind::Check => "Check",
                 DetectorKind::PointsTo => "PointsTo",
             })
@@ -392,10 +396,10 @@ impl PTACallbacks {
             || check_modes
                 .iter()
                 .any(|m| matches!(m, CheckMode::DataRace | CheckMode::All | CheckMode::Check));
-        let needs_shared_mem_for_race = check_modes
+        let needs_por_off = check_modes
             .iter()
-            .any(|m| matches!(m, CheckMode::DataRace | CheckMode::All));
-        let por_mode = if !self.options.config.por_enabled || needs_shared_mem_for_race {
+            .any(|m| matches!(m, CheckMode::DataRace | CheckMode::Boundedness | CheckMode::All));
+        let por_mode = if !self.options.config.por_enabled || needs_por_off {
             pn_engine::PorMode::Off
         } else if specs
             .iter()
@@ -403,7 +407,11 @@ impl PTACallbacks {
             || check_modes.iter().any(|m| {
                 matches!(
                     m,
-                    CheckMode::Deadlock | CheckMode::Starvation | CheckMode::Async | CheckMode::Check
+                    CheckMode::Deadlock
+                        | CheckMode::Starvation
+                        | CheckMode::Async
+                        | CheckMode::Soundness
+                        | CheckMode::Check
                 )
             })
         {
@@ -810,6 +818,12 @@ impl PTACallbacks {
             net_reduce_time_ms: Option<u64>,
             state_graph_build_time_ms: u64,
             p_invariants: usize,
+            t_invariants: usize,
+            p_invariant_mutex_proofs: usize,
+            token_pumps: usize,
+            bscc_count: usize,
+            is_reversible: bool,
+            has_home_state: bool,
             lp_pruned: usize,
             findings_count: usize,
             formal_findings_count: usize,
@@ -862,6 +876,14 @@ impl PTACallbacks {
                 net_reduce_time_ms: net_reduce_time.map(|t| t.as_millis() as u64),
                 state_graph_build_time_ms: sg_build_time.as_millis() as u64,
                 p_invariants: check_report.map(|r| r.stats.p_invariants_found).unwrap_or(0),
+                t_invariants: check_report.map(|r| r.stats.t_invariants_found).unwrap_or(0),
+                p_invariant_mutex_proofs: check_report
+                    .map(|r| r.stats.p_invariant_mutex_proofs)
+                    .unwrap_or(0),
+                token_pumps: check_report.map(|r| r.stats.token_pumps_found).unwrap_or(0),
+                bscc_count: check_report.map(|r| r.stats.bscc_count).unwrap_or(0),
+                is_reversible: check_report.is_some_and(|r| r.stats.is_reversible),
+                has_home_state: check_report.is_some_and(|r| r.stats.has_home_state),
                 lp_pruned: check_report.map(|r| r.stats.lp_pruned_targets).unwrap_or(0),
                 findings_count: check_report.map(|r| r.findings.len()).unwrap_or(0),
                 formal_findings_count: check_report

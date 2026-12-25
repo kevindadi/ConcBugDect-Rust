@@ -1465,3 +1465,171 @@ fn mir_degradation_and_single_instance_invariant_conformance() {
     );
     assert_eq!(rec_starts[0].capacity, Some(1));
 }
+
+// ============================================================================
+// Suite 6: New Formal P/T Net Detection Modes on Real Compiled Rust MIR
+// ============================================================================
+
+#[test]
+fn mir_pt_soundness_and_boundedness_detectors() {
+    // 6.1 PN008 ResourceLeak: `std::mem::forget(guard)` leaks a Mutex token on normal exit
+    let art_leak = compile_std_mir_fixture(
+        "mir_pn008_resource_leak",
+        r#"
+        use std::sync::Mutex;
+        fn main() {
+            let m = Mutex::new(0);
+            let g = m.lock().unwrap();
+            std::mem::forget(g);
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_leak = art_leak.diag.to_diagnostic_db();
+    let g_leak = explore(&art_leak.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_leak = run_checks(
+        &art_leak.net_reduced,
+        &db_leak,
+        &g_leak,
+        &CheckConfig {
+            modes: vec![CheckMode::Soundness],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_leak
+            .findings
+            .iter()
+            .any(|f| f.kind.code() == "PN008"),
+        "expected PN008 ResourceLeak for std::mem::forget(guard), got {:?}",
+        rep_leak.findings
+    );
+
+    // 6.2 PN009 OrphanedTask: detached `std::thread::spawn` without `.join()` before `main` exits
+    let art_orphan = compile_std_mir_fixture(
+        "mir_pn009_orphaned_task",
+        r#"
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        fn main() {
+            let m = Arc::new(Mutex::new(0));
+            let m1 = Arc::clone(&m);
+            let _detached = thread::spawn(move || {
+                let mut g = m1.lock().unwrap();
+                *g += 1;
+            });
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_orphan = art_orphan.diag.to_diagnostic_db();
+    let g_orphan = explore(&art_orphan.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_orphan = run_checks(
+        &art_orphan.net_reduced,
+        &db_orphan,
+        &g_orphan,
+        &CheckConfig {
+            modes: vec![CheckMode::Soundness],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_orphan
+            .findings
+            .iter()
+            .any(|f| f.kind.code() == "PN009"),
+        "expected PN009 OrphanedTask for unjoined thread::spawn, got {:?}",
+        rep_orphan.findings
+    );
+
+    // 6.3 PN011 CapacityOverflow + TokenPump: unbounded mpsc producer loop without consumer
+    let art_pump = compile_std_mir_fixture(
+        "mir_pn011_unbounded_channel_backlog",
+        r#"
+        use std::sync::mpsc;
+        fn main() {
+            let (tx, _rx) = mpsc::channel::<i32>();
+            for i in 0..100 {
+                let _ = tx.send(i);
+            }
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_pump = art_pump.diag.to_diagnostic_db();
+    let g_pump = explore(&art_pump.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_pump = run_checks(
+        &art_pump.net_reduced,
+        &db_pump,
+        &g_pump,
+        &CheckConfig {
+            modes: vec![CheckMode::Boundedness],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_pump
+            .findings
+            .iter()
+            .any(|f| f.kind.code() == "PN011"),
+        "expected PN011 CapacityOverflow for unbounded mpsc send loop, got {:?}",
+        rep_pump.findings
+    );
+    assert!(
+        rep_pump.stats.token_pumps_found >= 1,
+        "expected structural token pump proof for unbounded mpsc send loop"
+    );
+
+    // 6.4 P-invariant algebraic race-freedom certification on mutex-protected raw pointer
+    let art_prot = compile_std_mir_fixture(
+        "mir_p_invariant_mutex_protected_race_free",
+        r#"
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut i32);
+        unsafe impl Send for Ptr {}
+        fn main() {
+            let mut x = 0i32;
+            let p = Ptr(&mut x as *mut i32);
+            let m = Arc::new(Mutex::new(()));
+            let m1 = Arc::clone(&m);
+            let t = thread::spawn(move || {
+                let _g = m1.lock().unwrap();
+                let pc = p;
+                unsafe { *pc.0 = 1; }
+            });
+            {
+                let _g = m.lock().unwrap();
+                unsafe { *p.0 = 2; }
+            }
+            t.join().unwrap();
+        }
+        "#,
+        "",
+        false,
+    );
+    let db_prot = art_prot.diag.to_diagnostic_db();
+    let g_prot = explore(&art_prot.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_prot = run_checks(
+        &art_prot.net_reduced,
+        &db_prot,
+        &g_prot,
+        &CheckConfig {
+            modes: vec![CheckMode::DataRace],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_prot.findings.is_empty(),
+        "mutex-protected raw pointer must report 0 PN010 races, got {:?}",
+        rep_prot.findings
+    );
+    assert!(
+        rep_prot.stats.p_invariant_mutex_proofs >= 1,
+        "expected P-invariant / relaxed LP to algebraically certify race-freedom on real MIR mutex-protected accesses"
+    );
+}

@@ -29,13 +29,15 @@ pub enum DetectorKind {
     Async,
     Starvation,
     Order,
+    Soundness,
+    Boundedness,
     Check,
     PointsTo,
 }
 
 fn make_options_parser() -> clap::Command {
     let analysis_help =
-        "Analysis mode(s): deadlock, datarace, atomic, async, starvation, order, check, all, or pointsto.";
+        "Analysis mode(s): deadlock, datarace, atomic, async, starvation, order, soundness, boundedness, check, all, or pointsto.";
 
     let analysis_arg = Arg::new("analysis_mode")
         .short('m')
@@ -52,6 +54,8 @@ fn make_options_parser() -> clap::Command {
             "async",
             "starvation",
             "order",
+            "soundness",
+            "boundedness",
             "check",
             "all",
             "pointsto",
@@ -437,6 +441,8 @@ impl Options {
                     "async" => DetectorKind::Async,
                     "starvation" => DetectorKind::Starvation,
                     "order" => DetectorKind::Order,
+                    "soundness" => DetectorKind::Soundness,
+                    "boundedness" => DetectorKind::Boundedness,
                     "check" => DetectorKind::Check,
                     "pointsto" => DetectorKind::PointsTo,
                     _ => DetectorKind::Deadlock,

@@ -12,7 +12,8 @@ OPTIONS:
     -V, --version                  Print version information
     -m, --mode <TYPE>              Analysis mode(s) (comma-separated or repeated):
                                    - deadlock (default), datarace, atomic, async,
-                                     starvation, order, check, all, pointsto
+                                     starvation, order, soundness, boundedness,
+                                     check, all, pointsto
     --spec <FORMULA>               Temporal formula (INV:/CTL:/LTL:/FAIR(...) => ...)
     --format <FMT>                 Report formats: text, html, sarif, json (default: text,html,sarif)
     -p, --pn-crate <NAME>          Target crate for analysis

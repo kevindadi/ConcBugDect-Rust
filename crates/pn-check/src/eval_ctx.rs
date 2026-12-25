@@ -66,6 +66,17 @@ pub struct CancelSafetyEvent {
     pub effect_kind: UncommittedEffectKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverReleaseEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub target_state: u32,
+    pub unit: ExecUnitId,
+    pub res: ResourceId,
+    /// Exact path from `graph.initial` to `state` along which `unit` does not hold `res`.
+    pub witness_prefix: Vec<(u32, TransId, u32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockingInAsyncEvent {
     pub state: u32,
@@ -90,6 +101,7 @@ pub struct EvalContext<'a> {
 
     pub held_locks: Vec<SmallVec<[HeldLockEntry; 4]>>,
     pub double_lock_events: Vec<DoubleLockEvent>,
+    pub over_release_events: Vec<OverReleaseEvent>,
     pub race_events: Vec<CoEnabledRaceEvent>,
     pub sync_lock_await_events: Vec<SyncLockAwaitEvent>,
     pub cancel_safety_events: Vec<CancelSafetyEvent>,
@@ -116,6 +128,8 @@ impl<'a> EvalContext<'a> {
             FxHashMap::default();
         let mut park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
             FxHashMap::default();
+        let mut held_guard_pairs: rustc_hash::FxHashSet<(ExecUnitId, ResourceId)> =
+            rustc_hash::FxHashSet::default();
         let mut uncommitted_effects: FxHashMap<
             ExecUnitId,
             Vec<(PlaceId, u32, UncommittedEffectKind)>,
@@ -136,6 +150,9 @@ impl<'a> EvalContext<'a> {
                 PlaceRoleKind::ParkWait { unit, res } => {
                     unit_places.entry(unit).or_default().push(p.id);
                     park_places.entry((unit, res)).or_default().push(p.id);
+                }
+                PlaceRoleKind::HeldGuard { unit, res } => {
+                    held_guard_pairs.insert((unit, res));
                 }
                 PlaceRoleKind::UncommittedEffect { unit, site, kind } => {
                     uncommitted_effects
@@ -241,10 +258,13 @@ impl<'a> EvalContext<'a> {
         }
 
         let mut double_lock_events = Vec::new();
+        let mut over_release_events = Vec::new();
         let mut sync_lock_await_events = Vec::new();
         let mut cancel_safety_events = Vec::new();
         let mut blocking_in_async_events = Vec::new();
         let mut seen_double_lock: rustc_hash::FxHashSet<(u32, TransId, ExecUnitId, ResourceId)> =
+            rustc_hash::FxHashSet::default();
+        let mut seen_over_release: rustc_hash::FxHashSet<(u32, TransId, ExecUnitId, ResourceId)> =
             rustc_hash::FxHashSet::default();
         let mut seen_sync_await: rustc_hash::FxHashSet<(u32, TransId, ExecUnitId, ResourceId)> =
             rustc_hash::FxHashSet::default();
@@ -300,6 +320,29 @@ impl<'a> EvalContext<'a> {
                                     witness_prefix: reconstruct_prefix(&nodes, node_idx),
                                 });
                             }
+                        }
+                    }
+                    SemanticAction::Release { unit, res, .. } => {
+                        let is_lock = db
+                            .resource(*res)
+                            .map(|r| r.kind.is_lock())
+                            .unwrap_or(false);
+                        let held = cur_held
+                            .iter()
+                            .any(|e| e.unit == *unit && e.res == *res && e.count > 0);
+                        if is_lock
+                            && !held
+                            && !db.is_summary_resource(*res)
+                            && seen_over_release.insert((s, tid, *unit, *res))
+                        {
+                            over_release_events.push(OverReleaseEvent {
+                                state: s,
+                                trans: tid,
+                                target_state: d,
+                                unit: *unit,
+                                res: *res,
+                                witness_prefix: reconstruct_prefix(&nodes, node_idx),
+                            });
                         }
                     }
                     SemanticAction::SuspendAwait { unit }
@@ -366,7 +409,7 @@ impl<'a> EvalContext<'a> {
                     _ => {}
                 }
 
-                let next_held = apply_lock_action(&cur_held, action);
+                let next_held = apply_lock_action(&cur_held, action, &held_guard_pairs);
                 merge_held_locks(&mut held_locks[d as usize], &next_held);
                 let bucket = &mut seen_held_by_state[d as usize];
                 if bucket.len() < MAX_HELD_SETS_PER_STATE && !bucket.contains(&next_held) {
@@ -394,6 +437,7 @@ impl<'a> EvalContext<'a> {
             double_lock_state,
             held_locks,
             double_lock_events,
+            over_release_events,
             race_events,
             sync_lock_await_events,
             cancel_safety_events,
@@ -415,6 +459,16 @@ impl<'a> EvalContext<'a> {
 
     pub fn resolve_places(&self, pref: &PlaceRef) -> Vec<PlaceId> {
         resolve_places_on_net(self.net, pref)
+    }
+
+    pub fn unit_active_places(&self, unit: ExecUnitId) -> &[PlaceId] {
+        self.unit_places.get(&unit).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn unit_terminal_places_of(&self, unit: ExecUnitId) -> &[PlaceId] {
+        self.unit_terminal_places
+            .get(&unit)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn matches_trans(&self, tid: TransId, filter: &TransFilter) -> bool {
@@ -652,6 +706,7 @@ fn mark_any_place_gt0(graph: &CsrStateGraph, places: &[PlaceId], out: &mut Fixed
 fn apply_lock_action(
     cur: &SmallVec<[HeldLockEntry; 4]>,
     action: &SemanticAction,
+    held_guard_pairs: &rustc_hash::FxHashSet<(ExecUnitId, ResourceId)>,
 ) -> SmallVec<[HeldLockEntry; 4]> {
     let mut next = cur.clone();
     match action {
@@ -684,7 +739,12 @@ fn apply_lock_action(
         SemanticAction::SelectWinCancel {
             cancelled_units, ..
         } => {
-            next.retain(|e| !cancelled_units.contains(&e.unit));
+            // Retain locks with explicit `HeldGuard` places because the cancellation drop
+            // chain immediately following `SelectWinCancel` emits explicit `Release` transitions.
+            next.retain(|e| {
+                !cancelled_units.contains(&e.unit)
+                    || held_guard_pairs.contains(&(e.unit, e.res))
+            });
         }
         _ => {}
     }

@@ -142,6 +142,12 @@ pub fn render_html_report(
             "edges": st_edges,
             "truncated": st_trunc,
             "pInvariants": report.stats.p_invariants_found,
+            "tInvariants": report.stats.t_invariants_found,
+            "pInvariantMutexProofs": report.stats.p_invariant_mutex_proofs,
+            "tokenPumps": report.stats.token_pumps_found,
+            "bsccCount": report.stats.bscc_count,
+            "isReversible": report.stats.is_reversible,
+            "hasHomeState": report.stats.has_home_state,
             "lpPruned": report.stats.lp_pruned_targets,
             "checkMs": (report.stats.elapsed.as_secs_f64() * 1000.0)
         },
