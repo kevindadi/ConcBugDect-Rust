@@ -1,6 +1,6 @@
 use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
 use pn_ir::{CompiledNet, NetArcKind, PlaceId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A minimal-support nonnegative integer vector $y \ge 0$ satisfying $y^T C = 0$
 /// over conservative transitions. Every reachable marking preserves $\sum_p y[p] M[p] = \text{const}$.
@@ -72,7 +72,6 @@ fn net_trans_effects(net: &CompiledNet) -> Vec<Vec<(usize, i64)>> {
     let mut effects = vec![Vec::new(); net.transitions.len()];
     for (ti, t) in net.transitions.iter().enumerate() {
         let mut delta_by_place: FxHashMap<usize, i64> = FxHashMap::default();
-        let mut non_linear = false;
         for arc in net.arcs_of_trans(t.id) {
             match arc.kind {
                 NetArcKind::Input(w) => {
@@ -83,12 +82,13 @@ fn net_trans_effects(net: &CompiledNet) -> Vec<Vec<(usize, i64)>> {
                 }
                 NetArcKind::Read(_) | NetArcKind::Inhibitor(_) => {}
                 NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {
-                    non_linear = true;
+                    // Non-linear arcs are excluded at the *place* level by
+                    // `net_place_conservatism` (and at the *net* level by
+                    // `StateEquationPruner::conservative_net`). Do NOT drop the
+                    // entire transition column, because its linear `Input`/`Output`
+                    // deltas on conservative places remain active when it fires.
                 }
             }
-        }
-        if non_linear {
-            continue;
         }
         let mut entries: Vec<(usize, i64)> = delta_by_place
             .into_iter()
@@ -278,8 +278,13 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
             }
         }
 
-        // Prune non-minimal supports among already zeroed rows to control Farkas growth.
-        rows = filter_minimal_rows(next_rows, col + 1);
+        // Deduplicate identical `(y, d[col+1..])` rows to avoid wasting `MAX_ROWS` slots.
+        let mut seen_rows: FxHashSet<(Vec<i128>, Vec<i128>)> =
+            FxHashSet::with_capacity_and_hasher(next_rows.len(), Default::default());
+        rows = next_rows
+            .into_iter()
+            .filter(|r| seen_rows.insert((r.y.clone(), r.d[(col + 1)..].to_vec())))
+            .collect();
     }
 
     // Filter to rows whose D part is identically zero and Y is minimal support.
@@ -313,7 +318,19 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
                 inv_val += w * i128::from(m0[pi]);
             }
         }
-        if !weights.is_empty() {
+        if weights.is_empty() {
+            continue;
+        }
+        // Soundness under saturating place capacities: if `y^T M_0 <= y[p] * cap[p]`
+        // for every capped place in `support(y)`, then by induction `M[p]` can never
+        // exceed `cap[p]` along any firing sequence, so clamping cannot discard tokens
+        // and `y^T M = inv_val` holds strictly for all reachable markings.
+        let clamp_safe = weights.iter().all(|&(p, w)| {
+            net.places[p.index()]
+                .capacity
+                .is_none_or(|cap| inv_val <= w.saturating_mul(i128::from(cap)))
+        });
+        if clamp_safe {
             out.push(PSemiflow {
                 weights,
                 invariant_value: inv_val,
@@ -321,13 +338,6 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
         }
     }
     out
-}
-
-fn filter_minimal_rows<T>(rows: Vec<T>, _checked_cols: usize) -> Vec<T> {
-    // Full non-minimal support pruning is only sound once all columns are eliminated
-    // (because two rows with larger support can help cancel later columns), so keep all
-    // candidates up to `MAX_ROWS` and dedup identical `y` vectors.
-    rows
 }
 
 /// LP-based Petri net state-equation pruner (`M = M_0 + C^T x`, `x >= 0`, `M >= 0`).
@@ -551,5 +561,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn p_semiflows_retain_linear_deltas_of_reset_transitions_and_reject_clamped_invariants() {
+        // 1. Transition `t_move` moves a token from conservative `p_a` to `p_b` while
+        //    also resetting non-conservative `p_eff`. `p_a` alone must NOT be emitted
+        //    as a constant P-invariant; only `p_a + p_b == 1` is sound.
+        let mut b = NetBuilder::new();
+        let u = pn_ir::ExecUnitId(0);
+        let p_a = b.add_place("p_a".into(), PlaceRoleKind::Control(u), 1, Some(1), SourceAnchorId::NONE);
+        let p_b = b.add_place("p_b".into(), PlaceRoleKind::Control(u), 0, Some(1), SourceAnchorId::NONE);
+        let p_eff = b.add_place(
+            "p_eff".into(),
+            PlaceRoleKind::UncommittedEffect {
+                unit: u,
+                site: 1,
+                kind: pn_ir::UncommittedEffectKind::HeuristicSideEffect,
+            },
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let t_move = b.add_transition("t_move".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_a, t_move, 1);
+        b.add_output(t_move, p_b, 1);
+        b.add_arc(p_eff, t_move, NetArcKind::Reset);
+
+        let net = b.build();
+        let invs = p_semiflows(&net);
+        assert!(
+            !invs.iter().any(|inv| inv.weights == vec![(p_a, 1)] || inv.weights == vec![(p_b, 1)]),
+            "Reset arc on p_eff must not drop t_move's linear column and emit false singleton P-invariants: {invs:?}"
+        );
+        assert!(
+            invs.iter().any(|inv| inv.weights == vec![(p_a, 1), (p_b, 1)] && inv.invariant_value == 1),
+            "expected true invariant p_a + p_b == 1, got {invs:?}"
+        );
+        // Verify invariant holds after firing t_move (`M1 = [0, 1, 0]`).
+        for inv in &invs {
+            assert_eq!(inv.eval(&[0, 1, 0]), inv.invariant_value);
+        }
+
+        // 2. Capacity clamping: p0(init=1, cap=1) -> p1(init=1, cap=1) can clamp p1
+        //    from 2 to 1, decreasing p0 + p1 from 2 to 1; `p_semiflows` must reject it.
+        let mut b2 = NetBuilder::new();
+        let q0 = b2.add_place("q0".into(), PlaceRoleKind::Control(u), 1, Some(1), SourceAnchorId::NONE);
+        let q1 = b2.add_place("q1".into(), PlaceRoleKind::Control(u), 1, Some(1), SourceAnchorId::NONE);
+        let t_clamp = b2.add_transition("t_clamp".into(), Some(u), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b2.add_input(q0, t_clamp, 1);
+        b2.add_output(t_clamp, q1, 1);
+        let net2 = b2.build();
+        let invs2 = p_semiflows(&net2);
+        assert!(
+            invs2.is_empty(),
+            "semiflow y=(1,1) with inv_val=2 > cap=1 can violate conservation via clamping and must be rejected: {invs2:?}"
+        );
     }
 }

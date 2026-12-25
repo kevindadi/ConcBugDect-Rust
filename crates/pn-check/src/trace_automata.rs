@@ -222,7 +222,7 @@ fn run_dfa_for_pattern(
                             trans: tid,
                             to_state: d,
                         });
-                        let (op1, op2) = extract_matched_ops(&steps, events, res, victim);
+                        let (op1, op2) = extract_matched_ops(&steps, events, res, victim, want1);
                         let intruder = op2.and_then(|t| events[t.index()].map(|e| e.unit)).unwrap_or(victim);
                         let op1_t = op1.unwrap_or(tid);
                         let op2_t = op2.unwrap_or(tid);
@@ -423,6 +423,7 @@ fn extract_matched_ops(
     events: &[Option<TransEvent>],
     res: ResourceId,
     victim: ExecUnitId,
+    want1: EvKind,
 ) -> (Option<TransId>, Option<TransId>) {
     let mut op1 = None;
     let mut op2 = None;
@@ -430,9 +431,13 @@ fn extract_matched_ops(
         if let Some(ev) = events[st.trans.index()]
             && ev.res == res
         {
-            if op1.is_none() && ev.unit == victim {
+            if op1.is_none() && ev.unit == victim && ev.kind == want1 {
                 op1 = Some(st.trans);
-            } else if op1.is_some() && op2.is_none() && ev.unit != victim && ev.kind == EvKind::Store {
+            } else if op1.is_some()
+                && op2.is_none()
+                && ev.unit != victim
+                && ev.kind == EvKind::Store
+            {
                 op2 = Some(st.trans);
             }
         }
@@ -569,6 +574,109 @@ fn trans_reads_resource(tm: &pn_ir::TransMeta, unit: ExecUnitId, res: ResourceId
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SyncChannelKey {
+    /// Exclusive/ordered synchronization on `ResourceId` (Mutex, binary Semaphore,
+    /// RwLock write-release, Channel send/close->recv, Condvar/Notify notify->wake,
+    /// Barrier arrive->wake, or Release/Acquire atomic).
+    Ordered(ResourceId),
+    /// RwLock read-release -> write-acquire synchronization (two concurrent readers
+    /// do NOT synchronize with each other, whereas a reader releasing before a writer
+    /// acquires DOES establish happens-before).
+    RwLockReaderToWriter(ResourceId),
+}
+
+fn producer_release_sync_key(
+    ctx: &EvalContext<'_>,
+    tm: &pn_ir::TransMeta,
+    producer: ExecUnitId,
+) -> Option<SyncChannelKey> {
+    match tm.action {
+        SemanticAction::Release {
+            unit,
+            res,
+            is_write,
+            ..
+        } if unit == producer => match ctx.db.resource(res).map(|r| &r.kind) {
+            Some(pn_ir::ResourceKind::SyncMutex | pn_ir::ResourceKind::AsyncMutex) => {
+                Some(SyncChannelKey::Ordered(res))
+            }
+            Some(pn_ir::ResourceKind::SyncRwLock { .. } | pn_ir::ResourceKind::AsyncRwLock { .. }) => {
+                if is_write {
+                    Some(SyncChannelKey::Ordered(res))
+                } else {
+                    Some(SyncChannelKey::RwLockReaderToWriter(res))
+                }
+            }
+            Some(pn_ir::ResourceKind::Semaphore { permits }) if *permits <= 1 => {
+                Some(SyncChannelKey::Ordered(res))
+            }
+            _ => None,
+        },
+        SemanticAction::ChannelSend { unit, res } | SemanticAction::ChannelClose { unit, res }
+            if unit == producer =>
+        {
+            Some(SyncChannelKey::Ordered(res))
+        }
+        SemanticAction::Notify { unit, res, .. } | SemanticAction::BarrierArrive { unit, res }
+            if unit == producer =>
+        {
+            Some(SyncChannelKey::Ordered(res))
+        }
+        SemanticAction::AtomicStore { unit, res, ord }
+        | SemanticAction::AtomicRmw { unit, res, ord }
+            if unit == producer && ord.is_release_or_stronger() =>
+        {
+            Some(SyncChannelKey::Ordered(res))
+        }
+        _ => None,
+    }
+}
+
+fn consumer_acquire_sync_keys(
+    ctx: &EvalContext<'_>,
+    tm: &pn_ir::TransMeta,
+    consumer: ExecUnitId,
+) -> [Option<SyncChannelKey>; 2] {
+    match tm.action {
+        SemanticAction::AcquireEnter {
+            unit,
+            res,
+            is_write,
+        } if unit == consumer => match ctx.db.resource(res).map(|r| &r.kind) {
+            Some(pn_ir::ResourceKind::SyncMutex | pn_ir::ResourceKind::AsyncMutex) => {
+                [Some(SyncChannelKey::Ordered(res)), None]
+            }
+            Some(pn_ir::ResourceKind::SyncRwLock { .. } | pn_ir::ResourceKind::AsyncRwLock { .. }) => {
+                if is_write {
+                    [
+                        Some(SyncChannelKey::Ordered(res)),
+                        Some(SyncChannelKey::RwLockReaderToWriter(res)),
+                    ]
+                } else {
+                    [Some(SyncChannelKey::Ordered(res)), None]
+                }
+            }
+            Some(pn_ir::ResourceKind::Semaphore { permits }) if *permits <= 1 => {
+                [Some(SyncChannelKey::Ordered(res)), None]
+            }
+            _ => [None, None],
+        },
+        SemanticAction::ChannelRecv { unit, res } | SemanticAction::WaitWake { unit, res }
+            if unit == consumer =>
+        {
+            [Some(SyncChannelKey::Ordered(res)), None]
+        }
+        SemanticAction::AtomicLoad { unit, res, ord }
+        | SemanticAction::AtomicRmw { unit, res, ord }
+            if unit == consumer && ord.is_acquire_or_stronger() =>
+        {
+            [Some(SyncChannelKey::Ordered(res)), None]
+        }
+        _ => [None, None],
+    }
+}
+
 fn run_single_weak_mp_bfs(
     ctx: &EvalContext<'_>,
     data_res: ResourceId,
@@ -578,29 +686,165 @@ fn run_single_weak_mp_bfs(
     num_states: usize,
 ) -> Option<AtomicityWitness> {
     const STRIDE: usize = 5;
-    let total = num_states * STRIDE;
-    let mut visited = vec![false; total];
-    let mut parent = vec![u32::MAX; total];
-    let mut via_trans = vec![TransId(0); total];
-    let mut q = VecDeque::new();
+    const MAX_MASKS_PER_STATE_STAGE: usize = 16;
 
-    let start_pid = ctx.graph.initial as usize * STRIDE;
-    visited[start_pid] = true;
-    q.push_back(start_pid);
+    // Collect shared happens-before sync channels where `producer` has a release-side
+    // transition and `consumer` has a matching acquire-side transition (up to 64 channels).
+    let mut prod_keys: FxHashSet<SyncChannelKey> = FxHashSet::default();
+    let mut cons_keys: FxHashSet<SyncChannelKey> = FxHashSet::default();
+    for tm in &ctx.net.transitions {
+        if let Some(k) = producer_release_sync_key(ctx, tm, producer) {
+            prod_keys.insert(k);
+        }
+        for k in consumer_acquire_sync_keys(ctx, tm, consumer).into_iter().flatten() {
+            cons_keys.insert(k);
+        }
+    }
+    let mut key_to_bit: FxHashMap<SyncChannelKey, u64> = FxHashMap::default();
+    for k in prod_keys.intersection(&cons_keys) {
+        let idx = key_to_bit.len();
+        if idx >= 64 {
+            break;
+        }
+        key_to_bit.insert(*k, 1u64 << idx);
+    }
 
-    while let Some(pid) = q.pop_front() {
-        let s = (pid / STRIDE) as u32;
-        let stage = pid % STRIDE;
+    // Precompute per-transition release/acquire bitmasks for O(1) lookup inside BFS.
+    let n_trans = ctx.net.transitions.len();
+    let mut prod_rel_bits = vec![0u64; n_trans];
+    let mut cons_acq_bits = vec![0u64; n_trans];
+    let mut direct_hb = vec![false; n_trans];
+    for tm in &ctx.net.transitions {
+        let ti = tm.id.index();
+        if let Some(k) = producer_release_sync_key(ctx, tm, producer)
+            && let Some(&bit) = key_to_bit.get(&k)
+        {
+            prod_rel_bits[ti] |= bit;
+        }
+        for k in consumer_acquire_sync_keys(ctx, tm, consumer).into_iter().flatten() {
+            if let Some(&bit) = key_to_bit.get(&k) {
+                cons_acq_bits[ti] |= bit;
+            }
+        }
+        match tm.action {
+            SemanticAction::Spawn { parent, child }
+                if parent == producer && child == consumer =>
+            {
+                direct_hb[ti] = true;
+            }
+            SemanticAction::Join { waiter, target }
+                if waiter == consumer && target == Some(producer) =>
+            {
+                direct_hb[ti] = true;
+            }
+            _ => {}
+        }
+    }
+
+    struct WeakMpNode {
+        state: u32,
+        stage: u8,
+        released_mask: u64,
+        parent: u32,
+        via_trans: TransId,
+        op1_trans: Option<TransId>,
+        op2_trans: Option<TransId>,
+    }
+
+    // Per-(state, stage) subsumption buckets: if `old_mask` is a subset of `new_mask`
+    // (`(old_mask & new_mask) == old_mask`), then every unpruned suffix from `new_mask`
+    // is already explored from `old_mask`, so `new_mask` can be skipped soundly.
+    let mut seen_masks: Vec<smallvec::SmallVec<[u64; 4]>> =
+        vec![smallvec::SmallVec::new(); num_states * STRIDE];
+    let mut nodes: Vec<WeakMpNode> = Vec::new();
+    let mut q: VecDeque<usize> = VecDeque::new();
+
+    let init = ctx.graph.initial;
+    seen_masks[init as usize * STRIDE].push(0);
+    nodes.push(WeakMpNode {
+        state: init,
+        stage: 0,
+        released_mask: 0,
+        parent: u32::MAX,
+        via_trans: TransId(0),
+        op1_trans: None,
+        op2_trans: None,
+    });
+    q.push_back(0);
+
+    let enqueue = |nodes: &mut Vec<WeakMpNode>,
+                       q: &mut VecDeque<usize>,
+                       seen_masks: &mut [smallvec::SmallVec<[u64; 4]>],
+                       next: WeakMpNode| {
+        let bucket = &mut seen_masks[next.state as usize * STRIDE + next.stage as usize];
+        if bucket.iter().any(|&old| (old & next.released_mask) == old) {
+            return;
+        }
+        if bucket.len() >= MAX_MASKS_PER_STATE_STAGE {
+            return;
+        }
+        bucket.push(next.released_mask);
+        let idx = nodes.len();
+        nodes.push(next);
+        q.push_back(idx);
+    };
+
+    while let Some(node_idx) = q.pop_front() {
+        let s = nodes[node_idx].state;
+        let stage = nodes[node_idx].stage;
+        let cur_mask = nodes[node_idx].released_mask;
+        let cur_op1 = nodes[node_idx].op1_trans;
+        let cur_op2 = nodes[node_idx].op2_trans;
 
         for (d, tid) in ctx.graph.out_edges(s) {
-            let tm = &ctx.net.transitions[tid.index()];
-            let mut next_stage = stage;
-            match stage {
-                0 => {
-                    if trans_writes_resource(tm, producer, data_res) {
-                        next_stage = 1;
-                    }
+            let ti = tid.index();
+            let tm = &ctx.net.transitions[ti];
+
+            if stage == 0 {
+                // Always keep exploring stage 0 so an earlier synchronized write to
+                // `data_res` does not hide a later unsynchronized write.
+                enqueue(
+                    &mut nodes,
+                    &mut q,
+                    &mut seen_masks,
+                    WeakMpNode {
+                        state: d,
+                        stage: 0,
+                        released_mask: 0,
+                        parent: node_idx as u32,
+                        via_trans: tid,
+                        op1_trans: None,
+                        op2_trans: None,
+                    },
+                );
+                if trans_writes_resource(tm, producer, data_res) {
+                    enqueue(
+                        &mut nodes,
+                        &mut q,
+                        &mut seen_masks,
+                        WeakMpNode {
+                            state: d,
+                            stage: 1,
+                            released_mask: 0,
+                            parent: node_idx as u32,
+                            via_trans: tid,
+                            op1_trans: Some(tid),
+                            op2_trans: None,
+                        },
+                    );
                 }
+                continue;
+            }
+
+            // Once `producer` has written `data_res` (`stage >= 1`), any happens-before
+            // synchronization from `producer` to `consumer` orders `op1` before any
+            // subsequent read of `data_res` by `consumer`, so prune this branch.
+            if direct_hb[ti] || (cons_acq_bits[ti] & cur_mask) != 0 {
+                continue;
+            }
+            let next_mask = cur_mask | prod_rel_bits[ti];
+
+            match stage {
                 1 => {
                     if let SemanticAction::AtomicStore { unit, res, ord }
                     | SemanticAction::AtomicRmw { unit, res, ord } = tm.action
@@ -608,62 +852,142 @@ fn run_single_weak_mp_bfs(
                         && res == flag_res
                     {
                         if !ord.is_release_or_stronger() {
-                            next_stage = 2;
+                            enqueue(
+                                &mut nodes,
+                                &mut q,
+                                &mut seen_masks,
+                                WeakMpNode {
+                                    state: d,
+                                    stage: 2,
+                                    released_mask: next_mask,
+                                    parent: node_idx as u32,
+                                    via_trans: tid,
+                                    op1_trans: cur_op1,
+                                    op2_trans: Some(tid),
+                                },
+                            );
                         } else {
-                            next_stage = 3;
+                            // Advance to stage 3 (requires non-Acquire consumer load on `flag_res`)
+                            // while also retaining stage 1 in case another flag store follows.
+                            enqueue(
+                                &mut nodes,
+                                &mut q,
+                                &mut seen_masks,
+                                WeakMpNode {
+                                    state: d,
+                                    stage: 3,
+                                    released_mask: next_mask,
+                                    parent: node_idx as u32,
+                                    via_trans: tid,
+                                    op1_trans: cur_op1,
+                                    op2_trans: Some(tid),
+                                },
+                            );
+                            enqueue(
+                                &mut nodes,
+                                &mut q,
+                                &mut seen_masks,
+                                WeakMpNode {
+                                    state: d,
+                                    stage: 1,
+                                    released_mask: next_mask,
+                                    parent: node_idx as u32,
+                                    via_trans: tid,
+                                    op1_trans: cur_op1,
+                                    op2_trans: cur_op2,
+                                },
+                            );
                         }
+                    } else {
+                        enqueue(
+                            &mut nodes,
+                            &mut q,
+                            &mut seen_masks,
+                            WeakMpNode {
+                                state: d,
+                                stage: 1,
+                                released_mask: next_mask,
+                                parent: node_idx as u32,
+                                via_trans: tid,
+                                op1_trans: cur_op1,
+                                op2_trans: cur_op2,
+                            },
+                        );
                     }
                 }
                 2 => {
-                    if let SemanticAction::AtomicLoad { unit, res, .. }
-                    | SemanticAction::AtomicRmw { unit, res, .. } = tm.action
-                        && unit == consumer
-                        && res == flag_res
-                    {
-                        next_stage = 4;
-                    }
+                    let next_stage = if matches!(
+                        tm.action,
+                        SemanticAction::AtomicLoad { unit, res, .. }
+                            | SemanticAction::AtomicRmw { unit, res, .. }
+                            if unit == consumer && res == flag_res
+                    ) {
+                        4
+                    } else {
+                        2
+                    };
+                    enqueue(
+                        &mut nodes,
+                        &mut q,
+                        &mut seen_masks,
+                        WeakMpNode {
+                            state: d,
+                            stage: next_stage,
+                            released_mask: next_mask,
+                            parent: node_idx as u32,
+                            via_trans: tid,
+                            op1_trans: cur_op1,
+                            op2_trans: cur_op2,
+                        },
+                    );
                 }
                 3 => {
-                    if let SemanticAction::AtomicLoad { unit, res, ord }
+                    let next_stage = if let SemanticAction::AtomicLoad { unit, res, ord }
                     | SemanticAction::AtomicRmw { unit, res, ord } = tm.action
                         && unit == consumer
                         && res == flag_res
                         && !ord.is_acquire_or_stronger()
                     {
-                        next_stage = 4;
-                    }
+                        4
+                    } else {
+                        3
+                    };
+                    enqueue(
+                        &mut nodes,
+                        &mut q,
+                        &mut seen_masks,
+                        WeakMpNode {
+                            state: d,
+                            stage: next_stage,
+                            released_mask: next_mask,
+                            parent: node_idx as u32,
+                            via_trans: tid,
+                            op1_trans: cur_op1,
+                            op2_trans: cur_op2,
+                        },
+                    );
                 }
                 4 => {
                     if trans_reads_resource(tm, consumer, data_res) {
-                        let mut steps = reconstruct_steps(pid, &parent, &via_trans, STRIDE);
+                        let mut steps = Vec::new();
+                        let mut walk = node_idx;
+                        while nodes[walk].parent != u32::MAX {
+                            let p = nodes[walk].parent as usize;
+                            steps.push(TraceStep {
+                                from_state: nodes[p].state,
+                                trans: nodes[walk].via_trans,
+                                to_state: nodes[walk].state,
+                            });
+                            walk = p;
+                        }
+                        steps.reverse();
                         steps.push(TraceStep {
                             from_state: s,
                             trans: tid,
                             to_state: d,
                         });
-                        let op1 = steps
-                            .iter()
-                            .find(|st| {
-                                trans_writes_resource(
-                                    &ctx.net.transitions[st.trans.index()],
-                                    producer,
-                                    data_res,
-                                )
-                            })
-                            .map(|st| st.trans)
-                            .unwrap_or(tid);
-                        let op2 = steps
-                            .iter()
-                            .find(|st| {
-                                matches!(
-                                    ctx.net.transitions[st.trans.index()].action,
-                                    SemanticAction::AtomicStore { unit, res, .. }
-                                        | SemanticAction::AtomicRmw { unit, res, .. }
-                                        if unit == producer && res == flag_res
-                                )
-                            })
-                            .map(|st| st.trans)
-                            .unwrap_or(tid);
+                        let op1 = cur_op1.unwrap_or(tid);
+                        let op2 = cur_op2.unwrap_or(tid);
                         let data_name = ctx
                             .db
                             .resource(data_res)
@@ -694,16 +1018,22 @@ fn run_single_weak_mp_bfs(
                             ),
                         });
                     }
+                    enqueue(
+                        &mut nodes,
+                        &mut q,
+                        &mut seen_masks,
+                        WeakMpNode {
+                            state: d,
+                            stage: 4,
+                            released_mask: next_mask,
+                            parent: node_idx as u32,
+                            via_trans: tid,
+                            op1_trans: cur_op1,
+                            op2_trans: cur_op2,
+                        },
+                    );
                 }
                 _ => {}
-            }
-
-            let next_pid = d as usize * STRIDE + next_stage;
-            if !visited[next_pid] {
-                visited[next_pid] = true;
-                parent[next_pid] = pid as u32;
-                via_trans[next_pid] = tid;
-                q.push_back(next_pid);
             }
         }
     }
@@ -912,5 +1242,203 @@ mod tests {
             !build_and_check(true),
             "Release-Acquire synchronized message passing must report no WeakMP hazard"
         );
+    }
+
+    #[test]
+    fn weak_memory_mp_synchronized_by_mutex_channel_or_join_reports_no_race() {
+        #[derive(Clone, Copy)]
+        enum SyncMode {
+            SharedMutex,
+            DisjointMutexes,
+            Channel,
+            ThreadJoin,
+        }
+
+        let run_case = |mode: SyncMode| -> bool {
+            let mut db = DiagnosticDb::new();
+            let s0 = db.intern("producer");
+            let s1 = db.intern("consumer");
+            let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "producer".into(), s0, SourceAnchorId::NONE);
+            let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "consumer".into(), s1, SourceAnchorId::NONE);
+            let data_res = db.add_resource("DATA".into(), None, ResourceKind::AtomicCell { default_ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE, 0, 0);
+            let flag_res = db.add_resource("READY".into(), None, ResourceKind::AtomicCell { default_ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE, 0, 0);
+            let m1 = db.add_resource("M1".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+            let m2 = db.add_resource("M2".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+            let ch = db.add_resource("CH".into(), None, ResourceKind::ChannelUnbounded, SourceAnchorId::NONE, 0, 16);
+
+            let mut b = NetBuilder::new();
+            let p0_0 = b.add_place("p0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+            let p0_1 = b.add_place("p0_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p0_2 = b.add_place("p0_2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p0_3 = b.add_place("p0_3".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p0_end = b.add_place("p0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+
+            let p1_0 = b.add_place("p1_0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+            let p1_1 = b.add_place("p1_1".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+            let p1_2 = b.add_place("p1_2".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+            let p1_3 = b.add_place("p1_3".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+            let p1_end = b.add_place("p1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+            let pm1 = b.add_place("pm1".into(), PlaceRoleKind::ResourcePool(m1), 1, Some(1), SourceAnchorId::NONE);
+            let pm2 = b.add_place("pm2".into(), PlaceRoleKind::ResourcePool(m2), 1, Some(1), SourceAnchorId::NONE);
+            let pch = b.add_place("pch".into(), PlaceRoleKind::ResourcePool(ch), 0, Some(16), SourceAnchorId::NONE);
+
+            match mode {
+                SyncMode::SharedMutex | SyncMode::DisjointMutexes => {
+                    let (c_res, c_pool) = match mode {
+                        SyncMode::SharedMutex => (m1, pm1),
+                        SyncMode::DisjointMutexes => (m2, pm2),
+                        _ => unreachable!(),
+                    };
+                    // Producer: lock(m1) -> data.store(Relaxed) -> flag.store(Relaxed) -> unlock(m1)
+                    let t_p_acq = b.add_transition("p_acq".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: m1, is_write: true }, SourceAnchorId::NONE);
+                    b.add_input(p0_0, t_p_acq, 1);
+                    b.add_input(pm1, t_p_acq, 1);
+                    b.add_output(t_p_acq, p0_1, 1);
+
+                    let t_p_data = b.add_transition("p_data".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_1, t_p_data, 1);
+                    b.add_output(t_p_data, p0_2, 1);
+
+                    let t_p_flag = b.add_transition("p_flag".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_2, t_p_flag, 1);
+                    b.add_output(t_p_flag, p0_3, 1);
+
+                    let t_p_rel = b.add_transition("p_rel".into(), Some(u0), SemanticAction::Release { unit: u0, res: m1, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+                    b.add_input(p0_3, t_p_rel, 1);
+                    b.add_output(t_p_rel, pm1, 1);
+                    b.add_output(t_p_rel, p0_end, 1);
+
+                    // Consumer: lock(c_res) -> flag.load(Relaxed) -> data.load(Relaxed) -> unlock(c_res)
+                    let t_c_acq = b.add_transition("c_acq".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: c_res, is_write: true }, SourceAnchorId::NONE);
+                    b.add_input(p1_0, t_c_acq, 1);
+                    b.add_input(c_pool, t_c_acq, 1);
+                    b.add_output(t_c_acq, p1_1, 1);
+
+                    let t_c_flag = b.add_transition("c_flag".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_1, t_c_flag, 1);
+                    b.add_output(t_c_flag, p1_2, 1);
+
+                    let t_c_data = b.add_transition("c_data".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_2, t_c_data, 1);
+                    b.add_output(t_c_data, p1_3, 1);
+
+                    let t_c_rel = b.add_transition("c_rel".into(), Some(u1), SemanticAction::Release { unit: u1, res: c_res, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+                    b.add_input(p1_3, t_c_rel, 1);
+                    b.add_output(t_c_rel, c_pool, 1);
+                    b.add_output(t_c_rel, p1_end, 1);
+                }
+                SyncMode::Channel => {
+                    let t_p_data = b.add_transition("p_data".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_0, t_p_data, 1);
+                    b.add_output(t_p_data, p0_1, 1);
+
+                    let t_p_flag = b.add_transition("p_flag".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_1, t_p_flag, 1);
+                    b.add_output(t_p_flag, p0_2, 1);
+
+                    let t_p_send = b.add_transition("p_send".into(), Some(u0), SemanticAction::ChannelSend { unit: u0, res: ch }, SourceAnchorId::NONE);
+                    b.add_input(p0_2, t_p_send, 1);
+                    b.add_output(t_p_send, pch, 1);
+                    b.add_output(t_p_send, p0_end, 1);
+
+                    let t_c_recv = b.add_transition("c_recv".into(), Some(u1), SemanticAction::ChannelRecv { unit: u1, res: ch }, SourceAnchorId::NONE);
+                    b.add_input(p1_0, t_c_recv, 1);
+                    b.add_input(pch, t_c_recv, 1);
+                    b.add_output(t_c_recv, p1_1, 1);
+
+                    let t_c_flag = b.add_transition("c_flag".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_1, t_c_flag, 1);
+                    b.add_output(t_c_flag, p1_2, 1);
+
+                    let t_c_data = b.add_transition("c_data".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_2, t_c_data, 1);
+                    b.add_output(t_c_data, p1_end, 1);
+                }
+                SyncMode::ThreadJoin => {
+                    let t_p_data = b.add_transition("p_data".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_0, t_p_data, 1);
+                    b.add_output(t_p_data, p0_1, 1);
+
+                    let t_p_flag = b.add_transition("p_flag".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p0_1, t_p_flag, 1);
+                    b.add_output(t_p_flag, p0_end, 1);
+
+                    let t_c_join = b.add_transition("c_join".into(), Some(u1), SemanticAction::Join { waiter: u1, target: Some(u0) }, SourceAnchorId::NONE);
+                    b.add_input(p1_0, t_c_join, 1);
+                    b.add_input(p0_end, t_c_join, 1);
+                    b.add_output(t_c_join, p1_1, 1);
+
+                    let t_c_flag = b.add_transition("c_flag".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: flag_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_1, t_c_flag, 1);
+                    b.add_output(t_c_flag, p1_2, 1);
+
+                    let t_c_data = b.add_transition("c_data".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: data_res, ord: AtomicOrd::Relaxed }, SourceAnchorId::NONE);
+                    b.add_input(p1_2, t_c_data, 1);
+                    b.add_output(t_c_data, p1_end, 1);
+                }
+            }
+
+            let net = b.build();
+            let graph = explore(&net, &ExploreConfig::default(), &[]);
+            let ctx = EvalContext::new(&net, &db, &graph);
+            find_atomicity_violations(&ctx)
+                .into_iter()
+                .any(|w| w.pattern == AtomicityPattern::WeakMemoryMessagePassing)
+        };
+
+        assert!(!run_case(SyncMode::SharedMutex), "Mutex-synchronized Relaxed MP must NOT report WeakMP");
+        assert!(run_case(SyncMode::DisjointMutexes), "Disjoint-mutex Relaxed MP MUST still report WeakMP");
+        assert!(!run_case(SyncMode::Channel), "Channel-synchronized Relaxed MP must NOT report WeakMP");
+        assert!(!run_case(SyncMode::ThreadJoin), "Join-synchronized Relaxed MP must NOT report WeakMP");
+    }
+
+    #[test]
+    fn av2_extracts_matching_store_as_op1_ignoring_earlier_load() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("victim");
+        let s1 = db.intern("intruder");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::MainThread, "victim".into(), s0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "intruder".into(), s1, SourceAnchorId::NONE);
+        let res = db.add_resource("X".into(), None, ResourceKind::AtomicCell { default_ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE, 0, 0);
+
+        let mut b = NetBuilder::new();
+        let p0_0 = b.add_place("p0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0_1 = b.add_place("p0_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0_2 = b.add_place("p0_2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0_end = b.add_place("p0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1_0 = b.add_place("p1_0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p1_end = b.add_place("p1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        // Victim does Load -> Store -> Load while intruder stores concurrently.
+        let t_prior_load = b.add_transition("v_prior_load".into(), Some(u0), SemanticAction::AtomicLoad { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b.add_input(p0_0, t_prior_load, 1);
+        b.add_output(t_prior_load, p0_1, 1);
+
+        let t_store = b.add_transition("v_store".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b.add_input(p0_1, t_store, 1);
+        b.add_output(t_store, p0_2, 1);
+
+        let t_final_load = b.add_transition("v_final_load".into(), Some(u0), SemanticAction::AtomicLoad { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b.add_input(p0_2, t_final_load, 1);
+        b.add_output(t_final_load, p0_end, 1);
+
+        let t_intruder = b.add_transition("i_store".into(), Some(u1), SemanticAction::AtomicStore { unit: u1, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b.add_input(p1_0, t_intruder, 1);
+        b.add_output(t_intruder, p1_end, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+        let av2 = find_atomicity_violations(&ctx)
+            .into_iter()
+            .find(|w| w.pattern == AtomicityPattern::Av2StoreStoreLoad)
+            .expect("expected AV2 witness");
+        assert_eq!(
+            av2.op1_trans, t_store,
+            "AV2 op1 must be the victim Store, not the earlier Load"
+        );
+        assert_eq!(av2.op2_trans, t_intruder);
+        assert_eq!(av2.op3_trans, t_final_load);
     }
 }
