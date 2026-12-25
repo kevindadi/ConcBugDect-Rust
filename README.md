@@ -27,7 +27,10 @@ flowchart LR
 | --- | --- | --- |
 | `PN001`–`PN004` | Global deadlock, cycle deadlock, partial deadlock, `DoubleLock` | `deadlock`, `all` |
 | `PN005` / `PN006` | `LostWakeup` (`Condvar` / `Notify`), `Starvation` | `deadlock` / `starvation`, `all` |
-| `PN010` / `PN020` / `PN030` | `DataRace` (raw pointers & `Cell`/`RefCell`/`Rc`/`ptr::*`), `AtomicityViolation` (`AV1`–`AV3` / `.await` / SC `WeakMP`), `OrderViolation` | `datarace` / `atomic` / `order`, `all` |
+| `PN007`–`PN009` | `Livelock` (BSCC non-progress lasso), `ResourceLeak` (WF-net proper termination), `OrphanedTask` on `main` exit | `soundness`, `all` |
+| `PN010` / `PN020` | `DataRace` (with P-invariant mutex proofs), `AtomicityViolation` (`AV1`–`AV3` / `.await` / SC `WeakMP`) | `datarace` / `atomic`, `all` |
+| `PN011` / `PN012` | `CapacityOverflow` (over-release, unbounded backlog/token pumps, `FuncStart(1)` contact), `DeadSyncTransition` ($L_0$-dead) | `boundedness` |
+| `PN030` / `PN031` | `OrderViolation` (`unlock_before_lock`), `OverRelease` (double-unlock) | `order`, `all` |
 | `PN040`–`PN044` | `SyncLockAcrossAwait`, `ChannelClosedSendOrDeadlock`, `CancelSafetyViolation` (`select!`), `BlockingInAsync`, `ChannelShutdownHang` | `async`, `all` |
 | `PN050` | `SpecViolation` (`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`) | `check` or `--spec` |
 
@@ -53,7 +56,7 @@ cargo pn -p my_crate -m check --spec "INV: !deadlocked"
 .\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio
 ```
 
-Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-reduce`, `--no-state-eq-prune`, `--no-summaries`, `--cegar-iters <N>` / `--no-cegar`, `--symbolic-check`, `--full`, `--viz-cir` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`, and `--stop-after <STAGE>`. Outputs land in `<pn-analysis-dir>/<crate_name>/` (`report.txt`, offline `report.html`, `report.sarif`, `incident_<k>_slice.dot`, `summary.json`).
+Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-reduce`, `--no-state-eq-prune`, `--no-summaries`, `--cegar-iters <N>` / `--no-cegar`, `--symbolic-check`, `--full`, `--viz-cir` / `--dump-cir-json` / `--dump-net-json` / `--viz-petrinet` / `--viz-stategraph` / `--viz-pointsto`, and `--stop-after <STAGE>`. Outputs land in `<pn-analysis-dir>/<crate_name>/` (`report.txt`, offline `report.html`, `report.sarif`, `incident_<k>_slice.dot`, `summary.json`).
 
 ## Tests
 
@@ -61,8 +64,9 @@ Common flags: `--state-limit <N>` (`0` = unlimited), `--threads <N>`, `--no-redu
 # Fast backend unit tests (no rustc_private runtime library needed)
 cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report
 
-# Frontend library tests & end-to-end regression suite (requires sysroot lib/bin on path)
+# Frontend library tests, white-box MIR-to-Net conformance suite & E2E regressions (requires sysroot lib/bin on path)
 cargo test --lib
+cargo test --test mir_to_net -- --nocapture
 cargo test --test regression -- --nocapture
 ```
 
