@@ -187,6 +187,13 @@ fn collect_term_keys(term: &CirTerminator, out: &mut Vec<AliasKey>) {
         | CirTerminator::ChannelClose { chan_key, .. }
         | CirTerminator::ChannelClone { chan_key, .. } => out.push(*chan_key),
         CirTerminator::BarrierWait { barrier_key, .. } => out.push(*barrier_key),
+        CirTerminator::AsyncCombinator { branches, .. } => {
+            for br in branches {
+                if let CirSelectBranch::BarrierWait { barrier_key, .. } = br {
+                    out.push(*barrier_key);
+                }
+            }
+        }
         CirTerminator::OnceCall { once_key, .. } => out.push(*once_key),
         CirTerminator::AtomicAccess { atomic_key, .. } => out.push(*atomic_key),
         CirTerminator::CoroutineDrop { releases, .. } => {
@@ -1116,6 +1123,13 @@ fn clone_func_with_id(orig: &CirFunc, new_id: u32, new_def_path: Spur) -> CirFun
             CirTerminator::CoroutineDrop { releases, .. } => {
                 for rel in releases {
                     rewrite_drop_release(rel, old_id, new_id);
+                }
+            }
+            CirTerminator::AsyncCombinator { branches, .. } => {
+                for br in branches {
+                    if let CirSelectBranch::BarrierWait { barrier_key, .. } = br {
+                        rewrite_alias_key(barrier_key, old_id, new_id);
+                    }
                 }
             }
             _ => {}

@@ -1,13 +1,13 @@
 use pn_ir::{
     AliasKey, CirDropRelease, CirProgram, CirSelectBranch, CirTerminator, DiagnosticDb,
-    NetArcKind, NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind,
+    ExecUnitKind, NetArcKind, NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind,
     SemanticAction,
 };
 
 use crate::alias_unifier::{find_bridge_keys, unify_alias_keys_tracked};
 use crate::plugin::{
-    LowerOptions, LoweringCtx, PendingContendYield, PendingSelectCancel, PendingTimerWait,
-    PrimitiveModel, ResourceTable,
+    LowerOptions, LoweringCtx, ParkedWaiterMeta, PendingContendYield, PendingSelectCancel,
+    PendingTimerWait, PrimitiveModel, ResourceTable,
 };
 
 pub struct TokioAsyncModel;
@@ -1011,6 +1011,8 @@ impl PrimitiveModel for TokioAsyncModel {
                         win_t: win_ok_t,
                         win_unit: Some(c_unit),
                         cancelled_funcs: Vec::new(),
+                        cancelled_extra_units: Vec::new(),
+                        cancelled_extra_parked: Vec::new(),
                         cancelled_synthetic_places: vec![timer_start, timer_wait, timer_end],
                         target_bb_start,
                         anchor: *anchor,
@@ -1035,6 +1037,8 @@ impl PrimitiveModel for TokioAsyncModel {
                         win_t: win_err_t,
                         win_unit: None,
                         cancelled_funcs: vec![*fid],
+                        cancelled_extra_units: Vec::new(),
+                        cancelled_extra_parked: Vec::new(),
                         cancelled_synthetic_places: Vec::new(),
                         target_bb_start,
                         anchor: *anchor,
@@ -1093,6 +1097,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     unit: Option<pn_ir::ExecUnitId>,
                     func_id: Option<u32>,
                     synthetic_places: Vec<PlaceId>,
+                    extra_parked: Vec<ParkedWaiterMeta>,
                 }
 
                 let mut branch_wires: Vec<BranchWire> = Vec::new();
@@ -1112,6 +1117,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                     unit: Some(bu),
                                     func_id: Some(*bf),
                                     synthetic_places: Vec::new(),
+                                    extra_parked: Vec::new(),
                                 });
                             }
                         }
@@ -1174,6 +1180,185 @@ impl PrimitiveModel for TokioAsyncModel {
                                 unit: None,
                                 func_id: None,
                                 synthetic_places,
+                                extra_parked: Vec::new(),
+                            });
+                        }
+                        CirSelectBranch::BarrierWait { barrier_key, .. } => {
+                            let candidates: Vec<(pn_ir::ResourceId, PlaceId, PlaceId, u16)> =
+                                if let Some(entry) =
+                                    ctx.res.barrier_to_resource.get(barrier_key).copied()
+                                {
+                                    vec![entry]
+                                } else {
+                                    let mut seen_res = rustc_hash::FxHashSet::default();
+                                    let mut out = Vec::new();
+                                    for m in ctx
+                                        .res
+                                        .barrier_lookup
+                                        .find_matches(barrier_key, &ctx.prog.pts)
+                                    {
+                                        if seen_res.insert(m.0) {
+                                            out.push(m);
+                                            if out.len() >= 8 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    out
+                                };
+
+                            let br_unit = ctx.db.add_exec_unit(
+                                ExecUnitKind::AsyncTask,
+                                format!("{fn_name}::select_barrier_bb{bb}_b{bi}"),
+                                ctx.func.def_path,
+                                *anchor,
+                            );
+                            let br_start = ctx.net.add_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_bar_start"),
+                                PlaceRoleKind::Control(br_unit),
+                                0,
+                                Some(1),
+                                *anchor,
+                            );
+                            let br_end = ctx.net.add_place(
+                                format!("{fn_name}_bb{bb}_branch{bi}_bar_end"),
+                                PlaceRoleKind::Control(br_unit),
+                                0,
+                                Some(1),
+                                *anchor,
+                            );
+                            ctx.net.add_output(fork_t, br_start, 1);
+
+                            let mut extra_parked = Vec::new();
+                            if candidates.is_empty() {
+                                let eff_p = ctx.net.add_place(
+                                    format!("{fn_name}_bb{bb}_branch{bi}_bar_eff"),
+                                    PlaceRoleKind::UncommittedEffect {
+                                        unit: br_unit,
+                                        site: bb,
+                                    },
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                let br_wait = ctx.net.add_place(
+                                    format!("{fn_name}_bb{bb}_branch{bi}_bar_wait"),
+                                    PlaceRoleKind::Control(br_unit),
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                let enter_t = ctx.net.add_transition(
+                                    format!("{fn_name}_bb{bb}_branch{bi}_bar_enter"),
+                                    Some(br_unit),
+                                    SemanticAction::SuspendAwait { unit: br_unit },
+                                    *anchor,
+                                );
+                                let wake_t = ctx.net.add_transition(
+                                    format!("{fn_name}_bb{bb}_branch{bi}_bar_wake"),
+                                    Some(br_unit),
+                                    SemanticAction::ResumeAwait { unit: br_unit },
+                                    *anchor,
+                                );
+                                ctx.net.add_input(br_start, enter_t, 1);
+                                ctx.net.add_output(enter_t, br_wait, 1);
+                                ctx.net.add_output(enter_t, eff_p, 1);
+                                ctx.net.add_input(br_wait, wake_t, 1);
+                                ctx.net.add_input(eff_p, wake_t, 1);
+                                ctx.net.add_output(wake_t, br_end, 1);
+                            } else {
+                                let multi = candidates.len() > 1;
+                                for (ci, (res_id, arrived_p, released_p, res_parties)) in
+                                    candidates.into_iter().enumerate()
+                                {
+                                    let suffix = if multi {
+                                        format!("_c{ci}")
+                                    } else {
+                                        String::new()
+                                    };
+                                    let arr_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_branch{bi}_bar_arr{suffix}"),
+                                        Some(br_unit),
+                                        SemanticAction::BarrierArrive {
+                                            unit: br_unit,
+                                            res: res_id,
+                                        },
+                                        *anchor,
+                                    );
+                                    let br_wait = ctx.net.add_place(
+                                        format!("{fn_name}_bb{bb}_branch{bi}_bar_wait{suffix}"),
+                                        PlaceRoleKind::ParkWait {
+                                            unit: br_unit,
+                                            res: res_id,
+                                        },
+                                        0,
+                                        Some(1),
+                                        *anchor,
+                                    );
+                                    let eff_p = ctx.net.add_place(
+                                        format!("{fn_name}_bb{bb}_branch{bi}_bar_eff{suffix}"),
+                                        PlaceRoleKind::UncommittedEffect {
+                                            unit: br_unit,
+                                            site: bb,
+                                        },
+                                        0,
+                                        Some(1),
+                                        *anchor,
+                                    );
+                                    let pw_p = ctx.net.add_place(
+                                        format!("{fn_name}_bb{bb}_branch{bi}_bar_pw{suffix}"),
+                                        PlaceRoleKind::ParkedWaiter {
+                                            unit: br_unit,
+                                            res: res_id,
+                                        },
+                                        0,
+                                        Some(1),
+                                        *anchor,
+                                    );
+                                    let pass_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_branch{bi}_bar_pass{suffix}"),
+                                        Some(br_unit),
+                                        SemanticAction::WaitWake {
+                                            unit: br_unit,
+                                            res: res_id,
+                                        },
+                                        *anchor,
+                                    );
+                                    ctx.net.add_input(br_start, arr_t, 1);
+                                    ctx.net.add_arc(released_p, arr_t, NetArcKind::Inhibitor(1));
+                                    ctx.net.add_arc(
+                                        arrived_p,
+                                        arr_t,
+                                        NetArcKind::Inhibitor(res_parties),
+                                    );
+                                    ctx.net.add_output(arr_t, arrived_p, 1);
+                                    ctx.net.add_output(arr_t, br_wait, 1);
+                                    ctx.net.add_output(arr_t, eff_p, 1);
+                                    ctx.net.add_output(arr_t, pw_p, 1);
+
+                                    ctx.net.add_input(br_wait, pass_t, 1);
+                                    ctx.net.add_input(released_p, pass_t, 1);
+                                    ctx.net.add_input(eff_p, pass_t, 1);
+                                    ctx.net.add_input(pw_p, pass_t, 1);
+                                    ctx.net.add_output(pass_t, br_end, 1);
+
+                                    extra_parked.push(ParkedWaiterMeta {
+                                        func_id: ctx.func.id,
+                                        bb,
+                                        place: pw_p,
+                                        unit: br_unit,
+                                        res: res_id,
+                                        waiters_pool: arrived_p,
+                                        alt_waiters_pool: Some(released_p),
+                                    });
+                                }
+                            }
+                            branch_wires.push(BranchWire {
+                                end_p: br_end,
+                                unit: Some(br_unit),
+                                func_id: None,
+                                synthetic_places: Vec::new(),
+                                extra_parked,
                             });
                         }
                         CirSelectBranch::ExternalReady => {
@@ -1199,6 +1384,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                 unit: None,
                                 func_id: None,
                                 synthetic_places: vec![ext_start, ext_end],
+                                extra_parked: Vec::new(),
                             });
                         }
                     }
@@ -1230,10 +1416,19 @@ impl PrimitiveModel for TokioAsyncModel {
                             .filter(|(j, _)| *j != i)
                             .filter_map(|(_, other)| other.func_id)
                             .collect();
+                        let cancelled_extra_units: Vec<_> = branch_wires
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != i)
+                            .filter(|(_, other)| other.func_id.is_none())
+                            .filter_map(|(_, other)| other.unit)
+                            .collect();
+                        let mut cancelled_extra_parked = Vec::new();
                         let mut cancelled_synthetic_places = Vec::new();
                         for (j, other) in branch_wires.iter().enumerate() {
                             if j != i {
                                 cancelled_synthetic_places.extend_from_slice(&other.synthetic_places);
+                                cancelled_extra_parked.extend(other.extra_parked.iter().cloned());
                             }
                         }
                         let label = format!("{fn_name}_bb{bb}_select_win{i}");
@@ -1253,6 +1448,8 @@ impl PrimitiveModel for TokioAsyncModel {
                             win_t,
                             win_unit: bw.unit,
                             cancelled_funcs,
+                            cancelled_extra_units,
+                            cancelled_extra_parked,
                             cancelled_synthetic_places,
                             target_bb_start,
                             anchor: *anchor,

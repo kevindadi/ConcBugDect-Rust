@@ -676,6 +676,12 @@ fn detect_lost_wakeups(
         let PlaceRoleKind::ParkWait { unit, res } = p.role else {
             continue;
         };
+        if matches!(
+            ctx.db.resources().get(res.0 as usize).map(|r| &r.kind),
+            Some(pn_ir::ResourceKind::Barrier { .. })
+        ) {
+            continue;
+        }
         if checked.contains(&(unit, res)) {
             continue;
         }

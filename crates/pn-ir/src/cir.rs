@@ -194,6 +194,7 @@ pub enum FutureAcquireKind {
     TokioRwLockWrite,
     TokioSemaphoreAcquire { permits: u16 },
     TokioNotified,
+    TokioBarrierWait,
     TokioMpscSend,
     TokioMpscRecv,
     TokioSleep,
@@ -261,6 +262,7 @@ pub struct CirCoroutineDropVariant {
 pub enum CirSelectBranch {
     Coroutine(u32),
     Timer { duration_ns: Option<u64> },
+    BarrierWait { barrier_key: AliasKey, parties: u16 },
     ExternalReady,
 }
 
