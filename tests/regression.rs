@@ -6,6 +6,135 @@ struct BenchResult {
     report_dir: PathBuf,
 }
 
+struct SarifFinding {
+    rule_id: String,
+    basis: String,
+    text: String,
+}
+
+fn load_sarif_findings(report_dir: &Path) -> Vec<SarifFinding> {
+    let sarif_path = report_dir.join("report.sarif");
+    let raw = std::fs::read_to_string(&sarif_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", sarif_path.display()));
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("`{}` is not valid JSON: {e}", sarif_path.display()));
+    assert_eq!(
+        json["version"], "2.1.0",
+        "SARIF version must be 2.1.0 in `{}`",
+        sarif_path.display()
+    );
+    let mut out = Vec::new();
+    let results = json["runs"][0]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for res in results {
+        let rule_id = res["ruleId"].as_str().unwrap_or("").to_string();
+        let basis = res["properties"]["verificationBasis"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let mut parts = Vec::new();
+        if let Some(msg) = res["message"]["text"].as_str() {
+            parts.push(msg.to_string());
+        }
+        if let Some(locs) = res["locations"].as_array() {
+            for loc in locs {
+                if let Some(m) = loc["message"]["text"].as_str() {
+                    parts.push(m.to_string());
+                }
+                if let Some(u) = loc["physicalLocation"]["artifactLocation"]["uri"].as_str() {
+                    parts.push(u.to_string());
+                }
+            }
+        }
+        if let Some(flows) = res["codeFlows"].as_array() {
+            for cf in flows {
+                if let Some(tfs) = cf["threadFlows"].as_array() {
+                    for tf in tfs {
+                        if let Some(tlocs) = tf["locations"].as_array() {
+                            for tl in tlocs {
+                                if let Some(m) = tl["location"]["message"]["text"].as_str() {
+                                    parts.push(m.to_string());
+                                }
+                                if let Some(u) =
+                                    tl["location"]["physicalLocation"]["artifactLocation"]["uri"]
+                                        .as_str()
+                                {
+                                    parts.push(u.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(SarifFinding {
+            rule_id,
+            basis,
+            text: parts.join("\n"),
+        });
+    }
+    out
+}
+
+fn assert_sarif_rules(
+    label: &str,
+    report_dir: &Path,
+    required_rules: &[&str],
+    forbidden_rules: &[&str],
+    required_snippets: &[&str],
+) {
+    let findings = load_sarif_findings(report_dir);
+    let found_rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert!(
+        !findings.is_empty(),
+        "expected SARIF findings for `{label}`, got 0"
+    );
+    for &rule in required_rules {
+        assert!(
+            findings.iter().any(|f| f.rule_id == rule),
+            "expected rule `{rule}` in SARIF for `{label}`, found rules: {found_rules:?}"
+        );
+    }
+    for &forbid in forbidden_rules {
+        assert!(
+            findings.iter().all(|f| f.rule_id != forbid),
+            "unexpected forbidden rule `{forbid}` in SARIF for `{label}`, found rules: {found_rules:?}"
+        );
+    }
+    if !required_snippets.is_empty() {
+        let matched_text: String = findings
+            .iter()
+            .filter(|f| required_rules.is_empty() || required_rules.contains(&f.rule_id.as_str()))
+            .map(|f| f.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        for &snippet in required_snippets {
+            assert!(
+                matched_text.contains(snippet),
+                "expected snippet `{snippet}` in matched SARIF findings ({required_rules:?}) for `{label}`, got:\n{matched_text}"
+            );
+        }
+    }
+}
+
+fn assert_sarif_rule_basis(label: &str, report_dir: &Path, rule: &str, expected_basis: &str) {
+    let findings = load_sarif_findings(report_dir);
+    let matched: Vec<&SarifFinding> = findings.iter().filter(|f| f.rule_id == rule).collect();
+    assert!(
+        !matched.is_empty(),
+        "expected rule `{rule}` in SARIF for `{label}`"
+    );
+    for f in matched {
+        assert_eq!(
+            f.basis, expected_basis,
+            "expected verificationBasis `{expected_basis}` for rule `{rule}` in `{label}`, got `{}`",
+            f.basis
+        );
+    }
+}
+
 fn rustc_sysroot_bin() -> PathBuf {
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -153,14 +282,21 @@ fn end_to_end_regression_suite() {
     std::fs::create_dir_all(&shared_target).expect("failed to create shared target dir");
     std::fs::create_dir_all(&out_root).expect("failed to create output root dir");
 
-    // 1. Sync deadlocks (-m deadlock, expect bugs > 0)
-    for pkg in [
-        "intra",
-        "inter",
-        "conflict-inter",
-        "lock-closure",
-        "async-deadlock",
-    ] {
+    // 1. Sync deadlocks (-m deadlock, strict rule + target location/symbol assertions)
+    let sync_deadlocks: [(&str, &[&str], &[&str], &[&str]); 6] = [
+        ("intra", &["PN004"], &[], &["src/main.rs"]),
+        ("inter", &["PN004"], &[], &["src/main.rs"]),
+        ("conflict-inter", &["PN001"], &[], &["src/main.rs"]),
+        ("lock-closure", &["PN001"], &[], &["src/main.rs"]),
+        ("async-deadlock", &["PN001"], &[], &["task1", "task2"]),
+        (
+            "condvar-closure",
+            &["PN001", "PN005"],
+            &["PN004"],
+            &["src/main.rs"],
+        ),
+    ];
+    for (pkg, req_rules, forbid_rules, req_snippets) in sync_deadlocks {
         let res = run_bench_case(
             &repo_root,
             &pn_bin,
@@ -177,6 +313,7 @@ fn end_to_end_regression_suite() {
             res.bug_count > 0,
             "expected deadlock bugs > 0 for `{pkg}`, got 0"
         );
+        assert_sarif_rules(pkg, &res.report_dir, req_rules, forbid_rules, req_snippets);
     }
 
     // 2. Sync non-deadlocks (-m deadlock, expect bugs == 0)
@@ -206,7 +343,7 @@ fn end_to_end_regression_suite() {
         );
     }
 
-    // 3. Data races (-m datarace, expect bugs > 0)
+    // 3. Data races (-m datarace, expect PN010 formal Petri-net findings)
     for pkg in ["unsafe-write-read", "unsafe-write-write"] {
         let res = run_bench_case(
             &repo_root,
@@ -224,6 +361,8 @@ fn end_to_end_regression_suite() {
             res.bug_count > 0,
             "expected data-race bugs > 0 for `{pkg}`, got 0"
         );
+        assert_sarif_rules(pkg, &res.report_dir, &["PN010"], &[], &["src/main.rs"]);
+        assert_sarif_rule_basis(pkg, &res.report_dir, "PN010", "petri_net_model_check");
     }
 
     let res_rr = run_bench_case(
@@ -244,7 +383,7 @@ fn end_to_end_regression_suite() {
         res_rr.bug_count
     );
 
-    // 4. Atomicity violations (-m atomic, expect bugs > 0)
+    // 4. Atomicity violations (-m atomic, expect PN020 static pattern lint findings)
     for pkg in [
         "av1-load-store-store",
         "av2-store-store-load",
@@ -267,6 +406,8 @@ fn end_to_end_regression_suite() {
             res.bug_count > 0,
             "expected atomicity violation bugs > 0 for `{pkg}`, got 0"
         );
+        assert_sarif_rules(pkg, &res.report_dir, &["PN020"], &[], &["src/main.rs"]);
+        assert_sarif_rule_basis(pkg, &res.report_dir, "PN020", "static_pattern_lint");
     }
 
     // 5. Tokio async ecosystem suite
@@ -285,6 +426,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res.bug_count > 0,
         "expected bugs > 0 for `tokio-mutex-deadlock`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-mutex-deadlock",
+        &res.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res = run_bench_case(
@@ -321,6 +469,13 @@ fn end_to_end_regression_suite() {
         res.bug_count > 0,
         "expected bugs > 0 for `tokio-notify-lost-wakeup`, got 0"
     );
+    assert_sarif_rules(
+        "tokio-notify-lost-wakeup",
+        &res.report_dir,
+        &["PN005"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res = run_bench_case(
         &repo_root,
@@ -337,6 +492,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res.bug_count > 0,
         "expected bugs > 0 for `tokio-mpsc-bounded-deadlock`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-mpsc-bounded-deadlock",
+        &res.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res_dl = run_bench_case(
@@ -373,6 +535,13 @@ fn end_to_end_regression_suite() {
         res_async.bug_count > 0,
         "expected async hazard bug > 0 for `tokio-sync-lock-across-await` under `-m async`, got 0"
     );
+    assert_sarif_rules(
+        "tokio-sync-lock-across-await-async",
+        &res_async.report_dir,
+        &["PN040"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_sel_ok = run_bench_case(
         &repo_root,
@@ -408,6 +577,13 @@ fn end_to_end_regression_suite() {
         res_sel_unsafe.bug_count > 0,
         "expected cancel-safety bugs > 0 for `tokio-select-cancel-unsafe` under `-m async`, got 0"
     );
+    assert_sarif_rules(
+        "tokio-select-cancel-unsafe",
+        &res_sel_unsafe.report_dir,
+        &["PN042"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_blk_async = run_bench_case(
         &repo_root,
@@ -424,6 +600,19 @@ fn end_to_end_regression_suite() {
     assert!(
         res_blk_async.bug_count > 0,
         "expected blocking-in-async bugs > 0 for `tokio-blocking-sleep-in-async` under `-m async`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-blocking-sleep-in-async",
+        &res_blk_async.report_dir,
+        &["PN043"],
+        &[],
+        &["src/main.rs"],
+    );
+    assert_sarif_rule_basis(
+        "tokio-blocking-sleep-in-async",
+        &res_blk_async.report_dir,
+        "PN043",
+        "static_pattern_lint",
     );
 
     let res_orphan_dl = run_bench_case(
@@ -442,6 +631,13 @@ fn end_to_end_regression_suite() {
         res_orphan_dl.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-orphan-sender-hang` under `-m deadlock`, got 0"
     );
+    assert_sarif_rules(
+        "tokio-orphan-sender-hang-dl",
+        &res_orphan_dl.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_orphan_async = run_bench_case(
         &repo_root,
@@ -458,6 +654,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res_orphan_async.bug_count > 0,
         "expected async shutdown-hang bugs > 0 for `tokio-orphan-sender-hang` under `-m async`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-orphan-sender-hang-async",
+        &res_orphan_async.report_dir,
+        &["PN044"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res_sel_dl = run_bench_case(
@@ -476,6 +679,13 @@ fn end_to_end_regression_suite() {
         res_sel_dl.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-select-branch-deadlock`, got 0"
     );
+    assert_sarif_rules(
+        "tokio-select-branch-deadlock",
+        &res_sel_dl.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_cross_dl = run_bench_case(
         &repo_root,
@@ -492,6 +702,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res_cross_dl.bug_count > 0,
         "expected deadlock bugs > 0 for `cross-domain-thread-task-deadlock`, got 0"
+    );
+    assert_sarif_rules(
+        "cross-domain-thread-task-deadlock",
+        &res_cross_dl.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res_cross_ok = run_bench_case(
@@ -528,6 +745,13 @@ fn end_to_end_regression_suite() {
         res_timer_ok_default.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-timer-order-ok` without --timer-order, got 0"
     );
+    assert_sarif_rules(
+        "tokio-timer-order-ok-default",
+        &res_timer_ok_default.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_timer_ok_ordered = run_bench_case(
         &repo_root,
@@ -563,6 +787,13 @@ fn end_to_end_regression_suite() {
         res_timer_dl.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-timer-order-deadlock` with --timer-order, got 0"
     );
+    assert_sarif_rules(
+        "tokio-timer-order-deadlock",
+        &res_timer_dl.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_rw_sandwich = run_bench_case(
         &repo_root,
@@ -579,6 +810,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res_rw_sandwich.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-rwlock-writer-sandwich-deadlock`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-rwlock-writer-sandwich-deadlock",
+        &res_rw_sandwich.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res_custom_drop = run_bench_case(
@@ -597,6 +835,13 @@ fn end_to_end_regression_suite() {
         res_custom_drop.bug_count > 0,
         "expected deadlock bugs > 0 for `custom-drop-lock-deadlock`, got 0"
     );
+    assert_sarif_rules(
+        "custom-drop-lock-deadlock",
+        &res_custom_drop.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_indirect = run_bench_case(
         &repo_root,
@@ -614,6 +859,13 @@ fn end_to_end_regression_suite() {
         res_indirect.bug_count > 0,
         "expected deadlock bugs > 0 for `fn-ptr-indirect-deadlock`, got 0"
     );
+    assert_sarif_rules(
+        "fn-ptr-indirect-deadlock",
+        &res_indirect.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
+    );
 
     let res_loop_mpsc = run_bench_case(
         &repo_root,
@@ -630,6 +882,13 @@ fn end_to_end_regression_suite() {
     assert!(
         res_loop_mpsc.bug_count > 0,
         "expected deadlock bugs > 0 for `tokio-loop-bounded-mpsc-deadlock`, got 0"
+    );
+    assert_sarif_rules(
+        "tokio-loop-bounded-mpsc-deadlock",
+        &res_loop_mpsc.report_dir,
+        &["PN001"],
+        &[],
+        &["src/main.rs"],
     );
 
     let res_enum_cegar = run_bench_case(
@@ -684,6 +943,13 @@ fn end_to_end_regression_suite() {
     assert!(
         spec_intra.bug_count > 0,
         "expected spec violation on `intra` for `INV: !deadlocked`, got 0"
+    );
+    assert_sarif_rules(
+        "intra-spec",
+        &spec_intra.report_dir,
+        &["PN050"],
+        &[],
+        &["src/main.rs"],
     );
 
     let html_path = spec_intra.report_dir.join("report.html");
@@ -753,6 +1019,13 @@ fn end_to_end_regression_suite() {
         res_ws_default.bug_count > 0,
         "expected cross-crate deadlock bugs > 0 under default Workspace scope, got 0"
     );
+    assert_sarif_rules(
+        "workspace-deadlock-default",
+        &res_ws_default.report_dir,
+        &["PN001"],
+        &[],
+        &["store/src/lib.rs", "ga#", "gb#"],
+    );
 
     let res_ws_local = run_bench_case(
         &repo_root,
@@ -788,6 +1061,13 @@ fn end_to_end_regression_suite() {
         res_ws_explicit.bug_count > 0,
         "expected cross-crate deadlock bugs > 0 under `--expand-scope local --expand-crates ws-store`, got 0"
     );
+    assert_sarif_rules(
+        "workspace-deadlock-explicit",
+        &res_ws_explicit.report_dir,
+        &["PN001"],
+        &[],
+        &["store/src/lib.rs", "ga#", "gb#"],
+    );
 
     let res_ws_blacklisted = run_bench_case(
         &repo_root,
@@ -807,265 +1087,173 @@ fn end_to_end_regression_suite() {
         res_ws_blacklisted.bug_count
     );
 
-    // 8. Two-stage library audit for standalone `lib` crates & workspace-lib exclusion
-    let res_lib_dl_auto = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/deadlock-lib",
-        "deadlock-lib",
-        "lib-audit-deadlock-auto",
-        "deadlock",
-        "",
-    );
-    assert!(
-        res_lib_dl_auto.bug_count >= 2,
-        "expected at least 2 findings (AB-BA + PN004 reentrant) under auto lib-audit, got {}",
-        res_lib_dl_auto.bug_count
-    );
-    let lib_dl_txt = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.txt"))
-        .expect("read lib-audit deadlock report.txt");
-    assert!(
-        lib_dl_txt.contains("PN004"),
-        "expected PN004 double-lock finding in deadlock-lib report:\n{lib_dl_txt}"
-    );
-    assert!(
-        lib_dl_txt.contains("PN001") || lib_dl_txt.contains("PN002"),
-        "expected PN001/PN002 AB-BA deadlock finding in deadlock-lib report:\n{lib_dl_txt}"
-    );
-    assert!(
-        !lib_dl_txt.contains("ExclusivePair::mut_xy") && !lib_dl_txt.contains("ExclusivePair::mut_yx"),
-        "borrow-incompatible &mut self methods must not produce cross-method deadlock:\n{lib_dl_txt}"
-    );
-    let lib_html = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.html"))
-        .expect("read lib-audit report.html");
-    assert!(
-        !lib_html.contains("http://") && !lib_html.contains("https://"),
-        "lib-audit report.html must remain 100% offline self-contained"
-    );
-    let lib_sarif = std::fs::read_to_string(res_lib_dl_auto.report_dir.join("report.sarif"))
-        .expect("read lib-audit report.sarif");
-    let lib_sarif_json: serde_json::Value =
-        serde_json::from_str(&lib_sarif).expect("valid lib-audit report.sarif");
-    assert_eq!(lib_sarif_json["version"], "2.1.0");
+    let _ = std::fs::remove_dir_all(&out_root);
+}
 
-    let res_lib_dl_off = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/deadlock-lib",
-        "deadlock-lib",
-        "lib-audit-deadlock-disabled",
-        "deadlock",
-        "--no-lib-audit",
-    );
-    assert_eq!(
-        res_lib_dl_off.bug_count, 0,
-        "expected 0 findings under `--no-lib-audit`, got {}",
-        res_lib_dl_off.bug_count
-    );
+#[test]
+fn entry_fn_required_negative_and_example_suite() {
+    let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
+    let path_env = augmented_path();
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_entry_gate_target");
+    let src_root = std::env::temp_dir().join("conc_bug_dect_entry_gate_src");
+    let out_root = std::env::temp_dir().join("conc_bug_dect_entry_gate_out");
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+    std::fs::create_dir_all(&shared_target).expect("create shared target dir");
+    std::fs::create_dir_all(src_root.join("src")).expect("create src dir");
+    std::fs::create_dir_all(src_root.join("examples")).expect("create examples dir");
+    std::fs::create_dir_all(&out_root).expect("create out root");
 
-    let res_lib_atomic = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/atomic-lib",
-        "atomic-lib",
-        "lib-audit-atomic-auto",
-        "atomic",
-        "",
-    );
-    assert!(
-        res_lib_atomic.bug_count > 0,
-        "expected PN020 atomicity violation in `atomic-lib`, got 0"
-    );
-    let lib_atom_txt = std::fs::read_to_string(res_lib_atomic.report_dir.join("report.txt"))
-        .expect("read lib-audit atomic report.txt");
-    assert!(
-        lib_atom_txt.contains("PN020"),
-        "expected PN020 in atomic-lib report:\n{lib_atom_txt}"
-    );
+    let manifest = src_root.join("Cargo.toml");
+    std::fs::write(
+        &manifest,
+        r#"[package]
+name = "entry-gate-lib"
+version = "0.1.0"
+edition = "2021"
 
-    let res_ws_lib_skip = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/workspace-deadlock",
-        "ws-store",
-        "workspace-lib-auto-skipped",
-        "deadlock",
-        "",
-    );
-    assert_eq!(
-        res_ws_lib_skip.bug_count, 0,
-        "workspace member lib `ws-store` must NOT auto-enable lib-audit, got {} findings",
-        res_ws_lib_skip.bug_count
-    );
+[workspace]
+"#,
+    )
+    .expect("write Cargo.toml");
 
-    let res_ws_lib_explicit = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/workspace-deadlock",
-        "ws-store",
-        "workspace-lib-explicit-audit",
-        "deadlock",
-        "--lib-audit",
-    );
-    assert!(
-        res_ws_lib_explicit.bug_count > 0,
-        "explicit `--lib-audit` on workspace lib `ws-store` should detect DualStore AB-BA deadlock"
-    );
+    std::fs::write(
+        src_root.join("src/lib.rs"),
+        r#"use std::sync::Mutex;
 
-    // 9. Polymorphic generic library MIR supplement + `--tests` / `--example` harness targets
-    let res_gen_poly_dl = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/generic-lib",
-        "generic-lib",
-        "lib-audit-generic-poly-deadlock",
-        "deadlock",
-        "",
-    );
-    assert!(
-        res_gen_poly_dl.bug_count > 0,
-        "expected polymorphic GenericBank<T>/GenericBank<U> AB-BA deadlock, got 0"
-    );
-    let gen_dl_txt = std::fs::read_to_string(res_gen_poly_dl.report_dir.join("report.txt"))
-        .expect("read generic-lib deadlock report.txt");
-    assert!(
-        gen_dl_txt.contains("PN001") || gen_dl_txt.contains("PN002"),
-        "expected PN001/PN002 on GenericBank<T>:\n{gen_dl_txt}"
-    );
+pub struct DualLock {
+    a: Mutex<i32>,
+    b: Mutex<i32>,
+}
 
-    let res_gen_poly_atom = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/generic-lib",
-        "generic-lib",
-        "lib-audit-generic-poly-atomic",
-        "atomic",
-        "",
-    );
-    assert!(
-        res_gen_poly_atom.bug_count > 0,
-        "expected polymorphic GenericCounter<T> PN020 atomicity violation, got 0"
-    );
-    let gen_atom_txt = std::fs::read_to_string(res_gen_poly_atom.report_dir.join("report.txt"))
-        .expect("read generic-lib atomic report.txt");
-    assert!(
-        gen_atom_txt.contains("PN020"),
-        "expected PN020 on GenericCounter<T>:\n{gen_atom_txt}"
-    );
+impl DualLock {
+    pub fn new() -> Self {
+        Self {
+            a: Mutex::new(0),
+            b: Mutex::new(0),
+        }
+    }
 
-    let res_gen_poly_off = run_bench_case(
-        &repo_root,
-        &pn_bin,
-        &shared_target,
-        &out_root,
-        &path_env,
-        "bench/lib-audit/generic-lib",
-        "generic-lib",
-        "lib-audit-generic-poly-disabled",
-        "deadlock",
-        "--no-polymorphic-lib",
-    );
-    assert_eq!(
-        res_gen_poly_off.bug_count, 0,
-        "expected 0 findings on pure generic library under `--no-polymorphic-lib`, got {}",
-        res_gen_poly_off.bug_count
-    );
+    pub fn lock_ab(&self) {
+        let _ga = self.a.lock().unwrap();
+        let _gb = self.b.lock().unwrap();
+    }
 
-    // 9b. `--tests` unit & integration test harness verification
-    let gen_manifest = repo_root.join("bench/lib-audit/generic-lib/Cargo.toml");
-    let tests_out_base = out_root.join("lib-audit-generic-tests");
-    std::fs::create_dir_all(&tests_out_base).expect("create tests_out_base");
-    let _ = Command::new("cargo")
-        .args(["clean", "-p", "generic-lib", "--manifest-path"])
-        .arg(&gen_manifest)
-        .env("CARGO_TARGET_DIR", &shared_target)
-        .env("PATH", &path_env)
-        .output();
-    let tests_flags = format!(
-        "-p generic-lib --tests -m deadlock --pn-analysis-dir {}",
-        to_forward_slashes(&tests_out_base)
+    pub fn lock_ba(&self) {
+        let _gb = self.b.lock().unwrap();
+        let _ga = self.a.lock().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DualLock;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn test_abba_deadlock() {
+        let d = Arc::new(DualLock::new());
+        let d1 = Arc::clone(&d);
+        let t1 = thread::spawn(move || d1.lock_ab());
+        let d2 = Arc::clone(&d);
+        let t2 = thread::spawn(move || d2.lock_ba());
+        let _ = t1.join();
+        let _ = t2.join();
+    }
+}
+"#,
+    )
+    .expect("write src/lib.rs");
+
+    std::fs::write(
+        src_root.join("examples/demo_deadlock.rs"),
+        r#"use entry_gate_lib::DualLock;
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let d = Arc::new(DualLock::new());
+    let d1 = Arc::clone(&d);
+    let t1 = thread::spawn(move || d1.lock_ab());
+    let d2 = Arc::clone(&d);
+    let t2 = thread::spawn(move || d2.lock_ba());
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+    )
+    .expect("write examples/demo_deadlock.rs");
+
+    // 1. Standalone library crate (no `fn main()`) MUST be skipped cleanly with no report.
+    let lib_out = out_root.join("lib-only");
+    std::fs::create_dir_all(&lib_out).expect("create lib_out");
+    let lib_flags = format!(
+        "-p entry-gate-lib -m deadlock --pn-analysis-dir {}",
+        to_forward_slashes(&lib_out)
     );
-    let tests_out = Command::new("cargo")
-        .args(["test", "--no-run", "--manifest-path"])
-        .arg(&gen_manifest)
+    let lib_run = Command::new("cargo")
+        .args(["build", "--lib", "--manifest-path"])
+        .arg(&manifest)
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("RUSTC_WRAPPER", &pn_bin)
-        .env("PN_FLAGS", &tests_flags)
+        .env("PN_FLAGS", &lib_flags)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run cargo build --lib under pn");
+    assert!(
+        lib_run.status.success(),
+        "cargo build --lib should succeed cleanly when skipped:\nstderr:\n{}",
+        String::from_utf8_lossy(&lib_run.stderr)
+    );
+    assert!(
+        !lib_out.join("entry-gate-lib/report.txt").exists(),
+        "library crate without fn main() must NOT emit a report"
+    );
+
+    // 2. Test harness (`cargo test --no-run`) MUST be skipped cleanly with no report.
+    let test_out = out_root.join("test-harness");
+    std::fs::create_dir_all(&test_out).expect("create test_out");
+    let test_flags = format!(
+        "-p entry-gate-lib -m deadlock --pn-analysis-dir {}",
+        to_forward_slashes(&test_out)
+    );
+    let test_run = Command::new("cargo")
+        .args(["test", "--no-run", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("RUSTC_WRAPPER", &pn_bin)
+        .env("PN_FLAGS", &test_flags)
         .env("PATH", &path_env)
         .output()
         .expect("run cargo test --no-run under pn");
     assert!(
-        tests_out.status.success(),
-        "cargo test --no-run failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&tests_out.stdout),
-        String::from_utf8_lossy(&tests_out.stderr)
+        test_run.status.success(),
+        "cargo test --no-run should succeed cleanly when skipped:\nstderr:\n{}",
+        String::from_utf8_lossy(&test_run.stderr)
     );
-    let unit_test_txt =
-        std::fs::read_to_string(tests_out_base.join("generic-lib/report.txt")).unwrap_or_else(|e| {
-            panic!(
-                "missing unit-test report.txt: {e}\nstderr:\n{}",
-                String::from_utf8_lossy(&tests_out.stderr)
-            )
-        });
     assert!(
-        unit_test_txt.contains("PN004"),
-        "expected PN004 from monomorphized closure unit test:\n{unit_test_txt}"
-    );
-    let it_test_txt =
-        std::fs::read_to_string(tests_out_base.join("it_generic/report.txt")).unwrap_or_else(|e| {
-            panic!(
-                "missing integration-test report.txt: {e}\nstderr:\n{}",
-                String::from_utf8_lossy(&tests_out.stderr)
-            )
-        });
-    assert!(
-        it_test_txt.contains("PN001") || it_test_txt.contains("PN002"),
-        "expected PN001/PN002 from integration test `it_generic`:\n{it_test_txt}"
-    );
-    eprintln!(
-        "[regression] {:<38} mode=deadlock -> Bug count: unit={} it={}",
-        "lib-audit-generic-tests",
-        parse_bug_count(&unit_test_txt).unwrap_or(0),
-        parse_bug_count(&it_test_txt).unwrap_or(0)
+        !test_out.join("entry-gate-lib/report.txt").exists(),
+        "#[test] harness must NOT emit a report"
     );
 
-    // 9c. `--example demo_deadlock` target verification
-    let ex_out_base = out_root.join("lib-audit-generic-example");
-    std::fs::create_dir_all(&ex_out_base).expect("create ex_out_base");
+    // 3. Executable example binary (`--example demo_deadlock`, has `fn main()`) MUST be analyzed
+    //    and expand into its package library (`entry_gate_lib`) to detect the AB-BA deadlock.
     let _ = Command::new("cargo")
-        .args(["clean", "-p", "generic-lib", "--manifest-path"])
-        .arg(&gen_manifest)
+        .args(["clean", "-p", "entry-gate-lib", "--manifest-path"])
+        .arg(&manifest)
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("PATH", &path_env)
         .output();
+    let ex_out = out_root.join("example-bin");
+    std::fs::create_dir_all(&ex_out).expect("create ex_out");
     let ex_flags = format!(
-        "-p generic-lib --example demo_deadlock -m deadlock --pn-analysis-dir {}",
-        to_forward_slashes(&ex_out_base)
+        "-p entry-gate-lib --example demo_deadlock -m deadlock --pn-analysis-dir {}",
+        to_forward_slashes(&ex_out)
     );
-    let ex_out = Command::new("cargo")
+    let ex_run = Command::new("cargo")
         .args(["build", "--example", "demo_deadlock", "--manifest-path"])
-        .arg(&gen_manifest)
+        .arg(&manifest)
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("RUSTC_WRAPPER", &pn_bin)
         .env("PN_FLAGS", &ex_flags)
@@ -1073,28 +1261,22 @@ fn end_to_end_regression_suite() {
         .output()
         .expect("run cargo build --example demo_deadlock under pn");
     assert!(
-        ex_out.status.success(),
+        ex_run.status.success(),
         "cargo build --example demo_deadlock failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&ex_out.stdout),
-        String::from_utf8_lossy(&ex_out.stderr)
+        String::from_utf8_lossy(&ex_run.stdout),
+        String::from_utf8_lossy(&ex_run.stderr)
     );
-    let ex_txt =
-        std::fs::read_to_string(ex_out_base.join("demo_deadlock/report.txt")).unwrap_or_else(|e| {
-            panic!(
-                "missing example report.txt: {e}\nstderr:\n{}",
-                String::from_utf8_lossy(&ex_out.stderr)
-            )
-        });
-    assert!(
-        ex_txt.contains("PN001") || ex_txt.contains("PN002"),
-        "expected PN001/PN002 from example `demo_deadlock`:\n{ex_txt}"
+    let ex_report_dir = ex_out.join("demo_deadlock");
+    assert_sarif_rules(
+        "entry-gate-example-demo-deadlock",
+        &ex_report_dir,
+        &["PN001"],
+        &[],
+        &["examples/demo_deadlock.rs", "src/lib.rs", "_ga#", "_gb#"],
     );
-    eprintln!(
-        "[regression] {:<38} mode=deadlock -> Bug count: {}",
-        "lib-audit-generic-example",
-        parse_bug_count(&ex_txt).unwrap_or(0)
-    );
+    eprintln!("[entry-gate] lib=skipped, test-harness=skipped, example=PN001 OK");
 
+    let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
 }
 
@@ -1497,10 +1679,12 @@ fn main() {
                 assert_eq!(summary["metrics"]["static_lint_findings_count"].as_u64().unwrap_or(99), 0);
             }
             "condvar-notify-one-lost-wakeup-bug" => {
-                assert!(
-                    bug_count >= 1
-                        && (report_txt.contains("PN001") || report_txt.contains("PN005")),
-                    "expected PN001/PN005 lost wakeup for ephemeral Condvar::notify_one:\n{report_txt}"
+                assert_sarif_rules(
+                    name,
+                    &report_dir,
+                    &["PN005"],
+                    &["PN004"],
+                    &["src/main.rs"],
                 );
                 assert!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(0) >= 1);
             }
