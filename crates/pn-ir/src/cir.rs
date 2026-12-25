@@ -1,18 +1,223 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use lasso::Spur;
 use roaring::RoaringBitmap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::db::{AtomicOrd, SourceAnchorId};
 
-/// Compiler-independent alias identifier (mirrors `AliasId` in `src/memory/pointsto.rs`).
+/// High-bit tag distinguishing a compiler-assigned `CoroutineSavedLocal` slot
+/// from plain struct/tuple/closure-upvar field indices (`0, 1, 2, ...`).
+pub const COROUTINE_SAVED_FIELD_TAG: u32 = 0x8000_0000;
+
+/// Maximum projection depth retained on an inline `Copy` [`AliasPath`],
+/// matching PTA's `FIELD_DEPTH_CAP`.
+pub const ALIAS_PATH_CAP: usize = 16;
+
+/// Single compiler-independent projection step in an [`AliasPath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AliasProj {
+    /// Struct, tuple, enum-variant, or closure-upvar field index.
+    Field(u32),
+    /// Statically known constant array element index (`< CONST_INDEX_CAP`).
+    ConstIndex(u32),
+    /// Dynamic or slice element index (soundly intersects every `ConstIndex(k)`).
+    Index,
+    /// Explicit pointer/reference dereference beyond the initial access deref
+    /// (e.g. `(**pp).field` or `(*((*self).0)).field`).
+    Deref,
+    /// Local coroutine-state saved guard/permit slot (never queried as a PTA field).
+    CoroutineSlot(u32),
+    /// Trailing sentinel emitted only when a single MIR place exceeds `ALIAS_PATH_CAP`;
+    /// soundly overlaps any deeper suffix.
+    Truncated,
+}
+
+/// Inline, `Copy` access-path projection suffix (zero heap allocation).
+///
+/// Serializes cleanly as a JSON array of [`AliasProj`] (omitted on [`AliasKey`]
+/// when empty).
+#[derive(Clone, Copy)]
+pub struct AliasPath {
+    len: u8,
+    elems: [AliasProj; ALIAS_PATH_CAP],
+}
+
+impl Default for AliasPath {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl AliasPath {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        elems: [AliasProj::Index; ALIAS_PATH_CAP],
+    };
+
+    pub const fn new() -> Self {
+        Self::EMPTY
+    }
+
+    pub const fn single(elem: AliasProj) -> Self {
+        let mut elems = [AliasProj::Index; ALIAS_PATH_CAP];
+        elems[0] = elem;
+        Self { len: 1, elems }
+    }
+
+    pub fn from_slice(slice: &[AliasProj]) -> Self {
+        let mut path = Self::EMPTY;
+        for &elem in slice {
+            path.push(elem);
+        }
+        path
+    }
+
+    pub fn push(&mut self, elem: AliasProj) {
+        let len = self.len as usize;
+        if len < ALIAS_PATH_CAP {
+            self.elems[len] = elem;
+            self.len += 1;
+        } else {
+            self.elems[ALIAS_PATH_CAP - 1] = AliasProj::Truncated;
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[AliasProj] {
+        &self.elems[..self.len as usize]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn has_coroutine_slot(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|e| matches!(e, AliasProj::CoroutineSlot(_)))
+    }
+
+    /// Returns `true` if two access paths on the same base object could refer to
+    /// overlapping memory locations.
+    pub fn may_overlap(&self, other: &AliasPath) -> bool {
+        if self.has_coroutine_slot() || other.has_coroutine_slot() {
+            return self == other;
+        }
+        for (&ea, &eb) in self.as_slice().iter().zip(other.as_slice().iter()) {
+            match (ea, eb) {
+                (AliasProj::Truncated, _) | (_, AliasProj::Truncated) => return true,
+                (AliasProj::Field(f1), AliasProj::Field(f2)) => {
+                    if f1 != f2 {
+                        return false;
+                    }
+                }
+                (AliasProj::ConstIndex(i), AliasProj::ConstIndex(j)) => {
+                    if i != j {
+                        return false;
+                    }
+                }
+                (AliasProj::Index, AliasProj::ConstIndex(_))
+                | (AliasProj::ConstIndex(_), AliasProj::Index)
+                | (AliasProj::Index, AliasProj::Index)
+                | (AliasProj::Deref, AliasProj::Deref) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `self` is strictly broader than `other` (every concrete
+    /// location matched by `other` is also matched by `self`, e.g. `[]` vs `[Field(0)]`,
+    /// `[Index]` vs `[ConstIndex(0)]`, or `[Field(0), Truncated]` vs `[Field(0), Field(1)]`).
+    pub fn is_more_general_than(&self, other: &AliasPath) -> bool {
+        if self == other || !self.may_overlap(other) {
+            return false;
+        }
+        let a = self.as_slice();
+        let b = other.as_slice();
+        for (&ea, &eb) in a.iter().zip(b.iter()) {
+            match (ea, eb) {
+                (AliasProj::Truncated, _) => return true,
+                (_, AliasProj::Truncated) => return false,
+                (x, y) if x == y => {}
+                (AliasProj::Index, AliasProj::ConstIndex(_)) => {}
+                _ => return false,
+            }
+        }
+        a.len() <= b.len()
+    }
+}
+
+impl fmt::Debug for AliasPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl PartialEq for AliasPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for AliasPath {}
+
+impl PartialOrd for AliasPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AliasPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl Hash for AliasPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Serialize for AliasPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AliasPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let elems: Vec<AliasProj> = Vec::deserialize(deserializer)?;
+        Ok(Self::from_slice(&elems))
+    }
+}
+
+/// Compiler-independent identifier for an on-demand synchronization-primitive
+/// memory access or local guard/permit slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AliasKey {
     pub func_id: u32,
     pub local: u32,
-    pub field: Option<u32>,
-    pub array_idx: Option<u64>,
+    /// Ordered access-path projection suffix (fields and array/slice indices).
+    /// Empty for a bare local.
+    #[serde(default, skip_serializing_if = "AliasPath::is_empty")]
+    pub proj: AliasPath,
+    /// Optional MIR basic block of the use site when `local` is flow-sensitively
+    /// SSA-split in PTA (e.g. a reassigned `&Mutex<T>` passed directly without a
+    /// reborrow temporary). `None` for single-def locals and local guard slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_bb: Option<u32>,
 }
 
 impl AliasKey {
@@ -20,17 +225,55 @@ impl AliasKey {
         Self {
             func_id,
             local,
-            field: None,
-            array_idx: None,
+            proj: AliasPath::EMPTY,
+            site_bb: None,
         }
     }
 
+    /// Construct an `AliasKey` carrying an optional single field or encoded
+    /// coroutine-saved-local slot (`COROUTINE_SAVED_FIELD_TAG | saved_local`).
     pub const fn with_field(func_id: u32, local: u32, field: Option<u32>) -> Self {
+        let proj = match field {
+            None => AliasPath::EMPTY,
+            Some(f) if (f & COROUTINE_SAVED_FIELD_TAG) != 0 => {
+                AliasPath::single(AliasProj::CoroutineSlot(f & !COROUTINE_SAVED_FIELD_TAG))
+            }
+            Some(f) => AliasPath::single(AliasProj::Field(f)),
+        };
         Self {
             func_id,
             local,
-            field,
-            array_idx: None,
+            proj,
+            site_bb: None,
+        }
+    }
+
+    pub const fn with_proj(func_id: u32, local: u32, proj: AliasPath) -> Self {
+        Self {
+            func_id,
+            local,
+            proj,
+            site_bb: None,
+        }
+    }
+
+    pub const fn with_site(mut self, bb: u32) -> Self {
+        self.site_bb = Some(bb);
+        self
+    }
+
+    #[inline]
+    pub fn has_coroutine_slot(&self) -> bool {
+        self.proj.has_coroutine_slot()
+    }
+
+    /// Compact numeric tag for diagnostic/place-name formatting of guard slots.
+    pub fn slot_tag(&self) -> u32 {
+        match self.proj.as_slice().first().copied() {
+            Some(AliasProj::Field(f)) => f,
+            Some(AliasProj::CoroutineSlot(s)) => COROUTINE_SAVED_FIELD_TAG | s,
+            Some(AliasProj::ConstIndex(i)) => i,
+            _ => 0,
         }
     }
 }
@@ -99,39 +342,42 @@ impl PointsToIndex {
     }
 
     pub fn may_alias(&self, a: &AliasKey, b: &AliasKey, conservative_on_empty: bool) -> bool {
-        if a.func_id == b.func_id && a.local == b.local {
-            match (a.field, b.field) {
-                (Some(f1), Some(f2)) if f1 != f2 => return false,
-                _ => {}
-            }
-            match (a.array_idx, b.array_idx) {
-                (Some(i), Some(j)) if i != j => return false,
-                (Some(_), Some(_)) | (None, None) => return true,
-                _ => return conservative_on_empty,
-            }
-        }
-
-        if let (Some(pa), Some(pb)) = (self.points_to.get(a), self.points_to.get(b)) {
+        let pa = self.points_to.get(a);
+        let pb = self.points_to.get(b);
+        if let (Some(pa), Some(pb)) = (pa, pb) {
             if !pa.is_disjoint(pb) {
                 return true;
             }
+            // Two distinct SSA use sites of the same reassigned local with
+            // identical access paths and disjoint solved points-to bitmaps must
+            // stay separated. Requiring `a.proj == b.proj` ensures whole-object
+            // vs field accesses (`{O}` vs `{O.0}`) at different basic blocks are
+            // never unsoundly treated as disjoint SSA versions.
+            if a.func_id == b.func_id
+                && a.local == b.local
+                && a.proj == b.proj
+                && a.site_bb.is_some()
+                && b.site_bb.is_some()
+                && a.site_bb != b.site_bb
+            {
+                return false;
+            }
+        }
+
+        if a.func_id == b.func_id && a.local == b.local {
+            return a.proj.may_overlap(&b.proj);
         }
 
         if let (Some(ga), Some(gb)) = (
             self.type_param_groups.get(a),
             self.type_param_groups.get(b),
-        ) {
-            if ga == gb {
-                match (a.field, b.field) {
-                    (Some(f1), Some(f2)) if f1 != f2 => {}
-                    _ => return true,
-                }
-            }
+        ) && ga == gb
+            && a.proj.may_overlap(&b.proj)
+        {
+            return true;
         }
 
-        if conservative_on_empty
-            && (!self.points_to.contains_key(a) || !self.points_to.contains_key(b))
-        {
+        if conservative_on_empty && (pa.is_none() || pb.is_none()) {
             return true;
         }
         false

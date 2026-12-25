@@ -13,7 +13,7 @@ use rustc_span::{Span, Symbol};
 
 /// High-bit tag distinguishing a compiler-assigned `CoroutineSavedLocal` index
 /// from plain closure/coroutine environment upvar indices (`0, 1, 2, ...`).
-pub const COROUTINE_SAVED_FIELD_TAG: u32 = 0x8000_0000;
+pub use pn_ir::COROUTINE_SAVED_FIELD_TAG;
 
 #[inline]
 pub const fn encode_saved_local(saved_local: CoroutineSavedLocal) -> u32 {

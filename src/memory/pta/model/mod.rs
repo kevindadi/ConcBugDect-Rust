@@ -144,6 +144,7 @@ impl ModelRegistry {
             models: vec![
                 Box::new(arc_rc::CloneModel),
                 Box::new(arc_rc::ArcRcDerefModel),
+                Box::new(index::RangeIndexModel),
                 Box::new(index::IndexModel),
                 Box::new(atomic::AtomicPtrStoreModel),
                 Box::new(atomic::AtomicPtrLoadModel),

@@ -72,9 +72,10 @@ use crate::frontend::coroutine_layout::{
     CoroutineLayoutResolver, CoroutinePlaceSlot, decode_saved_local, encode_saved_local,
 };
 use crate::frontend::crate_scope::{CrateExpansionPolicy, should_ignore_function};
-use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name};
+use crate::frontend::mir_utils::{AtomicApi, atomic_api_from_name, place_to_alias_path};
 use crate::memory::alias_engine::AliasEngine;
 use crate::memory::pointsto::AliasId;
+use crate::memory::pta::builder::{compute_const_usize_locals, compute_ssa_eligible_locals};
 use crate::options::Options;
 use crate::util::{format_name, has_pn_attribute};
 
@@ -95,7 +96,7 @@ pub fn extract_mir_cir<'tcx>(
         inst_by_func_id.insert(idx.index() as u32, *node.instance());
     }
 
-    let reachable = compute_reachable_instances(tcx, callgraph, options);
+    let reachable = compute_reachable_instances(tcx, callgraph, options, expansion_policy);
     let detected_channel_bounds =
         detect_mpsc_bound(tcx, callgraph, reachable.as_ref(), expansion_policy);
 
@@ -140,6 +141,7 @@ pub fn extract_mir_cir<'tcx>(
 
     let mut funcs = Vec::new();
     let mut all_alias_keys: Vec<AliasKey> = Vec::new();
+    let mut shared_mem_alias_keys: FxHashSet<AliasKey> = FxHashSet::default();
     let mut embedded_specs: Vec<(Spur, String, SourceAnchorId)> = Vec::new();
 
     for (node_idx, instance) in translated_nodes {
@@ -166,13 +168,19 @@ pub fn extract_mir_cir<'tcx>(
             detected_channel_bounds,
             options.config.effective_cycle_policy(),
             key_api_regex,
+            expansion_policy,
             &mut db,
             &mut all_alias_keys,
+            &mut shared_mem_alias_keys,
         );
         funcs.push(cir_func);
     }
 
-    let pts = alias_engine.export_points_to_index(&all_alias_keys, &inst_by_func_id);
+    let pts = alias_engine.export_points_to_index(
+        &all_alias_keys,
+        &shared_mem_alias_keys,
+        &inst_by_func_id,
+    );
 
     let prog = CirProgram {
         crate_name: options.crate_name.clone(),
@@ -201,6 +209,7 @@ fn compute_reachable_instances<'tcx>(
     tcx: TyCtxt<'tcx>,
     callgraph: &CallGraph<'tcx>,
     options: &Options,
+    expansion_policy: &CrateExpansionPolicy,
 ) -> Option<FxHashSet<InstanceId>> {
     if !options.config.entry_reachable {
         return None;
@@ -218,7 +227,7 @@ fn compute_reachable_instances<'tcx>(
                 continue;
             }
             let body = tcx.instance_mir(instance.def);
-            let mut blocking = BlockingCollector::new(inst_id, instance, body, tcx);
+            let mut blocking = BlockingCollector::new(inst_id, instance, body, tcx, expansion_policy);
             blocking.analyze();
             if !blocking.lockguards.is_empty() || !blocking.condvars.is_empty() {
                 roots.insert(inst_id);
@@ -439,13 +448,17 @@ fn extract_single_func<'tcx>(
     detected_channel_bounds: DetectedChannelBounds,
     cycle_policy: CycleRetentionPolicy,
     key_api_regex: &KeyApiRegex,
+    expansion_policy: &CrateExpansionPolicy,
     db: &mut DiagnosticDb,
     all_alias_keys: &mut Vec<AliasKey>,
+    shared_mem_alias_keys: &mut FxHashSet<AliasKey>,
 ) -> CirFunc {
     let def_id = instance.def_id();
     let def_path = db.intern(&tcx.def_path_str(def_id));
     let is_coroutine = tcx.is_coroutine(def_id);
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+    let ssa_eligible_locals = compute_ssa_eligible_locals(tcx, body, instance, typing_env);
+    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
 
     // Map local -> source variable name from MIR debug info.
     let mut local_var_names: FxHashMap<Local, Spur> = FxHashMap::default();
@@ -459,7 +472,7 @@ fn extract_single_func<'tcx>(
     }
 
     // Collect sync blocking primitives via existing proven BlockingCollector.
-    let mut blocking = BlockingCollector::new(instance_id, &instance, body, tcx);
+    let mut blocking = BlockingCollector::new(instance_id, &instance, body, tcx, expansion_policy);
     blocking.analyze();
 
     // Track local copies/refs for JoinHandle Vecs and receiver/future/guard forwarding.
@@ -521,8 +534,9 @@ fn extract_single_func<'tcx>(
             let receiver = blocking.lock_objects.get(&guard_id).map(|a| to_alias_key(*a));
             if let Some(rk) = receiver {
                 all_alias_keys.push(rk);
+            } else {
+                all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             }
-            all_alias_keys.push(AliasKey::new(func_id, local.as_u32()));
             tag = Some(PrimitiveLocalTag::LockGuard {
                 kind,
                 receiver,
@@ -603,12 +617,12 @@ fn extract_single_func<'tcx>(
             let receiver = blocking.lock_objects.get(gid).map(|a| to_alias_key(*a));
             if let Some(rk) = receiver {
                 all_alias_keys.push(rk);
+            } else {
+                let fallback_gk = AliasKey::with_field(func_id, gid.local.as_u32(), gid.field);
+                if !fallback_gk.has_coroutine_slot() {
+                    all_alias_keys.push(fallback_gk);
+                }
             }
-            all_alias_keys.push(AliasKey::with_field(
-                func_id,
-                gid.local.as_u32(),
-                gid.field,
-            ));
             let sl_meta = gid.field.and_then(|f| saved_local_meta.get(&f).copied());
             let var_name = sl_meta
                 .and_then(|(v, _)| v)
@@ -898,9 +912,6 @@ fn extract_single_func<'tcx>(
                             if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
                                 condvar_wait_results.insert(dest.local);
                             }
-                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
-                                condvar_wait_results.insert(dest.local);
-                            }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
@@ -1048,7 +1059,6 @@ fn extract_single_func<'tcx>(
                                     None
                                 };
                                 let rk = AliasKey::new(func_id, destination.local.as_u32());
-                                all_alias_keys.push(rk);
                                 future_origins.insert(
                                     dest_slot,
                                     FutureState {
@@ -1098,7 +1108,6 @@ fn extract_single_func<'tcx>(
                                     });
                                 let duration_ns = if tick_ord == 0 { Some(0) } else { period_ns };
                                 let rk = AliasKey::new(func_id, destination.local.as_u32());
-                                all_alias_keys.push(rk);
                                 future_origins.insert(
                                     dest_slot,
                                     FutureState {
@@ -1135,7 +1144,6 @@ fn extract_single_func<'tcx>(
                                     }
                                 });
                                 let rk = AliasKey::new(func_id, destination.local.as_u32());
-                                all_alias_keys.push(rk);
                                 future_origins.insert(
                                     dest_slot,
                                     FutureState {
@@ -1169,10 +1177,17 @@ fn extract_single_func<'tcx>(
                                 if let Some(recv_p) =
                                     args.get(recv_arg_idx).and_then(|a| a.node.place())
                                 {
-                                    let recv_key = resolve_receiver_key(
+                                    let recv_key = place_alias_key(
+                                        tcx,
+                                        body,
+                                        instance,
+                                        typing_env,
                                         func_id,
-                                        recv_p,
-                                        &local_copy_source,
+                                        &recv_p,
+                                        bb_idx.as_u32(),
+                                        &ssa_eligible_locals,
+                                        &const_usize_locals,
+                                        expansion_policy,
                                     );
                                     all_alias_keys.push(recv_key);
                                     let mut pair_key =
@@ -1489,28 +1504,28 @@ fn extract_single_func<'tcx>(
                         intern_span(tcx, db, def_id, stmt.source_info.span, local_var_names.get(&dest.local).copied());
                     for ev in shared_mem_registry.recognize_assign(
                         tcx,
+                        instance,
+                        typing_env,
                         body,
                         dest,
                         rvalue,
                         &raw_ptr_locals,
+                        &const_usize_locals,
+                        expansion_policy,
                     ) {
-                        let ty_name = match ev.ty_name {
-                            Some(t) => db.intern(&t),
-                            None => db.intern(&format!("{:?}", body.local_decls[ev.local].ty)),
-                        };
-                        let ak = AliasKey::new(func_id, ev.local.as_u32());
-                        if ev.track_as_shared_local {
-                            interior_mut_shared_locals.insert(ev.local);
-                            any_concurrent = true;
-                        }
-                        all_alias_keys.push(ak);
-                        ops.push(CirStmtOp::SharedMemAccess {
-                            alias: ak,
-                            is_write: ev.is_write,
-                            ty_name,
-                            bb: bb_id,
-                            anchor: stmt_anchor,
-                        });
+                        emit_shared_mem_event(
+                            body,
+                            func_id,
+                            bb_id,
+                            ev,
+                            stmt_anchor,
+                            db,
+                            &mut interior_mut_shared_locals,
+                            all_alias_keys,
+                            shared_mem_alias_keys,
+                            &mut any_concurrent,
+                            &mut ops,
+                        );
                     }
                 }
             }
@@ -1535,9 +1550,12 @@ fn extract_single_func<'tcx>(
                 is_coroutine,
                 coro_layout.as_ref(),
                 key_api_regex,
+                expansion_policy,
                 &blocking,
                 &local_ref_source,
                 &local_copy_source,
+                &ssa_eligible_locals,
+                &const_usize_locals,
                 &select_out_discr_locals,
                 &future_origins,
                 &tuple_branch_durations,
@@ -1563,6 +1581,7 @@ fn extract_single_func<'tcx>(
                 &shared_mem_registry,
                 &mut interior_mut_shared_locals,
                 all_alias_keys,
+                shared_mem_alias_keys,
                 &mut any_concurrent,
             )
         };
@@ -2738,9 +2757,12 @@ fn lower_mir_terminator<'tcx>(
     is_coroutine: bool,
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
     key_api_regex: &KeyApiRegex,
+    expansion_policy: &CrateExpansionPolicy,
     blocking: &BlockingCollector<'_, '_, 'tcx>,
     local_ref_source: &FxHashMap<Local, Local>,
     local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
+    ssa_eligible_locals: &FxHashSet<Local>,
+    const_usize_locals: &FxHashMap<Local, u32>,
     select_out_discr_locals: &FxHashSet<Local>,
     future_origins: &FxHashMap<PlaceSlot, FutureState>,
     tuple_branch_durations: &FxHashMap<PlaceSlot, Vec<Option<u64>>>,
@@ -2766,6 +2788,7 @@ fn lower_mir_terminator<'tcx>(
     shared_mem_registry: &crate::frontend::shared_mem::SharedMemRecognizerRegistry<'tcx>,
     interior_mut_shared_locals: &mut FxHashSet<Local>,
     all_alias_keys: &mut Vec<AliasKey>,
+    shared_mem_alias_keys: &mut FxHashSet<AliasKey>,
     any_concurrent: &mut bool,
 ) -> CirTerminator {
     let def_id = instance.def_id();
@@ -3070,23 +3093,19 @@ fn lower_mir_terminator<'tcx>(
                     args,
                     destination,
                 ) {
-                    let ty_name = match ev.ty_name {
-                        Some(t) => db.intern(&t),
-                        None => db.intern(&format!("{:?}", body.local_decls[ev.local].ty)),
-                    };
-                    let ak = AliasKey::new(func_id, ev.local.as_u32());
-                    if ev.track_as_shared_local {
-                        interior_mut_shared_locals.insert(ev.local);
-                        *any_concurrent = true;
-                    }
-                    all_alias_keys.push(ak);
-                    ops.push(CirStmtOp::SharedMemAccess {
-                        alias: ak,
-                        is_write: ev.is_write,
-                        ty_name,
-                        bb: bb_idx.as_u32(),
+                    emit_shared_mem_event(
+                        body,
+                        func_id,
+                        bb_idx.as_u32(),
+                        ev,
                         anchor,
-                    });
+                        db,
+                        interior_mut_shared_locals,
+                        all_alias_keys,
+                        shared_mem_alias_keys,
+                        any_concurrent,
+                        ops,
+                    );
                 }
             }
 
@@ -3272,7 +3291,18 @@ fn lower_mir_terminator<'tcx>(
                         ..
                     }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
                     {
-                        let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        let ck = place_alias_key(
+                            tcx,
+                            body,
+                            *instance,
+                            call_typing_env,
+                            func_id,
+                            &arg0,
+                            bb_idx.as_u32(),
+                            ssa_eligible_locals,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         all_alias_keys.push(ck);
                         *any_concurrent = true;
                         return CirTerminator::ChannelClose {
@@ -3299,7 +3329,18 @@ fn lower_mir_terminator<'tcx>(
                         ..
                     }) = classify_channel_local(tcx, db, peel_refs(raw_arg_ty), DetectedChannelBounds::default())
                     {
-                        let ck = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        let ck = place_alias_key(
+                            tcx,
+                            body,
+                            *instance,
+                            call_typing_env,
+                            func_id,
+                            &arg0,
+                            bb_idx.as_u32(),
+                            ssa_eligible_locals,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         all_alias_keys.push(ck);
                         *any_concurrent = true;
                         return CirTerminator::ChannelClone {
@@ -3340,7 +3381,6 @@ fn lower_mir_terminator<'tcx>(
                                     .copied()
                                     .unwrap_or(raw_slot);
                                 let gk = AliasKey::with_field(func_id, g_local.as_u32(), g_field);
-                                all_alias_keys.push(gk);
                                 all_alias_keys.push(fo.receiver);
                                 tokio_guards.insert((g_local, g_field), (lk, fo.receiver));
                                 return CirTerminator::LockAcquire {
@@ -3362,7 +3402,6 @@ fn lower_mir_terminator<'tcx>(
                                     .copied()
                                     .unwrap_or(raw_slot);
                                 let pk = AliasKey::with_field(func_id, p_local.as_u32(), p_field);
-                                all_alias_keys.push(pk);
                                 all_alias_keys.push(fo.receiver);
                                 sem_permits.insert((p_local, p_field), (permits, fo.receiver));
                                 return CirTerminator::SemaphoreAcquire {
@@ -3467,7 +3506,18 @@ fn lower_mir_terminator<'tcx>(
             if callee_def_path.contains("tokio::sync::Notify") {
                 if callee_def_path.ends_with("::notify_one") {
                     if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                        let nk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        let nk = place_alias_key(
+                            tcx,
+                            body,
+                            *instance,
+                            call_typing_env,
+                            func_id,
+                            &arg0,
+                            bb_idx.as_u32(),
+                            ssa_eligible_locals,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         all_alias_keys.push(nk);
                         *any_concurrent = true;
                         return CirTerminator::TokioNotifySignal {
@@ -3479,7 +3529,18 @@ fn lower_mir_terminator<'tcx>(
                     }
                 } else if callee_def_path.ends_with("::notify_waiters") {
                     if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                        let nk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                        let nk = place_alias_key(
+                            tcx,
+                            body,
+                            *instance,
+                            call_typing_env,
+                            func_id,
+                            &arg0,
+                            bb_idx.as_u32(),
+                            ssa_eligible_locals,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         all_alias_keys.push(nk);
                         *any_concurrent = true;
                         return CirTerminator::TokioNotifySignal {
@@ -3497,7 +3558,18 @@ fn lower_mir_terminator<'tcx>(
                 || key_api_regex.condvar_notify.is_match(&callee_fmt)
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    let ck = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
                     all_alias_keys.push(ck);
                     *any_concurrent = true;
                     return CirTerminator::CondvarNotify {
@@ -3514,7 +3586,18 @@ fn lower_mir_terminator<'tcx>(
                     args.first().and_then(|a| a.node.place()),
                     args.get(1).and_then(|a| a.node.place()),
                 ) {
-                    let ck = AliasKey::new(func_id, cv.local.as_u32());
+                    let ck = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &cv,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
                     // `std::sync::Condvar::wait` takes `guard` by value, whereas
                     // `parking_lot::Condvar::wait` takes `&mut guard` (a MIR ref temp).
                     // Peel copy/ref chains to recover the registered LockGuard local.
@@ -3539,7 +3622,6 @@ fn lower_mir_terminator<'tcx>(
                     }
                     let gk = AliasKey::with_field(func_id, guard_local.as_u32(), guard_field);
                     all_alias_keys.push(ck);
-                    all_alias_keys.push(gk);
                     *any_concurrent = true;
                     return CirTerminator::CondvarWait {
                         condvar_key: ck,
@@ -3557,7 +3639,18 @@ fn lower_mir_terminator<'tcx>(
                 && !callee_def_path.contains("tokio::")
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let bk = resolve_receiver_key(func_id, arg0, local_copy_source);
+                    let bk = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
                     all_alias_keys.push(bk);
                     let mut cur = arg0.local;
                     let mut parties = barrier_init_parties.get(&cur).copied();
@@ -3588,7 +3681,18 @@ fn lower_mir_terminator<'tcx>(
                 && !callee_def_path.contains("FnOnce::call_once")
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let ok = resolve_receiver_key(func_id, arg0, local_copy_source);
+                    let ok = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
                     all_alias_keys.push(ok);
                     let init_func = args
                         .get(1)
@@ -3913,7 +4017,18 @@ fn lower_mir_terminator<'tcx>(
                         || callee_fmt.contains("::atomic::")
                         || is_atomic_ty(tcx, arg0_ty)
                     {
-                        let ak = AliasKey::new(func_id, arg0.local.as_u32());
+                        let ak = place_alias_key(
+                            tcx,
+                            body,
+                            *instance,
+                            call_typing_env,
+                            func_id,
+                            &arg0,
+                            bb_idx.as_u32(),
+                            ssa_eligible_locals,
+                            const_usize_locals,
+                            expansion_policy,
+                        );
                         all_alias_keys.push(ak);
                         *any_concurrent = true;
                         let ord_idx = match api {
@@ -4035,12 +4150,7 @@ fn lower_mir_terminator<'tcx>(
 }
 
 fn to_alias_key(a: AliasId) -> AliasKey {
-    AliasKey {
-        func_id: a.instance_id.index() as u32,
-        local: a.local.as_u32(),
-        field: a.field,
-        array_idx: a.array_index,
-    }
+    a.to_alias_key()
 }
 
 fn place_field<'tcx>(place: &Place<'tcx>) -> Option<u32> {
@@ -4048,6 +4158,69 @@ fn place_field<'tcx>(place: &Place<'tcx>) -> Option<u32> {
         ProjectionElem::Field(f, _) => Some(f.as_u32()),
         _ => None,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_alias_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    func_id: u32,
+    place: &Place<'tcx>,
+    bb_id: u32,
+    ssa_eligible_locals: &FxHashSet<Local>,
+    const_usize_locals: &FxHashMap<Local, u32>,
+    expansion_policy: &CrateExpansionPolicy,
+) -> AliasKey {
+    let proj = place_to_alias_path(
+        tcx,
+        body,
+        instance,
+        typing_env,
+        place,
+        const_usize_locals,
+        expansion_policy,
+    );
+    let mut key = AliasKey::with_proj(func_id, place.local.as_u32(), proj);
+    if ssa_eligible_locals.contains(&place.local) {
+        key = key.with_site(bb_id);
+    }
+    key
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_shared_mem_event<'tcx>(
+    body: &Body<'tcx>,
+    func_id: u32,
+    bb_id: u32,
+    ev: crate::frontend::shared_mem::SharedMemEvent,
+    anchor: SourceAnchorId,
+    db: &mut DiagnosticDb,
+    interior_mut_shared_locals: &mut FxHashSet<Local>,
+    all_alias_keys: &mut Vec<AliasKey>,
+    shared_mem_alias_keys: &mut FxHashSet<AliasKey>,
+    any_concurrent: &mut bool,
+    ops: &mut Vec<CirStmtOp>,
+) {
+    let ty_name = match ev.ty_name {
+        Some(t) => db.intern(&t),
+        None => db.intern(&format!("{:?}", body.local_decls[ev.local].ty)),
+    };
+    if ev.track_as_shared_local {
+        interior_mut_shared_locals.insert(ev.local);
+        *any_concurrent = true;
+    }
+    let ak = AliasKey::with_proj(func_id, ev.local.as_u32(), ev.proj);
+    all_alias_keys.push(ak);
+    shared_mem_alias_keys.insert(ak);
+    ops.push(CirStmtOp::SharedMemAccess {
+        alias: ak,
+        is_write: ev.is_write,
+        ty_name,
+        bb: bb_id,
+        anchor,
+    });
 }
 
 fn map_sync_lock_kind(ty: &LockGuardTy<'_>) -> LockKind {
@@ -4062,24 +4235,6 @@ fn map_sync_lock_kind(ty: &LockGuardTy<'_>) -> LockKind {
         LockGuardTy::SpinRead(_) => LockKind::SpinRwLockRead,
         LockGuardTy::SpinWrite(_) => LockKind::SpinRwLockWrite,
     }
-}
-
-fn resolve_receiver_key<'tcx>(
-    func_id: u32,
-    place: Place<'tcx>,
-    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
-) -> AliasKey {
-    let mut cur = place.local;
-    let mut field = place_field(&place);
-    for _ in 0..8 {
-        if let Some(&(src, f)) = local_copy_source.get(&cur) {
-            field = field.or(f);
-            cur = src;
-        } else {
-            break;
-        }
-    }
-    AliasKey::with_field(func_id, cur.as_u32(), field)
 }
 
 fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind, usize)> {

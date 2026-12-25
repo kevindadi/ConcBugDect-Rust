@@ -24,31 +24,96 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
         let mut condvars = Vec::new();
         let mut barriers = Vec::new();
         let mut onces = Vec::new();
+        let mut seen_cv = rustc_hash::FxHashSet::default();
+        let mut seen_bar = rustc_hash::FxHashSet::default();
+        let mut seen_once = rustc_hash::FxHashSet::default();
 
         for func in &prog.funcs {
             for local in &func.locals {
                 match &local.tag {
                     Some(PrimitiveLocalTag::Condvar) => {
-                        condvars.push((
-                            AliasKey::new(func.id, local.idx),
-                            local.var_name,
-                            local.anchor,
-                        ));
+                        let ck = AliasKey::new(func.id, local.idx);
+                        if seen_cv.insert(ck) {
+                            condvars.push((ck, local.var_name, local.anchor));
+                        }
                     }
                     Some(PrimitiveLocalTag::Barrier { parties }) => {
-                        barriers.push((
-                            AliasKey::new(func.id, local.idx),
-                            *parties,
-                            local.var_name,
-                            local.anchor,
-                        ));
+                        let bk = AliasKey::new(func.id, local.idx);
+                        if seen_bar.insert(bk) {
+                            barriers.push((bk, *parties, local.var_name, local.anchor));
+                        }
                     }
                     Some(PrimitiveLocalTag::OnceCell) => {
-                        onces.push((
-                            AliasKey::new(func.id, local.idx),
-                            local.var_name,
-                            local.anchor,
-                        ));
+                        let ok = AliasKey::new(func.id, local.idx);
+                        if seen_once.insert(ok) {
+                            onces.push((ok, local.var_name, local.anchor));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for blk in &func.blocks {
+                match &blk.term {
+                    CirTerminator::CondvarWait {
+                        condvar_key,
+                        anchor,
+                        ..
+                    }
+                    | CirTerminator::CondvarNotify {
+                        condvar_key,
+                        anchor,
+                        ..
+                    } => {
+                        if seen_cv.insert(*condvar_key) {
+                            let var_name = func
+                                .locals
+                                .get(condvar_key.local as usize)
+                                .and_then(|l| l.var_name);
+                            condvars.push((*condvar_key, var_name, *anchor));
+                        }
+                    }
+                    CirTerminator::BarrierWait {
+                        barrier_key,
+                        parties,
+                        anchor,
+                        ..
+                    } => {
+                        if seen_bar.insert(*barrier_key) {
+                            let var_name = func
+                                .locals
+                                .get(barrier_key.local as usize)
+                                .and_then(|l| l.var_name);
+                            barriers.push((*barrier_key, Some(*parties), var_name, *anchor));
+                        }
+                    }
+                    CirTerminator::OnceCall {
+                        once_key, anchor, ..
+                    } => {
+                        if seen_once.insert(*once_key) {
+                            let var_name = func
+                                .locals
+                                .get(once_key.local as usize)
+                                .and_then(|l| l.var_name);
+                            onces.push((*once_key, var_name, *anchor));
+                        }
+                    }
+                    CirTerminator::AsyncCombinator {
+                        branches, anchor, ..
+                    } => {
+                        for br in branches {
+                            if let pn_ir::CirSelectBranch::BarrierWait {
+                                barrier_key,
+                                parties,
+                            } = br
+                                && seen_bar.insert(*barrier_key)
+                            {
+                                let var_name = func
+                                    .locals
+                                    .get(barrier_key.local as usize)
+                                    .and_then(|l| l.var_name);
+                                barriers.push((*barrier_key, Some(*parties), var_name, *anchor));
+                            }
+                        }
                     }
                     _ => {}
                 }

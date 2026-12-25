@@ -287,6 +287,7 @@ pub fn build_body<'a, 'tcx>(
     model_cache: &mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &mut FxHashMap<DefId, Rc<str>>,
     unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    ssa_term_ver: &mut FxHashMap<(u32, u32, u32), u32>,
 ) -> Vec<PendingCall<'tcx>> {
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
     let mut next_temp = u32::try_from(body.local_decls.len())
@@ -362,6 +363,15 @@ pub fn build_body<'a, 'tcx>(
                 builder.process_assignment(place, rvalue, ssa_def);
                 if let Some(new_ver) = ssa_def {
                     builder.cur_ssa.insert(place.local.as_u32(), new_ver);
+                }
+            }
+        }
+        if !ssa_plan.eligible.is_empty() {
+            for &local in &ssa_plan.eligible {
+                if let Some(&ver) = builder.cur_ssa.get(&local)
+                    && ver != local
+                {
+                    ssa_term_ver.insert((func, local, bb_u32), ver);
                 }
             }
         }
@@ -565,7 +575,7 @@ fn compute_ssa_cfg_plan(input: &SsaCfgInput, next_temp: &mut u32) -> SsaPlan {
 /// Discover non-param, non-address-taken single-definition `usize` constant
 /// locals (`< CONST_INDEX_CAP`) so fixed-size array MIR indexing (`arr[_idx]`
 /// where `_idx = const 0usize`) resolves to `ProjKind::ConstIndex(k)`.
-fn compute_const_usize_locals<'tcx>(
+pub(crate) fn compute_const_usize_locals<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -627,6 +637,26 @@ fn compute_const_usize_locals<'tcx>(
     const_val
         .into_iter()
         .filter(|(local, _)| !disqualified.contains(local) && def_count.get(local) == Some(&1))
+        .collect()
+}
+
+/// Discover the exact set of non-param, non-address-taken `Ref`/`RawPtr`
+/// locals with `>= 2` whole-local definitions that PTA's intra-procedural SSA
+/// splits across basic blocks. Shared with the MIR frontend so `site_bb` is
+/// attached exclusively to locals that PTA actually SSA-splits.
+pub(crate) fn compute_ssa_eligible_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    caller: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+) -> FxHashSet<rustc_middle::mir::Local> {
+    let mut dummy_temp = u32::try_from(body.local_decls.len())
+        .unwrap_or(1_000_000)
+        .max(1_000_000);
+    let plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut dummy_temp);
+    plan.eligible
+        .into_iter()
+        .map(rustc_middle::mir::Local::from_u32)
         .collect()
 }
 
@@ -863,12 +893,6 @@ struct ConstraintBuilder<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
-    /// Convert a rustc MIR projection into the rustc-free [`ProjKind`] slice the
-    /// place walk consumes. Fixed-size arrays qualifying under the shared
-    /// `const_indexable_array_len` predicate use `ConstIndex(k)` for constant
-    /// offsets; slices, larger/high-fanout arrays, and dynamic indices use
-    /// `Index` (which soundly intersects `ConstIndex` children in the solver).
-    /// `Subslice` preserves slice dimensionality and is a projection no-op.
     fn extend_path_with(&mut self, base: FieldPath, suffix: FieldPath) -> FieldPath {
         let elems: Vec<ProjElem> = self.arena.path(suffix).to_vec();
         let mut p = base;
@@ -884,6 +908,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         self.cur_ssa.get(&local).copied().unwrap_or(local)
     }
 
+    /// Convert a rustc MIR projection into the rustc-free [`ProjKind`] slice the
+    /// place walk consumes. Fixed-size arrays qualifying under the shared
+    /// `const_indexable_array_len` predicate use `ConstIndex(k)` for constant
+    /// offsets; slices, larger/high-fanout arrays, and dynamic indices use
+    /// `Index` (which soundly intersects `ConstIndex` children in the solver).
+    /// `Subslice` preserves slice dimensionality and is a projection no-op.
     fn place_proj_kinds(&self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
         let mut out: SmallVec<[ProjKind; 4]> = SmallVec::new();
         for (base, elem) in place.iter_projections() {

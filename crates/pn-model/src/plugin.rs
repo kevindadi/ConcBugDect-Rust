@@ -934,7 +934,7 @@ fn prepare_select_cancellable_resources(
                                         unit.index(),
                                         res_id.index(),
                                         guard_key.local,
-                                        guard_key.field.unwrap_or(0)
+                                        guard_key.slot_tag()
                                     ),
                                     PlaceRoleKind::HeldGuard { unit, res: res_id },
                                     0,
@@ -2704,7 +2704,7 @@ fn register_multi_guard_held_entry(
                     unit.index(),
                     res_id.index(),
                     guard_key.local,
-                    guard_key.field.unwrap_or(0)
+                    guard_key.slot_tag()
                 )
             } else {
                 format!(
@@ -2713,7 +2713,7 @@ fn register_multi_guard_held_entry(
                     res_id.index(),
                     guard_key.func_id,
                     guard_key.local,
-                    guard_key.field.unwrap_or(0)
+                    guard_key.slot_tag()
                 )
             };
             let held_p = net.add_place(

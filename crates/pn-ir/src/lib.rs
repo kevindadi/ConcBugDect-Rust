@@ -9,9 +9,10 @@ pub mod warning;
 pub use lasso::Spur;
 
 pub use cir::{
-    AliasKey, AtomicOpKind, ChannelEndpoint, ChannelKind, CirBlock, CirCoroutineDropVariant,
-    CirDropRelease, CirFunc, CirLocal, CirPredicateDecl, CirProgram, CirSelectBranch, CirStmtOp,
-    CirTerminator, FutureAcquireKind, LockKind, PointsToIndex, PrimitiveLocalTag, SpawnKind,
+    ALIAS_PATH_CAP, AliasKey, AliasPath, AliasProj, AtomicOpKind, COROUTINE_SAVED_FIELD_TAG,
+    ChannelEndpoint, ChannelKind, CirBlock, CirCoroutineDropVariant, CirDropRelease, CirFunc,
+    CirLocal, CirPredicateDecl, CirProgram, CirSelectBranch, CirStmtOp, CirTerminator,
+    FutureAcquireKind, LockKind, PointsToIndex, PrimitiveLocalTag, SpawnKind,
 };
 pub use db::{
     AtomicOrd, DiagnosticDb, DiagnosticSnapshot, ExecUnitDecl, ExecUnitId, ExecUnitKind, FileId,
@@ -130,6 +131,72 @@ mod tests {
 
         assert!(pts.may_alias(&k_known, &k_unknown, true));
         assert!(!pts.may_alias(&k_known, &k_unknown, false));
+    }
+
+    #[test]
+    fn alias_path_overlap_and_ssa_site_disambiguation() {
+        let left_m1 = AliasPath::from_slice(&[AliasProj::Field(0), AliasProj::Field(0)]);
+        let right_m1 = AliasPath::from_slice(&[AliasProj::Field(1), AliasProj::Field(0)]);
+        let whole = AliasPath::EMPTY;
+        let arr0 = AliasPath::single(AliasProj::ConstIndex(0));
+        let arr1 = AliasPath::single(AliasProj::ConstIndex(1));
+        let arr_dyn = AliasPath::single(AliasProj::Index);
+        let coro0 = AliasPath::single(AliasProj::CoroutineSlot(0));
+        let coro1 = AliasPath::single(AliasProj::CoroutineSlot(1));
+
+        assert!(!left_m1.may_overlap(&right_m1));
+        assert!(left_m1.may_overlap(&whole));
+        assert!(!arr0.may_overlap(&arr1));
+        assert!(arr0.may_overlap(&arr_dyn));
+        assert!(arr1.may_overlap(&arr_dyn));
+        assert!(!coro0.may_overlap(&coro1));
+        assert!(!coro0.may_overlap(&AliasPath::single(AliasProj::Field(0))));
+        assert!(!whole.may_overlap(&coro0));
+        assert!(whole.is_more_general_than(&left_m1));
+        assert!(arr_dyn.is_more_general_than(&arr0));
+        assert!(!arr0.is_more_general_than(&arr_dyn));
+
+        // Paths exceeding ALIAS_PATH_CAP emit a trailing Truncated sentinel and
+        // soundly overlap any deeper suffix sharing the prefix.
+        let mut deep = AliasPath::EMPTY;
+        for i in 0..(ALIAS_PATH_CAP + 3) {
+            deep.push(AliasProj::Field(i as u32));
+        }
+        assert_eq!(deep.len(), ALIAS_PATH_CAP);
+        assert_eq!(deep.as_slice().last(), Some(&AliasProj::Truncated));
+        let mut sibling_deep = AliasPath::EMPTY;
+        for i in 0..ALIAS_PATH_CAP {
+            sibling_deep.push(AliasProj::Field(if i == ALIAS_PATH_CAP - 1 { 99 } else { i as u32 }));
+        }
+        assert!(deep.may_overlap(&sibling_deep));
+        assert!(deep.is_more_general_than(&sibling_deep));
+
+        // Distinct SSA sites of the same reassigned local stay separate when
+        // PTA produced disjoint bitmaps AND projections match, while distinct
+        // overlapping projections (`[]` vs `[Field(0)]`) stay aliased.
+        let mut pts = PointsToIndex::default();
+        let mut bm1 = roaring::RoaringBitmap::new();
+        bm1.insert(10);
+        let mut bm2 = roaring::RoaringBitmap::new();
+        bm2.insert(20);
+        let s1 = AliasKey::new(0, 3).with_site(1);
+        let s2 = AliasKey::new(0, 3).with_site(4);
+        let s2_field = AliasKey::with_field(0, 3, Some(0)).with_site(4);
+        pts.insert_points_to(s1, bm1.clone());
+        pts.insert_points_to(s2, bm2.clone());
+        pts.insert_points_to(s2_field, bm2);
+        assert!(!pts.may_alias(&s1, &s2, true));
+        assert!(pts.may_alias(&s1, &s2_field, true));
+
+        let s3 = AliasKey::new(0, 3).with_site(7);
+        pts.insert_points_to(s3, bm1);
+        assert!(pts.may_alias(&s1, &s3, true));
+
+        // JSON roundtrip preserves proj and site_bb cleanly.
+        let key = AliasKey::with_proj(2, 5, left_m1).with_site(9);
+        let json = serde_json::to_string(&key).expect("serialize AliasKey");
+        let parsed: AliasKey = serde_json::from_str(&json).expect("deserialize AliasKey");
+        assert_eq!(parsed, key);
     }
 
     #[test]

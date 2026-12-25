@@ -306,6 +306,48 @@ impl LocArena {
         Some(self.intern_loc(projected))
     }
 
+    /// Read-only projection lookup: returns the already-interned `LocId` for
+    /// `loc` extended by `suffix`, without creating or interning new locations.
+    pub fn get_projected(&self, loc: LocId, suffix: &[ProjElem]) -> Option<LocId> {
+        if suffix.is_empty() {
+            return Some(loc);
+        }
+        let base_loc = *self.locs.get(loc);
+        let base_path = match base_loc {
+            AbstractLoc::Var { path, .. }
+            | AbstractLoc::Heap { path, .. }
+            | AbstractLoc::Global { path, .. } => path,
+        };
+        let base_elems = self.paths.get(base_path);
+        if base_elems.len() + suffix.len() > FIELD_DEPTH_CAP {
+            return Some(loc);
+        }
+        let mut full = Vec::with_capacity(base_elems.len() + suffix.len());
+        full.extend_from_slice(base_elems);
+        full.extend_from_slice(suffix);
+        let new_path = self.paths.get_id(&full)?;
+        let projected = match base_loc {
+            AbstractLoc::Var {
+                ctx, func, base, ..
+            } => AbstractLoc::Var {
+                ctx,
+                func,
+                base,
+                path: new_path,
+            },
+            AbstractLoc::Heap { ctx, site, .. } => AbstractLoc::Heap {
+                ctx,
+                site,
+                path: new_path,
+            },
+            AbstractLoc::Global { def_index, .. } => AbstractLoc::Global {
+                def_index,
+                path: new_path,
+            },
+        };
+        self.locs.get_id(&projected)
+    }
+
     pub fn loc(&self, id: LocId) -> &AbstractLoc {
         self.locs.get(id)
     }

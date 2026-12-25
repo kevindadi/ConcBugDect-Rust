@@ -8763,4 +8763,85 @@ use pn_ir::{
             db.warnings()
         );
     }
+
+    #[test]
+    fn alias_unifier_separates_ssa_sites_and_nested_proj_paths() {
+        let mut pts = PointsToIndex::default();
+        let mut bm1 = RoaringBitmap::new();
+        bm1.insert(1);
+        let mut bm2 = RoaringBitmap::new();
+        bm2.insert(2);
+
+        // Two distinct SSA call sites of the same local `(0, 5)` with disjoint PTA allocs.
+        let s1 = AliasKey::new(0, 5).with_site(1);
+        let s2 = AliasKey::new(0, 5).with_site(4);
+        pts.insert_points_to(s1, bm1);
+        pts.insert_points_to(s2, bm2);
+
+        let plan = alias_unifier::resolve_alloc_resources(&[s1, s2], &pts, true);
+        assert_eq!(plan.resources.len(), 2);
+        assert_eq!(plan.candidate_resources, vec![vec![0], vec![1]]);
+
+        let mut lookup = alias_unifier::InvertedAliasLookup::default();
+        lookup.insert_resource(&plan.resources[0].alloc_ids, &[s1], 100u32, &pts);
+        lookup.insert_resource(&plan.resources[1].alloc_ids, &[s2], 200u32, &pts);
+        assert_eq!(lookup.find_matches(&s1, &pts), vec![100u32]);
+        assert_eq!(lookup.find_matches(&s2, &pts), vec![200u32]);
+        // Querying a fresh third SSA site sharing alloc 2 must NOT match site 1 via `by_local`.
+        let s3 = AliasKey::new(0, 5).with_site(9);
+        let mut bm3 = RoaringBitmap::new();
+        bm3.insert(2);
+        pts.insert_points_to(s3, bm3);
+        assert_eq!(lookup.find_matches(&s3, &pts), vec![200u32]);
+
+        // Multi-level unknown-provenance fields `self.0.0` vs `self.1.0` stay disjoint,
+        // and `ConstIndex(0)` vs `ConstIndex(1)` stay disjoint while `Index` overlaps both.
+        let empty_pts = PointsToIndex::default();
+        let left = AliasKey::with_proj(
+            0,
+            1,
+            pn_ir::AliasPath::from_slice(&[pn_ir::AliasProj::Field(0), pn_ir::AliasProj::Field(0)]),
+        );
+        let right = AliasKey::with_proj(
+            0,
+            1,
+            pn_ir::AliasPath::from_slice(&[pn_ir::AliasProj::Field(1), pn_ir::AliasProj::Field(0)]),
+        );
+        let nested_plan = alias_unifier::resolve_alloc_resources(&[left, right], &empty_pts, true);
+        assert_eq!(nested_plan.resources.len(), 2);
+
+        let arr0 = AliasKey::with_proj(0, 2, pn_ir::AliasPath::single(pn_ir::AliasProj::ConstIndex(0)));
+        let arr1 = AliasKey::with_proj(0, 2, pn_ir::AliasPath::single(pn_ir::AliasProj::ConstIndex(1)));
+        let arr_dyn = AliasKey::with_proj(0, 2, pn_ir::AliasPath::single(pn_ir::AliasProj::Index));
+        let arr_plan = alias_unifier::resolve_alloc_resources(&[arr0, arr1, arr_dyn], &empty_pts, true);
+        assert_eq!(arr_plan.resources.len(), 2);
+        assert_eq!(arr_plan.candidate_resources[0], vec![0]);
+        assert_eq!(arr_plan.candidate_resources[1], vec![1]);
+        assert_eq!(arr_plan.candidate_resources[2], vec![0, 1]);
+
+        // Whole-object `EMPTY` overlaps sibling fields `[Field(0)]` and `[Field(1)]`
+        // non-transitively in BOTH unknown-provenance fallback and `type_param_groups`.
+        let whole = AliasKey::new(0, 9);
+        let f0 = AliasKey::with_field(0, 9, Some(0));
+        let f1 = AliasKey::with_field(0, 9, Some(1));
+        let unk_plan = alias_unifier::resolve_alloc_resources(&[whole, f0, f1], &empty_pts, false);
+        assert_eq!(unk_plan.resources.len(), 2);
+        assert_eq!(unk_plan.candidate_resources[0], vec![0, 1]);
+        assert_eq!(unk_plan.candidate_resources[1], vec![0]);
+        assert_eq!(unk_plan.candidate_resources[2], vec![1]);
+
+        let mut tp_pts = PointsToIndex::default();
+        let tp_whole = AliasKey::new(1, 1);
+        let tp_f0 = AliasKey::with_field(2, 1, Some(0));
+        let tp_f1 = AliasKey::with_field(3, 1, Some(1));
+        tp_pts.insert_type_param_group(tp_whole, 42);
+        tp_pts.insert_type_param_group(tp_f0, 42);
+        tp_pts.insert_type_param_group(tp_f1, 42);
+        let tp_plan =
+            alias_unifier::resolve_alloc_resources(&[tp_whole, tp_f0, tp_f1], &tp_pts, false);
+        assert_eq!(tp_plan.resources.len(), 2);
+        assert_eq!(tp_plan.candidate_resources[0], vec![0, 1]);
+        assert_eq!(tp_plan.candidate_resources[1], vec![0]);
+        assert_eq!(tp_plan.candidate_resources[2], vec![1]);
+    }
 }

@@ -8,10 +8,15 @@ use rustc_middle::mir::{Body, Local, Operand, Rvalue, StatementKind, TerminatorK
 use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_span::Span;
 
-use crate::memory::ownership;
-use crate::memory::pointsto::AliasId;
+use pn_ir::AliasPath;
+
 use crate::frontend::callgraph::InstanceId;
 use crate::frontend::coroutine_layout::CoroutineLayoutResolver;
+use crate::frontend::crate_scope::CrateExpansionPolicy;
+use crate::frontend::mir_utils::place_to_alias_path;
+use crate::memory::ownership;
+use crate::memory::pointsto::AliasId;
+use crate::memory::pta::builder::{compute_const_usize_locals, compute_ssa_eligible_locals};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LockGuardId {
@@ -40,12 +45,7 @@ impl LockGuardId {
     }
 
     pub fn get_alias_id(&self) -> AliasId {
-        AliasId {
-            instance_id: self.instance_id,
-            local: self.local,
-            array_index: None,
-            field: self.field,
-        }
+        AliasId::from(*self)
     }
 }
 
@@ -178,75 +178,23 @@ impl<'tcx> LockGuardInfo<'tcx> {
 pub type LockGuardMap<'tcx> = FxHashMap<LockGuardId, LockGuardInfo<'tcx>>;
 
 /// How a local obtained its value, used to trace a lock guard back to the
-/// receiver of its acquiring `lock()/read()/write()` call.
-#[derive(Clone, Debug)]
-enum DefSource<'tcx> {
-    /// `dest = lock(receiver, ..)` 鈥?records the receiver place (local + optional field).
-    LockAcquire { local: Local, field: Option<u32> },
-    /// `dest = move/copy src` 鈥?stores the full source place (local + projection).
-    Forward {
+/// receiver operand of its acquiring `lock()/read()/write()` call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DefSource {
+    /// `dest = lock(receiver, ..)` — records the acquiring call's receiver place
+    /// directly so whole-program PTA (with SSA, multi-level fields, and constant
+    /// array indices) resolves the lock object without syntactic collapsing.
+    LockAcquire {
         local: Local,
-        projection: Vec<
-            rustc_middle::mir::ProjectionElem<rustc_middle::mir::Local, rustc_middle::ty::Ty<'tcx>>,
-        >,
+        proj: AliasPath,
+        site_bb: Option<u32>,
     },
-    /// `dest = &borrow(place)` 鈥?records the base local and field of the borrowed place.
-    /// Used to recover field info from expressions like `_4 = &((*_1).0: Mutex<bool>)`.
-    Borrow { base: Local, field: Option<u32> },
-}
-
-impl<'tcx> PartialEq for DefSource<'tcx> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (DefSource::Forward { local: la, .. }, DefSource::Forward { local: lb, .. }) => {
-                la == lb
-            }
-            (
-                DefSource::LockAcquire {
-                    local: la,
-                    field: fa,
-                },
-                DefSource::LockAcquire {
-                    local: lb,
-                    field: fb,
-                },
-            ) => la == lb && fa == fb,
-            (
-                DefSource::Borrow {
-                    base: ba,
-                    field: fa,
-                },
-                DefSource::Borrow {
-                    base: bb,
-                    field: fb,
-                },
-            ) => ba == bb && fa == fb,
-            _ => false,
-        }
-    }
-}
-
-impl<'tcx> Eq for DefSource<'tcx> {}
-
-impl<'tcx> std::hash::Hash for DefSource<'tcx> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            DefSource::Forward { local, .. } => {
-                0u8.hash(state);
-                local.hash(state);
-            }
-            DefSource::LockAcquire { local, field } => {
-                1u8.hash(state);
-                local.hash(state);
-                field.hash(state);
-            }
-            DefSource::Borrow { base, field } => {
-                2u8.hash(state);
-                base.hash(state);
-                field.hash(state);
-            }
-        }
-    }
+    /// `dest = move/copy src` or wrapper extract (`Result::unwrap`, `Condvar::wait`,
+    /// guard-mapping combinator) forwarding a guard local.
+    Forward { local: Local },
+    /// `dest = &guard` — only followed when `base` is itself a tracked `LockGuard`
+    /// (e.g., passing `&guard` to a re-locking wrapper).
+    Borrow { base: Local, proj: AliasPath },
 }
 
 pub struct BlockingCollector<'a, 'b, 'tcx> {
@@ -254,6 +202,7 @@ pub struct BlockingCollector<'a, 'b, 'tcx> {
     instance: &'a Instance<'tcx>,
     body: &'b Body<'tcx>,
     tcx: TyCtxt<'tcx>,
+    expansion_policy: &'a CrateExpansionPolicy,
     coro_layout: Option<CoroutineLayoutResolver<'tcx>>,
     pub lockguards: LockGuardMap<'tcx>,
     pub condvars: CondvarMap<'tcx>,
@@ -269,6 +218,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         instance: &'a Instance<'tcx>,
         body: &'b Body<'tcx>,
         tcx: TyCtxt<'tcx>,
+        expansion_policy: &'a CrateExpansionPolicy,
     ) -> Self {
         let coro_layout = CoroutineLayoutResolver::new(tcx, *instance, body);
         Self {
@@ -276,6 +226,7 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             instance,
             body,
             tcx,
+            expansion_policy,
             coro_layout,
             lockguards: Default::default(),
             condvars: Default::default(),
@@ -344,79 +295,60 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
         self.resolve_lock_objects();
     }
 
-    /// For every collected guard, walk backward through moves, smart-pointer
-    /// derefs, and `Result`/`Option` extractors to the acquiring `lock()` call
-    /// and record the receiver (the lock object). Guards whose receiver cannot be
-    /// determined are simply left out 鈥?the consumer falls back to guard
-    /// aliasing for those, preserving the previous (sound) behavior.
+    /// For every collected guard, walk backward through moves, `Result`/`Option`
+    /// extractors, and `Condvar::wait` forwards to the acquiring `lock()` call
+    /// and record its receiver operand (`arg0` place + optional SSA site bb)
+    /// directly for PTA resolution. Guards whose acquiring call cannot be found
+    /// are left out so the consumer falls back to guard aliasing.
     fn resolve_lock_objects(&mut self) {
-        // A guard local can be defined in several places: a loop-carried guard
-        // is assigned by the original `lock().unwrap()` *and* re-assigned from
-        // `Condvar::wait(...)` every iteration. A single-def map would lose the
-        // original acquire (the loop back-edge overwrites it), so we keep all
-        // definitions and resolve the first chain that reaches a receiver.
-        let mut def_source: FxHashMap<Local, Vec<DefSource<'tcx>>> = FxHashMap::default();
+        let typing_env =
+            TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id());
+        let ssa_eligible_locals =
+            compute_ssa_eligible_locals(self.tcx, self.body, *self.instance, typing_env);
+        let const_usize_locals = compute_const_usize_locals(self.tcx, self.body, typing_env);
 
-        // Defer projected wrapper/condvar-wait destinations (e.g. coroutine-state
-        // fields assigned by `Mutex::lock().unwrap()`) until `def_source` has been
-        // collected across all basic blocks, because MIR block order may place the
-        // `unwrap()` block before the defining `lock()` block.
-        let mut pending_projected: Vec<(
-            rustc_middle::mir::Place<'tcx>,
-            Local,
-            Vec<rustc_middle::mir::ProjectionElem<Local, rustc_middle::ty::Ty<'tcx>>>,
-            Span,
-        )> = Vec::new();
-        // Defer lock-acquire receiver tracing until after every basic block has
-        // contributed to `def_source`, so multi-branch receivers (`if c { &a }
-        // else { &b }`) see all defining branches regardless of block order.
-        let mut pending_lock_acquires: Vec<(
-            rustc_middle::mir::Place<'tcx>,
-            Local,
-            Option<u32>,
-            Span,
-        )> = Vec::new();
+        // Keep all definitions per local so loop-carried guards (defined by both
+        // initial `lock().unwrap()` and `Condvar::wait(...)`) preserve the original
+        // acquire chain.
+        let mut def_source: FxHashMap<Local, Vec<DefSource>> = FxHashMap::default();
 
-        for bb in self.body.basic_blocks.iter() {
+        // Defer projected guard destinations (e.g. coroutine-state fields assigned
+        // by `Mutex::lock().unwrap()`) until `def_source` covers all basic blocks.
+        let mut pending_projected: Vec<(rustc_middle::mir::Place<'tcx>, Local, Span)> = Vec::new();
+
+        for (bb_idx, bb) in self.body.basic_blocks.iter_enumerated() {
+            let bb_u32 = bb_idx.as_u32();
             for stmt in &bb.statements {
                 if let StatementKind::Assign(boxed) = &stmt.kind {
                     let (place, rvalue) = &**boxed;
                     if !place.projection.is_empty() {
                         if let Rvalue::Use(Operand::Move(src) | Operand::Copy(src), _) = rvalue {
-                            pending_projected.push((
-                                *place,
-                                src.local,
-                                src.projection.to_vec(),
-                                stmt.source_info.span,
-                            ));
+                            pending_projected.push((*place, src.local, stmt.source_info.span));
                         }
                         continue;
                     }
                     if let Rvalue::Use(Operand::Move(src) | Operand::Copy(src), _) = rvalue {
-                        // Store the full source place including projection
-                        let proj = src.projection.to_vec();
                         def_source
                             .entry(place.local)
                             .or_default()
-                            .push(DefSource::Forward {
-                                local: src.local,
-                                projection: proj,
-                            });
+                            .push(DefSource::Forward { local: src.local });
                     } else if let Rvalue::Ref(_, _, borrow) = rvalue {
-                        // Handle `_4 = &((*_1).0: Mutex<bool>)` and coroutine field borrows.
-                        // Keep raw MIR field index here because PTA indexes `LocArena` by raw MIR `Field(f)`.
-                        let base = borrow.local;
-                        let field = borrow.projection.iter().rev().find_map(|elem| {
-                            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                                Some(f.as_u32())
-                            } else {
-                                None
-                            }
-                        });
+                        let proj = place_to_alias_path(
+                            self.tcx,
+                            self.body,
+                            *self.instance,
+                            typing_env,
+                            borrow,
+                            &const_usize_locals,
+                            self.expansion_policy,
+                        );
                         def_source
                             .entry(place.local)
                             .or_default()
-                            .push(DefSource::Borrow { base, field });
+                            .push(DefSource::Borrow {
+                                base: borrow.local,
+                                proj,
+                            });
                     }
                 }
             }
@@ -429,114 +361,95 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 ..
             } = &term.kind
             {
-                let Some((def_id, substs)) = func.const_fn_def() else {
+                let Some((def_id, _substs)) = func.const_fn_def() else {
                     continue;
                 };
                 let arg0_place = args.first().and_then(|a| a.node.place());
                 if let Some(arg_place) = arg0_place {
                     let local = arg_place.local;
-                    let projection = arg_place.projection.to_vec();
-                    // Check if this is a lock acquire call
+                    let arg_proj = place_to_alias_path(
+                        self.tcx,
+                        self.body,
+                        *self.instance,
+                        typing_env,
+                        &arg_place,
+                        &const_usize_locals,
+                        self.expansion_policy,
+                    );
+                    let site_bb = ssa_eligible_locals.contains(&local).then_some(bb_u32);
+
                     if ownership::is_lock_acquire(def_id, self.tcx) {
-                        let arg_field = projection.iter().rev().find_map(|elem| {
-                            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                                Some(f.as_u32())
-                            } else {
-                                None
-                            }
-                        });
-                        pending_lock_acquires.push((
-                            *destination,
-                            local,
-                            arg_field,
-                            term.source_info.span,
-                        ));
-                    } else if ownership::is_wrapper_extract(def_id, self.tcx)
-                        || ownership::is_arc_rc_deref(def_id, substs, self.tcx)
-                        || ownership::is_arc_or_rc_clone(def_id, substs, self.tcx)
-                        || (destination.projection.is_empty()
-                            && self.lockguards.contains_key(&LockGuardId::new(
-                                self.instance_id,
-                                destination.local,
-                            )))
-                    {
                         if destination.projection.is_empty() {
-                            // `Result::unwrap()`, `Arc/Rc::deref()`, `Arc/Rc::clone()`, and any other
-                            // guard-producing call (e.g. custom `HandyRwLock::rl/wl`
-                            // wrappers) do not change which lock object a guard
-                            // protects; they only re-express the receiver through a
-                            // temporary local, so forward arg0.
                             def_source.entry(destination.local).or_default().push(
-                                DefSource::Forward {
+                                DefSource::LockAcquire {
                                     local,
-                                    projection: projection.to_vec(),
+                                    proj: arg_proj,
+                                    site_bb,
                                 },
                             );
                         } else {
-                            pending_projected.push((
-                                *destination,
+                            self.register_projected_guard(
+                                destination,
                                 local,
-                                projection.to_vec(),
+                                arg_proj,
+                                site_bb,
                                 term.source_info.span,
-                            ));
+                            );
+                        }
+                    } else if ownership::is_wrapper_extract(def_id, self.tcx) {
+                        if destination.projection.is_empty() {
+                            def_source
+                                .entry(destination.local)
+                                .or_default()
+                                .push(DefSource::Forward { local });
+                        } else {
+                            pending_projected.push((*destination, local, term.source_info.span));
                         }
                     } else if ownership::is_condvar_wait(def_id, self.tcx) {
-                        // `Condvar::wait(&self, guard)` releases the lock on
-                        // entry and re-acquires it on return, so the returned
-                        // guard protects the *same* mutex as the passed-in
-                        // guard. Forward the guard argument (arg1); arg0 is
-                        // the condvar itself.
-                        if let Some((g_local, g_proj)) = args.get(1).and_then(|a| match &a.node {
-                            rustc_middle::mir::Operand::Move(p)
-                            | rustc_middle::mir::Operand::Copy(p) => {
-                                Some((p.local, p.projection.to_vec()))
-                            }
-                            _ => None,
-                        }) {
+                        // `Condvar::wait(&self, guard)` returns a guard protecting
+                        // the same mutex as `arg1`.
+                        if let Some(g_local) = args.get(1).and_then(|a| a.node.place()).map(|p| p.local) {
                             if destination.projection.is_empty() {
-                                def_source.entry(destination.local).or_default().push(
-                                    DefSource::Forward {
-                                        local: g_local,
-                                        projection: g_proj,
-                                    },
-                                );
+                                def_source
+                                    .entry(destination.local)
+                                    .or_default()
+                                    .push(DefSource::Forward { local: g_local });
                             } else {
                                 pending_projected.push((
                                     *destination,
                                     g_local,
-                                    g_proj,
                                     term.source_info.span,
                                 ));
                             }
                         }
+                    } else if destination.projection.is_empty()
+                        && self
+                            .lockguards
+                            .contains_key(&LockGuardId::new(self.instance_id, destination.local))
+                    {
+                        // Custom guard-producing call (e.g. `HandyRwLock::rl(&self)` or
+                        // `MutexGuard::map(guard, f)`): if `arg0` is itself a guard,
+                        // forward through it to the original lock; otherwise `arg0` is
+                        // the custom lock receiver.
+                        let arg0_is_guard = self
+                            .lockguards
+                            .contains_key(&LockGuardId::new(self.instance_id, local));
+                        if arg0_is_guard {
+                            def_source
+                                .entry(destination.local)
+                                .or_default()
+                                .push(DefSource::Forward { local });
+                        } else {
+                            def_source.entry(destination.local).or_default().push(
+                                DefSource::LockAcquire {
+                                    local,
+                                    proj: arg_proj,
+                                    site_bb,
+                                },
+                            );
+                        }
                     }
                 }
-            }
-        }
-
-        // Resolve deferred lock-acquire receivers now that `def_source` covers
-        // every basic block in the body.
-        for (destination, arg_local, arg_field, span) in pending_lock_acquires {
-            let mut receiver_local = arg_local;
-            let mut receiver_field = arg_field;
-            if let Some((r_local, r_field)) = Self::trace_to_receiver(&def_source, receiver_local) {
-                receiver_local = r_local;
-                receiver_field = receiver_field.or(r_field);
-            }
-            if destination.projection.is_empty() {
-                def_source.entry(destination.local).or_default().push(
-                    DefSource::LockAcquire {
-                        local: receiver_local,
-                        field: receiver_field,
-                    },
-                );
-            } else {
-                self.register_projected_guard(
-                    &destination,
-                    receiver_local,
-                    receiver_field,
-                    span,
-                );
             }
         }
 
@@ -547,26 +460,21 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             if guard_id.field.is_some() {
                 continue;
             }
-            if let Some((local, field)) = Self::resolve_guard_receiver(
+            if let Some((local, proj, site_bb)) = Self::resolve_guard_receiver(
                 &def_source,
                 &self.lockguards,
                 self.instance_id,
                 guard_id.local,
                 &mut FxHashSet::default(),
             ) {
-                let alias_id = AliasId {
-                    instance_id: self.instance_id,
-                    local,
-                    array_index: None,
-                    field,
-                };
+                let alias_id = AliasId::with_proj(self.instance_id, local, proj).with_site(site_bb);
                 self.lock_objects.insert(guard_id, alias_id);
             }
         }
 
         // Resolve projected wrapper/condvar-wait guard destinations now that
         // `def_source` covers every basic block in the body.
-        for (dest_place, src_local, src_proj, span) in pending_projected {
+        for (dest_place, src_local, span) in pending_projected {
             let resolved_slot = self
                 .coro_layout
                 .as_ref()
@@ -579,30 +487,27 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                 _ => crate::util::safe_instantiate_mir_ty(
                     self.tcx,
                     *self.instance,
-                    TypingEnv::post_analysis_no_rigid_aliases(self.tcx, self.instance.def_id()),
+                    typing_env,
                     dest_place.ty(self.body, self.tcx).ty,
                 ),
             };
             let Some(lockguard_ty) = LockGuardTy::from_local_ty(dest_ty, self.tcx) else {
                 continue;
             };
-            if let Some((recv_local, recv_field)) = Self::resolve_guard_receiver(
+            if let Some((recv_local, recv_proj, recv_site_bb)) = Self::resolve_guard_receiver(
                 &def_source,
                 &self.lockguards,
                 self.instance_id,
                 src_local,
                 &mut FxHashSet::default(),
             ) {
-                let final_field = recv_field.or_else(|| {
-                    src_proj.iter().find_map(|elem| {
-                        if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                            Some(f.as_u32())
-                        } else {
-                            None
-                        }
-                    })
-                });
-                self.register_projected_guard(&dest_place, recv_local, final_field, span);
+                self.register_projected_guard(
+                    &dest_place,
+                    recv_local,
+                    recv_proj,
+                    recv_site_bb,
+                    span,
+                );
             } else {
                 let field = self
                     .coro_layout
@@ -627,12 +532,13 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
     /// Register a lock guard whose destination is a projection (a field of a
     /// coroutine/struct state such as `(*_state as variant#N).k`). The receiver
     /// (the lock object) has already been resolved by the caller, so record the
-    /// guard 鈫?receiver mapping directly.
+    /// guard -> receiver mapping directly.
     fn register_projected_guard(
         &mut self,
         destination: &rustc_middle::mir::Place<'tcx>,
         receiver_local: Local,
-        receiver_field: Option<u32>,
+        receiver_proj: AliasPath,
+        receiver_site_bb: Option<u32>,
         span: Span,
     ) {
         let resolved_slot = self
@@ -669,102 +575,38 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
             .insert(guard_id, LockGuardInfo::new(lockguard_ty, span));
         self.lock_objects.insert(
             guard_id,
-            AliasId {
-                instance_id: self.instance_id,
-                local: receiver_local,
-                array_index: None,
-                field: receiver_field,
-            },
+            AliasId::with_proj(self.instance_id, receiver_local, receiver_proj)
+                .with_site(receiver_site_bb),
         );
         log::debug!(
-            "[lock-acquire] projected guard local={:?} field={:?} -> receiver local={:?} field={:?}",
+            "[lock-acquire] projected guard local={:?} field={:?} -> receiver local={:?} proj={:?} site_bb={:?}",
             destination.local,
             field,
             receiver_local,
-            receiver_field
+            receiver_proj,
+            receiver_site_bb
         );
     }
 
-    /// Normalize a `lock()` receiver local back to its base lock object through
-    /// `&((*obj).field)` borrows and local alias/clone chains. When a local has
-    /// multiple distinct definitions (e.g. `if c { &self.a } else { &self.b }`),
-    /// stop at that local so PTA provides the sound union of all branch targets.
-    fn trace_to_receiver(
-        def_source: &FxHashMap<Local, Vec<DefSource<'tcx>>>,
-        start: Local,
-    ) -> Option<(Local, Option<u32>)> {
-        let mut current = start;
-        let mut last_borrow: Option<(Local, Option<u32>)> = None;
-        let mut visited: FxHashSet<Local> = FxHashSet::default();
-        for _ in 0..def_source.len().saturating_add(1) {
-            if !visited.insert(current) {
-                return last_borrow;
-            }
-            let Some(defs) = def_source.get(&current) else {
-                return last_borrow;
-            };
-            let mut unique: Vec<&DefSource<'tcx>> = Vec::new();
-            for d in defs {
-                if !unique.contains(&d) {
-                    unique.push(d);
-                }
-            }
-            if unique.is_empty() {
-                return last_borrow;
-            }
-            if unique.len() > 1 {
-                return Some((current, None));
-            }
-            match unique[0] {
-                DefSource::LockAcquire { local, field } => return Some((*local, *field)),
-                DefSource::Borrow { base, field } => {
-                    if field.is_some() {
-                        return Some((*base, *field));
-                    }
-                    last_borrow = Some((*base, None));
-                    if def_source.contains_key(base) {
-                        current = *base;
-                    } else {
-                        return last_borrow;
-                    }
-                }
-                DefSource::Forward { local, projection } => {
-                    if last_borrow.is_some() {
-                        let proj_field = projection.iter().rev().find_map(|elem| {
-                            if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                                Some(f.as_u32())
-                            } else {
-                                None
-                            }
-                        });
-                        last_borrow = Some((*local, proj_field));
-                    }
-                    current = *local;
-                }
-            }
-        }
-        last_borrow
-    }
-
-    /// Resolve a guard local to its lock object by walking all its definition
-    /// chains (moves, borrows, wrapper extracts, condvar-wait forwards), with
-    /// cycle detection for loop-carried guards. The first chain that reaches a
-    /// receiver wins; a chain that loops back on itself is skipped.
+    /// Resolve a guard local to its acquiring call's receiver operand by walking
+    /// guard-forwarding chains (moves, wrapper extracts, `Condvar::wait`
+    /// forwards), with cycle detection for loop-carried guards.
     fn resolve_guard_receiver(
-        def_source: &FxHashMap<Local, Vec<DefSource<'tcx>>>,
+        def_source: &FxHashMap<Local, Vec<DefSource>>,
         lockguards: &LockGuardMap<'tcx>,
         instance_id: InstanceId,
         local: Local,
         visiting: &mut FxHashSet<Local>,
-    ) -> Option<(Local, Option<u32>)> {
+    ) -> Option<(Local, AliasPath, Option<u32>)> {
         let defs = def_source.get(&local)?;
         for def in defs {
             match def {
-                DefSource::LockAcquire { local, field } => return Some((*local, *field)),
-                DefSource::Borrow { base, field } => {
-                    // `&((*obj).field)` 鈫?the lock object is `obj.field`.
-                    // `&guard` (a borrow of a guard itself, e.g. the arg of a
-                    // re-locking wrapper) 鈫?the guard's own receiver.
+                DefSource::LockAcquire {
+                    local,
+                    proj,
+                    site_bb,
+                } => return Some((*local, *proj, *site_bb)),
+                DefSource::Borrow { base, proj } => {
                     if lockguards.contains_key(&LockGuardId::new(instance_id, *base)) {
                         if visiting.insert(*base) {
                             if let Some(r) = Self::resolve_guard_receiver(
@@ -779,31 +621,19 @@ impl<'a, 'b, 'tcx> BlockingCollector<'a, 'b, 'tcx> {
                             visiting.remove(base);
                         }
                     } else {
-                        return Some((*base, *field));
+                        return Some((*base, *proj, None));
                     }
                 }
-                DefSource::Forward {
-                    local: src,
-                    projection,
-                } => {
+                DefSource::Forward { local: src } => {
                     if visiting.insert(*src) {
-                        if let Some((l, f)) = Self::resolve_guard_receiver(
+                        if let Some(r) = Self::resolve_guard_receiver(
                             def_source,
                             lockguards,
                             instance_id,
                             *src,
                             visiting,
                         ) {
-                            let field = f.or_else(|| {
-                                projection.iter().find_map(|elem| {
-                                    if let rustc_middle::mir::ProjectionElem::Field(f, _) = elem {
-                                        Some(f.as_u32())
-                                    } else {
-                                        None
-                                    }
-                                })
-                            });
-                            return Some((l, field));
+                            return Some(r);
                         }
                         visiting.remove(src);
                     }

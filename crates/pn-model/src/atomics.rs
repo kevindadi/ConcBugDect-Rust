@@ -22,14 +22,27 @@ impl PrimitiveModel for AtomicModel {
         opts: &LowerOptions,
     ) {
         let mut atomics = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         for func in &prog.funcs {
             for local in &func.locals {
                 if let Some(PrimitiveLocalTag::Atomic) = local.tag {
-                    atomics.push((
-                        AliasKey::new(func.id, local.idx),
-                        local.var_name,
-                        local.anchor,
-                    ));
+                    let ak = AliasKey::new(func.id, local.idx);
+                    if seen.insert(ak) {
+                        atomics.push((ak, local.var_name, local.anchor));
+                    }
+                }
+            }
+            for blk in &func.blocks {
+                if let CirTerminator::AtomicAccess {
+                    atomic_key, anchor, ..
+                } = &blk.term
+                    && seen.insert(*atomic_key)
+                {
+                    let var_name = func
+                        .locals
+                        .get(atomic_key.local as usize)
+                        .and_then(|l| l.var_name);
+                    atomics.push((*atomic_key, var_name, *anchor));
                 }
             }
         }
