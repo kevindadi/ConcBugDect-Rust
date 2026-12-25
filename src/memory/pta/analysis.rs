@@ -954,13 +954,24 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 };
                 format!("f{}::_{}{}{}", func, base, self.fmt_path(*path), cx)
             }
-            AbstractLoc::Heap { site, path, .. } => {
+            AbstractLoc::Heap { ctx, site, path } => {
+                let cx = if ctx.is_empty() {
+                    String::new()
+                } else {
+                    let sites: Vec<String> = ctx
+                        .as_slice()
+                        .iter()
+                        .map(|s| format!("{}:{}", s.func, s.bb))
+                        .collect();
+                    format!("@[{}]", sites.join(","))
+                };
                 format!(
-                    "Heap(f{}:bb{}#{}){}",
+                    "Heap(f{}:bb{}#{}){}{}",
                     site.func,
                     site.bb,
                     site.idx,
-                    self.fmt_path(*path)
+                    self.fmt_path(*path),
+                    cx
                 )
             }
             AbstractLoc::Global { def_index, path } => {
