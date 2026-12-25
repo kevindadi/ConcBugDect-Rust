@@ -29,7 +29,7 @@ flowchart TD
         CTL["CTL & Fair-CTL (bitset fixpoints + Tarjan SCC)"]
         LTL["State-Event LTL (GPWV GBA + Tarjan SCC) & ptLTL (64-bit monitor)"]
         AUTO["Trace Automata (AV1-AV3, AsyncAwaitAV, WeakMP)"]
-        DET["Detectors: PN001-PN006, PN010, PN020, PN030, PN040, PN042-PN044, PN050"]
+        DET["Detectors: PN001-PN006, PN010, PN020, PN030, PN040-PN044, PN050"]
         FARKAS --> DET
         LP --> DET
         EV --> DET
@@ -73,7 +73,7 @@ flowchart TD
 
 ### 1.3 Property-Tailored Static POR (`por.rs`) & State Exploration
 
-- **Static Independence & `PorMode` Ample/Sleep Sets**: `StaticPor::build` marks two transitions dependent if they share a place (including `Read`/`Inhibitor` in `by_input_place`) and at least one uses a non-`Read` arc (`Read`-`Read` remains independent), marks conflicting `SharedMem` pairs (`w1 || w2`) on the same resource mutually dependent, and marks `--spec`-referenced transitions visible. `explore_sequential` supports `PorMode::{Off, Safety, Liveness, Branching, Auto}` using unit-private Path A + general Path B ample selection (falling back when `to_fire` is empty, checking `cycle_hit` with `.any(...)` for `Safety`, deduplicating `emitted_edges` under sleep sets, enforcing C4 for `Branching`, and strong C3 cycle provisos for `Branching`/`Liveness`). CLI (`callback.rs`) disables POR whenever `DataRace`, `All`, `Check`, or `--spec` needs shared-memory races (`needs_shared_mem`), selecting `PorMode::Branching` when starvation/CTL/`--spec` run without shared-memory checks and `PorMode::Safety` otherwise.
+- **Static Independence & `PorMode` Ample/Sleep Sets**: `StaticPor::build` marks two transitions dependent if they share a place (including `Read`/`Inhibitor` in `by_input_place`) and at least one uses a non-`Read` arc (`Read`-`Read` remains independent), marks conflicting `SharedMem` pairs (`w1 || w2`) on the same resource mutually dependent, and marks `--spec`-referenced transitions visible. `explore_sequential` supports `PorMode::{Off, Safety, Liveness, Branching, Auto}` using unit-private Path A + general Path B ample selection (falling back when `to_fire` is empty, checking `cycle_hit` with `.any(...)` for `Safety`, deduplicating `emitted_edges` under sleep sets, enforcing C4 for `Branching`, and strong C3 cycle provisos for `Branching`/`Liveness`). CLI (`callback.rs`) disables POR (`PorMode::Off`) whenever `--por` is off or `DataRace` / `All` is active (`needs_shared_mem_for_race`), selecting `PorMode::Branching` when `CTL` specs or `Deadlock` / `Starvation` / `Async` / `Check` are active, and `PorMode::Liveness` otherwise.
 - **Sequential vs Parallel & `CsrStateGraph`**: Dispatches to `explore_parallel` (`papaya::HashMap` + `crossbeam_deque` work-stealing, using CAS `inserted_count` budget reservation so contended insertions never burn `state_limit`) when `threads > 1 && !use_por && !fail_fast_deadlock`. Produces dual forward/reverse CSR adjacency (`CsrStateGraph`) with `bfs_parent`, `blocked_states`, `truncated_states` (separating `state_limit` frontier states from true blocked/deadlock states), and `deadlock_states`, setting `truncated = true` upon hitting `state_limit` (default `50_000`).
 
 ---
@@ -100,14 +100,14 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | `PN001` | `GlobalDeadlock` | `deadlock`, `all` | Error | `!graph.deadlock_states.is_empty()`; dedup by sorted blocked-unit snapshot; **early-returns and skips `PN002`** |
 | `PN002` | `CycleDeadlock` | `deadlock`, `all` | Error | Runs only if `deadlock_states` is empty; computes `trapped_bs = contend_bs \ can_escape` via reverse BFS and checks trapped cycles within `M[ContendWait] > 0`, stopping at first hit |
-| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | LP-pruned `AG(contends -> EF(!contends))`; skips witness if `terminal_state ∈ deadlock_states` or reaches `truncated_states` |
+| `PN003` | `PartialDeadlock` | `deadlock`, `all` | Error | LP-pruned `AG(contends -> EF(!contends))`; skips witness if `terminal_state ∈ deadlock_states` or reaches `truncated_states`; dedup by `(unit, res)` |
 | `PN004` | `DoubleLock` | `deadlock`, `all` | Error | Single-visit `EvalContext` BFS re-acquisition on non-summary (`!is_summary_resource`) locks; dedup by `(unit, res, trans)` |
-| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | LP-pruned `AG(waiting -> EF(!waiting))` on `ParkWait` places (skips truncated frontier paths) |
-| `PN006` | `Starvation` | `starvation`, `all` | Warning | `EF(!contends)` holds while weak-fair (`Justice(!Enabled(u,r) \|\| !Contends)`) `AG(contends -> AF(!contends))` fails |
+| `PN005` | `LostWakeup` | `deadlock`, `all` | Error | LP-pruned `AG(waiting -> EF(!waiting))` on `ParkWait` places (skips truncated frontier paths); dedup by `(unit, res)` |
+| `PN006` | `Starvation` | `starvation`, `all` | Warning | `EF(!contends)` holds while weak-fair (`Justice(!Enabled(u,r) \|\| !Contends)`) `AG(contends -> AF(!contends))` fails; dedup by `(unit, res)` |
 | `PN010` | `DataRace` | `datarace`, `all` | Error | Two co-enabled `SharedMem` edges from distinct units on the same `SharedMemLoc` where at least one writes |
 | `PN020` | `AtomicityViolation` | `atomic`, `all` | Error | 5 BFS DFAs: `AV1` (L-S-S), `AV2` (S-S-L), `AV3` (L-S-L), `AsyncAwaitAV`, and `WeakMP` |
 | `PN030` | `OrderViolation` | `order`, `all` | Error | `ptLTL` rule `unlock_before_lock`: `fired(unlock) -> O(fired(lock \| read_lock))` |
-| `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | `SuspendAwait` or `TimerWait` while holding a synchronous blocking lock |
+| `PN040` | `SyncLockAcrossAwait` | `async`, `all` | Error | `SuspendAwait` or `TimerWait` while holding a synchronous blocking lock; dedup by `(unit, res, span)` |
 | `PN041` | `ChannelClosedSendOrDeadlock` | `async`, `all` | Warning / Error | `ChannelSend` executed while `M[ChannelClosed] > 0` (Warning) or stalled `ContendWait` in `deadlock_states` while `M[ChannelClosed] > 0` (Error); dedup by `(unit, res)` |
 | `PN042` | `CancelSafetyViolation` | `async`, `all` | Error | `SelectWinCancel` when any cancelled unit has `M[UncommittedEffect] > 0` in the pre-state |
 | `PN043` | `BlockingInAsync` | `async`, `all` | Error | `BlockingSyscall` executed by `AsyncTask` |

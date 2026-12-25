@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **Driver & MIR Frontend (`src/`)**: `pn` (`RUSTC_WRAPPER`), `cargo-pn`, `PTACallbacks`, `frontend/` (`CallGraph`, coroutine state layout, Tokio Future tracking, `BlockingCollector`), and `memory/` (k-CFA Andersen PTA).
-- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier, modular `Pure`/`InlineLeaf` summaries & modeling plugins), `pn-engine` (bit-packed markings, net reduction, `PorMode` C0–C4/C3-cycle static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, k-step symbolic BMC, Siphon/Trap deadlock prover, lazy CEGAR, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
+- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier, modular `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, two-stage `lib_audit`, & 7 modeling plugins), `pn-engine` (bit-packed markings, net reduction, `PorMode` C0–C4/C3-cycle static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, Siphon/Trap deadlock prover, lazy CEGAR, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
 
 ## Supported Primitives & Detectors
 
@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- | --- |
 | `PN001`–`PN004` | Global deadlock, cycle deadlock, partial deadlock, `DoubleLock` | `deadlock`, `all` |
 | `PN005` / `PN006` | `LostWakeup` (`Condvar` / `Notify`), `Starvation` | `deadlock` / `starvation`, `all` |
-| `PN010` / `PN020` / `PN030` | `DataRace` (raw pointers), `AtomicityViolation` (`AV1`–`AV3` / `.await` / `WeakMP`), `OrderViolation` | `datarace` / `atomic` / `order`, `all` |
+| `PN010` / `PN020` / `PN030` | `DataRace` (raw pointers & `Cell`/`RefCell`/`Rc`/`ptr::*`), `AtomicityViolation` (`AV1`–`AV3` / `.await` / SC `WeakMP`), `OrderViolation` | `datarace` / `atomic` / `order`, `all` |
 | `PN040`–`PN044` | `SyncLockAcrossAwait`, `ChannelClosedSendOrDeadlock`, `CancelSafetyViolation` (`select!`), `BlockingInAsync`, `ChannelShutdownHang` | `async`, `all` |
 | `PN050` | `SpecViolation` (`--spec "INV: !deadlocked"` / `CTL:` / `LTL:` / `FAIR(...) =>` / `#[pn::spec]`) | `check` or `--spec` |
 

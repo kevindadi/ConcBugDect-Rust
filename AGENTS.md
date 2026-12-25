@@ -11,7 +11,7 @@ The codebase is strictly split across two boundaries:
 | Tier | Path | Compiler Dependency | Responsibilities |
 | --- | --- | --- | --- |
 | **Driver & MIR Frontend** | [`src/`](src/) | **Depends on `rustc_private`** (`nightly-2026-11-30`) | `RUSTC_WRAPPER` CLI (`pn`, `cargo-pn`), `PTACallbacks`, `CallGraph`, `CoroutineLayoutResolver`, `BlockingCollector`, `mir_to_cir`, k-CFA `pta/` |
-| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (alias unification, `Pure`/`InlineLeaf` summaries & primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, CEGAR, CTL/LTL/ptLTL/DFAs, detectors), `pn-report` (Foata refinement, HTML/SARIF/text) |
+| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (alias unification, `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, two-stage `lib_audit` & primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, CEGAR, CTL/LTL/ptLTL/DFAs, detectors), `pn-report` (Foata refinement, HTML/SARIF/text) |
 
 **Architectural rule**: Never import `rustc_*` crates inside `crates/*`. All compiler-specific information must cross the boundary serialized inside `pn_ir::CirProgram` and `pn_ir::DiagnosticDb`.
 
@@ -31,7 +31,7 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 | `RuntimeWorkerPool` | *(Does not exist)* | Referenced in roadmap prose, **not** implemented in `pn-ir` or `pn-model` |
 | `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | **Wired** in `condvar_sync.rs`, `tokio_async.rs`, `channels.rs`, & `explore.rs` |
 | `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `unify_alias_keys_tracked` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
-| Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Currently defaults to `false`; emits `CleanupPathSimplified` warnings when cleanup blocks/unwind edges are skipped |
+| Unwind / cleanup modeling | `UnwindCompat::unwind_enabled_compat` (`src/callback.rs`) | Defaults to `false`, while `pn-model` automatically includes cleanup blocks & `func_unwind_ends` for explicit `Panic`, unwinding callees, and cleanup blocks with `DropGlueCall`/`LockAcquire`/`LockRelease`; emits `CleanupPathSimplified` when remaining cleanup/unwind edges are skipped |
 | Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-model/src/summary.rs`), `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) | `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
 | Structural deadlock check | `analyze_deadlock_structurally` (`crates/pn-check/src/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) |
 | DataRace frontend plugins | `SharedMemRecognizerRegistry` (`src/frontend/shared_mem.rs`) | Built-in `RawPtrDerefRecognizer`, `InteriorMutCallRecognizer`, `RawPtrCallRecognizer`; extensible via `register()` |
