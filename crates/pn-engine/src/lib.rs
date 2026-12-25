@@ -7,7 +7,7 @@ pub mod marking;
 pub mod por;
 pub mod reduce;
 
-pub use csr_graph::CsrStateGraph;
+pub use csr_graph::{CapacityOverflowEvent, CsrStateGraph, SccSummary};
 pub use explore::{CompiledEngineNet, ExploreConfig, SearchStrategy, explore};
 pub use marking::{CompactMarking, LayoutPos, NetLayout};
 pub use por::{PorMode, StaticPor};
@@ -314,5 +314,44 @@ mod tests {
             full.state_count()
         );
         assert!(branching.deadlock_states.is_empty());
+    }
+
+    #[test]
+    fn csr_sccs_fired_transitions_and_capacity_overflow_tracking() {
+        let mut nb = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let r0 = pn_ir::ResourceId(0);
+        let p_loop = nb.add_place("loop".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_dead = nb.add_place("dead".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_pool = nb.add_place("pool".into(), PlaceRoleKind::ResourcePool(r0), 1, Some(2), SourceAnchorId::NONE);
+
+        // Looping transition that pumps tokens into p_pool (cap=2) -> triggers CapacityOverflowEvent!
+        let t_pump = nb.add_transition("pump".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_loop, t_pump, 1);
+        nb.add_output(t_pump, p_loop, 1);
+        nb.add_output(t_pump, p_pool, 1);
+
+        // Dead transition requiring unreachable place p_dead.
+        let t_dead = nb.add_transition("dead_t".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_dead, t_dead, 1);
+        nb.add_output(t_dead, p_loop, 1);
+
+        let net = nb.build();
+        let g = explore(&net, &ExploreConfig::default(), &[]);
+        assert!(
+            g.capacity_overflows
+                .iter()
+                .any(|ov| ov.place == p_pool && ov.trans == t_pump && ov.capacity == 2),
+            "expected capacity overflow event on p_pool, got {:?}",
+            g.capacity_overflows
+        );
+        let fired = g.fired_transitions(net.transitions.len());
+        assert!(fired.contains(t_pump.index()));
+        assert!(!fired.contains(t_dead.index()));
+
+        let scc = g.compute_sccs();
+        assert_eq!(scc.nontrivial_bsccs.len(), 1);
+        assert!(scc.has_home_state);
+        assert!(!scc.is_reversible);
     }
 }

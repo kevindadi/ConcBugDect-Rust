@@ -1,5 +1,5 @@
 use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
-use pn_ir::{CompiledNet, NetArcKind, PlaceId};
+use pn_ir::{CompiledNet, NetArcKind, PlaceId, PlaceRoleKind, TransId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A minimal-support nonnegative integer vector $y \ge 0$ satisfying $y^T C = 0$
@@ -20,6 +20,71 @@ impl PSemiflow {
             .map(|&(p, w)| w * i128::from(marking[p.index()]))
             .sum()
     }
+
+    /// Returns the weight `y[p]` (or `0` if `p` is outside the support of this P-semiflow).
+    pub fn weight_of(&self, p: PlaceId) -> i128 {
+        self.weights
+            .binary_search_by_key(&p, |&(pid, _)| pid)
+            .ok()
+            .map_or(0, |idx| self.weights[idx].1)
+    }
+
+    /// Structural upper bound $\lfloor y^T M_0 / y[p] \rfloor$ on place `p`, if `p` is in support.
+    pub fn upper_bound(&self, p: PlaceId) -> Option<i128> {
+        let w = self.weight_of(p);
+        (w > 0).then(|| self.invariant_value / w)
+    }
+
+    /// Returns `true` iff this P-semiflow algebraically proves $M(p_1) \ge 1 \land M(p_2) \ge 1$
+    /// is unreachable (i.e., $y[p_1] > 0 \land y[p_2] > 0 \land y[p_1] + y[p_2] > y^T M_0$).
+    pub fn proves_mutually_exclusive(&self, p1: PlaceId, p2: PlaceId) -> bool {
+        if p1 == p2 {
+            return false;
+        }
+        let w1 = self.weight_of(p1);
+        let w2 = self.weight_of(p2);
+        w1 > 0 && w2 > 0 && w1.saturating_add(w2) > self.invariant_value
+    }
+}
+
+/// Returns `true` iff any P-semiflow algebraically proves `p1` and `p2` can never be co-marked.
+pub fn are_places_mutually_exclusive(semiflows: &[PSemiflow], p1: PlaceId, p2: PlaceId) -> bool {
+    semiflows.iter().any(|inv| inv.proves_mutually_exclusive(p1, p2))
+}
+
+/// Attempts to prove that `p1` and `p2` cannot be simultaneously marked (`M[p1]>=1 && M[p2]>=1`)
+/// using P-semiflows first, falling back to the LP state-equation relaxation if available.
+pub fn prove_pair_unreachable(
+    semiflows: &[PSemiflow],
+    pruner: Option<&StateEquationPruner<'_>>,
+    p1: PlaceId,
+    p2: PlaceId,
+) -> bool {
+    if are_places_mutually_exclusive(semiflows, p1, p2) {
+        return true;
+    }
+    pruner.is_some_and(|p| {
+        matches!(
+            p.check_places_ge(&[(p1, 1), (p2, 1)]),
+            PruneVerdict::VerifiedUnreachable { .. }
+        )
+    })
+}
+
+/// A minimal-support nonnegative integer firing vector $x \ge 0$ satisfying $C x = 0$
+/// over linear transitions (reproducible cyclic firing sequence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TSemiflow {
+    /// Non-zero `(transition, firing_count)` entries sorted by `TransId`.
+    pub weights: Vec<(TransId, i128)>,
+}
+
+/// Structural token-pumping witness $x \ge 0$ with $C x \ge 0$ on all conservative places
+/// and $(C x)_{\text{place}} \ge 1$, proving potential unbounded accumulation on `place`.
+#[derive(Debug, Clone)]
+pub struct TokenPump {
+    pub place: PlaceId,
+    pub cycle_trans: Vec<(TransId, f64)>,
 }
 
 /// Result of querying whether a target place constraint can possibly satisfy the Petri net
@@ -340,53 +405,328 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
     out
 }
 
+/// Computes minimal-support T-semiflows ($C x = 0, x \ge 0$) using dual Farkas /
+/// Fourier-Motzkin elimination over linear transitions (excluding `Reset` / `BroadcastTo`
+/// transitions). Each T-semiflow identifies a minimal reproducible cyclic firing multiset.
+pub fn t_semiflows(net: &CompiledNet) -> Vec<TSemiflow> {
+    let n_places = net.places.len();
+    let n_trans = net.transitions.len();
+    if n_places == 0 || n_trans == 0 {
+        return Vec::new();
+    }
+
+    const MAX_ROWS: usize = 2048;
+    const MAX_TRANS_FARKAS: usize = 256;
+    if n_trans > MAX_TRANS_FARKAS {
+        return Vec::new();
+    }
+
+    let conservative_place = net_place_conservatism(net);
+    let mut linear_trans = vec![true; n_trans];
+    for arc in &net.arcs {
+        if matches!(arc.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_))
+            && let Some(slot) = linear_trans.get_mut(arc.trans.index())
+        {
+            *slot = false;
+        }
+    }
+
+    let trans_effects = net_trans_effects(net);
+    let active_places: Vec<usize> = (0..n_places)
+        .filter(|&pi| {
+            conservative_place[pi]
+                && trans_effects
+                    .iter()
+                    .enumerate()
+                    .any(|(ti, eff)| linear_trans[ti] && eff.iter().any(|&(p, _)| p == pi))
+        })
+        .collect();
+    let n_cols = active_places.len();
+    if n_cols == 0 {
+        return Vec::new();
+    }
+    let mut place_to_col = vec![usize::MAX; n_places];
+    for (col, &pi) in active_places.iter().enumerate() {
+        place_to_col[pi] = col;
+    }
+
+    #[derive(Clone)]
+    struct Row {
+        x: Vec<i128>,
+        d: Vec<i128>,
+    }
+
+    let mut rows: Vec<Row> = Vec::with_capacity(n_trans);
+    for (ti, eff) in trans_effects.iter().enumerate() {
+        if !linear_trans[ti] || eff.is_empty() {
+            continue;
+        }
+        let mut x = vec![0i128; n_trans];
+        x[ti] = 1;
+        let mut d = vec![0i128; n_cols];
+        for &(pi, delta) in eff {
+            let col = place_to_col[pi];
+            if col != usize::MAX {
+                d[col] = i128::from(delta);
+            }
+        }
+        rows.push(Row { x, d });
+    }
+
+    for col in 0..n_cols {
+        let mut zero_rows = Vec::new();
+        let mut pos_rows = Vec::new();
+        let mut neg_rows = Vec::new();
+        for r in rows {
+            let v = r.d[col];
+            if v == 0 {
+                zero_rows.push(r);
+            } else if v > 0 {
+                pos_rows.push(r);
+            } else {
+                neg_rows.push(r);
+            }
+        }
+
+        let mut next_rows = zero_rows;
+        'combine: for pr in &pos_rows {
+            let vp = pr.d[col];
+            for nr in &neg_rows {
+                if next_rows.len() >= MAX_ROWS {
+                    break 'combine;
+                }
+                let vn = -nr.d[col];
+                let g = gcd_i128(vp, vn);
+                let mul_p = vn / g;
+                let mul_n = vp / g;
+
+                let mut nx = vec![0i128; n_trans];
+                let mut overflow = false;
+                for i in 0..n_trans {
+                    if let (Some(a), Some(b)) =
+                        (pr.x[i].checked_mul(mul_p), nr.x[i].checked_mul(mul_n))
+                        && let Some(sum) = a.checked_add(b)
+                    {
+                        nx[i] = sum;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if overflow {
+                    continue;
+                }
+
+                let mut nd = vec![0i128; n_cols];
+                for c in (col + 1)..n_cols {
+                    if let (Some(a), Some(b)) =
+                        (pr.d[c].checked_mul(mul_p), nr.d[c].checked_mul(mul_n))
+                        && let Some(sum) = a.checked_add(b)
+                    {
+                        nd[c] = sum;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if overflow {
+                    continue;
+                }
+
+                let mut all_g = 0i128;
+                for &v in nx.iter().chain(nd[(col + 1)..].iter()) {
+                    if v != 0 {
+                        all_g = if all_g == 0 { v.abs() } else { gcd_i128(all_g, v) };
+                    }
+                }
+                if all_g > 1 {
+                    for v in &mut nx {
+                        *v /= all_g;
+                    }
+                    for v in &mut nd {
+                        *v /= all_g;
+                    }
+                }
+                next_rows.push(Row { x: nx, d: nd });
+            }
+        }
+
+        let mut seen_rows: FxHashSet<(Vec<i128>, Vec<i128>)> =
+            FxHashSet::with_capacity_and_hasher(next_rows.len(), Default::default());
+        rows = next_rows
+            .into_iter()
+            .filter(|r| seen_rows.insert((r.x.clone(), r.d[(col + 1)..].to_vec())))
+            .collect();
+    }
+
+    let valid_xs: Vec<Vec<i128>> = rows
+        .into_iter()
+        .filter(|r| r.d.iter().all(|&v| v == 0) && r.x.iter().any(|&v| v > 0))
+        .map(|mut r| {
+            normalize_row(&mut r.x);
+            r.x
+        })
+        .collect();
+
+    let mut minimal: Vec<Vec<i128>> = Vec::new();
+    for x in valid_xs {
+        if minimal.iter().any(|existing| is_superset_support(&x, existing)) {
+            continue;
+        }
+        minimal.retain(|existing| !is_superset_support(existing, &x));
+        minimal.push(x);
+    }
+
+    minimal
+        .into_iter()
+        .filter_map(|x| {
+            let weights: Vec<(TransId, i128)> = x
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, w)| w > 0)
+                .map(|(ti, w)| (TransId(ti as u32), w))
+                .collect();
+            (!weights.is_empty()).then_some(TSemiflow { weights })
+        })
+        .collect()
+}
+
+/// Structurally checks whether any conservative resource/channel pool admits a positive
+/// token-pumping firing vector $x \ge 0$ with $(Cx)_q \ge 0$ on all conservative places
+/// and $(Cx)_p \ge 1$ (structural unboundedness / backlog growth witness).
+pub fn detect_token_pumps(net: &CompiledNet) -> Vec<TokenPump> {
+    let n_places = net.places.len();
+    let n_trans = net.transitions.len();
+    if n_places == 0 || n_trans == 0 {
+        return Vec::new();
+    }
+
+    let conservative_place = net_place_conservatism(net);
+    let mut linear_trans = vec![true; n_trans];
+    for arc in &net.arcs {
+        if matches!(arc.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_))
+            && let Some(slot) = linear_trans.get_mut(arc.trans.index())
+        {
+            *slot = false;
+        }
+    }
+    let trans_effects = net_trans_effects(net);
+
+    let mut place_terms_idx: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
+    for (ti, eff) in trans_effects.iter().enumerate() {
+        if !linear_trans[ti] {
+            continue;
+        }
+        for &(p, delta) in eff {
+            if conservative_place[p] {
+                place_terms_idx[p].push((ti, delta as f64));
+            }
+        }
+    }
+
+    let mut pumps = Vec::new();
+    for (pi, place) in net.places.iter().enumerate() {
+        if !conservative_place[pi]
+            || !matches!(
+                place.role,
+                PlaceRoleKind::ResourcePool(_) | PlaceRoleKind::ChannelLiveSenders(_)
+            )
+            || !place_terms_idx[pi].iter().any(|&(_, d)| d > 0.0)
+        {
+            continue;
+        }
+
+        let mut problem = Problem::new(OptimizationDirection::Minimize);
+        let mut vars: Vec<Option<Variable>> = vec![None; n_trans];
+        for (ti, eff) in trans_effects.iter().enumerate() {
+            if linear_trans[ti] && !eff.is_empty() {
+                vars[ti] = Some(problem.add_var(1.0, (0.0, f64::INFINITY)));
+            }
+        }
+
+        for q in 0..n_places {
+            if !conservative_place[q] || place_terms_idx[q].is_empty() {
+                continue;
+            }
+            let terms: Vec<(Variable, f64)> = place_terms_idx[q]
+                .iter()
+                .filter_map(|&(ti, d)| vars[ti].map(|v| (v, d)))
+                .collect();
+            if terms.is_empty() {
+                continue;
+            }
+            let rhs = if q == pi { 1.0 } else { 0.0 };
+            problem.add_constraint(&terms, ComparisonOp::Ge, rhs);
+        }
+
+        if let Ok(sol) = problem.solve() {
+            let cycle_trans: Vec<(TransId, f64)> = vars
+                .iter()
+                .enumerate()
+                .filter_map(|(ti, opt_v)| {
+                    let val = sol[(*opt_v)?];
+                    (val > 1e-6).then_some((TransId(ti as u32), val))
+                })
+                .collect();
+            if !cycle_trans.is_empty() {
+                pumps.push(TokenPump {
+                    place: place.id,
+                    cycle_trans,
+                });
+            }
+        }
+    }
+    pumps
+}
+
 /// LP-based Petri net state-equation pruner (`M = M_0 + C^T x`, `x >= 0`, `M >= 0`).
+///
+/// Uses per-place conservatism: places touched by `Reset`/`BroadcastTo` arcs have their
+/// balance rows omitted from the LP relaxation, which remains a 100% sound over-approximation
+/// and preserves LP pruning across conservative subnets even when `select!`/`notify_all` exist.
 pub struct StateEquationPruner<'a> {
     net: &'a CompiledNet,
-    conservative_net: bool,
+    conservative_place: Vec<bool>,
     trans_effects: Vec<Vec<(usize, i64)>>,
 }
 
 impl<'a> StateEquationPruner<'a> {
     pub fn new(net: &'a CompiledNet) -> Self {
-        let has_reset_or_broadcast = net.arcs.iter().any(|a| {
-            matches!(
-                a.kind,
-                NetArcKind::Reset | NetArcKind::BroadcastTo(_)
-            )
-        });
+        let conservative_place = net_place_conservatism(net);
         let trans_effects = net_trans_effects(net);
         Self {
             net,
-            conservative_net: !has_reset_or_broadcast,
+            conservative_place,
             trans_effects,
         }
     }
 
     /// Checks whether a conjunctive target marking constraint `M[p] >= min_tokens` for every
-    /// `(p, min_tokens)` pair is feasible under the state equation `M_0 + C^T x - drain = M`,
-    /// `x >= 0`, `drain >= 0`.
+    /// `(p, min_tokens)` pair is feasible under the relaxed state equation
+    /// `M_0[p] + C[p,.] x - drain_p = M[p]` over conservative places (`x >= 0`, `drain_p >= 0`).
     ///
     /// Bounded places (`capacity: Some(cap)`) include a nonnegative `drain` slack variable so
-    /// capacity clamping remains soundly over-approximated. Returns `PruneVerdict::VerifiedUnreachable`
-    /// only when the net has no `Reset` / `BroadcastTo` arcs and `microlp` proves infeasibility.
+    /// capacity clamping remains soundly over-approximated. Non-conservative places touched by
+    /// `Reset` or `BroadcastTo` arcs are dropped from the LP constraints (a sound relaxation).
     pub fn check_places_ge(&self, targets: &[(PlaceId, u16)]) -> PruneVerdict {
         if targets.is_empty() {
             return PruneVerdict::ReachableRelaxation;
         }
-        if !self.conservative_net {
+        let any_conservative_target = targets
+            .iter()
+            .any(|&(p, req)| req > 0 && self.conservative_place.get(p.index()).copied().unwrap_or(false));
+        if !any_conservative_target {
             return PruneVerdict::SkippedNonConservative {
-                reason: "net contains Reset or BroadcastTo non-linear arcs".to_string(),
+                reason: "all target places are directly mutated by Reset or BroadcastTo arcs".to_string(),
             };
         }
 
         let n_places = self.net.places.len();
         let mut problem = Problem::new(OptimizationDirection::Minimize);
 
-        // One nonnegative continuous firing count variable per conservative transition.
+        // One nonnegative continuous firing count variable per transition with linear effects.
         let mut trans_vars: Vec<Option<Variable>> = Vec::with_capacity(self.net.transitions.len());
-        for (ti, eff) in self.trans_effects.iter().enumerate() {
-            let _ = ti;
+        for eff in &self.trans_effects {
             if eff.is_empty() {
                 trans_vars.push(None);
             } else {
@@ -394,28 +734,34 @@ impl<'a> StateEquationPruner<'a> {
             }
         }
 
-        // Collect per-place incoming terms C[p, t] * x_t.
+        // Collect per-place incoming terms C[p, t] * x_t for conservative places only.
         let mut place_terms: Vec<Vec<(Variable, f64)>> = vec![Vec::new(); n_places];
         for (ti, eff) in self.trans_effects.iter().enumerate() {
             let Some(var) = trans_vars[ti] else {
                 continue;
             };
             for &(p, delta) in eff {
-                place_terms[p].push((var, delta as f64));
+                if self.conservative_place[p] {
+                    place_terms[p].push((var, delta as f64));
+                }
             }
         }
 
-        // If a place has `capacity: Some(cap)`, capacity clamping could silently discard tokens,
-        // so add a slack drain variable `s_p >= 0` subtracting from M[p] if clamping occurs.
-        // That keeps `M[p] = M0[p] + C[p,.] x - s_p <= cap` completely sound even under clamping!
+        // Only enforce target constraints on conservative places (dropping non-conservative
+        // targets is a sound over-approximation).
         let mut min_required: FxHashMap<usize, f64> = FxHashMap::default();
         for &(p, req) in targets {
-            let entry = min_required.entry(p.index()).or_insert(0.0);
-            *entry = (*entry).max(f64::from(req));
+            if self.conservative_place.get(p.index()).copied().unwrap_or(false) {
+                let entry = min_required.entry(p.index()).or_insert(0.0);
+                *entry = (*entry).max(f64::from(req));
+            }
         }
 
         let m0 = self.net.initial_marking_vec();
         for (pi, place) in self.net.places.iter().enumerate() {
+            if !self.conservative_place[pi] {
+                continue;
+            }
             let mut terms = place_terms[pi].clone();
             if place.capacity.is_some() {
                 let drain = problem.add_var(0.0, (0.0, f64::INFINITY));
@@ -616,6 +962,80 @@ mod tests {
         assert!(
             invs2.is_empty(),
             "semiflow y=(1,1) with inv_val=2 > cap=1 can violate conservation via clamping and must be rejected: {invs2:?}"
+        );
+    }
+
+    #[test]
+    fn t_semiflows_token_pumps_relaxed_lp_and_p_invariant_mutex_proof() {
+        // 1. Two threads sharing a 1-token mutex + unrelated Reset place:
+        //    - P-semiflow proves crit0 and crit1 are mutually exclusive.
+        //    - Relaxed StateEquationPruner still proves (crit0, crit1) unreachable despite Reset elsewhere.
+        let mut b = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let u1 = pn_ir::ExecUnitId(1);
+        let r0 = pn_ir::ResourceId(0);
+        let mtx = b.add_place("mtx".into(), PlaceRoleKind::ResourcePool(r0), 1, Some(1), SourceAnchorId::NONE);
+        let c0_ready = b.add_place("u0_ready".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let c0_crit = b.add_place("u0_crit".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let c1_ready = b.add_place("u1_ready".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let c1_crit = b.add_place("u1_crit".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p_aux_reset = b.add_place("aux".into(), PlaceRoleKind::TimerEpoch(u0), 1, Some(1), SourceAnchorId::NONE);
+
+        let t0_acq = b.add_transition("t0_acq".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(c0_ready, t0_acq, 1);
+        b.add_input(mtx, t0_acq, 1);
+        b.add_output(t0_acq, c0_crit, 1);
+        b.add_arc(p_aux_reset, t0_acq, NetArcKind::Reset);
+
+        let t0_rel = b.add_transition("t0_rel".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(c0_crit, t0_rel, 1);
+        b.add_output(t0_rel, mtx, 1);
+        b.add_output(t0_rel, c0_ready, 1);
+
+        let t1_acq = b.add_transition("t1_acq".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(c1_ready, t1_acq, 1);
+        b.add_input(mtx, t1_acq, 1);
+        b.add_output(t1_acq, c1_crit, 1);
+
+        let t1_rel = b.add_transition("t1_rel".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(c1_crit, t1_rel, 1);
+        b.add_output(t1_rel, mtx, 1);
+        b.add_output(t1_rel, c1_ready, 1);
+
+        let net = b.build();
+        let p_invs = p_semiflows(&net);
+        assert!(
+            are_places_mutually_exclusive(&p_invs, c0_crit, c1_crit),
+            "P-semiflow mtx + u0_crit + u1_crit == 1 must prove mutual exclusion: {p_invs:?}"
+        );
+        let pruner = StateEquationPruner::new(&net);
+        assert!(
+            matches!(
+                pruner.check_places_ge(&[(c0_crit, 1), (c1_crit, 1)]),
+                PruneVerdict::VerifiedUnreachable { .. }
+            ),
+            "per-place relaxed LP must still prune conservative pair despite unrelated Reset arc"
+        );
+
+        let t_invs = t_semiflows(&net);
+        assert!(
+            t_invs.iter().any(|ti| ti.weights == vec![(t1_acq, 1), (t1_rel, 1)]),
+            "expected minimal T-semiflow (t1_acq=1, t1_rel=1), got {t_invs:?}"
+        );
+
+        // 2. Unbounded producer loop pumping tokens into an unbounded channel pool.
+        let mut b2 = NetBuilder::new();
+        let p_loop = b2.add_place("loop".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_chan = b2.add_place("chan".into(), PlaceRoleKind::ResourcePool(r0), 0, Some(16), SourceAnchorId::NONE);
+        let t_send = b2.add_transition("send_loop".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b2.add_input(p_loop, t_send, 1);
+        b2.add_output(t_send, p_loop, 1);
+        b2.add_output(t_send, p_chan, 1);
+        let net2 = b2.build();
+        let pumps = detect_token_pumps(&net2);
+        assert!(
+            pumps.iter().any(|p| p.place == p_chan),
+            "expected token pump on channel pool, got {pumps:?}"
         );
     }
 }

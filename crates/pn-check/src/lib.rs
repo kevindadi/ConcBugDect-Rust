@@ -10,7 +10,11 @@ pub mod ptltl;
 pub mod symbolic;
 pub mod trace_automata;
 
-pub use algebraic::{PSemiflow, PruneVerdict, StateEquationPruner, p_semiflows};
+pub use algebraic::{
+    PSemiflow, PruneVerdict, StateEquationPruner, TSemiflow, TokenPump,
+    are_places_mutually_exclusive, detect_token_pumps, p_semiflows, prove_pair_unreachable,
+    t_semiflows,
+};
 pub use ast::{
     AtomPred, CmpOp, CtlFormula, FairnessConstraint, LtlFormula, PlaceRef, ResRef, SpecFormula,
     TraceKind, TraceStep, TransFilter, UnitRef, WitnessTrace,

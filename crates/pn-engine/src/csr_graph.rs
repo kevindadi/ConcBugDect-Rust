@@ -2,9 +2,41 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use pn_ir::{CompiledNet, TransId};
+use fixedbitset::FixedBitSet;
+use pn_ir::{CompiledNet, PlaceId, TransId};
+use serde::{Deserialize, Serialize};
 
 use crate::marking::{CompactMarking, NetLayout};
+
+/// Recorded capacity-clamping event where firing `trans` from `state` would push
+/// `place` above its declared finite capacity (`pre_tokens + added > capacity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CapacityOverflowEvent {
+    pub state: u32,
+    pub trans: TransId,
+    pub place: PlaceId,
+    pub pre_tokens: u16,
+    pub added: u16,
+    pub capacity: u16,
+}
+
+/// Strongly Connected Component (SCC) condensation and structural liveness properties
+/// of a [`CsrStateGraph`].
+#[derive(Debug, Clone)]
+pub struct SccSummary {
+    /// All SCCs discovered by iterative Tarjan's algorithm (each non-empty).
+    pub sccs: Vec<Vec<u32>>,
+    /// Maps `state_id -> scc_index`.
+    pub state_to_scc: Vec<u32>,
+    /// Indices into `sccs` with zero outgoing edges to any other SCC (Bottom SCCs).
+    pub bsccs: Vec<usize>,
+    /// Indices into `sccs` that are Bottom SCCs AND nontrivial (len > 1 or explicit self-loop).
+    pub nontrivial_bsccs: Vec<usize>,
+    /// True iff the state graph is non-truncated and consists of a single SCC (reversible).
+    pub is_reversible: bool,
+    /// True iff the state graph is non-truncated and has a unique BSCC (home states exist).
+    pub has_home_state: bool,
+}
 
 /// Compact Static Compressed Sparse Row (CSR) reachability graph.
 /// Outgoing and incoming edge queries are `O(1)` slice accesses with zero per-edge String clones.
@@ -23,6 +55,7 @@ pub struct CsrStateGraph {
     pub blocked_states: Vec<u32>,
     pub truncated_states: Vec<u32>,
     pub deadlock_states: Vec<u32>,
+    pub capacity_overflows: Vec<CapacityOverflowEvent>,
     pub truncated: bool,
     pub build_time: Duration,
 }
@@ -37,6 +70,7 @@ impl CsrStateGraph {
         bfs_parent: Vec<Option<(u32, TransId)>>,
         mut blocked_states: Vec<u32>,
         mut truncated_states: Vec<u32>,
+        capacity_overflows: Vec<CapacityOverflowEvent>,
         truncated: bool,
         build_time: Duration,
     ) -> Self {
@@ -104,9 +138,144 @@ impl CsrStateGraph {
             blocked_states,
             truncated_states,
             deadlock_states,
+            capacity_overflows,
             truncated,
             build_time,
         }
+    }
+
+    /// Computes all Strongly Connected Components (SCCs), Bottom SCCs (BSCCs),
+    /// reversibility, and home-state existence in `O(|V| + |E|)` using iterative Tarjan's algorithm.
+    pub fn compute_sccs(&self) -> SccSummary {
+        let n = self.states.len();
+        let mut index = vec![u32::MAX; n];
+        let mut lowlink = vec![u32::MAX; n];
+        let mut on_stack = vec![false; n];
+        let mut stack: Vec<u32> = Vec::new();
+        let mut next_idx = 0u32;
+        let mut sccs: Vec<Vec<u32>> = Vec::new();
+        let mut state_to_scc = vec![u32::MAX; n];
+
+        struct Frame {
+            v: u32,
+            edge_cursor: usize,
+            edge_end: usize,
+        }
+
+        for start in 0..n {
+            if index[start] != u32::MAX {
+                continue;
+            }
+            let start_u = start as u32;
+            index[start] = next_idx;
+            lowlink[start] = next_idx;
+            next_idx += 1;
+            stack.push(start_u);
+            on_stack[start] = true;
+
+            let mut call_stack = vec![Frame {
+                v: start_u,
+                edge_cursor: self.out_offsets[start] as usize,
+                edge_end: self.out_offsets[start + 1] as usize,
+            }];
+
+            while let Some(top) = call_stack.last_mut() {
+                if top.edge_cursor < top.edge_end {
+                    let w = self.out_targets[top.edge_cursor];
+                    top.edge_cursor += 1;
+                    let wu = w as usize;
+                    if index[wu] == u32::MAX {
+                        index[wu] = next_idx;
+                        lowlink[wu] = next_idx;
+                        next_idx += 1;
+                        stack.push(w);
+                        on_stack[wu] = true;
+                        call_stack.push(Frame {
+                            v: w,
+                            edge_cursor: self.out_offsets[wu] as usize,
+                            edge_end: self.out_offsets[wu + 1] as usize,
+                        });
+                    } else if on_stack[wu] {
+                        let vu = top.v as usize;
+                        if index[wu] < lowlink[vu] {
+                            lowlink[vu] = index[wu];
+                        }
+                    }
+                } else {
+                    let finished = call_stack.pop().unwrap();
+                    let vu = finished.v as usize;
+                    if let Some(parent) = call_stack.last() {
+                        let pu = parent.v as usize;
+                        if lowlink[vu] < lowlink[pu] {
+                            lowlink[pu] = lowlink[vu];
+                        }
+                    }
+                    if lowlink[vu] == index[vu] {
+                        let cid = sccs.len() as u32;
+                        let mut comp = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack[w as usize] = false;
+                            state_to_scc[w as usize] = cid;
+                            comp.push(w);
+                            if w == finished.v {
+                                break;
+                            }
+                        }
+                        sccs.push(comp);
+                    }
+                }
+            }
+        }
+
+        let mut bsccs = Vec::new();
+        let mut nontrivial_bsccs = Vec::new();
+        for (ci, comp) in sccs.iter().enumerate() {
+            let cid = ci as u32;
+            let mut has_external = false;
+            let mut has_self_loop = false;
+            for &s in comp {
+                for (dst, _) in self.out_edges(s) {
+                    if state_to_scc[dst as usize] != cid {
+                        has_external = true;
+                        break;
+                    }
+                    if dst == s {
+                        has_self_loop = true;
+                    }
+                }
+                if has_external {
+                    break;
+                }
+            }
+            if !has_external {
+                bsccs.push(ci);
+                if comp.len() > 1 || has_self_loop {
+                    nontrivial_bsccs.push(ci);
+                }
+            }
+        }
+
+        let is_reversible = !self.truncated && sccs.len() == 1;
+        let has_home_state = !self.truncated && bsccs.len() == 1;
+        SccSummary {
+            sccs,
+            state_to_scc,
+            bsccs,
+            nontrivial_bsccs,
+            is_reversible,
+            has_home_state,
+        }
+    }
+
+    /// Returns a bitset of every `TransId` that fired along at least one edge of this graph.
+    pub fn fired_transitions(&self, num_trans: usize) -> FixedBitSet {
+        let mut fired = FixedBitSet::with_capacity(num_trans);
+        for &tid in &self.out_trans {
+            if tid.index() < num_trans {
+                fired.insert(tid.index());
+            }
+        }
+        fired
     }
 
     #[inline]

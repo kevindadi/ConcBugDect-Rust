@@ -9,7 +9,7 @@ use hashbrown::{HashMap, HashSet};
 use pn_ir::{CompiledNet, NetArcKind, PlaceId, TransId};
 use smallvec::SmallVec;
 
-use crate::csr_graph::CsrStateGraph;
+use crate::csr_graph::{CapacityOverflowEvent, CsrStateGraph};
 use crate::marking::{CompactMarking, LayoutPos, NetLayout};
 use crate::por::{PorMode, StaticPor};
 
@@ -312,6 +312,18 @@ impl CompiledEngineNet {
 
     #[inline]
     pub fn fire_enabled(&self, m: &CompactMarking, tid: TransId) -> CompactMarking {
+        self.fire_enabled_checked(m, 0, tid, None)
+    }
+
+    /// Fires an enabled transition and optionally records any capacity-clamping overflow events.
+    #[inline]
+    pub fn fire_enabled_checked(
+        &self,
+        m: &CompactMarking,
+        src_state: u32,
+        tid: TransId,
+        mut overflow_sink: Option<&mut Vec<CapacityOverflowEvent>>,
+    ) -> CompactMarking {
         let ft = &self.transitions[tid.index()];
         let mut next = m.clone();
         // 1. Consume inputs.
@@ -330,21 +342,69 @@ impl CompiledEngineNet {
             if moved > 0 {
                 next.set_tokens(&self.layout, b.src, 0);
                 let cur_dst = next.tokens(&self.layout, b.dst);
-                let mut next_val = cur_dst.saturating_add(moved);
-                if let Some(cap) = b.dst_cap {
-                    next_val = next_val.min(cap);
-                }
+                let raw_sum = cur_dst.saturating_add(moved);
+                let next_val = if let Some(cap) = b.dst_cap {
+                    if raw_sum > cap
+                        && let Some(sink) = overflow_sink.as_deref_mut()
+                    {
+                        sink.push(CapacityOverflowEvent {
+                            state: src_state,
+                            trans: tid,
+                            place: b.dst,
+                            pre_tokens: cur_dst,
+                            added: moved,
+                            capacity: cap,
+                        });
+                    }
+                    raw_sum.min(cap)
+                } else {
+                    raw_sum
+                };
                 next.set_tokens(&self.layout, b.dst, next_val);
             }
         }
-        // 3. Produce outputs (clamped to place capacity).
+        // 3. Produce outputs (clamped to place capacity, recording contact/overflow if requested).
         for i in 0..self.layout.num_words {
+            let overlap = next.bits[i] & ft.set_words[i];
+            if overlap != 0
+                && let Some(sink) = overflow_sink.as_deref_mut()
+            {
+                let mut rem = overlap;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let place = self.layout.one_safe_places[i * 64 + bit];
+                    sink.push(CapacityOverflowEvent {
+                        state: src_state,
+                        trans: tid,
+                        place,
+                        pre_tokens: 1,
+                        added: 1,
+                        capacity: 1,
+                    });
+                }
+            }
             next.bits[i] |= ft.set_words[i];
         }
         for op in &ft.multi_out {
-            let sum = next.counts[op.slot].saturating_add(op.weight);
+            let pre = next.counts[op.slot];
+            let sum = pre.saturating_add(op.weight);
             next.counts[op.slot] = match op.cap {
-                Some(c) => sum.min(c),
+                Some(c) => {
+                    if sum > c
+                        && let Some(sink) = overflow_sink.as_deref_mut()
+                    {
+                        sink.push(CapacityOverflowEvent {
+                            state: src_state,
+                            trans: tid,
+                            place: self.layout.multi_places[op.slot],
+                            pre_tokens: pre,
+                            added: op.weight,
+                            capacity: c,
+                        });
+                    }
+                    sum.min(c)
+                }
                 None => sum,
             };
         }
@@ -383,6 +443,10 @@ fn explore_sequential(
     let mut bfs_parent: Vec<Option<(u32, TransId)>> = Vec::new();
     let mut blocked_states: Vec<u32> = Vec::new();
     let mut truncated_states: Vec<u32> = Vec::new();
+    let mut capacity_overflows: Vec<CapacityOverflowEvent> = Vec::new();
+    let mut seen_overflow_pairs: HashSet<(PlaceId, TransId), FixedState> =
+        HashSet::with_hasher(FixedState::default());
+    let mut step_overflows: Vec<CapacityOverflowEvent> = Vec::new();
     let mut seen: HashMap<CompactMarking, u32, FixedState> =
         HashMap::with_hasher(FixedState::default());
 
@@ -427,7 +491,18 @@ fn explore_sequential(
 
         if por_mode == PorMode::Off {
             for tid in enabled {
-                let next_m = engine.fire_enabled(&current_marking, tid);
+                step_overflows.clear();
+                let next_m = engine.fire_enabled_checked(
+                    &current_marking,
+                    src_idx,
+                    tid,
+                    Some(&mut step_overflows),
+                );
+                for ev in step_overflows.drain(..) {
+                    if seen_overflow_pairs.insert((ev.place, ev.trans)) {
+                        capacity_overflows.push(ev);
+                    }
+                }
                 let target_idx = if let Some(&id) = seen.get(&next_m) {
                     id
                 } else {
@@ -484,7 +559,18 @@ fn explore_sequential(
             };
 
             for tid in to_fire {
-                let next_m = engine.fire_enabled(&current_marking, tid);
+                step_overflows.clear();
+                let next_m = engine.fire_enabled_checked(
+                    &current_marking,
+                    src_idx,
+                    tid,
+                    Some(&mut step_overflows),
+                );
+                for ev in step_overflows.drain(..) {
+                    if seen_overflow_pairs.insert((ev.place, ev.trans)) {
+                        capacity_overflows.push(ev);
+                    }
+                }
                 let next_bs = engine.update_enabled_bitset(&enabled_bs, tid, &next_m);
 
                 let mut next_sleep = HashSet::new();
@@ -544,6 +630,7 @@ fn explore_sequential(
         bfs_parent,
         blocked_states,
         truncated_states,
+        capacity_overflows,
         truncated,
         start.elapsed(),
     )
@@ -586,6 +673,7 @@ fn explore_parallel(
         local_parents: Vec<(u32, (u32, TransId))>,
         local_blocked: Vec<u32>,
         local_truncated: Vec<u32>,
+        local_overflows: Vec<CapacityOverflowEvent>,
     }
 
     let thread_outs: Vec<ThreadOut> = std::thread::scope(|scope| {
@@ -607,7 +695,11 @@ fn explore_parallel(
                     local_parents: Vec::new(),
                     local_blocked: Vec::new(),
                     local_truncated: Vec::new(),
+                    local_overflows: Vec::new(),
                 };
+                let mut local_seen_ov: HashSet<(PlaceId, TransId), FixedState> =
+                    HashSet::with_hasher(FixedState::default());
+                let mut step_ov: Vec<CapacityOverflowEvent> = Vec::new();
                 loop {
                     let task = worker.pop().or_else(|| {
                         std::iter::repeat_with(|| {
@@ -639,7 +731,18 @@ fn explore_parallel(
                     } else {
                         let guard = seen.pin();
                         for tr in enabled {
-                            let next_m = engine.fire_enabled(&marking, tr);
+                            step_ov.clear();
+                            let next_m = engine.fire_enabled_checked(
+                                &marking,
+                                src_idx,
+                                tr,
+                                Some(&mut step_ov),
+                            );
+                            for ev in step_ov.drain(..) {
+                                if local_seen_ov.insert((ev.place, ev.trans)) {
+                                    out.local_overflows.push(ev);
+                                }
+                            }
                             if let Some(&dst_idx) = guard.get(&next_m) {
                                 out.local_edges.push((src_idx, dst_idx, tr));
                                 continue;
@@ -699,12 +802,14 @@ fn explore_parallel(
     let mut sparse_parents = Vec::new();
     let mut raw_blocked = Vec::new();
     let mut raw_truncated = Vec::new();
+    let mut raw_overflows = Vec::new();
     for t_out in thread_outs {
         sparse_pairs.extend(t_out.local_states);
         raw_edges.extend(t_out.local_edges);
         sparse_parents.extend(t_out.local_parents);
         raw_blocked.extend(t_out.local_blocked);
         raw_truncated.extend(t_out.local_truncated);
+        raw_overflows.extend(t_out.local_overflows);
     }
     sparse_pairs.sort_unstable_by_key(|(id, _)| *id);
 
@@ -742,6 +847,18 @@ fn explore_parallel(
         .into_iter()
         .filter_map(|s| remap.get(s as usize).copied().filter(|&x| x != u32::MAX))
         .collect();
+    let mut seen_ov_global: HashSet<(PlaceId, TransId), FixedState> =
+        HashSet::with_hasher(FixedState::default());
+    let mut capacity_overflows = Vec::new();
+    for mut ev in raw_overflows {
+        if let Some(&ds) = remap.get(ev.state as usize)
+            && ds != u32::MAX
+            && seen_ov_global.insert((ev.place, ev.trans))
+        {
+            ev.state = ds;
+            capacity_overflows.push(ev);
+        }
+    }
 
     CsrStateGraph::from_raw(
         net,
@@ -751,6 +868,7 @@ fn explore_parallel(
         bfs_parent,
         blocked_states,
         truncated_states,
+        capacity_overflows,
         truncated.load(Ordering::Relaxed),
         start.elapsed(),
     )
