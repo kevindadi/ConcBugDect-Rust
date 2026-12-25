@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-k1-identity-passthrough"
+version = "0.1.0"
+edition = "2021"

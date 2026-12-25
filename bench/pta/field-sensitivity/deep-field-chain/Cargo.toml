@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-deep-field-chain"
+version = "0.1.0"
+edition = "2021"

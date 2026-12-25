@@ -71,6 +71,7 @@ cargo test --test regression -- --nocapture
 - **架构与设计文档**：[docs/README.md](docs/zh-CN/README.md)（包含 [总体架构](docs/zh-CN/architecture.md)、[MIR 与 PTA 前端](docs/zh-CN/mir-frontend-and-pta.md)、[Petri 网建模](docs/zh-CN/petri-net-modeling.md)、[验证引擎与报告](docs/zh-CN/verification-and-reporting.md)、[误报与漏报分析](docs/zh-CN/false-positives-and-negatives.md) 及 `docs/diagrams/*.mmd`）。
 - **LLM 协同指南**：[AGENTS.md](AGENTS.md)、[src/AGENTS.md](src/AGENTS.md)、[crates/AGENTS.md](crates/AGENTS.md)。
 - **真实世界缺陷基准**：[bench/real-bugs/README.md](bench/real-bugs/README.md) — 39 个真实世界并发缺陷（可执行入口二进制 driver：31 个核心用例、8 个拓展用例）的严格审计评测结果（核心 `25/31` `DETECTED_CLEAN`、`2` `DETECTED_NOISY`、`4` `MISSED`、`0` 错误/超时）与诚实局限分析。
-- **基准样例产物索引**：[bench/README.md](bench/README.md) — 全部 47 个可执行基准样例的预生成 DOT 图（`callgraph.dot`、`petrinet*.dot`、`stategraph.dot`、`incident_*_slice.dot`、本地 `mir/*.dot`）与多格式检测报告（`report.{txt,html,sarif,json}`、`cir.txt`、`points_to_report.txt`）。
+- **指针分析（PTA）基准套件**：[bench/pta/README.md](bench/pta/README.md) — 23 个零外部依赖独立基准（覆盖域敏感、k-CFA 上下文敏感、所有权/值流、容器与摘要抽象、间接/虚调用、求解器扩展性 6 大维度），内置 `cir.json` RoaringBitmap 精度/完备性评测与优化前后对比工具（`k = 0, 1, 2`）。
+- **基准样例产物索引**：[bench/README.md](bench/README.md) — 全部 47 个核心可执行基准样例的预生成 DOT 图（`callgraph.dot`、`petrinet*.dot`、`stategraph.dot`、`incident_*_slice.dot`、本地 `mir/*.dot`）与多格式检测报告（`report.{txt,html,sarif,json}`、`cir.txt`、`points_to_report.txt`），以及 `bench/real-bugs/` 和 `bench/pta/` 子基准套件索引。
 
 License: [MIT](LICENSE)

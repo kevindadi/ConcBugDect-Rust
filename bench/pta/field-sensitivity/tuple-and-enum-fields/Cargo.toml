@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-tuple-and-enum-fields"
+version = "0.1.0"
+edition = "2021"

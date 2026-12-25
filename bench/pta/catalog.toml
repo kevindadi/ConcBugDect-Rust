@@ -1,0 +1,337 @@
+schema_version = 1
+
+# ==============================================================================
+# Category 1: Field Sensitivity (4 cases)
+# ==============================================================================
+
+[[cases]]
+id = "disjoint-struct-fields"
+category = "field-sensitivity"
+path = "bench/pta/field-sensitivity/disjoint-struct-fields"
+crate_name = "pta-disjoint-struct-fields"
+description = "Sibling fields Pair.a and Pair.b inside Arc<Pair>"
+must_alias = [["probe_a1", "probe_a2"]]
+must_not_alias = [["probe_a1", "probe_b1"], ["probe_a2", "probe_b1"]]
+singleton_probes = ["probe_a1", "probe_b1"]
+
+[[cases]]
+id = "nested-struct-fields"
+category = "field-sensitivity"
+path = "bench/pta/field-sensitivity/nested-struct-fields"
+crate_name = "pta-nested-struct-fields"
+description = "Multi-level Outer.left.m1 vs Outer.left.m2 vs Outer.right.m1 via &self getters"
+must_alias = [["probe_left_m1_a", "probe_left_m1_b"]]
+must_not_alias = [
+    ["probe_left_m1_a", "probe_left_m2"],
+    ["probe_left_m1_a", "probe_right_m1"],
+    ["probe_left_m2", "probe_right_m1"],
+]
+singleton_probes = ["probe_left_m1_a", "probe_left_m2", "probe_right_m1"]
+
+[[cases]]
+id = "tuple-and-enum-fields"
+category = "field-sensitivity"
+path = "bench/pta/field-sensitivity/tuple-and-enum-fields"
+crate_name = "pta-tuple-and-enum-fields"
+description = "Tuple element projections and distinct enum variant payloads"
+must_alias = [
+    ["probe_tuple0_a", "probe_tuple0_b"],
+    ["probe_enum_first_orig", "probe_enum_first"],
+]
+must_not_alias = [
+    ["probe_tuple0_a", "probe_tuple1"],
+    ["probe_enum_first", "probe_enum_second"],
+    ["probe_tuple0_a", "probe_enum_first"],
+]
+singleton_probes = ["probe_tuple0_a", "probe_tuple1", "probe_enum_first", "probe_enum_second"]
+
+[[cases]]
+id = "deep-field-chain"
+category = "field-sensitivity"
+path = "bench/pta/field-sensitivity/deep-field-chain"
+crate_name = "pta-deep-field-chain"
+description = "10-level nested struct exceeding FIELD_DEPTH_CAP = 8"
+must_alias = [["probe_leaf_a1", "probe_leaf_a2"]]
+must_not_alias = [["probe_leaf_a1", "probe_leaf_b"]]
+singleton_probes = ["probe_leaf_a1", "probe_leaf_b"]
+
+# ==============================================================================
+# Category 2: Context Sensitivity (4 cases)
+# ==============================================================================
+
+[[cases]]
+id = "k1-factory-callsites"
+category = "context-sensitivity"
+path = "bench/pta/context-sensitivity/k1-factory-callsites"
+crate_name = "pta-k1-factory-callsites"
+description = "1-CFA factory make_mutex() called at two call sites"
+must_alias = [["probe_m1_a", "probe_m1_b"]]
+must_not_alias = [["probe_m1_a", "probe_m2"]]
+singleton_probes = ["probe_m1_a", "probe_m2"]
+
+[[cases]]
+id = "k2-nested-wrapper"
+category = "context-sensitivity"
+path = "bench/pta/context-sensitivity/k2-nested-wrapper"
+crate_name = "pta-k2-nested-wrapper"
+description = "2-CFA nested factory chain main -> wrap_mutex -> alloc_mutex"
+must_alias = [["probe_m1_a", "probe_m1_b"]]
+must_not_alias = [["probe_m1_a", "probe_m2"]]
+singleton_probes = ["probe_m1_a", "probe_m2"]
+
+[[cases]]
+id = "k1-identity-passthrough"
+category = "context-sensitivity"
+path = "bench/pta/context-sensitivity/k1-identity-passthrough"
+crate_name = "pta-k1-identity-passthrough"
+description = "Shared monomorphic passthrough(Arc<Mutex<i32>>) helper at two sites"
+must_alias = [["probe_m1_a", "probe_m1_b"]]
+must_not_alias = [["probe_m1_a", "probe_m2"], ["probe_m1_b", "probe_m2"]]
+singleton_probes = ["probe_m1_a", "probe_m2"]
+
+[[cases]]
+id = "k1-shared-helper-ref"
+category = "context-sensitivity"
+path = "bench/pta/context-sensitivity/k1-shared-helper-ref"
+crate_name = "pta-k1-shared-helper-ref"
+description = "Shared reference getter borrow_inner(&Wrapper) -> &Mutex<i32> at two sites"
+must_alias = [["probe_w1_a", "probe_w1_b"]]
+must_not_alias = [["probe_w1_a", "probe_w2"], ["probe_w1_b", "probe_w2"]]
+singleton_probes = ["probe_w1_a", "probe_w2"]
+
+# ==============================================================================
+# Category 3: Ownership & Value Flow (5 cases)
+# ==============================================================================
+
+[[cases]]
+id = "arc-cross-thread-alias"
+category = "ownership-and-flow"
+path = "bench/pta/ownership-and-flow/arc-cross-thread-alias"
+crate_name = "pta-arc-cross-thread-alias"
+description = "Arc::clone moved into two std::thread::spawn closures plus an isolated Arc"
+must_alias = [
+    ["probe_shared_main", "probe_shared_t1"],
+    ["probe_shared_main", "probe_shared_t2"],
+    ["probe_shared_t1", "probe_shared_t2"],
+]
+must_not_alias = [
+    ["probe_shared_main", "probe_isolated"],
+    ["probe_shared_t1", "probe_isolated"],
+]
+singleton_probes = ["probe_shared_main", "probe_isolated"]
+
+[[cases]]
+id = "box-and-raw-ptr-flow"
+category = "ownership-and-flow"
+path = "bench/pta/ownership-and-flow/box-and-raw-ptr-flow"
+crate_name = "pta-box-and-raw-ptr-flow"
+description = "Box::into_raw pointer flow through RawHolder struct and unsafe derefs"
+must_alias = [["probe_ptr_a1", "probe_ptr_a2"]]
+must_not_alias = [["probe_ptr_a1", "probe_ptr_b"], ["probe_ptr_a2", "probe_ptr_b"]]
+singleton_probes = ["probe_ptr_a1", "probe_ptr_b"]
+
+[[cases]]
+id = "result-option-unwrap-flow"
+category = "ownership-and-flow"
+path = "bench/pta/ownership-and-flow/result-option-unwrap-flow"
+crate_name = "pta-result-option-unwrap-flow"
+description = "Result::Ok and Option::Some wrapping/unwrapping alias preservation"
+must_alias = [
+    ["probe_res_a1", "probe_res_a2"],
+    ["probe_opt_b1", "probe_opt_b2"],
+]
+must_not_alias = [
+    ["probe_res_a1", "probe_opt_b1"],
+    ["probe_res_a2", "probe_opt_b2"],
+]
+singleton_probes = ["probe_res_a1", "probe_opt_b1"]
+
+[[cases]]
+id = "interior-mut-cell-refcell"
+category = "ownership-and-flow"
+path = "bench/pta/ownership-and-flow/interior-mut-cell-refcell"
+crate_name = "pta-interior-mut-cell-refcell"
+description = "Cell<*mut i32> set/get and RefCell<Arc<Mutex<i32>>> borrow flow"
+must_alias = [
+    ["probe_cell_orig", "probe_cell_loaded"],
+    ["probe_refcell_orig", "probe_refcell_borrowed"],
+]
+must_not_alias = [
+    ["probe_cell_orig", "probe_other_ptr"],
+    ["probe_cell_loaded", "probe_other_ptr"],
+    ["probe_refcell_orig", "probe_other_mutex"],
+    ["probe_refcell_borrowed", "probe_other_mutex"],
+]
+singleton_probes = ["probe_cell_orig", "probe_other_ptr", "probe_refcell_orig", "probe_other_mutex"]
+
+[[cases]]
+id = "strong-update-reassign"
+category = "ownership-and-flow"
+path = "bench/pta/ownership-and-flow/strong-update-reassign"
+crate_name = "pta-strong-update-reassign"
+description = "Flow-sensitive strong update on reassigned local ref r = &m1; ...; r = &m2"
+must_alias = [
+    ["probe_first", "probe_m1_orig"],
+    ["probe_second", "probe_m2_orig"],
+]
+must_not_alias = [
+    ["probe_first", "probe_m2_orig"],
+    ["probe_second", "probe_m1_orig"],
+    ["probe_first", "probe_second"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_orig"]
+
+# ==============================================================================
+# Category 4: Containers & Summary Abstractions (4 cases)
+# ==============================================================================
+
+[[cases]]
+id = "vec-container-summary"
+category = "containers-and-summary"
+path = "bench/pta/containers-and-summary/vec-container-summary"
+crate_name = "pta-vec-container-summary"
+description = "Vec<Arc<Mutex<i32>>> push + dynamic index vs outside singleton"
+must_alias = [["probe_pushed", "probe_indexed"]]
+must_not_alias = [["probe_indexed", "probe_outside"], ["probe_pushed", "probe_outside"]]
+summary_probes = ["probe_indexed"]
+singleton_probes = ["probe_outside"]
+
+[[cases]]
+id = "loop-alloc-summary"
+category = "containers-and-summary"
+path = "bench/pta/containers-and-summary/loop-alloc-summary"
+crate_name = "pta-loop-alloc-summary"
+description = "Heap allocation inside loop tagged summary vs singleton outside loop"
+must_alias = []
+must_not_alias = [["probe_in_loop", "probe_singleton"]]
+summary_probes = ["probe_in_loop"]
+singleton_probes = ["probe_singleton"]
+
+[[cases]]
+id = "fixed-array-const-index"
+category = "containers-and-summary"
+path = "bench/pta/containers-and-summary/fixed-array-const-index"
+crate_name = "pta-fixed-array-const-index"
+description = "Constant-indexed fixed array [Mutex<i32>; 2]: arr[0] vs arr[1]"
+must_alias = [["probe_idx0_a", "probe_idx0_b"]]
+must_not_alias = [["probe_idx0_a", "probe_idx1"]]
+
+[[cases]]
+id = "hashmap-container-roundtrip"
+category = "containers-and-summary"
+path = "bench/pta/containers-and-summary/hashmap-container-roundtrip"
+crate_name = "pta-hashmap-container-roundtrip"
+description = "HashMap<u32, Arc<Mutex<i32>>> insert/get roundtrip vs unrelated mutex"
+must_alias = [["probe_inserted", "probe_fetched"]]
+must_not_alias = [["probe_fetched", "probe_unrelated"], ["probe_inserted", "probe_unrelated"]]
+singleton_probes = ["probe_unrelated"]
+
+# ==============================================================================
+# Category 5: Indirect & Virtual Calls (3 cases)
+# ==============================================================================
+
+[[cases]]
+id = "fn-ptr-dispatch"
+category = "indirect-calls"
+path = "bench/pta/indirect-calls/fn-ptr-dispatch"
+crate_name = "pta-fn-ptr-dispatch"
+description = "Function-pointer indirect call resolution and argument alias flow"
+must_alias = [
+    ["probe_m1_orig", "target_a"],
+    ["probe_m2_orig", "target_b"],
+]
+must_not_alias = [
+    ["probe_m1_orig", "target_b"],
+    ["probe_m2_orig", "target_a"],
+    ["target_a", "target_b"],
+]
+indirect_calls = [
+    { caller = "dispatch_a", expected = ["target_a"], forbidden = ["target_b", "target_dead"] },
+    { caller = "dispatch_b", expected = ["target_b"], forbidden = ["target_a", "target_dead"] },
+]
+
+[[cases]]
+id = "closure-in-struct"
+category = "indirect-calls"
+path = "bench/pta/indirect-calls/closure-in-struct"
+crate_name = "pta-closure-in-struct"
+description = "Distinct capturing closures stored inside Runner<F> structs"
+must_alias = [
+    ["probe_a_orig", "probe_a_cb"],
+    ["probe_b_orig", "probe_b_cb"],
+]
+must_not_alias = [
+    ["probe_a_orig", "probe_b_orig"],
+    ["probe_a_cb", "probe_b_cb"],
+    ["probe_a_orig", "probe_b_cb"],
+]
+singleton_probes = ["probe_a_orig", "probe_b_orig"]
+
+[[cases]]
+id = "dyn-trait-object-dispatch"
+category = "indirect-calls"
+path = "bench/pta/indirect-calls/dyn-trait-object-dispatch"
+crate_name = "pta-dyn-trait-object-dispatch"
+description = "Dynamic &dyn Worker virtual dispatch resolution and self.lock alias flow"
+must_alias = [
+    ["probe_a_orig", "probe_a_virtual"],
+    ["probe_b_orig", "probe_b_virtual"],
+]
+must_not_alias = [
+    ["probe_a_orig", "probe_b_orig"],
+    ["probe_a_virtual", "probe_b_virtual"],
+]
+indirect_calls = [
+    { caller = "invoke_a", expected = ["WorkerA", "work"], forbidden = ["WorkerB"] },
+    { caller = "invoke_b", expected = ["WorkerB", "work"], forbidden = ["WorkerA"] },
+]
+
+# ==============================================================================
+# Category 6: Scalability & Solver Performance (2 cases)
+# ==============================================================================
+
+[[cases]]
+id = "cyclic-alias-chain-stress"
+category = "scalability"
+path = "bench/pta/scalability/cyclic-alias-chain-stress"
+crate_name = "pta-cyclic-alias-chain-stress"
+description = "Mutually recursive 3-way field rotation cycle + 12-hop Arc chain"
+must_alias = [
+    ["probe_ring_f0", "probe_ring_f2"],
+    ["probe_sentinel_a", "probe_sentinel_b"],
+]
+must_not_alias = [
+    ["probe_ring_f0", "probe_sentinel_a"],
+    ["probe_ring_f2", "probe_sentinel_b"],
+]
+singleton_probes = ["probe_sentinel_a"]
+
+[[cases]]
+id = "wide-callgraph-k-cfa-stress"
+category = "scalability"
+path = "bench/pta/scalability/wide-callgraph-k-cfa-stress"
+crate_name = "pta-wide-callgraph-k-cfa-stress"
+description = "3-level wrapper fanout main -> layer_a -> layer_b -> leaf_alloc across k = 0,1,2"
+must_alias = [["probe_a1_first_left", "probe_a1_first_left_alias"]]
+must_not_alias = [
+    ["probe_a1_first_left", "probe_a1_first_right"],
+    ["probe_a1_first_left", "probe_a1_second_left"],
+    ["probe_a1_first_left", "probe_a2_first_left"],
+]
+singleton_probes = ["probe_a1_first_left"]
+
+[[cases]]
+id = "dense-bipartite-solver-stress"
+category = "scalability"
+path = "bench/pta/scalability/dense-bipartite-solver-stress"
+crate_name = "pta-dense-bipartite-solver-stress"
+description = "Two disjoint 8-field butterfly cyclic pools + 16 lock probes stressing solver & export scaling"
+must_alias = [
+    ["probe_a0", "probe_a7"],
+    ["probe_b0", "probe_b7"],
+]
+must_not_alias = [
+    ["probe_a0", "probe_b0"],
+    ["probe_a7", "probe_b7"],
+]
+singleton_probes = ["probe_a0", "probe_b0"]

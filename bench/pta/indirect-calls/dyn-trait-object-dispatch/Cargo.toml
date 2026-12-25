@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-dyn-trait-object-dispatch"
+version = "0.1.0"
+edition = "2021"

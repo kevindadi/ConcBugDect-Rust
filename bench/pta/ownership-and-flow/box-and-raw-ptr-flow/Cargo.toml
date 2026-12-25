@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-box-and-raw-ptr-flow"
+version = "0.1.0"
+edition = "2021"

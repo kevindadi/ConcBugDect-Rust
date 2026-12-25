@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-dense-bipartite-solver-stress"
+version = "0.1.0"
+edition = "2021"

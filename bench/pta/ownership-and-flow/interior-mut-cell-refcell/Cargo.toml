@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-interior-mut-cell-refcell"
+version = "0.1.0"
+edition = "2021"
