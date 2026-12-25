@@ -860,7 +860,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
         // Create a heap for the closure/coroutine environment
         self.call_counter += 1;
-        let clo_heap = self.arena.heap(
+        let clo_heap = self.arena.heap_ctx(
+            self.ctx.clone(),
             AllocSite {
                 func: self.func,
                 bb: 0, // A closure definition is not a call site; use 0
@@ -1025,7 +1026,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             };
             self.call_counter += 1;
             let empty = self.arena.empty_path();
-            let fresh_heap = self.arena.heap(
+            let fresh_heap = self.arena.heap_ctx(
+                self.ctx.clone(),
                 AllocSite {
                     func: self.func,
                     bb,
@@ -1113,7 +1115,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let clo_ret =
                     self.arena
                         .var_ctx(self.ctx.clone(), self.func, u32::MAX - i as u32, empty);
-                let clo_fresh = self.arena.heap(
+                let clo_fresh = self.arena.heap_ctx(
+                    self.ctx.clone(),
                     AllocSite {
                         func: self.func,
                         bb,
@@ -1136,7 +1139,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
         self.call_counter += 1;
         let empty = self.arena.empty_path();
-        let fresh_heap = self.arena.heap(
+        let fresh_heap = self.arena.heap_ctx(
+            self.ctx.clone(),
             AllocSite {
                 func: self.func,
                 bb,

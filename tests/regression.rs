@@ -1123,7 +1123,7 @@ fn precision_negative_regression_suite() {
     std::fs::create_dir_all(&src_root).expect("create temp src root");
     std::fs::create_dir_all(&out_root).expect("create temp out root");
 
-    let cases: [(&str, &str, &str, &str); 4] = [
+    let cases: [(&str, &str, &str, &str); 5] = [
         (
             "disjoint-arg0-mutexes-ok",
             "",
@@ -1213,6 +1213,42 @@ fn main() {
     });
     let _ = c.load(0);
     c.store(2, 0);
+    let _ = t.join();
+}
+"#,
+        ),
+        (
+            "factory-helper-distinct-locks-ok",
+            "",
+            "deadlock",
+            r#"use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn make_lock() -> Arc<Mutex<i32>> {
+    Arc::new(Mutex::new(0))
+}
+
+struct Counter {
+    mu: Mutex<i32>,
+}
+
+fn make_counter() -> Counter {
+    Counter { mu: Mutex::new(0) }
+}
+
+fn main() {
+    let a = make_lock();
+    let b = make_lock();
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t = thread::spawn(move || {
+        let _g1 = a2.lock().unwrap();
+        let _g2 = b2.lock().unwrap();
+    });
+    let c1 = make_counter();
+    let c2 = make_counter();
+    let _g3 = c1.mu.lock().unwrap();
+    let _g4 = c2.mu.lock().unwrap();
     let _ = t.join();
 }
 "#,

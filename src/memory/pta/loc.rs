@@ -14,6 +14,9 @@ pub enum ProjElem {
 /// Interned id for a sequence of `ProjElem` (an access path suffix).
 pub type FieldPath = u32;
 
+/// Interned id for a k-CFA calling [`Context`].
+pub type ContextId = u32;
+
 /// Maximum number of Field/Index elements on any object access path. Beyond
 /// this, projection over-approximates by returning the object unprojected,
 /// guaranteeing solver termination (bounds the projected-location universe).
@@ -51,21 +54,25 @@ pub enum AbstractLoc {
 /// Dense id for an interned `AbstractLoc`.
 pub type LocId = u32;
 
-/// Context-insensitive identity of an abstract location: the same memory
-/// location across all calling contexts. Used to collapse k-CFA results for
-/// context-insensitive queries soundly (two pointers alias if they reach the
-/// same location under *any* pair of contexts).
+/// Canonical identity of an abstract location used when exporting points-to
+/// sets to the compiler-independent IR (`pn_ir::PointsToIndex`).
+///
+/// - `Var` collapses calling contexts so local variables are queried by `(func, base, path)`.
+/// - `Heap` preserves the k-CFA allocation context (`ctx: ContextId`), allowing
+///   factory helpers called from distinct call sites (up to depth `k`) to remain
+///   distinct abstract objects instead of merging into one allocation site.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CiKey {
     Var { func: u32, base: u32, path: FieldPath },
-    Heap { site: AllocSite, path: FieldPath },
+    Heap { ctx: ContextId, site: AllocSite, path: FieldPath },
     Global { def_index: u64, path: FieldPath },
 }
 
-/// Owns the interners for field paths and abstract locations.
+/// Owns the interners for field paths, heap contexts, and abstract locations.
 #[derive(Default)]
 pub struct LocArena {
     paths: Interner<Vec<ProjElem>>,
+    contexts: Interner<Context>,
     locs: Interner<AbstractLoc>,
 }
 
@@ -108,11 +115,16 @@ impl LocArena {
     }
 
     pub fn heap(&mut self, site: AllocSite, path: FieldPath) -> LocId {
-        self.locs.intern(AbstractLoc::Heap {
-            ctx: Context::empty(),
-            site,
-            path,
-        })
+        self.heap_ctx(Context::empty(), site, path)
+    }
+
+    pub fn heap_ctx(&mut self, ctx: Context, site: AllocSite, path: FieldPath) -> LocId {
+        let _ = self.contexts.intern(ctx.clone());
+        self.locs.intern(AbstractLoc::Heap { ctx, site, path })
+    }
+
+    pub fn context(&self, id: ContextId) -> &Context {
+        self.contexts.get(id)
     }
 
     pub fn global(&mut self, def_index: u64, path: FieldPath) -> LocId {
@@ -172,7 +184,8 @@ impl LocArena {
         self.locs.iter()
     }
 
-    /// Context-insensitive identity of a location id.
+    /// Canonical identity of a location id (collapsing `Var` contexts while
+    /// preserving k-CFA allocation contexts on `Heap`).
     pub fn ci_key(&self, id: LocId) -> CiKey {
         match self.locs.get(id) {
             AbstractLoc::Var { func, base, path, .. } => CiKey::Var {
@@ -180,7 +193,8 @@ impl LocArena {
                 base: *base,
                 path: *path,
             },
-            AbstractLoc::Heap { site, path, .. } => CiKey::Heap {
+            AbstractLoc::Heap { ctx, site, path } => CiKey::Heap {
+                ctx: self.contexts.get_id(ctx).unwrap_or(0),
                 site: *site,
                 path: *path,
             },
@@ -260,5 +274,34 @@ mod tests {
             arena.extend_path(e, ProjElem::Field(1))
         };
         assert_eq!(arena.project(v, one_more), Some(v));
+    }
+
+    #[test]
+    fn heap_ctx_distinguishes_distinct_call_contexts() {
+        use super::super::context::{CallSite, ContextPolicy, KCallSite};
+
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let field0 = arena.extend_path(empty, ProjElem::Field(0));
+        let site = AllocSite {
+            func: 5,
+            bb: 2,
+            idx: 1,
+        };
+        let policy = KCallSite::new(1);
+        let ctx1 = policy.extend(Context::empty(), CallSite { func: 0, bb: 1 });
+        let ctx2 = policy.extend(Context::empty(), CallSite { func: 0, bb: 2 });
+
+        let h1 = arena.heap_ctx(ctx1.clone(), site, empty);
+        let h1_dup = arena.heap_ctx(ctx1, site, empty);
+        let h2 = arena.heap_ctx(ctx2, site, empty);
+
+        assert_eq!(h1, h1_dup);
+        assert_ne!(h1, h2);
+        assert_ne!(arena.ci_key(h1), arena.ci_key(h2));
+
+        let h1_f0 = arena.project(h1, field0).expect("projected h1");
+        let h2_f0 = arena.project(h2, field0).expect("projected h2");
+        assert_ne!(arena.ci_key(h1_f0), arena.ci_key(h2_f0));
     }
 }

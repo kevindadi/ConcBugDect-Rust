@@ -11,7 +11,7 @@ flowchart TD
         BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
         MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
         SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
-        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Insensitive Heap, 4-Round Indirect Call Resolution"]
+        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Sensitive Heap (pta_k), 4-Round Indirect Call Resolution"]
         EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
         BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
     end

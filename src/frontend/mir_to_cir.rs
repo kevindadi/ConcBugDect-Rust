@@ -434,6 +434,7 @@ struct FutureState {
     receiver: AliasKey,
     pair_key: Option<Spur>,
     duration_ns: Option<u64>,
+    barrier_parties: Option<u16>,
     inner_func: Option<u32>,
 }
 
@@ -488,8 +489,10 @@ fn extract_single_func<'tcx>(
     let mut interval_period_ns: FxHashMap<PlaceSlot, u64> = FxHashMap::default();
     let mut interval_ticks_seen: FxHashMap<PlaceSlot, u32> = FxHashMap::default();
     let mut interval_tick_site_ord: FxHashMap<(PlaceSlot, BasicBlock), u32> = FxHashMap::default();
-    let mut tuple_branch_durations: FxHashMap<Local, Vec<Option<u64>>> = FxHashMap::default();
-    let mut closure_tuple_upvar: FxHashMap<Local, Local> = FxHashMap::default();
+    let mut tuple_branch_durations: FxHashMap<PlaceSlot, Vec<Option<u64>>> = FxHashMap::default();
+    let mut tuple_branch_barriers: FxHashMap<PlaceSlot, Vec<Option<(AliasKey, u16)>>> =
+        FxHashMap::default();
+    let mut closure_tuple_upvar: FxHashMap<Local, PlaceSlot> = FxHashMap::default();
     let mut joinhandle_vec_locals: FxHashSet<Local> = FxHashSet::default();
     let mut vec_alias_source: FxHashMap<Local, Local> = FxHashMap::default();
     let mut iter_vec_source: FxHashMap<Local, Local> = FxHashMap::default();
@@ -744,11 +747,14 @@ fn extract_single_func<'tcx>(
                                 interval_period_ns.insert(dest_slot, period);
                                 interval_period_ns.insert((dest.local, None, None), period);
                             }
-                            if let Some(durs) = tuple_branch_durations.get(&p.local).cloned() {
-                                tuple_branch_durations.insert(dest.local, durs);
+                            if let Some(durs) = tuple_branch_durations.get(&p_slot).cloned() {
+                                tuple_branch_durations.insert(dest_slot, durs);
+                            }
+                            if let Some(bars) = tuple_branch_barriers.get(&p_slot).cloned() {
+                                tuple_branch_barriers.insert(dest_slot, bars);
                             }
                             if let Some(fo) = future_origins
-                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
+                                .get(&p_slot)
                                 .cloned()
                             {
                                 future_origins.insert(dest_slot, fo);
@@ -792,6 +798,26 @@ fn extract_single_func<'tcx>(
                                     }
                                 }
                                 AggregateKind::Tuple if !fields.is_empty() => {
+                                    if dest.projection.is_empty() {
+                                        for (fi, op) in fields.iter().enumerate() {
+                                            if let Some(p) = op.place()
+                                                && let Some(fo) = future_origins
+                                                    .get(&canonical_place_slot(
+                                                        coro_layout.as_ref(),
+                                                        &p,
+                                                    ))
+                                                    .or_else(|| {
+                                                        future_origins.get(&(p.local, None, None))
+                                                    })
+                                                    .cloned()
+                                            {
+                                                future_origins.insert(
+                                                    (dest.local, None, Some(fi as u32)),
+                                                    fo,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let durs: Vec<Option<u64>> = fields
                                         .iter()
                                         .map(|op| {
@@ -809,16 +835,48 @@ fn extract_single_func<'tcx>(
                                         })
                                         .collect();
                                     if durs.iter().any(|d| d.is_some()) {
-                                        tuple_branch_durations.insert(dest.local, durs);
+                                        tuple_branch_durations.insert(dest_slot, durs);
+                                    }
+                                    let bars: Vec<Option<(AliasKey, u16)>> = fields
+                                        .iter()
+                                        .map(|op| {
+                                            op.place().and_then(|p| {
+                                                future_origins
+                                                    .get(&canonical_place_slot(
+                                                        coro_layout.as_ref(),
+                                                        &p,
+                                                    ))
+                                                    .or_else(|| {
+                                                        future_origins.get(&(p.local, None, None))
+                                                    })
+                                                    .and_then(|fo| {
+                                                        matches!(
+                                                            fo.kind,
+                                                            FutureAcquireKind::TokioBarrierWait
+                                                        )
+                                                        .then_some((
+                                                            fo.receiver,
+                                                            fo.barrier_parties.unwrap_or(2),
+                                                        ))
+                                                    })
+                                            })
+                                        })
+                                        .collect();
+                                    if bars.iter().any(|b| b.is_some()) {
+                                        tuple_branch_barriers.insert(dest_slot, bars);
                                     }
                                 }
                                 AggregateKind::Closure(..) => {
                                     for op in fields {
-                                        if let Some(p) = op.place()
-                                            && tuple_branch_durations.contains_key(&p.local)
-                                        {
-                                            closure_tuple_upvar.insert(dest.local, p.local);
-                                            break;
+                                        if let Some(p) = op.place() {
+                                            let p_slot =
+                                                canonical_place_slot(coro_layout.as_ref(), &p);
+                                            if tuple_branch_durations.contains_key(&p_slot)
+                                                || tuple_branch_barriers.contains_key(&p_slot)
+                                            {
+                                                closure_tuple_upvar.insert(dest.local, p_slot);
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -848,26 +906,28 @@ fn extract_single_func<'tcx>(
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
+                            let p_slot = canonical_place_slot(coro_layout.as_ref(), &p);
                             if let Some(&period) = interval_period_ns
-                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
+                                .get(&p_slot)
                                 .or_else(|| interval_period_ns.get(&(p.local, None, None)))
                             {
                                 interval_period_ns.insert(dest_slot, period);
                                 interval_period_ns.insert((dest.local, None, None), period);
                             }
-                            if let Some(durs) = tuple_branch_durations.get(&p.local).cloned() {
-                                tuple_branch_durations.insert(dest.local, durs);
+                            if let Some(durs) = tuple_branch_durations.get(&p_slot).cloned() {
+                                tuple_branch_durations.insert(dest_slot, durs);
+                            }
+                            if let Some(bars) = tuple_branch_barriers.get(&p_slot).cloned() {
+                                tuple_branch_barriers.insert(dest_slot, bars);
                             }
                             if let Some(&tl) = closure_tuple_upvar.get(&p.local) {
                                 closure_tuple_upvar.insert(dest.local, tl);
                             }
-                            if let Some(fo) = future_origins
-                                .get(&canonical_place_slot(coro_layout.as_ref(), &p))
-                                .cloned()
-                            {
+                            if let Some(fo) = future_origins.get(&p_slot).cloned() {
                                 future_origins.insert(dest_slot, fo);
-                            } else if let Some(fo) =
-                                future_origins.get(&(p.local, None, None)).cloned()
+                            } else if p.projection.is_empty()
+                                && let Some(fo) =
+                                    future_origins.get(&(p.local, None, None)).cloned()
                             {
                                 future_origins.insert(dest_slot, fo);
                             }
@@ -998,6 +1058,7 @@ fn extract_single_func<'tcx>(
                                         receiver: rk,
                                         pair_key: None,
                                         duration_ns,
+                                        barrier_parties: None,
                                         inner_func: None,
                                     },
                                 );
@@ -1047,6 +1108,7 @@ fn extract_single_func<'tcx>(
                                         receiver: rk,
                                         pair_key: None,
                                         duration_ns,
+                                        barrier_parties: None,
                                         inner_func: None,
                                     },
                                 );
@@ -1083,6 +1145,7 @@ fn extract_single_func<'tcx>(
                                         receiver: rk,
                                         pair_key: None,
                                         duration_ns,
+                                        barrier_parties: None,
                                         inner_func,
                                     },
                                 );
@@ -1134,6 +1197,31 @@ fn extract_single_func<'tcx>(
                                             pair_key = Some(pk);
                                         }
                                     }
+                                    let barrier_parties = if matches!(
+                                        resolved_kind,
+                                        FutureAcquireKind::TokioBarrierWait
+                                    ) {
+                                        let mut cur = recv_p.local;
+                                        let mut parties = barrier_init_parties.get(&cur).copied();
+                                        for _ in 0..8 {
+                                            if parties.is_some() {
+                                                break;
+                                            }
+                                            if let Some(&src) = local_ref_source.get(&cur) {
+                                                cur = src;
+                                            } else if let Some(&(src, _)) =
+                                                local_copy_source.get(&cur)
+                                            {
+                                                cur = src;
+                                            } else {
+                                                break;
+                                            }
+                                            parties = barrier_init_parties.get(&cur).copied();
+                                        }
+                                        parties
+                                    } else {
+                                        None
+                                    };
                                     future_origins.insert(
                                         dest_slot,
                                         FutureState {
@@ -1141,6 +1229,7 @@ fn extract_single_func<'tcx>(
                                             receiver: recv_key,
                                             pair_key,
                                             duration_ns: None,
+                                            barrier_parties,
                                             inner_func: None,
                                         },
                                     );
@@ -1157,6 +1246,20 @@ fn extract_single_func<'tcx>(
                             canonical_place_slot(coro_layout.as_ref(), &destination),
                             fo,
                         );
+                    }
+                    if (callee_path.contains("Pin")
+                        && (callee_path.ends_with("::new_unchecked")
+                            || callee_path.ends_with("::as_mut")))
+                        && let Some(arg0) = args.first().and_then(|a| a.node.place())
+                    {
+                        let arg0_slot = canonical_place_slot(coro_layout.as_ref(), &arg0);
+                        let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                        if let Some(durs) = tuple_branch_durations.get(&arg0_slot).cloned() {
+                            tuple_branch_durations.insert(dest_slot, durs);
+                        }
+                        if let Some(bars) = tuple_branch_barriers.get(&arg0_slot).cloned() {
+                            tuple_branch_barriers.insert(dest_slot, bars);
+                        }
                     }
                 }
             }
@@ -1369,6 +1472,7 @@ fn extract_single_func<'tcx>(
                 &select_out_discr_locals,
                 &future_origins,
                 &tuple_branch_durations,
+                &tuple_branch_barriers,
                 &closure_tuple_upvar,
                 &joinhandle_vec_locals,
                 &mut vec_alias_source,
@@ -2651,8 +2755,9 @@ fn lower_mir_terminator<'tcx>(
     local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
     select_out_discr_locals: &FxHashSet<Local>,
     future_origins: &FxHashMap<PlaceSlot, FutureState>,
-    tuple_branch_durations: &FxHashMap<Local, Vec<Option<u64>>>,
-    closure_tuple_upvar: &FxHashMap<Local, Local>,
+    tuple_branch_durations: &FxHashMap<PlaceSlot, Vec<Option<u64>>>,
+    tuple_branch_barriers: &FxHashMap<PlaceSlot, Vec<Option<(AliasKey, u16)>>>,
+    closure_tuple_upvar: &FxHashMap<Local, PlaceSlot>,
     joinhandle_vec_locals: &FxHashSet<Local>,
     vec_alias_source: &mut FxHashMap<Local, Local>,
     iter_vec_source: &mut FxHashMap<Local, Local>,
@@ -3271,6 +3376,14 @@ fn lower_mir_terminator<'tcx>(
                                     anchor,
                                 };
                             }
+                            FutureAcquireKind::TokioBarrierWait => {
+                                return CirTerminator::BarrierWait {
+                                    barrier_key: fo.receiver,
+                                    parties: fo.barrier_parties.unwrap_or(2),
+                                    target: target_bb,
+                                    anchor,
+                                };
+                            }
                             FutureAcquireKind::TokioMpscSend => {
                                 return CirTerminator::ChannelSend {
                                     chan_key: fo.receiver,
@@ -3433,8 +3546,12 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 6. Barrier / Once
-            if callee_def_path.contains("Barrier") && callee_def_path.ends_with("::wait") {
+            // 6. Barrier / Once (sync Barrier::wait blocks immediately; async tokio::sync::Barrier::wait
+            // is lowered at Future::poll or inside tokio::select!)
+            if callee_def_path.contains("Barrier")
+                && callee_def_path.ends_with("::wait")
+                && !callee_def_path.contains("tokio::")
+            {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
                     let bk = resolve_receiver_key(func_id, arg0, local_copy_source);
                     all_alias_keys.push(bk);
@@ -3570,11 +3687,15 @@ fn lower_mir_terminator<'tcx>(
                     || is_select_macro);
             let extracted = if is_poll_fn {
                 args.first().and_then(|a| {
-                    let branch_durs = a
+                    let tuple_local = a
                         .node
                         .place()
-                        .and_then(|p| closure_tuple_upvar.get(&p.local))
+                        .and_then(|p| closure_tuple_upvar.get(&p.local));
+                    let branch_durs = tuple_local
                         .and_then(|tl| tuple_branch_durations.get(tl))
+                        .map(Vec::as_slice);
+                    let branch_barriers = tuple_local
+                        .and_then(|tl| tuple_branch_barriers.get(tl))
                         .map(Vec::as_slice);
                     extract_select_branches_from_poll_fn(
                         tcx,
@@ -3584,14 +3705,20 @@ fn lower_mir_terminator<'tcx>(
                         func_id_by_def,
                         is_select,
                         branch_durs,
+                        branch_barriers,
                     )
                 })
             } else {
                 None
             };
-            let has_coro_branches = extracted
-                .as_ref()
-                .is_some_and(|bs| bs.iter().any(|b| matches!(b, CirSelectBranch::Coroutine(_))));
+            let has_coro_branches = extracted.as_ref().is_some_and(|bs| {
+                bs.iter().any(|b| {
+                    matches!(
+                        b,
+                        CirSelectBranch::Coroutine(_) | CirSelectBranch::BarrierWait { .. }
+                    )
+                })
+            });
             if callee_def_path.contains("futures_util::future::join::join")
                 || callee_def_path.contains("tokio::macros::support::poll_fn")
                 || (is_poll_fn && (is_select || has_coro_branches))
@@ -3599,7 +3726,14 @@ fn lower_mir_terminator<'tcx>(
                 let (branches, branch_funcs): (Vec<CirSelectBranch>, Vec<u32>) =
                     if let Some(bs) = extracted
                         && !bs.is_empty()
-                        && (is_select || bs.iter().any(|b| matches!(b, CirSelectBranch::Coroutine(_))))
+                        && (is_select
+                            || bs.iter().any(|b| {
+                                matches!(
+                                    b,
+                                    CirSelectBranch::Coroutine(_)
+                                        | CirSelectBranch::BarrierWait { .. }
+                                )
+                            }))
                     {
                         let fids: Vec<u32> = bs
                             .iter()
@@ -3968,6 +4102,12 @@ fn classify_tokio_future_create(callee_path: &str) -> Option<(FutureAcquireKind,
     {
         return Some((FutureAcquireKind::TokioNotified, 0));
     }
+    if (callee_path.contains("tokio::sync::Barrier")
+        || callee_path.contains("tokio::sync::barrier::Barrier"))
+        && callee_path.ends_with("::wait")
+    {
+        return Some((FutureAcquireKind::TokioBarrierWait, 0));
+    }
     if callee_path.contains("tokio::sync::mpsc") && callee_path.ends_with("::send") {
         return Some((FutureAcquireKind::TokioMpscSend, 0));
     }
@@ -4160,7 +4300,9 @@ fn is_tokio_notify_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
 fn is_barrier_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
         let p = tcx.def_path_str(adt.did());
-        return p == "std::sync::Barrier" || p.contains("tokio::sync::barrier::Barrier");
+        return p == "std::sync::Barrier"
+            || p == "tokio::sync::Barrier"
+            || p.contains("tokio::sync::barrier::Barrier");
     }
     false
 }
@@ -4563,6 +4705,7 @@ fn extract_select_branches_from_poll_fn<'tcx>(
     func_id_by_def: &FxHashMap<DefId, u32>,
     is_select: bool,
     branch_durs: Option<&[Option<u64>]>,
+    branch_barriers: Option<&[Option<(AliasKey, u16)>]>,
 ) -> Option<Vec<CirSelectBranch>> {
     let closure_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, instance.def_id()), closure_op.ty(body, tcx));
     let TyKind::Closure(_, c_substs) = closure_ty.kind() else {
@@ -4599,6 +4742,13 @@ fn extract_select_branches_from_poll_fn<'tcx>(
             TyKind::Coroutine(cid, _) => {
                 if let Some(&fid) = func_id_by_def.get(&cid) {
                     branches.push(CirSelectBranch::Coroutine(fid));
+                } else if let Some((barrier_key, parties)) =
+                    branch_barriers.and_then(|bs| bs.get(idx).copied().flatten())
+                {
+                    branches.push(CirSelectBranch::BarrierWait {
+                        barrier_key,
+                        parties,
+                    });
                 } else if is_select {
                     branches.push(CirSelectBranch::ExternalReady);
                 }
@@ -4612,7 +4762,10 @@ fn extract_select_branches_from_poll_fn<'tcx>(
                 }
             }
             TyKind::Adt(adt, _)
-                if tcx.def_path_str(adt.did()).contains("tokio::time::sleep::Sleep") =>
+                if {
+                    let p = tcx.def_path_str(adt.did());
+                    p.contains("tokio::time::sleep::Sleep") || p == "tokio::time::Sleep"
+                } =>
             {
                 let duration_ns = branch_durs.and_then(|d| d.get(idx).copied().flatten());
                 branches.push(CirSelectBranch::Timer { duration_ns });

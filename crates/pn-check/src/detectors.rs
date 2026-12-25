@@ -530,7 +530,11 @@ fn detect_double_locks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
         if !seen.insert((ev.unit, ev.res, ev.trans)) {
             continue;
         }
-        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let raw = if !ev.witness_prefix.is_empty() || ev.state == ctx.graph.initial {
+            ev.witness_prefix.clone()
+        } else {
+            ctx.graph.shortest_trace_to(ev.state)
+        };
         let mut steps: Vec<crate::ast::TraceStep> = raw
             .into_iter()
             .map(|(f, t, to)| crate::ast::TraceStep {
@@ -672,6 +676,12 @@ fn detect_lost_wakeups(
         let PlaceRoleKind::ParkWait { unit, res } = p.role else {
             continue;
         };
+        if matches!(
+            ctx.db.resources().get(res.0 as usize).map(|r| &r.kind),
+            Some(pn_ir::ResourceKind::Barrier { .. })
+        ) {
+            continue;
+        }
         if checked.contains(&(unit, res)) {
             continue;
         }
@@ -1003,7 +1013,11 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
         if !seen.insert(key) {
             continue;
         }
-        let raw = ctx.graph.shortest_trace_to(ev.state);
+        let raw = if !ev.witness_prefix.is_empty() || ev.state == ctx.graph.initial {
+            ev.witness_prefix.clone()
+        } else {
+            ctx.graph.shortest_trace_to(ev.state)
+        };
         let mut steps: Vec<crate::ast::TraceStep> = raw
             .into_iter()
             .map(|(f, t, to)| crate::ast::TraceStep {

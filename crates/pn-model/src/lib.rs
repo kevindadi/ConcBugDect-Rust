@@ -8094,4 +8094,259 @@ use pn_ir::{
             "sequential acquire/release of disjoint locks and bridge lock must not deadlock"
         );
     }
+
+    #[test]
+    fn select_barrier_wait_cancellation_emits_uncommitted_effect_and_deadlocks_peer() {
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let f_peer = db.intern("peer_worker");
+        let f_sel = db.intern("select_with_barrier");
+        let ty_bar = db.intern("tokio::sync::Barrier");
+
+        let bk_main = AliasKey::new(0, 1);
+        let bk_peer = AliasKey::new(1, 1);
+        let bk_sel = AliasKey::new(2, 1);
+
+        let mut pts = PointsToIndex::default();
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert(1);
+        pts.insert_points_to(bk_main, bm.clone());
+        pts.insert_points_to(bk_peer, bm.clone());
+        pts.insert_points_to(bk_sel, bm);
+
+        let prog = CirProgram {
+            crate_name: "barrier_select_test".into(),
+            entry_func: Some(0),
+            pts,
+            embedded_specs: Vec::new(),
+            funcs: vec![
+                CirFunc {
+                    id: 0,
+                    def_path: f_main,
+                    is_coroutine: true,
+                    is_entry: true,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: Default::default(),
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("barrier")),
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: Some(2) }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(1),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Spawn {
+                                kind: SpawnKind::TokioTask,
+                                callee_func: Some(2),
+                                handle_local: None,
+                                vec_root_local: None,
+                                target: Some(2),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 2,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: None,
+                                matching_callees: vec![1],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(3),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 3,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Join {
+                                kind: SpawnKind::TokioTask,
+                                handle_key: None,
+                                matching_callees: vec![2],
+                                ordered_fallback: true,
+                                vec_root_local: None,
+                                target: Some(4),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 1,
+                    def_path: f_peer,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: Default::default(),
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("barrier")),
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: None }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::BarrierWait {
+                                barrier_key: bk_peer,
+                                parties: 2,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+                CirFunc {
+                    id: 2,
+                    def_path: f_sel,
+                    is_coroutine: true,
+                    is_entry: false,
+                    is_concurrent_root: true,
+                    is_public: false,
+                    receiver_mutability: Default::default(),
+                    receiver_type: None,
+                    is_drop_impl: false,
+                    is_test_entry: false,
+                    projected_guards: Vec::new(),
+                    coroutine_drops: Vec::new(),
+                    predicates: Vec::new(),
+                    locals: vec![CirLocal {
+                        idx: 1,
+                        field: None,
+                        var_name: Some(db.intern("barrier")),
+                        ty_str: ty_bar,
+                        tag: Some(PrimitiveLocalTag::Barrier { parties: None }),
+                        anchor: SourceAnchorId::NONE,
+                    }],
+                    blocks: vec![
+                        CirBlock {
+                            id: 0,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::AsyncCombinator {
+                                is_select: true,
+                                branch_funcs: Vec::new(),
+                                branches: vec![
+                                    CirSelectBranch::BarrierWait {
+                                        barrier_key: bk_sel,
+                                        parties: 2,
+                                    },
+                                    CirSelectBranch::Timer {
+                                        duration_ns: Some(1_000_000),
+                                    },
+                                ],
+                                degraded: false,
+                                target: Some(1),
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 1,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
+        assert!(
+            net.places
+                .iter()
+                .any(|p| matches!(p.role, pn_ir::PlaceRoleKind::UncommittedEffect { .. })),
+            "BarrierWait arm inside select! must allocate an UncommittedEffect place for PN042"
+        );
+        assert!(
+            net.transitions.iter().any(|t| matches!(
+                &t.action,
+                pn_ir::SemanticAction::SelectWinCancel { cancelled_units, .. } if !cancelled_units.is_empty()
+            )),
+            "Winning timer arm must cancel the BarrierWait branch unit via SelectWinCancel"
+        );
+        let (states, has_dl) = simulate_net_reachable(&net, 10_000);
+        assert!(states > 0);
+        assert!(
+            has_dl,
+            "Timer winning select! before Barrier trips must leave peer_worker stranded in deadlock"
+        );
+    }
 }

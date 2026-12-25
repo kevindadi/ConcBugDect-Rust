@@ -80,6 +80,8 @@ pub struct PendingSelectCancel {
     pub win_t: TransId,
     pub win_unit: Option<ExecUnitId>,
     pub cancelled_funcs: Vec<u32>,
+    pub cancelled_extra_units: Vec<ExecUnitId>,
+    pub cancelled_extra_parked: Vec<ParkedWaiterMeta>,
     pub cancelled_synthetic_places: Vec<PlaceId>,
     pub target_bb_start: Option<PlaceId>,
     pub anchor: SourceAnchorId,
@@ -993,6 +995,49 @@ fn prepare_select_cancellable_resources(
                             });
                     }
                 }
+                CirTerminator::BarrierWait {
+                    barrier_key,
+                    anchor,
+                    ..
+                } => {
+                    if let Some((res_id, arrived_p, released_p, _)) = res
+                        .barrier_to_resource
+                        .get(barrier_key)
+                        .copied()
+                        .or_else(|| {
+                            res.barrier_lookup
+                                .find_matches(barrier_key, &prog.pts)
+                                .into_iter()
+                                .next()
+                        })
+                    {
+                        res.parked_waiter_places
+                            .entry((func.id, block.id))
+                            .or_insert_with(|| {
+                                let p = net.add_place(
+                                    format!(
+                                        "parked_bar_u{}_r{}_bb{}",
+                                        unit.index(),
+                                        res_id.index(),
+                                        block.id
+                                    ),
+                                    PlaceRoleKind::ParkedWaiter { unit, res: res_id },
+                                    0,
+                                    Some(1),
+                                    *anchor,
+                                );
+                                ParkedWaiterMeta {
+                                    func_id: func.id,
+                                    bb: block.id,
+                                    place: p,
+                                    unit,
+                                    res: res_id,
+                                    waiters_pool: arrived_p,
+                                    alt_waiters_pool: Some(released_p),
+                                }
+                            });
+                    }
+                }
                 _ => {}
             }
         }
@@ -1070,6 +1115,11 @@ fn finalize_select_cancellations(
                 }
             }
         }
+        for &u in &item.cancelled_extra_units {
+            if u != item.parent_unit && item.win_unit != Some(u) {
+                cancelled_units.insert(u);
+            }
+        }
 
         // Reset all PC/wait places of every cancelled branch unit (and synthetic places),
         // deliberately excluding HeldGuard / ParkedWaiter so the deterministic release chain
@@ -1103,10 +1153,15 @@ fn finalize_select_cancellations(
             .iter()
             .filter(|h| closure_funcs.contains(&h.func_id) && cancelled_units.contains(&h.unit))
             .collect();
-        let cancelled_parked: Vec<&ParkedWaiterMeta> = all_parked
+        let mut cancelled_parked: Vec<&ParkedWaiterMeta> = all_parked
             .iter()
             .filter(|w| closure_funcs.contains(&w.func_id) && cancelled_units.contains(&w.unit))
             .collect();
+        for ep in &item.cancelled_extra_parked {
+            if cancelled_units.contains(&ep.unit) {
+                cancelled_parked.push(ep);
+            }
+        }
 
         if cancelled_held.is_empty() && cancelled_parked.is_empty() {
             if let Some(dst) = item.target_bb_start {
@@ -2341,6 +2396,7 @@ fn attach_uncommitted_effects_for_unit(
     fn_name: &str,
 ) {
     let mut effect_trans: Vec<(TransId, SourceAnchorId)> = Vec::new();
+    let mut barrier_arrive_trans: Vec<(TransId, SourceAnchorId)> = Vec::new();
     let mut return_trans: Vec<TransId> = Vec::new();
     let mut suspend_trans: FxHashSet<TransId> = FxHashSet::default();
     let mut place_to_unit_trans: FxHashMap<PlaceId, Vec<TransId>> = FxHashMap::default();
@@ -2356,6 +2412,10 @@ fn attach_uncommitted_effects_for_unit(
             | SemanticAction::TimerWait { .. }
             | SemanticAction::WaitPark { .. } => {
                 suspend_trans.insert(t.id);
+            }
+            SemanticAction::BarrierArrive { .. } => {
+                suspend_trans.insert(t.id);
+                barrier_arrive_trans.push((t.id, t.anchor));
             }
             SemanticAction::AcquireTry { res, .. } => {
                 if db.resource(*res).is_some_and(|r| {
@@ -2387,7 +2447,7 @@ fn attach_uncommitted_effects_for_unit(
         }
     }
 
-    if suspend_trans.is_empty() || effect_trans.is_empty() {
+    if (suspend_trans.is_empty() || effect_trans.is_empty()) && barrier_arrive_trans.is_empty() {
         return;
     }
 
@@ -2467,6 +2527,40 @@ fn attach_uncommitted_effects_for_unit(
             anchor,
         );
         net.add_output(tid, eff_p, 1);
+        for &rt in &return_trans {
+            net.add_arc(eff_p, rt, NetArcKind::Reset);
+        }
+    }
+
+    // `Barrier::wait()` inside a cancellable `select!` coroutine mutates arrival state
+    // while parked at `ParkWait` (`BarrierArrive` -> `WaitWake`) and is not cancel-safe
+    // (`tokio#6493`). Clear the effect once `WaitWake` completes or on normal return.
+    for (arr_t, anchor) in barrier_arrive_trans {
+        let eff_p = net.add_place(
+            format!("{fn_name}_barrier_eff_t{}", arr_t.0),
+            PlaceRoleKind::UncommittedEffect {
+                unit,
+                site: arr_t.0,
+            },
+            0,
+            Some(1),
+            anchor,
+        );
+        net.add_output(arr_t, eff_p, 1);
+        if let Some(outs) = trans_out_places.get(&arr_t) {
+            for &p in outs {
+                if let Some(next_ts) = place_to_unit_trans.get(&p) {
+                    for &nt in next_ts {
+                        if matches!(
+                            net.transitions().get(nt.index()).map(|t| &t.action),
+                            Some(SemanticAction::WaitWake { .. })
+                        ) {
+                            net.add_input(eff_p, nt, 1);
+                        }
+                    }
+                }
+            }
+        }
         for &rt in &return_trans {
             net.add_arc(eff_p, rt, NetArcKind::Reset);
         }

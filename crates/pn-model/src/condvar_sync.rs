@@ -435,6 +435,10 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     ctx.net
                         .add_arc(arrived_p, arr_t, NetArcKind::Inhibitor(res_parties));
                     ctx.net.add_output(arr_t, arrived_p, 1);
+                    if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                        ctx.net.add_output(arr_t, pw.place, 1);
+                        ctx.net.add_input(pw.place, pass_t, 1);
+                    }
                     ctx.net.add_input(released_p, pass_t, 1);
                     ctx.connect_to_target(pass_t, *target);
                 }
