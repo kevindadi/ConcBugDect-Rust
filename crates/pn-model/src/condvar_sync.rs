@@ -92,7 +92,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     format!("{name}_signal"),
                     PlaceRoleKind::ResourcePool(res_id),
                     0,
-                    Some(1),
+                    Some(16),
                     first_anchor,
                 );
                 let woke_all_p = net.add_place(
@@ -270,24 +270,56 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     } else {
                         String::new()
                     };
-                    let t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_notify{suffix}"),
-                        Some(ctx.unit),
-                        SemanticAction::Notify {
-                            unit: ctx.unit,
-                            res: res_id,
-                            notify_all: *notify_all,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, t, 1);
                     if *notify_all {
+                        let t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: true,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t, 1);
                         ctx.net
                             .add_arc(waiters_p, t, NetArcKind::BroadcastTo(woke_all_p));
+                        ctx.connect_to_target(t, *target);
                     } else {
-                        ctx.net.add_output(t, signal_p, 1);
+                        // `Condvar::notify_one` is ephemeral (unlike `tokio::sync::Notify`):
+                        // - if at least one waiter is parked (`waiters_p >= 1`), transfer
+                        //   one waiter token into `signal_p` so one parked waiter can wake;
+                        // - if no waiter is parked (`waiters_p == 0`), the notification is
+                        //   lost (no stored permit is left in `signal_p`).
+                        let t_hit = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_hit{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_hit, 1);
+                        ctx.net.add_input(waiters_p, t_hit, 1);
+                        ctx.net.add_output(t_hit, signal_p, 1);
+                        ctx.connect_to_target(t_hit, *target);
+
+                        let t_miss = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_miss{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_miss, 1);
+                        ctx.net.add_arc(waiters_p, t_miss, NetArcKind::Inhibitor(1));
+                        ctx.connect_to_target(t_miss, *target);
                     }
-                    ctx.connect_to_target(t, *target);
                 }
                 true
             }
@@ -357,7 +389,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     ctx.net.add_output(enter_t, lock_place, weight);
                     ctx.net.add_output(enter_t, waiters_p, 1);
 
-                    ctx.net.add_input(waiters_p, wake_one_t, 1);
+                    // `notify_hit` already moved the token from `waiters_p` to `signal_p`.
                     ctx.net.add_input(signal_p, wake_one_t, 1);
                     ctx.net.add_input(lock_place, wake_one_t, weight);
                     ctx.connect_to_target(wake_one_t, *target);
