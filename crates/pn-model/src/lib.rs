@@ -4,7 +4,6 @@ pub mod alias_unifier;
 pub mod atomics;
 pub mod channels;
 pub mod condvar_sync;
-pub mod lib_audit;
 pub mod plugin;
 pub mod shared_mem;
 pub mod summary;
@@ -12,10 +11,6 @@ pub mod sync_locks;
 pub mod tasks;
 pub mod tokio_async;
 
-pub use lib_audit::{
-    AuditTarget, AuditTargetKind, LibAuditScreenStats, are_borrow_compatible, build_audit_slice,
-    screen_library_candidates, screen_test_candidates,
-};
 pub use plugin::{
     ChannelPlaces, DEFAULT_CHANNEL_CAPACITY, DEFAULT_RWLOCK_CAPACITY, LowerOptions, LoweringCtx,
     ModelRegistry, PrimitiveModel, ResourceTable, compile_cir_to_net,
@@ -27,7 +22,7 @@ mod tests {
     use super::*;
 use pn_ir::{
     AliasKey, CirBlock, CirFunc, CirLocal, CirProgram, CirSelectBranch, CirTerminator,
-    DiagnosticDb, LockKind, NetArcKind, PointsToIndex, PrimitiveLocalTag, ReceiverMutability, SourceAnchorId,
+    DiagnosticDb, LockKind, NetArcKind, PointsToIndex, PrimitiveLocalTag, SourceAnchorId,
     SpawnKind,
 };
     use roaring::RoaringBitmap;
@@ -46,10 +41,11 @@ use pn_ir::{
         bm2.insert(99);
         pts.insert_points_to(k2, bm2);
 
-        let groups = alias_unifier::unify_alias_keys(&[k0, k1, k2], &pts, true);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0], vec![0, 1]);
-        assert_eq!(groups[1], vec![2]);
+        let plan = alias_unifier::resolve_alloc_resources(&[k0, k1, k2], &pts, true);
+        assert_eq!(plan.resources.len(), 2);
+        assert_eq!(plan.resources[0].members, vec![0, 1]);
+        assert_eq!(plan.resources[1].members, vec![2]);
+        assert_eq!(plan.candidate_resources, vec![vec![0], vec![0], vec![1]]);
     }
 
     #[test]
@@ -59,23 +55,113 @@ use pn_ir::{
         let f1_same_field = AliasKey::with_field(1, 2, Some(0));
         let f1_diff_field = AliasKey::with_field(1, 3, Some(1));
 
-        let (groups_cons, merges_cons) = alias_unifier::unify_alias_keys_tracked(
+        let plan_cons = alias_unifier::resolve_alloc_resources(
             &[f0, f1_same_field, f1_diff_field],
             &pts,
             true,
         );
-        assert_eq!(merges_cons, 1);
-        assert_eq!(groups_cons.len(), 2);
-        assert_eq!(groups_cons[0], vec![0, 1]);
-        assert_eq!(groups_cons[1], vec![2]);
+        assert_eq!(plan_cons.conservative_merges, 1);
+        assert_eq!(plan_cons.resources.len(), 2);
+        assert_eq!(plan_cons.resources[0].members, vec![0, 1]);
+        assert_eq!(plan_cons.resources[1].members, vec![2]);
 
-        let (groups_strict, merges_strict) = alias_unifier::unify_alias_keys_tracked(
+        let plan_strict = alias_unifier::resolve_alloc_resources(
             &[f0, f1_same_field, f1_diff_field],
             &pts,
             false,
         );
-        assert_eq!(merges_strict, 0);
-        assert_eq!(groups_strict.len(), 3);
+        assert_eq!(plan_strict.conservative_merges, 0);
+        assert_eq!(plan_strict.resources.len(), 3);
+    }
+
+    #[test]
+    fn alloc_resource_plan_never_collapses_bridge_chains_prunes_wrappers_and_keeps_per_alloc_summary()
+    {
+        // 1. Bridge chain across 300 keys (exceeding legacy 256-key cap in find_bridge_keys!)
+        //    plus local-private wrapper Var allocs alongside shared Heap allocs.
+        let mut pts = PointsToIndex::default();
+        let mut keys = Vec::new();
+        for i in 0u32..160 {
+            let k_direct = AliasKey::new(0, i * 2);
+            let mut bm = RoaringBitmap::new();
+            bm.insert(1000 + i); // shared Heap_i
+            bm.insert(5000 + i * 2); // private wrapper Var for direct key
+            pts.insert_points_to(k_direct, bm);
+            keys.push(k_direct);
+
+            let k_bridge = AliasKey::new(1, i * 2 + 1);
+            let mut bm_b = RoaringBitmap::new();
+            bm_b.insert(1000 + i);
+            bm_b.insert(1000 + ((i + 1) % 160));
+            bm_b.insert(5000 + i * 2 + 1); // private wrapper Var for bridge key
+            pts.insert_points_to(k_bridge, bm_b);
+            keys.push(k_bridge);
+        }
+        // Mark ONLY allocation 1000 as summary; allocation 1001..1159 stay singleton.
+        pts.mark_summary_alloc(1000);
+
+        let plan = alias_unifier::resolve_alloc_resources(&keys, &pts, true);
+        assert_eq!(
+            plan.resources.len(),
+            160,
+            "320 keys over 160 bridged allocations must yield exactly 160 canonical resources"
+        );
+        let summary_count = plan.resources.iter().filter(|r| r.is_summary).count();
+        assert_eq!(
+            summary_count, 1,
+            "summary flag must stay scoped to alloc 1000 without polluting bridged neighbors"
+        );
+        for i in 0..160 {
+            assert_eq!(plan.candidate_resources[i * 2].len(), 1);
+            assert_eq!(plan.candidate_resources[i * 2 + 1].len(), 2);
+        }
+
+        // 2. InvertedAliasLookup returns ALL mapped resources for a bridge key without
+        //    polluting unrelated allocations.
+        let mut lookup = alias_unifier::InvertedAliasLookup::default();
+        for (ri, r) in plan.resources.iter().enumerate() {
+            let member_keys: Vec<AliasKey> = r.members.iter().map(|&idx| keys[idx]).collect();
+            lookup.insert_resource(&r.alloc_ids, &member_keys, ri, &pts);
+        }
+        assert_eq!(lookup.find_matches(&keys[0], &pts).len(), 1);
+        assert_eq!(lookup.find_matches(&keys[1], &pts).len(), 2);
+
+        // 3. Multi-deref function-local Arc wrapper Var (`owners = {a0, a1, a2}`)
+        //    is strictly subsumed by shared cross-thread Heap (`owners = {main, a0, a1, a2, b0}`)
+        //    and must collapse to a SINGLE canonical resource rather than spawning phantom clones.
+        let mut pts_arc = PointsToIndex::default();
+        let k_main = AliasKey::new(0, 1);
+        let k_a0 = AliasKey::new(1, 1);
+        let k_a1 = AliasKey::new(1, 2);
+        let k_a2 = AliasKey::new(1, 3);
+        let k_b0 = AliasKey::new(2, 1);
+        let h_arc = 10u32;
+        let v_a0 = 20u32;
+        for &(k, allocs) in &[
+            (k_main, &[11u32, h_arc][..]),
+            (k_a0, &[v_a0, h_arc][..]),
+            (k_a1, &[21u32, v_a0, h_arc][..]),
+            (k_a2, &[22u32, v_a0, h_arc][..]),
+            (k_b0, &[30u32, h_arc][..]),
+        ] {
+            let mut bm = RoaringBitmap::new();
+            for &a in allocs {
+                bm.insert(a);
+            }
+            pts_arc.insert_points_to(k, bm);
+        }
+        let plan_arc = alias_unifier::resolve_alloc_resources(
+            &[k_main, k_a0, k_a1, k_a2, k_b0],
+            &pts_arc,
+            true,
+        );
+        assert_eq!(
+            plan_arc.resources.len(),
+            1,
+            "function-local multi-deref Arc Var wrapper must be strictly subsumed by shared Heap"
+        );
+        assert_eq!(plan_arc.resources[0].alloc_ids, vec![h_arc]);
+        assert_eq!(plan_arc.resources[0].members, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -114,11 +200,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -210,11 +291,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -425,11 +501,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -520,11 +591,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -609,11 +675,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -681,11 +742,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -727,11 +783,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -809,11 +860,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -933,11 +979,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1021,11 +1062,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1142,11 +1178,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1329,11 +1360,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1417,11 +1443,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1524,11 +1545,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -1668,11 +1684,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: vec![CirPredicateDecl {
@@ -1848,11 +1859,6 @@ use pn_ir::{
                         is_coroutine: false,
                         is_entry: true,
                         is_concurrent_root: true,
-                        is_public: false,
-                        receiver_mutability: ReceiverMutability::None,
-                        receiver_type: None,
-                        is_drop_impl: false,
-                        is_test_entry: false,
                         projected_guards: Vec::new(),
                         coroutine_drops: Vec::new(),
                         predicates: Vec::new(),
@@ -1954,11 +1960,6 @@ use pn_ir::{
                         is_coroutine: true,
                         is_entry: false,
                         is_concurrent_root: true,
-                        is_public: false,
-                        receiver_mutability: ReceiverMutability::None,
-                        receiver_type: None,
-                        is_drop_impl: false,
-                        is_test_entry: false,
                         projected_guards: Vec::new(),
                         coroutine_drops: Vec::new(),
                         predicates: Vec::new(),
@@ -2067,11 +2068,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2155,11 +2151,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2252,11 +2243,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2320,11 +2306,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2424,11 +2405,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2505,11 +2481,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2610,11 +2581,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2691,11 +2657,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::MutRef,
-                    receiver_type: None,
-                    is_drop_impl: true,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2718,11 +2679,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::MutRef,
-                    receiver_type: None,
-                    is_drop_impl: true,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2824,11 +2780,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2904,11 +2855,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -2931,11 +2877,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -3033,11 +2974,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: true,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -3149,11 +3085,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: true,
                 is_concurrent_root: false,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -3230,11 +3161,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: true,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -3333,11 +3259,6 @@ use pn_ir::{
                 is_coroutine: true,
                 is_entry: true,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -3484,11 +3405,6 @@ use pn_ir::{
             is_coroutine: true,
             is_entry: false,
             is_concurrent_root: true,
-            is_public: false,
-            receiver_mutability: ReceiverMutability::None,
-            receiver_type: None,
-            is_drop_impl: false,
-            is_test_entry: false,
             projected_guards: Vec::new(),
             coroutine_drops: Vec::new(),
             predicates: Vec::new(),
@@ -3538,11 +3454,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -3685,11 +3596,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: false,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -3910,11 +3816,6 @@ use pn_ir::{
                         is_coroutine: false,
                         is_entry: true,
                         is_concurrent_root: true,
-                        is_public: false,
-                        receiver_mutability: ReceiverMutability::None,
-                        receiver_type: None,
-                        is_drop_impl: false,
-                        is_test_entry: false,
                         projected_guards: Vec::new(),
                         coroutine_drops: Vec::new(),
                         predicates: Vec::new(),
@@ -3976,11 +3877,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: true,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -4081,11 +3977,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -4160,11 +4051,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -4244,11 +4130,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -4315,11 +4196,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -4357,11 +4233,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -4430,11 +4301,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -4486,11 +4352,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -4594,11 +4455,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 3,
@@ -4702,11 +4558,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -4781,11 +4632,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -4875,11 +4721,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -4959,11 +4800,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5001,11 +4837,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5093,11 +4924,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5180,11 +5006,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5222,11 +5043,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5264,11 +5080,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5356,11 +5167,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 2,
                         field: None,
@@ -5468,11 +5274,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::MutRef,
-                    receiver_type: None,
-                    is_drop_impl: true,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 2,
                         field: None,
@@ -5566,11 +5367,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -5624,11 +5420,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 2,
                         field: None,
@@ -5759,11 +5550,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 1,
@@ -5853,11 +5639,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     // Intentionally omit guard 20 from `locals` so `LockAcquire` uses
                     // multi-target `lock_receiver_lookup.find_matches` fallback across {1, 2}.
                     locals: Vec::new(),
@@ -5912,11 +5693,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6121,11 +5897,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 1,
@@ -6227,11 +5998,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6244,11 +6010,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6313,11 +6074,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6355,11 +6111,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -6403,11 +6154,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6482,11 +6228,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6539,11 +6280,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -6587,11 +6323,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -6635,11 +6366,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -6804,11 +6530,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -6868,11 +6589,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -6928,11 +6644,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -7006,11 +6717,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7047,11 +6753,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 2,
@@ -7221,11 +6922,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 1,
@@ -7303,11 +6999,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7359,11 +7050,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7472,11 +7158,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![
                         CirLocal {
                             idx: 1,
@@ -7553,11 +7234,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7633,11 +7309,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7673,11 +7344,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: true,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7699,11 +7365,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: true,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7754,11 +7415,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: Vec::new(),
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
@@ -7800,11 +7456,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: false,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     locals: vec![CirLocal {
                         idx: 1,
                         field: None,
@@ -7908,11 +7559,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: true,
                 is_concurrent_root: false,
-                is_public: true,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 locals: vec![
                     CirLocal {
                         idx: 2,
@@ -8126,11 +7772,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: Default::default(),
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -8220,11 +7861,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: Default::default(),
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -8268,11 +7904,6 @@ use pn_ir::{
                     is_coroutine: true,
                     is_entry: false,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: Default::default(),
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -8379,11 +8010,6 @@ use pn_ir::{
                 is_coroutine: false,
                 is_entry: false,
                 is_concurrent_root: true,
-                is_public: false,
-                receiver_mutability: ReceiverMutability::None,
-                receiver_type: None,
-                is_drop_impl: false,
-                is_test_entry: false,
                 projected_guards: Vec::new(),
                 coroutine_drops: Vec::new(),
                 predicates: Vec::new(),
@@ -8623,11 +8249,6 @@ use pn_ir::{
                     is_coroutine: false,
                     is_entry: true,
                     is_concurrent_root: true,
-                    is_public: false,
-                    receiver_mutability: ReceiverMutability::None,
-                    receiver_type: None,
-                    is_drop_impl: false,
-                    is_test_entry: false,
                     projected_guards: Vec::new(),
                     coroutine_drops: Vec::new(),
                     predicates: Vec::new(),
@@ -8825,11 +8446,6 @@ use pn_ir::{
                         is_coroutine: false,
                         is_entry: true,
                         is_concurrent_root: true,
-                        is_public: false,
-                        receiver_mutability: ReceiverMutability::None,
-                        receiver_type: None,
-                        is_drop_impl: false,
-                        is_test_entry: false,
                         projected_guards: Vec::new(),
                         coroutine_drops: Vec::new(),
                         predicates: Vec::new(),
@@ -8948,11 +8564,6 @@ use pn_ir::{
                         is_coroutine: false,
                         is_entry: false,
                         is_concurrent_root: true,
-                        is_public: false,
-                        receiver_mutability: ReceiverMutability::None,
-                        receiver_type: None,
-                        is_drop_impl: false,
-                        is_test_entry: false,
                         projected_guards: Vec::new(),
                         coroutine_drops: Vec::new(),
                         predicates: Vec::new(),

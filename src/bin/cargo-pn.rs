@@ -28,13 +28,8 @@ OPTIONS:
     --expand-crates <CRATES>       Comma-separated extra crates to expand across crate boundaries
     -l, --crate-whitelist <CRATES> Analyze only local crate + listed crates (disables auto workspace)
     -b, --crate-blacklist <CRATES> Exclude listed crates from cross-crate expansion
-    --lib-audit                    Force two-stage CIR audit for library APIs (overrides auto)
-    --no-lib-audit                 Disable two-stage CIR audit for standalone libraries
-    --lib-audit-max-targets <N>    Maximum Stage 2 verification slices per library crate [default: 64]
-    --no-polymorphic-lib           Disable polymorphic generic MIR supplement for standalone libraries
-    --tests                        Analyze unit and integration tests (`cargo test --no-run`)
-    --examples                     Analyze all example targets (`cargo build --examples`)
-    --example <NAME>               Analyze a specific example target (`cargo build --example <NAME>`)
+    --examples                     Analyze all example binary targets (`cargo build --examples`)
+    --example <NAME>               Analyze a specific example binary target (`cargo build --example <NAME>`)
 
 VISUALIZATION OPTIONS:
         --viz-callgraph            Emit callgraph.dot
@@ -128,9 +123,6 @@ fn has_target_crate_flag(args: &[String]) -> bool {
 }
 
 fn extract_target_mode(raw_flags: &[String]) -> (&'static str, Vec<String>) {
-    if raw_flags.iter().any(|a| a == "--tests") {
-        return ("test", vec!["--no-run".to_string()]);
-    }
     let mut i = 0;
     while i < raw_flags.len() {
         let a = &raw_flags[i];

@@ -78,12 +78,6 @@ pub fn normalize_crate_name(name: &str) -> String {
 /// Filter out serialization, formatting, and test boilerplate functions that carry
 /// no relevant concurrency semantics and inflate CallGraph / CIR size.
 pub(crate) fn should_ignore_function(func_name: &str) -> bool {
-    should_ignore_function_in_mode(func_name, false)
-}
-
-/// Like [`should_ignore_function`], but keeps `::tests::` / `::test::` functions when
-/// `include_tests` is `true` (e.g. during `--tests` harness verification).
-pub(crate) fn should_ignore_function_in_mode(func_name: &str, include_tests: bool) -> bool {
     const IGNORED: &[&str] = &[
         "::serialize",
         "::serialize_",
@@ -106,14 +100,10 @@ pub(crate) fn should_ignore_function_in_mode(func_name: &str, include_tests: boo
         "::core::fmt",
         "::alloc::fmt",
         "::bench",
+        "::tests::",
+        "::test::",
     ];
-    if IGNORED.iter().any(|pat| func_name.contains(pat)) {
-        return true;
-    }
-    if !include_tests && (func_name.contains("::tests::") || func_name.contains("::test::")) {
-        return true;
-    }
-    false
+    IGNORED.iter().any(|pat| func_name.contains(pat))
 }
 
 #[derive(Debug, Clone)]
@@ -358,115 +348,6 @@ pub fn discover_workspace_crates(start_dir: &Path) -> FxHashSet<String> {
         cur = dir.parent();
     }
     FxHashSet::default()
-}
-
-/// Workspace membership and target-layout metadata for library audit gating.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkspaceInfo {
-    /// True when the crate belongs to a Cargo workspace with sibling members
-    /// (or a virtual workspace root without `[package]`).
-    pub is_multi_crate_workspace: bool,
-    /// True when the local package also exposes a binary target (`[[bin]]`,
-    /// `src/main.rs`, or `src/bin/*.rs` unless `autobins = false`).
-    pub has_bin_target: bool,
-}
-
-/// Inspect the local package `Cargo.toml` and enclosing Cargo workspace (if any)
-/// to determine whether the package is a multi-crate workspace member or declares binary targets.
-pub fn discover_workspace_info(start_dir: &Path) -> WorkspaceInfo {
-    let mut info = WorkspaceInfo::default();
-    let mut cur = Some(start_dir);
-    let mut checked_local_pkg = false;
-
-    while let Some(dir) = cur {
-        let manifest_path = dir.join("Cargo.toml");
-        if manifest_path.is_file()
-            && let Ok(content) = std::fs::read_to_string(&manifest_path)
-            && let Ok(doc) = toml::from_str::<toml::Value>(&content)
-        {
-            if !checked_local_pkg && doc.get("package").is_some() {
-                checked_local_pkg = true;
-                info.has_bin_target = manifest_has_bin_target(dir, &doc);
-            }
-
-            if let Some(ws) = doc.get("workspace").and_then(|v| v.as_table()) {
-                let member_pats = string_array(ws.get("members"));
-                let exclude_pats = string_array(ws.get("exclude"));
-
-                let mut member_dirs = Vec::new();
-                for pat in &member_pats {
-                    expand_workspace_glob(dir, pat, &mut member_dirs);
-                }
-                if doc.get("package").is_some() {
-                    member_dirs.push(dir.to_path_buf());
-                }
-
-                let mut excluded_dirs = Vec::new();
-                for pat in &exclude_pats {
-                    expand_workspace_glob(dir, pat, &mut excluded_dirs);
-                }
-
-                let filtered_members: Vec<PathBuf> = member_dirs
-                    .into_iter()
-                    .filter(|m| !excluded_dirs.iter().any(|ex| is_same_or_under_dir(m, ex)))
-                    .collect();
-
-                if !is_same_dir(dir, start_dir) {
-                    let is_excluded = excluded_dirs
-                        .iter()
-                        .any(|ex| is_same_or_under_dir(start_dir, ex));
-                    let is_member = filtered_members
-                        .iter()
-                        .any(|m| is_same_dir(m, start_dir));
-                    if is_excluded || !is_member {
-                        return info;
-                    }
-                }
-
-                info.is_multi_crate_workspace =
-                    filtered_members.len() > 1 || doc.get("package").is_none();
-                return info;
-            }
-        }
-        cur = dir.parent();
-    }
-
-    info
-}
-
-fn manifest_has_bin_target(pkg_dir: &Path, doc: &toml::Value) -> bool {
-    if doc
-        .get("bin")
-        .and_then(|v| v.as_array())
-        .is_some_and(|bins| !bins.is_empty())
-    {
-        return true;
-    }
-    let autobins = doc
-        .get("package")
-        .and_then(|v| v.as_table())
-        .and_then(|pkg| pkg.get("autobins"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if !autobins {
-        return false;
-    }
-    if pkg_dir.join("src/main.rs").is_file() {
-        return true;
-    }
-    let bin_dir = pkg_dir.join("src/bin");
-    if let Ok(entries) = std::fs::read_dir(bin_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
-                return true;
-            }
-            if p.is_dir() && p.join("main.rs").is_file() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn string_array(val: Option<&toml::Value>) -> Vec<String> {
@@ -763,80 +644,5 @@ exclude = ["tools/skipped", "isolated"]
         };
         assert!(!wl_policy.allows_crate_name("ws_store", false));
         assert!(wl_policy.allows_crate_name("crossbeam_deque", false));
-    }
-
-    #[test]
-    fn discover_workspace_info_distinguishes_standalone_mixed_and_workspace_libs() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("pn_ws_info_test_{nanos}"));
-
-        // 1. Standalone lib crate
-        let standalone = root.join("standalone_lib");
-        std::fs::create_dir_all(standalone.join("src")).unwrap();
-        std::fs::write(
-            standalone.join("Cargo.toml"),
-            "[package]\nname = \"standalone_lib\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        std::fs::write(standalone.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
-        assert_eq!(
-            discover_workspace_info(&standalone),
-            WorkspaceInfo {
-                is_multi_crate_workspace: false,
-                has_bin_target: false,
-            }
-        );
-
-        // 2. Mixed bin+lib crate
-        let mixed = root.join("mixed_pkg");
-        std::fs::create_dir_all(mixed.join("src")).unwrap();
-        std::fs::write(
-            mixed.join("Cargo.toml"),
-            "[package]\nname = \"mixed_pkg\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        std::fs::write(mixed.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
-        std::fs::write(mixed.join("src/main.rs"), "fn main() {}\n").unwrap();
-        assert_eq!(
-            discover_workspace_info(&mixed),
-            WorkspaceInfo {
-                is_multi_crate_workspace: false,
-                has_bin_target: true,
-            }
-        );
-
-        // 3. Multi-crate workspace lib member
-        let ws = root.join("ws");
-        std::fs::create_dir_all(ws.join("core_lib/src")).unwrap();
-        std::fs::create_dir_all(ws.join("cli_bin/src")).unwrap();
-        std::fs::write(
-            ws.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"core_lib\", \"cli_bin\"]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            ws.join("core_lib/Cargo.toml"),
-            "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        std::fs::write(ws.join("core_lib/src/lib.rs"), "pub fn g() {}\n").unwrap();
-        std::fs::write(
-            ws.join("cli_bin/Cargo.toml"),
-            "[package]\nname = \"cli_bin\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        std::fs::write(ws.join("cli_bin/src/main.rs"), "fn main() {}\n").unwrap();
-        assert_eq!(
-            discover_workspace_info(&ws.join("core_lib")),
-            WorkspaceInfo {
-                is_multi_crate_workspace: true,
-                has_bin_target: false,
-            }
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

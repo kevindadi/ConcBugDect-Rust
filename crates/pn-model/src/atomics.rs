@@ -3,7 +3,7 @@ use pn_ir::{
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 
-use crate::alias_unifier::unify_alias_keys_tracked;
+use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct AtomicModel;
@@ -38,18 +38,22 @@ impl PrimitiveModel for AtomicModel {
         }
 
         let aks: Vec<AliasKey> = atomics.iter().map(|a| a.0).collect();
-        let (groups, conservative_merges) =
-            unify_alias_keys_tracked(&aks, &prog.pts, opts.conservative_unknown_alias);
-        if conservative_merges > 0 {
+        let plan = resolve_alloc_resources(&aks, &prog.pts, opts.conservative_unknown_alias);
+        if plan.conservative_merges > 0 {
             db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                 detail: format!(
-                    "AtomicCell: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    "AtomicCell: {} conservative cross-function unknown alias merge(s)",
+                    plan.conservative_merges
                 ),
             });
         }
-        for (ai, group) in groups.into_iter().enumerate() {
-            let (_, first_sym, first_anchor) = atomics[group[0]];
-            let var_sym = group.iter().find_map(|&i| atomics[i].1).or(first_sym);
+        for (ai, resolved) in plan.resources.iter().enumerate() {
+            let (_, first_sym, first_anchor) = atomics[resolved.members[0]];
+            let var_sym = resolved
+                .members
+                .iter()
+                .find_map(|&i| atomics[i].1)
+                .or(first_sym);
             let name = match var_sym {
                 Some(sym) => format!("Atomic({}#{ai})", db.resolve(sym)),
                 None => format!("Atomic_{ai}"),
@@ -71,11 +75,14 @@ impl PrimitiveModel for AtomicModel {
                 Some(1),
                 first_anchor,
             );
-            for idx in group {
-                let ak = atomics[idx].0;
-                res.atomic_lookup
-                    .insert(ak, (res_id, pool, AtomicOrd::SeqCst), &prog.pts);
-            }
+            let member_aks: Vec<AliasKey> =
+                resolved.members.iter().map(|&idx| atomics[idx].0).collect();
+            res.atomic_lookup.insert_resource(
+                &resolved.alloc_ids,
+                &member_aks,
+                (res_id, pool, AtomicOrd::SeqCst),
+                &prog.pts,
+            );
         }
     }
 

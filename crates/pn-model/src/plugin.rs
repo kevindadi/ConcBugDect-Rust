@@ -2592,7 +2592,7 @@ fn register_multi_guard_held_entry(
         .lock_receiver_lookup
         .find_matches(&receiver_key, &prog.pts)
     {
-        if seen_res.insert(m.0) {
+        if m.2.is_async() == kind.is_async() && seen_res.insert(m.0) {
             cands.push(m);
             if cands.len() >= 8 {
                 break;

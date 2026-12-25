@@ -1,8 +1,0 @@
-=== ConcBugDetector Report ===
-Crate: atomic-lib
-Mode: OrderViolation
-Result: OK
-Bug count: 0
-Confidence: High
-Verification stats: P-invariants=5, LP-pruned=0, check-time=0.99ms
-

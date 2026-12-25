@@ -1,9 +1,0 @@
-digraph MIR_trigger_helper {
-    rankdir=TB;
-    node [fontname="Helvetica", fontsize=10];
-    edge [fontname="Helvetica", fontsize=9];
-    bb0 [label="BB0\\n---\\ncall", shape=ellipse, style=filled, fillcolor="#e3f2fd"];
-    bb1 [label="BB1\\n---\\nreturn", shape=box, style=filled, fillcolor="#e3f2fd"];
-    bb0 -> bb1 [label="call"];
-    bb1 -> return [label="return"];
-}

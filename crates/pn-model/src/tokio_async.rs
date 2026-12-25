@@ -4,7 +4,7 @@ use pn_ir::{
     SemanticAction,
 };
 
-use crate::alias_unifier::{find_bridge_keys, unify_alias_keys_tracked};
+use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{
     LowerOptions, LoweringCtx, ParkedWaiterMeta, PendingContendYield, PendingSelectCancel,
     PendingTimerWait, PrimitiveModel, ResourceTable,
@@ -27,6 +27,7 @@ impl PrimitiveModel for TokioAsyncModel {
     ) {
         // 1. Async Mutex / RwLock guards
         let mut guards = Vec::new();
+        let mut seen_guards = rustc_hash::FxHashSet::default();
         let mut notifies = Vec::new();
         let mut sems = Vec::new();
         let mut permits = Vec::new();
@@ -40,6 +41,9 @@ impl PrimitiveModel for TokioAsyncModel {
                         field,
                     }) if kind.is_async() => {
                         let gk = AliasKey::with_field(func.id, local.idx, *field);
+                        if !seen_guards.insert(gk) {
+                            continue;
+                        }
                         let rk = receiver.unwrap_or(gk);
                         guards.push((gk, rk, *kind, local.var_name, local.anchor));
                     }
@@ -68,37 +72,23 @@ impl PrimitiveModel for TokioAsyncModel {
 
         if !guards.is_empty() {
             let rks: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-            let is_bridge = find_bridge_keys(&rks, &prog.pts);
-            let mut non_bridge_indices: Vec<usize> = (0..guards.len())
-                .filter(|&i| !is_bridge[i])
-                .collect();
-            if non_bridge_indices.is_empty() {
-                non_bridge_indices = (0..guards.len()).collect();
-            }
-            let non_bridge_rks: Vec<AliasKey> =
-                non_bridge_indices.iter().map(|&i| guards[i].1).collect();
-            let (raw_groups, conservative_merges) = unify_alias_keys_tracked(
-                &non_bridge_rks,
-                &prog.pts,
-                opts.conservative_unknown_alias,
-            );
-            let groups: Vec<Vec<usize>> = raw_groups
-                .into_iter()
-                .map(|g| g.into_iter().map(|li| non_bridge_indices[li]).collect())
-                .collect();
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&rks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "TokioLock: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "TokioLock: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (gi, group) in groups.into_iter().enumerate() {
-                let (_, _, first_kind, first_sym, first_anchor) = guards[group[0]];
-                let is_rw = first_kind.is_rwlock();
-                let is_summary = group
+            for (gi, resolved) in plan.resources.iter().enumerate() {
+                let first_idx = resolved.members[0];
+                let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
+                let is_rw = resolved
+                    .members
                     .iter()
-                    .any(|&i| prog.pts.is_summary_key(&guards[i].1));
+                    .any(|&i| guards[i].2.is_rwlock());
+                let is_summary = resolved.is_summary;
                 let (kind, cap, prefix) = if is_rw {
                     (
                         ResourceKind::AsyncRwLock {
@@ -108,9 +98,17 @@ impl PrimitiveModel for TokioAsyncModel {
                         "TokioRwLock",
                     )
                 } else {
-                    (ResourceKind::AsyncMutex, if is_summary { 2 } else { 1 }, "TokioMutex")
+                    (
+                        ResourceKind::AsyncMutex,
+                        if is_summary { 2 } else { 1 },
+                        "TokioMutex",
+                    )
                 };
-                let var_sym = group.iter().find_map(|&i| guards[i].3).or(first_sym);
+                let var_sym = resolved
+                    .members
+                    .iter()
+                    .find_map(|&i| guards[i].3)
+                    .or(first_sym);
                 let name = match var_sym {
                     Some(sym) => format!("{}#{}", db.resolve(sym), gi),
                     None => format!("{prefix}_{gi}"),
@@ -136,30 +134,52 @@ impl PrimitiveModel for TokioAsyncModel {
                     );
                     res.rwlock_writer_waiting.insert(res_id, ww_place);
                 }
-                for idx in group {
+                let rep_kind = if is_rw && !first_kind.is_rwlock() {
+                    resolved
+                        .members
+                        .iter()
+                        .map(|&i| guards[i].2)
+                        .find(|k| k.is_rwlock())
+                        .unwrap_or(first_kind)
+                } else {
+                    first_kind
+                };
+                let mut member_rks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let (gk, rk, gkind, _, _) = guards[idx];
-                    res.lock_guard_to_resource
-                        .insert(gk, (res_id, pool, gkind));
-                    res.lock_receiver_lookup
-                        .insert(rk, (res_id, pool, gkind), &prog.pts);
+                    member_rks.push(rk);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.lock_guard_to_resource
+                            .insert(gk, (res_id, pool, gkind));
+                    }
                 }
+                res.lock_receiver_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_rks,
+                    (res_id, pool, rep_kind),
+                    &prog.pts,
+                );
             }
         }
 
         if !notifies.is_empty() {
             let nks: Vec<AliasKey> = notifies.iter().map(|n| n.0).collect();
-            let (groups, conservative_merges) =
-                unify_alias_keys_tracked(&nks, &prog.pts, opts.conservative_unknown_alias);
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&nks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "TokioNotify: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "TokioNotify: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (ni, group) in groups.into_iter().enumerate() {
-                let (_, first_sym, first_anchor) = notifies[group[0]];
-                let var_sym = group.iter().find_map(|&i| notifies[i].1).or(first_sym);
+            for (ni, resolved) in plan.resources.iter().enumerate() {
+                let (_, first_sym, first_anchor) = notifies[resolved.members[0]];
+                let var_sym = resolved
+                    .members
+                    .iter()
+                    .find_map(|&i| notifies[i].1)
+                    .or(first_sym);
                 let name = match var_sym {
                     Some(sym) => format!("Notify({}#{ni})", db.resolve(sym)),
                     None => format!("TokioNotify_{ni}"),
@@ -193,37 +213,50 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(16),
                     first_anchor,
                 );
-                for idx in group {
+                let mut member_nks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let nk = notifies[idx].0;
-                    res.notify_to_resource
-                        .insert(nk, (res_id, waiters_p, permit_p, woke_all_p));
-                    res.notify_lookup
-                        .insert(nk, (res_id, waiters_p, permit_p, woke_all_p), &prog.pts);
+                    member_nks.push(nk);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.notify_to_resource
+                            .insert(nk, (res_id, waiters_p, permit_p, woke_all_p));
+                    }
                 }
+                res.notify_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_nks,
+                    (res_id, waiters_p, permit_p, woke_all_p),
+                    &prog.pts,
+                );
             }
         }
 
         if !sems.is_empty() {
             let sks: Vec<AliasKey> = sems.iter().map(|s| s.0).collect();
-            let (groups, conservative_merges) =
-                unify_alias_keys_tracked(&sks, &prog.pts, opts.conservative_unknown_alias);
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&sks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "TokioSemaphore: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "TokioSemaphore: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (si, group) in groups.into_iter().enumerate() {
-                let (_, first_sym, first_anchor, _) = sems[group[0]];
-                let init_permits = group
+            for (si, resolved) in plan.resources.iter().enumerate() {
+                let (_, first_sym, first_anchor, _) = sems[resolved.members[0]];
+                let init_permits = resolved
+                    .members
                     .iter()
                     .filter_map(|&i| sems[i].3)
                     .max()
                     .unwrap_or(1)
                     .max(1);
                 let cap = init_permits.max(16);
-                let var_sym = group.iter().find_map(|&i| sems[i].1).or(first_sym);
+                let var_sym = resolved
+                    .members
+                    .iter()
+                    .find_map(|&i| sems[i].1)
+                    .or(first_sym);
                 let name = format!("TokioSemaphore_{si}");
                 let res_id = db.add_resource(
                     name.clone(),
@@ -242,21 +275,32 @@ impl PrimitiveModel for TokioAsyncModel {
                     Some(cap),
                     first_anchor,
                 );
-                for idx in group {
+                let mut member_sks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let sk = sems[idx].0;
-                    res.semaphore_to_resource.insert(sk, (res_id, pool));
-                    res.semaphore_lookup.insert(sk, (res_id, pool), &prog.pts);
+                    member_sks.push(sk);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.semaphore_to_resource.insert(sk, (res_id, pool));
+                    }
                 }
+                res.semaphore_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_sks,
+                    (res_id, pool),
+                    &prog.pts,
+                );
             }
             for (pk, sk, count, _, _) in permits {
-                if let Some((res_id, pool)) = res
-                    .semaphore_to_resource
-                    .get(&sk)
-                    .copied()
-                    .or_else(|| res.semaphore_lookup.find_matches(&sk, &prog.pts).into_iter().next())
-                {
+                if let Some((res_id, pool)) = res.semaphore_to_resource.get(&sk).copied() {
                     res.semaphore_permit_to_resource
                         .insert(pk, (res_id, pool, count));
+                } else {
+                    let matches = res.semaphore_lookup.find_matches(&sk, &prog.pts);
+                    if matches.len() == 1 {
+                        let (res_id, pool) = matches[0];
+                        res.semaphore_permit_to_resource
+                            .insert(pk, (res_id, pool, count));
+                    }
                 }
             }
         }
@@ -290,7 +334,7 @@ impl PrimitiveModel for TokioAsyncModel {
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
                         {
-                            if seen_res.insert(m.0) {
+                            if m.2.is_async() && seen_res.insert(m.0) {
                                 out.push(m);
                                 if out.len() >= 8 {
                                     break;
@@ -401,8 +445,13 @@ impl PrimitiveModel for TokioAsyncModel {
                 if let Some((res_id, pool_place, resolved_kind)) =
                     ctx.res.lock_guard_to_resource.get(guard_key).copied()
                 {
-                    let is_write = resolved_kind.is_write_or_exclusive();
-                    let weight = if resolved_kind.is_rwlock() && is_write {
+                    let effective_kind = if resolved_kind.is_rwlock() {
+                        *kind
+                    } else {
+                        resolved_kind
+                    };
+                    let is_write = effective_kind.is_write_or_exclusive();
+                    let weight = if effective_kind.is_rwlock() && is_write {
                         ctx.opts.rwlock_capacity
                     } else {
                         1
@@ -434,8 +483,13 @@ impl PrimitiveModel for TokioAsyncModel {
                         if !resolved_kind.is_async() {
                             continue;
                         }
-                        let is_write = resolved_kind.is_write_or_exclusive();
-                        let weight = if resolved_kind.is_rwlock() && is_write {
+                        let effective_kind = if resolved_kind.is_rwlock() {
+                            *kind
+                        } else {
+                            resolved_kind
+                        };
+                        let is_write = effective_kind.is_write_or_exclusive();
+                        let weight = if effective_kind.is_rwlock() && is_write {
                             ctx.opts.rwlock_capacity
                         } else {
                             1
@@ -1570,6 +1624,66 @@ impl PrimitiveModel for TokioAsyncModel {
                                     ctx.net.add_output(rel_t, np, 1);
                                     cur_p = np;
                                 }
+                            } else if let Some(entries) =
+                                ctx.res.multi_guard_held.get(&(ctx.func.id, *guard_key))
+                            {
+                                emitted_any = true;
+                                let mut step_p = cur_p;
+                                for (ci, &(res_id, pool_place, held_p, resolved_kind)) in
+                                    entries.iter().enumerate()
+                                {
+                                    let step_next = if ci + 1 == entries.len() {
+                                        next_p
+                                    } else {
+                                        Some(ctx.add_control_place(
+                                            format!("{fn_name}_bb{bb}_coro_drop_lock_{ri}_c{ci}"),
+                                            *anchor,
+                                        ))
+                                    };
+                                    let eff = if resolved_kind.is_rwlock() {
+                                        *kind
+                                    } else {
+                                        resolved_kind
+                                    };
+                                    let is_write = eff.is_write_or_exclusive();
+                                    let weight = if eff.is_rwlock() && is_write {
+                                        ctx.opts.rwlock_capacity
+                                    } else {
+                                        1
+                                    };
+                                    let rel_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_coro_drop_lock_{ri}_c{ci}_rel"),
+                                        Some(ctx.unit),
+                                        SemanticAction::Release {
+                                            unit: ctx.unit,
+                                            res: res_id,
+                                            is_write,
+                                            is_cleanup: true,
+                                        },
+                                        *anchor,
+                                    );
+                                    ctx.net.add_input(step_p, rel_t, 1);
+                                    ctx.net.add_input(held_p, rel_t, 1);
+                                    ctx.net.add_output(rel_t, pool_place, weight);
+
+                                    let skip_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_coro_drop_lock_{ri}_c{ci}_skip"),
+                                        Some(ctx.unit),
+                                        SemanticAction::NoopControl,
+                                        *anchor,
+                                    );
+                                    ctx.net.add_input(step_p, skip_t, 1);
+                                    ctx.net.add_arc(held_p, skip_t, NetArcKind::Inhibitor(1));
+
+                                    if let Some(np) = step_next {
+                                        ctx.net.add_output(rel_t, np, 1);
+                                        ctx.net.add_output(skip_t, np, 1);
+                                        step_p = np;
+                                    }
+                                }
+                                if let Some(np) = next_p {
+                                    cur_p = np;
+                                }
                             } else if let Some(np) = next_p {
                                 let noop_t = ctx.net.add_transition(
                                     format!("{fn_name}_bb{bb}_coro_drop_noop_{ri}"),
@@ -1621,6 +1735,55 @@ impl PrimitiveModel for TokioAsyncModel {
                                 ctx.net.add_output(rel_t, pool_place, *permits);
                                 if let Some(np) = next_p {
                                     ctx.net.add_output(rel_t, np, 1);
+                                    cur_p = np;
+                                }
+                            } else if let Some(entries) =
+                                ctx.res.multi_permit_held.get(&(ctx.func.id, *permit_key))
+                            {
+                                emitted_any = true;
+                                let mut step_p = cur_p;
+                                for (ci, &(res_id, pool_place, held_p, _)) in
+                                    entries.iter().enumerate()
+                                {
+                                    let step_next = if ci + 1 == entries.len() {
+                                        next_p
+                                    } else {
+                                        Some(ctx.add_control_place(
+                                            format!("{fn_name}_bb{bb}_coro_drop_sem_{ri}_c{ci}"),
+                                            *anchor,
+                                        ))
+                                    };
+                                    let rel_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_coro_drop_sem_{ri}_c{ci}_rel"),
+                                        Some(ctx.unit),
+                                        SemanticAction::Release {
+                                            unit: ctx.unit,
+                                            res: res_id,
+                                            is_write: true,
+                                            is_cleanup: true,
+                                        },
+                                        *anchor,
+                                    );
+                                    ctx.net.add_input(step_p, rel_t, 1);
+                                    ctx.net.add_input(held_p, rel_t, 1);
+                                    ctx.net.add_output(rel_t, pool_place, *permits);
+
+                                    let skip_t = ctx.net.add_transition(
+                                        format!("{fn_name}_bb{bb}_coro_drop_sem_{ri}_c{ci}_skip"),
+                                        Some(ctx.unit),
+                                        SemanticAction::NoopControl,
+                                        *anchor,
+                                    );
+                                    ctx.net.add_input(step_p, skip_t, 1);
+                                    ctx.net.add_arc(held_p, skip_t, NetArcKind::Inhibitor(1));
+
+                                    if let Some(np) = step_next {
+                                        ctx.net.add_output(rel_t, np, 1);
+                                        ctx.net.add_output(skip_t, np, 1);
+                                        step_p = np;
+                                    }
+                                }
+                                if let Some(np) = next_p {
                                     cur_p = np;
                                 }
                             } else if let Some(np) = next_p {

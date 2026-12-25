@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 
-use crate::config::{AliasUnknownPolicy, CrateExpandScope, LibAuditMode, PnConfig};
+use crate::config::{AliasUnknownPolicy, CrateExpandScope, PnConfig};
 use clap::{Arg, ArgGroup, Command};
 use rustc_session::EarlyDiagCtxt;
 
@@ -281,37 +281,6 @@ fn make_options_parser() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
-            Arg::new("lib_audit")
-                .long("lib-audit")
-                .help("Force enabling two-stage CIR screening + targeted verification for library APIs")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("no_lib_audit")
-                .long("no-lib-audit")
-                .help("Disable two-stage library audit even for standalone library crates")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("lib_audit_max_targets")
-                .long("lib-audit-max-targets")
-                .value_name("N")
-                .help("Maximum Stage 2 verification slices run per library crate (default: 64, 0 = unlimited)")
-                .value_parser(clap::value_parser!(usize)),
-        )
-        .arg(
-            Arg::new("no_polymorphic_lib")
-                .long("no-polymorphic-lib")
-                .help("Disable supplementing standalone library audits with uninstantiated polymorphic generic MIR")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("tests")
-                .long("tests")
-                .help("Analyze unit and integration test harness targets (`cargo test --no-run`)")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
             Arg::new("examples")
                 .long("examples")
                 .help("Analyze all example binary targets (`cargo build --examples`)")
@@ -330,7 +299,6 @@ fn make_options_parser() -> clap::Command {
 pub enum TargetKindFilter {
     #[default]
     Default,
-    Tests,
     Examples,
     Example(String),
 }
@@ -587,20 +555,7 @@ impl Options {
         if matches.get_flag("symbolic_check") {
             self.config.enable_symbolic_check = true;
         }
-        if matches.get_flag("no_lib_audit") {
-            self.config.lib_audit = LibAuditMode::Never;
-        } else if matches.get_flag("lib_audit") {
-            self.config.lib_audit = LibAuditMode::Always;
-        }
-        if let Some(&n) = matches.get_one::<usize>("lib_audit_max_targets") {
-            self.config.lib_audit_max_targets = n;
-        }
-        if matches.get_flag("no_polymorphic_lib") {
-            self.config.enable_polymorphic_lib = false;
-        }
-        if matches.get_flag("tests") {
-            self.target_kind = TargetKindFilter::Tests;
-        } else if let Some(name) = matches.get_one::<String>("example") {
+        if let Some(name) = matches.get_one::<String>("example") {
             self.target_kind = TargetKindFilter::Example(name.clone());
         } else if matches.get_flag("examples") {
             self.target_kind = TargetKindFilter::Examples;
@@ -617,16 +572,21 @@ impl Options {
         normalize(&self.crate_name) == normalize(current_crate_name)
     }
 
-    /// Decide whether the current `rustc` invocation matches the requested crate and target kind.
+    /// Decide whether the current `rustc` invocation matches the requested executable crate
+    /// and target kind. Test harnesses (`--test`) and non-entry library crates are never targeted.
     pub fn targets_invocation(
         &self,
         current_crate_name: &str,
         pkg_name: Option<&str>,
         is_test_crate: bool,
-        is_bin_crate: bool,
+        has_entry_fn: bool,
     ) -> bool {
         fn normalize(name: &str) -> String {
             name.replace('-', "_")
+        }
+
+        if is_test_crate || !has_entry_fn {
+            return false;
         }
 
         let pkg_matches = self.targets_current_crate(current_crate_name)
@@ -634,13 +594,8 @@ impl Options {
 
         match &self.target_kind {
             TargetKindFilter::Default => self.targets_current_crate(current_crate_name),
-            TargetKindFilter::Tests => is_test_crate && pkg_matches,
-            TargetKindFilter::Examples => is_bin_crate && !is_test_crate && pkg_matches,
-            TargetKindFilter::Example(name) => {
-                is_bin_crate
-                    && !is_test_crate
-                    && normalize(name) == normalize(current_crate_name)
-            }
+            TargetKindFilter::Examples => pkg_matches,
+            TargetKindFilter::Example(name) => normalize(name) == normalize(current_crate_name),
         }
     }
 
@@ -653,7 +608,7 @@ impl Options {
     }
 
     /// Resolve output directory for a specific compiled crate name so multi-target
-    /// `--tests` / `--examples` runs write isolated report folders without overwriting each other.
+    /// `--examples` runs write isolated report folders without overwriting each other.
     pub fn analysis_output_dir_for(&self, current_crate_name: &str) -> PathBuf {
         if self.targets_current_crate(current_crate_name) {
             self.analysis_output_dir()
@@ -801,56 +756,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_lib_audit_flags() {
+    fn parses_target_kind_flags_and_requires_entry_fn() {
         let mut opts = Options::default();
-        assert_eq!(opts.config.lib_audit, LibAuditMode::Auto);
-        assert_eq!(opts.config.lib_audit_max_targets, 64);
-
-        opts.parse_from_args(&[
-            "--lib-audit".to_string(),
-            "--lib-audit-max-targets".to_string(),
-            "16".to_string(),
-        ]);
-        assert_eq!(opts.config.lib_audit, LibAuditMode::Always);
-        assert_eq!(opts.config.lib_audit_max_targets, 16);
-
-        let mut opts_off = Options::default();
-        opts_off.parse_from_args(&["--no-lib-audit".to_string()]);
-        assert_eq!(opts_off.config.lib_audit, LibAuditMode::Never);
-    }
-
-    #[test]
-    fn parses_target_kind_and_polymorphic_flags() {
-        let mut opts = Options::default();
-        assert!(opts.config.enable_polymorphic_lib);
         assert_eq!(opts.target_kind, TargetKindFilter::Default);
-
         opts.parse_from_args(&[
             "-p".to_string(),
-            "generic-lib".to_string(),
-            "--tests".to_string(),
-            "--no-polymorphic-lib".to_string(),
+            "my-bin".to_string(),
             "--pn-analysis-dir".to_string(),
             "./tmp/out".to_string(),
         ]);
-        assert!(!opts.config.enable_polymorphic_lib);
-        assert_eq!(opts.target_kind, TargetKindFilter::Tests);
-        assert!(opts.targets_invocation("generic_lib", Some("generic-lib"), true, true));
-        assert!(opts.targets_invocation("it_generic", Some("generic-lib"), true, true));
-        assert!(!opts.targets_invocation("generic_lib", Some("generic-lib"), false, false));
+        assert!(opts.targets_invocation("my_bin", Some("my-bin"), false, true));
+        assert!(!opts.targets_invocation("my_bin", Some("my-bin"), false, false));
+        assert!(!opts.targets_invocation("my_bin", Some("my-bin"), true, true));
         assert_eq!(
-            opts.analysis_output_dir_for("generic_lib"),
-            PathBuf::from("./tmp/out/generic-lib")
-        );
-        assert_eq!(
-            opts.analysis_output_dir_for("it_generic"),
-            PathBuf::from("./tmp/out/it_generic")
+            opts.analysis_output_dir_for("my_bin"),
+            PathBuf::from("./tmp/out/my-bin")
         );
 
         let mut opts_ex = Options::default();
         opts_ex.parse_from_args(&[
             "-p".to_string(),
-            "generic-lib".to_string(),
+            "my-pkg".to_string(),
             "--example".to_string(),
             "demo-deadlock".to_string(),
         ]);
@@ -858,18 +784,19 @@ mod tests {
             opts_ex.target_kind,
             TargetKindFilter::Example("demo-deadlock".to_string())
         );
-        assert!(opts_ex.targets_invocation("demo_deadlock", Some("generic-lib"), false, true));
-        assert!(!opts_ex.targets_invocation("other_ex", Some("generic-lib"), false, true));
-        assert!(!opts_ex.targets_invocation("demo_deadlock", Some("generic-lib"), true, true));
+        assert!(opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), false, true));
+        assert!(!opts_ex.targets_invocation("other_ex", Some("my-pkg"), false, true));
+        assert!(!opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), true, true));
+        assert!(!opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), false, false));
 
         let mut opts_exs = Options::default();
         opts_exs.parse_from_args(&[
             "-p".to_string(),
-            "generic-lib".to_string(),
+            "my-pkg".to_string(),
             "--examples".to_string(),
         ]);
         assert_eq!(opts_exs.target_kind, TargetKindFilter::Examples);
-        assert!(opts_exs.targets_invocation("demo_deadlock", Some("generic-lib"), false, true));
-        assert!(!opts_exs.targets_invocation("generic_lib", Some("generic-lib"), false, false));
+        assert!(opts_exs.targets_invocation("demo_deadlock", Some("my-pkg"), false, true));
+        assert!(!opts_exs.targets_invocation("my_pkg", Some("my-pkg"), false, false));
     }
 }

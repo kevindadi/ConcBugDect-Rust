@@ -4,7 +4,7 @@ use pn_ir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::alias_unifier::{find_bridge_keys, unify_alias_keys_tracked};
+use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PendingContendYield, PrimitiveModel, ResourceTable};
 
 pub struct SyncLockModel;
@@ -52,35 +52,24 @@ impl PrimitiveModel for SyncLockModel {
         }
 
         let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-        let is_bridge = find_bridge_keys(&recv_keys, &prog.pts);
-        let mut non_bridge_indices: Vec<usize> = (0..guards.len())
-            .filter(|&i| !is_bridge[i])
-            .collect();
-        if non_bridge_indices.is_empty() {
-            non_bridge_indices = (0..guards.len()).collect();
-        }
-        let non_bridge_rks: Vec<AliasKey> =
-            non_bridge_indices.iter().map(|&i| guards[i].1).collect();
-        let (raw_groups, conservative_merges) =
-            unify_alias_keys_tracked(&non_bridge_rks, &prog.pts, opts.conservative_unknown_alias);
-        let groups: Vec<Vec<usize>> = raw_groups
-            .into_iter()
-            .map(|g| g.into_iter().map(|li| non_bridge_indices[li]).collect())
-            .collect();
-        if conservative_merges > 0 {
+        let plan = resolve_alloc_resources(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+        if plan.conservative_merges > 0 {
             db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                 detail: format!(
-                    "SyncLock: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    "SyncLock: {} conservative cross-function unknown alias merge(s)",
+                    plan.conservative_merges
                 ),
             });
         }
 
-        for (group_idx, group) in groups.into_iter().enumerate() {
-            let (_, first_recv, first_kind, first_sym, first_anchor) = guards[group[0]];
-            let is_rw = first_kind.is_rwlock();
-            let is_summary = group
+        for (res_idx, resolved) in plan.resources.iter().enumerate() {
+            let first_idx = resolved.members[0];
+            let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
+            let is_rw = resolved
+                .members
                 .iter()
-                .any(|&idx| prog.pts.is_summary_key(&guards[idx].1));
+                .any(|&idx| guards[idx].2.is_rwlock());
+            let is_summary = resolved.is_summary;
             let (kind, cap, prefix) = if is_rw {
                 (
                     ResourceKind::SyncRwLock {
@@ -90,12 +79,20 @@ impl PrimitiveModel for SyncLockModel {
                     "RwLock",
                 )
             } else {
-                (ResourceKind::SyncMutex, if is_summary { 2 } else { 1 }, "Mutex")
+                (
+                    ResourceKind::SyncMutex,
+                    if is_summary { 2 } else { 1 },
+                    "Mutex",
+                )
             };
-            let var_sym = group.iter().find_map(|&idx| guards[idx].3).or(first_sym);
+            let var_sym = resolved
+                .members
+                .iter()
+                .find_map(|&idx| guards[idx].3)
+                .or(first_sym);
             let display_name = match var_sym {
-                Some(sym) => format!("{}#{}", db.resolve(sym), group_idx),
-                None => format!("{prefix}_{group_idx}"),
+                Some(sym) => format!("{}#{}", db.resolve(sym), res_idx),
+                None => format!("{prefix}_{res_idx}"),
             };
             let res_id = db.add_resource(
                 display_name.clone(),
@@ -125,14 +122,33 @@ impl PrimitiveModel for SyncLockModel {
                 );
                 res.rwlock_writer_waiting.insert(res_id, ww_place);
             }
-            let _ = first_recv;
-            for idx in group {
+            let rep_kind = if is_rw && !first_kind.is_rwlock() {
+                resolved
+                    .members
+                    .iter()
+                    .map(|&idx| guards[idx].2)
+                    .find(|k| k.is_rwlock())
+                    .unwrap_or(first_kind)
+            } else {
+                first_kind
+            };
+            let mut member_rks: Vec<AliasKey> = Vec::with_capacity(resolved.members.len());
+            for &idx in &resolved.members {
                 let (gk, rk, gkind, _, _) = guards[idx];
-                res.lock_guard_to_resource
-                    .insert(gk, (res_id, pool_place, gkind));
-                res.lock_receiver_lookup
-                    .insert(rk, (res_id, pool_place, gkind), &prog.pts);
+                member_rks.push(rk);
+                // Populate single-target `lock_guard_to_resource` only when this guard
+                // resolves uniquely; multi-target guards route through `multi_guard_held`.
+                if plan.candidate_resources[idx].len() == 1 {
+                    res.lock_guard_to_resource
+                        .insert(gk, (res_id, pool_place, gkind));
+                }
             }
+            res.lock_receiver_lookup.insert_resource(
+                &resolved.alloc_ids,
+                &member_rks,
+                (res_id, pool_place, rep_kind),
+                &prog.pts,
+            );
         }
     }
 
@@ -164,7 +180,7 @@ impl PrimitiveModel for SyncLockModel {
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
                         {
-                            if seen_res.insert(m.0) {
+                            if !m.2.is_async() && seen_res.insert(m.0) {
                                 out.push(m);
                                 if out.len() >= 8 {
                                     break;

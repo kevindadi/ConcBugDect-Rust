@@ -3,7 +3,7 @@ use pn_ir::{
     PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
 
-use crate::alias_unifier::unify_alias_keys_tracked;
+use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct CondvarBarrierOnceModel;
@@ -57,18 +57,22 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
 
         if !condvars.is_empty() {
             let cks: Vec<AliasKey> = condvars.iter().map(|c| c.0).collect();
-            let (groups, conservative_merges) =
-                unify_alias_keys_tracked(&cks, &prog.pts, opts.conservative_unknown_alias);
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&cks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "Condvar: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "Condvar: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (ci, group) in groups.into_iter().enumerate() {
-                let (_, first_sym, first_anchor) = condvars[group[0]];
-                let var_sym = group.iter().find_map(|&i| condvars[i].1).or(first_sym);
+            for (ci, resolved) in plan.resources.iter().enumerate() {
+                let (_, first_sym, first_anchor) = condvars[resolved.members[0]];
+                let var_sym = resolved
+                    .members
+                    .iter()
+                    .find_map(|&i| condvars[i].1)
+                    .or(first_sym);
                 let name = match var_sym {
                     Some(sym) => format!("Condvar({}#{ci})", db.resolve(sym)),
                     None => format!("Condvar_{ci}"),
@@ -102,30 +106,39 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     Some(16),
                     first_anchor,
                 );
-                for idx in group {
+                let mut member_cks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let ck = condvars[idx].0;
-                    res.condvar_to_resource
-                        .insert(ck, (res_id, waiters_p, signal_p, woke_all_p));
-                    res.condvar_lookup
-                        .insert(ck, (res_id, waiters_p, signal_p, woke_all_p), &prog.pts);
+                    member_cks.push(ck);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.condvar_to_resource
+                            .insert(ck, (res_id, waiters_p, signal_p, woke_all_p));
+                    }
                 }
+                res.condvar_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_cks,
+                    (res_id, waiters_p, signal_p, woke_all_p),
+                    &prog.pts,
+                );
             }
         }
 
         if !barriers.is_empty() {
             let bks: Vec<AliasKey> = barriers.iter().map(|b| b.0).collect();
-            let (groups, conservative_merges) =
-                unify_alias_keys_tracked(&bks, &prog.pts, opts.conservative_unknown_alias);
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&bks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "Barrier: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "Barrier: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (bi, group) in groups.into_iter().enumerate() {
-                let (_, _, first_sym, first_anchor) = barriers[group[0]];
-                let parties = group
+            for (bi, resolved) in plan.resources.iter().enumerate() {
+                let (_, _, first_sym, first_anchor) = barriers[resolved.members[0]];
+                let parties = resolved
+                    .members
                     .iter()
                     .filter_map(|&idx| barriers[idx].1)
                     .max()
@@ -167,29 +180,37 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 net.add_input(arrived_p, trip_t, parties);
                 net.add_arc(released_p, trip_t, NetArcKind::Inhibitor(1));
                 net.add_output(trip_t, released_p, parties);
-                for idx in group {
+                let mut member_bks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let bk = barriers[idx].0;
-                    res.barrier_to_resource
-                        .insert(bk, (res_id, arrived_p, released_p, parties));
-                    res.barrier_lookup
-                        .insert(bk, (res_id, arrived_p, released_p, parties), &prog.pts);
+                    member_bks.push(bk);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.barrier_to_resource
+                            .insert(bk, (res_id, arrived_p, released_p, parties));
+                    }
                 }
+                res.barrier_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_bks,
+                    (res_id, arrived_p, released_p, parties),
+                    &prog.pts,
+                );
             }
         }
 
         if !onces.is_empty() {
             let oks: Vec<AliasKey> = onces.iter().map(|o| o.0).collect();
-            let (groups, conservative_merges) =
-                unify_alias_keys_tracked(&oks, &prog.pts, opts.conservative_unknown_alias);
-            if conservative_merges > 0 {
+            let plan = resolve_alloc_resources(&oks, &prog.pts, opts.conservative_unknown_alias);
+            if plan.conservative_merges > 0 {
                 db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                     detail: format!(
-                        "OnceCell: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                        "OnceCell: {} conservative cross-function unknown alias merge(s)",
+                        plan.conservative_merges
                     ),
                 });
             }
-            for (oi, group) in groups.into_iter().enumerate() {
-                let (_, first_sym, first_anchor) = onces[group[0]];
+            for (oi, resolved) in plan.resources.iter().enumerate() {
+                let (_, first_sym, first_anchor) = onces[resolved.members[0]];
                 let name = format!("Once_{oi}");
                 let res_id = db.add_resource(
                     name.clone(),
@@ -213,12 +234,20 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     Some(1),
                     first_anchor,
                 );
-                for idx in group {
+                let mut member_oks = Vec::with_capacity(resolved.members.len());
+                for &idx in &resolved.members {
                     let ok = onces[idx].0;
-                    res.once_to_resource.insert(ok, (res_id, idle_p, done_p));
-                    res.once_lookup
-                        .insert(ok, (res_id, idle_p, done_p), &prog.pts);
+                    member_oks.push(ok);
+                    if plan.candidate_resources[idx].len() == 1 {
+                        res.once_to_resource.insert(ok, (res_id, idle_p, done_p));
+                    }
                 }
+                res.once_lookup.insert_resource(
+                    &resolved.alloc_ids,
+                    &member_oks,
+                    (res_id, idle_p, done_p),
+                    &prog.pts,
+                );
             }
         }
     }
@@ -352,61 +381,86 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 if candidates.is_empty() {
                     return false;
                 }
-                let Some((_, lock_place, lock_kind)) =
-                    ctx.res.lock_guard_to_resource.get(guard_key).copied()
-                else {
+                let lock_candidates: Vec<(PlaceId, Option<PlaceId>, pn_ir::LockKind)> =
+                    if let Some((_, lock_place, lock_kind)) =
+                        ctx.res.lock_guard_to_resource.get(guard_key).copied()
+                    {
+                        vec![(lock_place, None, lock_kind)]
+                    } else if let Some(entries) =
+                        ctx.res.multi_guard_held.get(&(ctx.func.id, *guard_key))
+                    {
+                        entries
+                            .iter()
+                            .filter(|e| !e.3.is_async())
+                            .map(|&(_, lock_place, held_p, lock_kind)| {
+                                (lock_place, Some(held_p), lock_kind)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                if lock_candidates.is_empty() {
                     return false;
-                };
-                let weight = if lock_kind.is_rwlock() && lock_kind.is_write_or_exclusive() {
-                    ctx.opts.rwlock_capacity
-                } else {
-                    1
-                };
-                let multi = candidates.len() > 1;
+                }
+                let multi_cv = candidates.len() > 1;
+                let multi_lock = lock_candidates.len() > 1;
                 for (ci, (cv_res_id, waiters_p, signal_p, woke_all_p)) in
                     candidates.into_iter().enumerate()
                 {
-                    let suffix = if multi {
-                        format!("_c{ci}")
-                    } else {
-                        String::new()
-                    };
-                    let (enter_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
-                        &format!("{fn_name}_bb{bb}_cvar_wait{suffix}"),
-                        bb_last,
-                        SemanticAction::WaitPark {
-                            unit: ctx.unit,
-                            res: cv_res_id,
-                        },
-                        SemanticAction::WaitWake {
-                            unit: ctx.unit,
-                            res: cv_res_id,
-                        },
-                        *anchor,
-                        Some(cv_res_id),
-                        None,
-                    );
-                    ctx.net.add_output(enter_t, lock_place, weight);
-                    ctx.net.add_output(enter_t, waiters_p, 1);
+                    for (li, &(lock_place, held_p_opt, lock_kind)) in
+                        lock_candidates.iter().enumerate()
+                    {
+                        let weight = if lock_kind.is_rwlock() && lock_kind.is_write_or_exclusive() {
+                            ctx.opts.rwlock_capacity
+                        } else {
+                            1
+                        };
+                        let suffix = match (multi_cv, multi_lock) {
+                            (false, false) => String::new(),
+                            (true, false) => format!("_c{ci}"),
+                            (false, true) => format!("_l{li}"),
+                            (true, true) => format!("_c{ci}_l{li}"),
+                        };
+                        let (enter_t, wait_p, wake_one_t) = ctx.add_wait_ret_subnet(
+                            &format!("{fn_name}_bb{bb}_cvar_wait{suffix}"),
+                            bb_last,
+                            SemanticAction::WaitPark {
+                                unit: ctx.unit,
+                                res: cv_res_id,
+                            },
+                            SemanticAction::WaitWake {
+                                unit: ctx.unit,
+                                res: cv_res_id,
+                            },
+                            *anchor,
+                            Some(cv_res_id),
+                            None,
+                        );
+                        if let Some(held_p) = held_p_opt {
+                            ctx.net.add_arc(held_p, enter_t, NetArcKind::Read(1));
+                        }
+                        ctx.net.add_output(enter_t, lock_place, weight);
+                        ctx.net.add_output(enter_t, waiters_p, 1);
 
-                    // `notify_hit` already moved the token from `waiters_p` to `signal_p`.
-                    ctx.net.add_input(signal_p, wake_one_t, 1);
-                    ctx.net.add_input(lock_place, wake_one_t, weight);
-                    ctx.connect_to_target(wake_one_t, *target);
+                        // `notify_hit` already moved the token from `waiters_p` to `signal_p`.
+                        ctx.net.add_input(signal_p, wake_one_t, 1);
+                        ctx.net.add_input(lock_place, wake_one_t, weight);
+                        ctx.connect_to_target(wake_one_t, *target);
 
-                    let wake_all_t = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_cvar_wait{suffix}_bcast_wake"),
-                        Some(ctx.unit),
-                        SemanticAction::WaitWake {
-                            unit: ctx.unit,
-                            res: cv_res_id,
-                        },
-                        *anchor,
-                    );
-                    ctx.net.add_input(wait_p, wake_all_t, 1);
-                    ctx.net.add_input(woke_all_p, wake_all_t, 1);
-                    ctx.net.add_input(lock_place, wake_all_t, weight);
-                    ctx.connect_to_target(wake_all_t, *target);
+                        let wake_all_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_cvar_wait{suffix}_bcast_wake"),
+                            Some(ctx.unit),
+                            SemanticAction::WaitWake {
+                                unit: ctx.unit,
+                                res: cv_res_id,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(wait_p, wake_all_t, 1);
+                        ctx.net.add_input(woke_all_p, wake_all_t, 1);
+                        ctx.net.add_input(lock_place, wake_all_t, weight);
+                        ctx.connect_to_target(wake_all_t, *target);
+                    }
                 }
                 true
             }

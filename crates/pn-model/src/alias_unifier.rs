@@ -1,12 +1,12 @@
 use ena::unify::{InPlaceUnificationTable, UnifyKey};
 use pn_ir::{AliasKey, PointsToIndex};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-struct CandKey(u32);
+struct UnknownKey(u32);
 
-impl UnifyKey for CandKey {
+impl UnifyKey for UnknownKey {
     type Value = ();
     fn index(&self) -> u32 {
         self.0
@@ -15,109 +15,107 @@ impl UnifyKey for CandKey {
         Self(u)
     }
     fn tag() -> &'static str {
-        "CandKey"
+        "UnknownKey"
     }
 }
 
-/// Identify may-alias bridge keys (e.g. a local initialized from an `if`/`else`
-/// selecting between two disjoint locks) whose points-to set has at least 2 allocations
-/// and intersects two mutually disjoint non-empty points-to sets `pa`, `pb` (`a != i`,
-/// `b != i`, `a < b`). Excluding bridge keys from Union-Find prevents transitive
-/// collapse of independent locks into a single resource pool.
-pub fn find_bridge_keys(keys: &[AliasKey], pts: &PointsToIndex) -> Vec<bool> {
-    let n = keys.len();
-    let mut is_bridge = vec![false; n];
-    if n > 256 {
-        return is_bridge;
-    }
-    let bms: Vec<_> = keys.iter().map(|k| pts.points_to.get(k)).collect();
-    for i in 0..n {
-        let Some(pi) = bms[i] else { continue };
-        if pi.len() < 2 {
-            continue;
-        }
-        let mut found = false;
-        'outer: for a in 0..n {
-            if a == i {
-                continue;
-            }
-            let Some(pa) = bms[a] else { continue };
-            if pa.is_empty() || pi.is_disjoint(pa) {
-                continue;
-            }
-            for b in (a + 1)..n {
-                if b == i {
-                    continue;
-                }
-                let Some(pb) = bms[b] else { continue };
-                if pb.is_empty() || pi.is_disjoint(pb) {
-                    continue;
-                }
-                if pa.is_disjoint(pb) {
-                    found = true;
-                    break 'outer;
-                }
-            }
-        }
-        if found {
-            is_bridge[i] = true;
-        }
-    }
-    is_bridge
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ObjectKey {
+    Alloc(u32),
+    TypeParam {
+        group: u32,
+        field: Option<u32>,
+        array_idx: Option<u64>,
+    },
+    Fallback(u32),
 }
 
-/// Group `candidates` into equivalence classes using an inverted `AllocId -> candidates`
-/// map + `ena` path-compressed union-find in O(N * alpha(N)) time instead of O(N^2).
-pub fn unify_alias_keys(
+/// A canonical abstract resource derived directly from PTA `AllocId`s (without
+/// transitive Union-Find collapse across may-alias bridge keys).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedResource {
+    /// Underlying PTA `AllocId`s (from `PointsToIndex::points_to`) represented by
+    /// this resource. Empty for pure type-param or unknown-provenance fallbacks.
+    pub alloc_ids: Vec<u32>,
+    /// Candidate indices (in `0..candidates.len()`) whose points-to set maps to
+    /// this resource, in ascending order.
+    pub members: Vec<usize>,
+    /// True iff any canonical `alloc_id` in `alloc_ids` is marked in `pts.summary_allocs`.
+    pub is_summary: bool,
+}
+
+/// Non-transitive resource allocation plan over a set of candidate `AliasKey`s.
+#[derive(Debug, Clone)]
+pub struct AllocResourcePlan {
+    /// Canonical resources to instantiate in deterministic order.
+    pub resources: Vec<ResolvedResource>,
+    /// For each candidate `i`, the list of resource indices in `self.resources` that
+    /// `candidates[i]` may refer to (`len() == 1` => single-target must-alias;
+    /// `len() > 1` => multi-target may-alias).
+    pub candidate_resources: Vec<Vec<usize>>,
+    /// Number of cross-function unknown-provenance merges performed when
+    /// `conservative_on_empty` is enabled.
+    pub conservative_merges: usize,
+}
+
+/// Resolve `candidates` directly to canonical abstract resources keyed by PTA
+/// `AllocId`s rather than running transitive Union-Find over receiver keys.
+///
+/// Properties:
+/// - **Zero transitive collapse**: a bridge key with `pts = {A, B}` connects to
+///   both `A` and `B` without merging disjoint allocations `A` and `B`, for ANY
+///   number of keys and across ALL primitive kinds.
+/// - **Wrapper-slot hygiene**: local-private wrapper `AllocId`s (such as a receiver
+///   local's own `CiKey::Var` or a single-closure capture slot emitted alongside a
+///   shared heap `AllocId`) are pruned when the candidate already shares a multi-owner
+///   object; twin `AllocId`s owned by the exact same candidate subset collapse to one
+///   canonical resource.
+/// - **Per-allocation summary precision**: `is_summary` is evaluated per canonical
+///   resource's own `alloc_ids`, so a bridge between a singleton lock and a loop
+///   summary lock never inflates the singleton lock's capacity.
+/// - **Unknown-provenance fallback**: keys with empty `points_to` and no
+///   `type_param_groups` preserve same-`(func_id, local)` field/index disambiguation
+///   and optional cross-function `conservative_on_empty` merging.
+pub fn resolve_alloc_resources(
     candidates: &[AliasKey],
     pts: &PointsToIndex,
     conservative_on_empty: bool,
-) -> Vec<Vec<usize>> {
-    unify_alias_keys_tracked(candidates, pts, conservative_on_empty).0
-}
-
-/// Group `candidates` into equivalence classes and also return the count of
-/// cross-function unknown-provenance merges performed when `conservative_on_empty` is set.
-pub fn unify_alias_keys_tracked(
-    candidates: &[AliasKey],
-    pts: &PointsToIndex,
-    conservative_on_empty: bool,
-) -> (Vec<Vec<usize>>, usize) {
-    if candidates.is_empty() {
-        return (Vec::new(), 0);
+) -> AllocResourcePlan {
+    let n = candidates.len();
+    if n == 0 {
+        return AllocResourcePlan {
+            resources: Vec::new(),
+            candidate_resources: Vec::new(),
+            conservative_merges: 0,
+        };
     }
 
-    let mut uf: InPlaceUnificationTable<CandKey> = InPlaceUnificationTable::new();
-    let keys: Vec<CandKey> = (0..candidates.len()).map(|_| uf.new_key(())).collect();
-
-    // 1. Inverted index: AllocId -> candidate indices sharing that allocation.
-    let mut by_alloc: FxHashMap<u32, SmallVec<[usize; 4]>> = FxHashMap::default();
-    // 2. Same (func_id, local) candidates (disambiguated by explicit field / array_idx).
-    let mut by_local: FxHashMap<(u32, u32), SmallVec<[usize; 4]>> = FxHashMap::default();
-    // 3. Same type_param_group (disambiguated by distinct explicit fields).
-    let mut by_tparam: FxHashMap<u32, SmallVec<[usize; 4]>> = FxHashMap::default();
-
+    // 1. Collect raw ObjectKeys per candidate from PTA `points_to` and `type_param_groups`.
+    let mut raw_objs: Vec<SmallVec<[ObjectKey; 4]>> = vec![SmallVec::new(); n];
     for (idx, ak) in candidates.iter().enumerate() {
-        if let Some(bitmap) = pts.points_to.get(ak) {
-            for alloc in bitmap.iter() {
-                by_alloc.entry(alloc).or_default().push(idx);
+        if let Some(bm) = pts.points_to.get(ak) {
+            for alloc in bm.iter() {
+                raw_objs[idx].push(ObjectKey::Alloc(alloc));
             }
         }
+        if let Some(&tp) = pts.type_param_groups.get(ak) {
+            raw_objs[idx].push(ObjectKey::TypeParam {
+                group: tp,
+                field: ak.field,
+                array_idx: ak.array_idx,
+            });
+        }
+    }
+
+    // 2. Propagate resolved objects across compatible same-(func_id, local) keys
+    //    when one candidate lacks PTA entries, and group remaining unknown-provenance keys.
+    let mut by_local: FxHashMap<(u32, u32), SmallVec<[usize; 4]>> = FxHashMap::default();
+    for (idx, ak) in candidates.iter().enumerate() {
         by_local.entry((ak.func_id, ak.local)).or_default().push(idx);
-        if let Some(tp) = pts.type_param_groups.get(ak) {
-            by_tparam.entry(*tp).or_default().push(idx);
-        }
     }
 
-    for group in by_alloc.values() {
-        if let Some(&first) = group.first() {
-            for &other in &group[1..] {
-                uf.union(keys[first], keys[other]);
-            }
-        }
-    }
-
-    for group in by_local.values() {
+    let mut local_multi_field: FxHashMap<(u32, u32), bool> = FxHashMap::default();
+    for (&fl, group) in &by_local {
         let mut distinct_fields: SmallVec<[u32; 4]> = SmallVec::new();
         for &idx in group {
             if let Some(f) = candidates[idx].field
@@ -126,95 +124,243 @@ pub fn unify_alias_keys_tracked(
                 distinct_fields.push(f);
             }
         }
-        let multi_field = distinct_fields.len() >= 2;
-        for i in 0..group.len() {
-            for j in (i + 1)..group.len() {
-                let a = &candidates[group[i]];
-                let b = &candidates[group[j]];
-                let field_conflict = if multi_field {
-                    a.field != b.field
-                } else {
-                    matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2)
-                };
-                let arr_conflict =
-                    matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
-                if !field_conflict && !arr_conflict {
-                    uf.union(keys[group[i]], keys[group[j]]);
-                }
-            }
-        }
+        local_multi_field.insert(fl, distinct_fields.len() >= 2);
     }
 
-    for group in by_tparam.values() {
-        for i in 0..group.len() {
-            for j in (i + 1)..group.len() {
-                let a = &candidates[group[i]];
-                let b = &candidates[group[j]];
-                let field_conflict = matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
-                let arr_conflict =
-                    matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
-                if !field_conflict && !arr_conflict {
-                    uf.union(keys[group[i]], keys[group[j]]);
-                }
-            }
-        }
-    }
-
-    let mut conservative_merges = 0usize;
-    if conservative_on_empty {
-        let is_unknown = |ak: &AliasKey| {
-            !pts.points_to.contains_key(ak) && !pts.type_param_groups.contains_key(ak)
+    let same_local_compatible = |a: &AliasKey, b: &AliasKey, multi_field: bool| -> bool {
+        let field_conflict = if multi_field {
+            a.field != b.field
+        } else {
+            matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2)
         };
-        let unknown_indices: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, ak)| is_unknown(ak).then_some(idx))
-            .collect();
-        for i_pos in 0..unknown_indices.len() {
-            let i = unknown_indices[i_pos];
-            for &j in &unknown_indices[(i_pos + 1)..] {
-                let a = &candidates[i];
-                let b = &candidates[j];
-                if a.func_id == b.func_id {
+        let arr_conflict = matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
+        !field_conflict && !arr_conflict
+    };
+
+    for (&fl, group) in &by_local {
+        let multi_field = local_multi_field[&fl];
+        for &i in group {
+            if !raw_objs[i].is_empty() {
+                continue;
+            }
+            let mut inherited: SmallVec<[ObjectKey; 4]> = SmallVec::new();
+            for &j in group {
+                if i == j || raw_objs[j].is_empty() {
                     continue;
                 }
-                let field_conflict = matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
-                let arr_conflict =
-                    matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
-                if !field_conflict && !arr_conflict && uf.find(keys[i]) != uf.find(keys[j]) {
-                    uf.union(keys[i], keys[j]);
-                    conservative_merges += 1;
+                if same_local_compatible(&candidates[i], &candidates[j], multi_field) {
+                    for &obj in &raw_objs[j] {
+                        if !inherited.contains(&obj) {
+                            inherited.push(obj);
+                        }
+                    }
+                }
+            }
+            raw_objs[i] = inherited;
+        }
+    }
+
+    let unknown_indices: Vec<usize> = (0..n).filter(|&i| raw_objs[i].is_empty()).collect();
+    let mut conservative_merges = 0usize;
+    if !unknown_indices.is_empty() {
+        let mut uf: InPlaceUnificationTable<UnknownKey> = InPlaceUnificationTable::new();
+        let ukeys: Vec<UnknownKey> = (0..unknown_indices.len())
+            .map(|_| uf.new_key(()))
+            .collect();
+        let mut unk_pos: FxHashMap<usize, usize> = FxHashMap::default();
+        for (pos, &ci) in unknown_indices.iter().enumerate() {
+            unk_pos.insert(ci, pos);
+        }
+
+        // Same-(func_id, local) compatible unknown keys unify cleanly.
+        for (&fl, group) in &by_local {
+            let multi_field = local_multi_field[&fl];
+            for gi in 0..group.len() {
+                let ci = group[gi];
+                let Some(&pi) = unk_pos.get(&ci) else {
+                    continue;
+                };
+                for &cj in &group[(gi + 1)..] {
+                    let Some(&pj) = unk_pos.get(&cj) else {
+                        continue;
+                    };
+                    if same_local_compatible(&candidates[ci], &candidates[cj], multi_field) {
+                        uf.union(ukeys[pi], ukeys[pj]);
+                    }
+                }
+            }
+        }
+
+        // Optional conservative cross-function merge for unknown-provenance keys.
+        if conservative_on_empty {
+            for p1 in 0..unknown_indices.len() {
+                let c1 = unknown_indices[p1];
+                let a = &candidates[c1];
+                for p2 in (p1 + 1)..unknown_indices.len() {
+                    let c2 = unknown_indices[p2];
+                    let b = &candidates[c2];
+                    if a.func_id == b.func_id {
+                        continue;
+                    }
+                    let field_conflict =
+                        matches!((a.field, b.field), (Some(f1), Some(f2)) if f1 != f2);
+                    let arr_conflict =
+                        matches!((a.array_idx, b.array_idx), (Some(x), Some(y)) if x != y);
+                    if !field_conflict && !arr_conflict && uf.find(ukeys[p1]) != uf.find(ukeys[p2])
+                    {
+                        uf.union(ukeys[p1], ukeys[p2]);
+                        conservative_merges += 1;
+                    }
+                }
+            }
+        }
+
+        let mut root_to_cid: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut next_cid = 0u32;
+        for (pos, &ci) in unknown_indices.iter().enumerate() {
+            let root = uf.find(ukeys[pos]).index();
+            let cid = *root_to_cid.entry(root).or_insert_with(|| {
+                let id = next_cid;
+                next_cid += 1;
+                id
+            });
+            raw_objs[ci].push(ObjectKey::Fallback(cid));
+        }
+    }
+
+    // 3. Canonical non-transitive bipartite reduction on (candidates <-> ObjectKeys).
+    //
+    //    First collapse twin ObjectKeys that share the exact same sorted candidate
+    //    owner set. Then keep only *inclusion-maximal* owner sets (Sperner antichain):
+    //    if `owners(A) ⊂ owners(B)` (strict subset), then every candidate touching `A`
+    //    already touches `B` (this arises routinely when `collapsed_receiver_points_to`
+    //    emits a function-local `Var(f, arc)` shared by multiple derefs inside `f`,
+    //    whose owner set is a strict subset of the cross-thread `Heap(H_arc)`).
+    //    Meanwhile, true may-alias bridge keys produce *incomparable* owner sets
+    //    (`{k_a, k_bridge}` vs `{k_b, k_bridge}`), so neither subsumes the other and
+    //    disjoint allocations are NEVER transitively collapsed.
+    let mut owners: FxHashMap<ObjectKey, Vec<usize>> = FxHashMap::default();
+    for (ci, objs) in raw_objs.iter().enumerate() {
+        for &obj in objs {
+            let list = owners.entry(obj).or_default();
+            if list.last().copied() != Some(ci) {
+                list.push(ci);
+            }
+        }
+    }
+
+    // Group twin ObjectKeys by identical owner set in deterministic encounter order.
+    struct OwnerGroup {
+        members: Vec<usize>,
+        alloc_ids: Vec<u32>,
+        is_summary: bool,
+    }
+    let mut groups: Vec<OwnerGroup> = Vec::new();
+    let mut owner_set_to_group: FxHashMap<Vec<usize>, usize> = FxHashMap::default();
+    let mut seen_objs: FxHashSet<ObjectKey> = FxHashSet::default();
+
+    for objs in &raw_objs {
+        for &obj in objs {
+            if !seen_objs.insert(obj) {
+                continue;
+            }
+            let members = owners[&obj].clone();
+            let gidx = if let Some(&existing) = owner_set_to_group.get(&members) {
+                existing
+            } else {
+                let idx = groups.len();
+                owner_set_to_group.insert(members.clone(), idx);
+                groups.push(OwnerGroup {
+                    members,
+                    alloc_ids: Vec::new(),
+                    is_summary: false,
+                });
+                idx
+            };
+            if let ObjectKey::Alloc(alloc_id) = obj {
+                let g = &mut groups[gidx];
+                if !g.alloc_ids.contains(&alloc_id) {
+                    g.alloc_ids.push(alloc_id);
+                }
+                if pts.summary_allocs.contains(alloc_id) {
+                    g.is_summary = true;
                 }
             }
         }
     }
 
-    let mut buckets: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-    let mut order: Vec<u32> = Vec::new();
-    for (idx, &k) in keys.iter().enumerate() {
-        let root = uf.find(k).index();
-        buckets
-            .entry(root)
-            .or_insert_with(|| {
-                order.push(root);
-                Vec::new()
-            })
-            .push(idx);
+    // Index groups by each candidate index so subset checks only visit groups
+    // sharing the first member (fast even for large candidate counts).
+    let mut groups_containing: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (gi, g) in groups.iter().enumerate() {
+        for &m in &g.members {
+            groups_containing[m].push(gi);
+        }
     }
 
-    let groups = order
-        .into_iter()
-        .filter_map(|r| buckets.remove(&r))
-        .collect();
-    (groups, conservative_merges)
+    let is_strict_subset = |sub: &[usize], sup: &[usize]| -> bool {
+        if sub.len() >= sup.len() {
+            return false;
+        }
+        let mut j = 0usize;
+        for &x in sub {
+            while j < sup.len() && sup[j] < x {
+                j += 1;
+            }
+            if j == sup.len() || sup[j] != x {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    };
+
+    let mut is_maximal = vec![true; groups.len()];
+    for (gi, g) in groups.iter().enumerate() {
+        let first_m = g.members[0];
+        if groups_containing[first_m]
+            .iter()
+            .any(|&other| other != gi && is_strict_subset(&g.members, &groups[other].members))
+        {
+            is_maximal[gi] = false;
+        }
+    }
+
+    let mut resources: Vec<ResolvedResource> = Vec::new();
+    let mut candidate_resources: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (gi, g) in groups.into_iter().enumerate() {
+        if !is_maximal[gi] {
+            continue;
+        }
+        let res_idx = resources.len();
+        for &m in &g.members {
+            candidate_resources[m].push(res_idx);
+        }
+        resources.push(ResolvedResource {
+            alloc_ids: g.alloc_ids,
+            members: g.members,
+            is_summary: g.is_summary,
+        });
+    }
+
+    AllocResourcePlan {
+        resources,
+        candidate_resources,
+        conservative_merges,
+    }
 }
 
-/// Inverted alias lookup index for querying "which registered resource keys may alias `query`?"
+/// Inverted alias lookup index for querying "which registered resources may alias `query`?"
+///
+/// Supports multi-target keys cleanly:
+/// - `exact` maps each registered `AliasKey` to ALL resources it aliases (not just one).
+/// - `by_alloc` maps each canonical `AllocId` directly to the resource(s) representing it,
+///   never polluting unrelated allocations from bridge keys.
 pub struct InvertedAliasLookup<V: Clone> {
-    by_alloc: FxHashMap<u32, SmallVec<[(AliasKey, V); 2]>>,
+    by_alloc: FxHashMap<u32, SmallVec<[V; 2]>>,
     by_local: FxHashMap<(u32, u32), SmallVec<[(AliasKey, V); 2]>>,
     by_tparam: FxHashMap<u32, SmallVec<[(AliasKey, V); 2]>>,
-    exact: FxHashMap<AliasKey, V>,
+    exact: FxHashMap<AliasKey, SmallVec<[V; 2]>>,
 }
 
 impl<V: Clone> Default for InvertedAliasLookup<V> {
@@ -229,32 +375,53 @@ impl<V: Clone> Default for InvertedAliasLookup<V> {
 }
 
 impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
-    pub fn insert(&mut self, key: AliasKey, val: V, pts: &PointsToIndex) {
-        self.exact.insert(key, val.clone());
-        if let Some(bm) = pts.points_to.get(&key) {
-            for alloc in bm.iter() {
-                self.by_alloc
-                    .entry(alloc)
-                    .or_default()
-                    .push((key, val.clone()));
+    /// Register a canonical resource identified by its own `alloc_ids` and `member_keys`.
+    pub fn insert_resource(
+        &mut self,
+        alloc_ids: &[u32],
+        member_keys: &[AliasKey],
+        val: V,
+        pts: &PointsToIndex,
+    ) {
+        for &alloc in alloc_ids {
+            let slot = self.by_alloc.entry(alloc).or_default();
+            if !slot.contains(&val) {
+                slot.push(val.clone());
             }
         }
-        self.by_local
-            .entry((key.func_id, key.local))
-            .or_default()
-            .push((key, val.clone()));
-        if let Some(&tp) = pts.type_param_groups.get(&key) {
-            self.by_tparam.entry(tp).or_default().push((key, val));
+        for &key in member_keys {
+            let ex = self.exact.entry(key).or_default();
+            if !ex.contains(&val) {
+                ex.push(val.clone());
+            }
+            let loc = self.by_local.entry((key.func_id, key.local)).or_default();
+            if !loc.iter().any(|(k, v)| *k == key && *v == val) {
+                loc.push((key, val.clone()));
+            }
+            if let Some(&tp) = pts.type_param_groups.get(&key) {
+                let tslot = self.by_tparam.entry(tp).or_default();
+                if !tslot.iter().any(|(k, v)| *k == key && *v == val) {
+                    tslot.push((key, val.clone()));
+                }
+            }
         }
     }
 
-    pub fn get_exact(&self, key: &AliasKey) -> Option<&V> {
-        self.exact.get(key)
+    /// Register a single non-PTA-unified key (used by type-paired `ChannelModel`).
+    pub fn insert(&mut self, key: AliasKey, val: V, pts: &PointsToIndex) {
+        let allocs: Vec<u32> = pts
+            .points_to
+            .get(&key)
+            .map(|bm| bm.iter().collect())
+            .unwrap_or_default();
+        self.insert_resource(&allocs, &[key], val, pts);
     }
 
     pub fn find_matches(&self, query: &AliasKey, pts: &PointsToIndex) -> Vec<V> {
-        if let Some(v) = self.exact.get(query) {
-            return vec![v.clone()];
+        if let Some(vals) = self.exact.get(query)
+            && !vals.is_empty()
+        {
+            return vals.to_vec();
         }
         let mut out = Vec::new();
         let mut push_unique = |val: &V| {
@@ -266,7 +433,7 @@ impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
         if let Some(bm) = pts.points_to.get(query) {
             for alloc in bm.iter() {
                 if let Some(cands) = self.by_alloc.get(&alloc) {
-                    for (_, v) in cands {
+                    for v in cands {
                         push_unique(v);
                     }
                 }
@@ -283,14 +450,16 @@ impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
                 }
             }
         }
-        if let Some(&tp) = pts.type_param_groups.get(query) {
-            if let Some(cands) = self.by_tparam.get(&tp) {
-                for (k, v) in cands {
-                    let field_conflict =
-                        matches!((query.field, k.field), (Some(f1), Some(f2)) if f1 != f2);
-                    if !field_conflict {
-                        push_unique(v);
-                    }
+        if let Some(&tp) = pts.type_param_groups.get(query)
+            && let Some(cands) = self.by_tparam.get(&tp)
+        {
+            for (k, v) in cands {
+                let field_conflict =
+                    matches!((query.field, k.field), (Some(f1), Some(f2)) if f1 != f2);
+                let arr_conflict =
+                    matches!((query.array_idx, k.array_idx), (Some(x), Some(y)) if x != y);
+                if !field_conflict && !arr_conflict {
+                    push_unique(v);
                 }
             }
         }

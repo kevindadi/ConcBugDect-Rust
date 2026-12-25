@@ -10,8 +10,7 @@ pub use lasso::Spur;
 pub use cir::{
     AliasKey, AtomicOpKind, ChannelEndpoint, ChannelKind, CirBlock, CirCoroutineDropVariant,
     CirDropRelease, CirFunc, CirLocal, CirPredicateDecl, CirProgram, CirSelectBranch, CirStmtOp,
-    CirTerminator, FutureAcquireKind, LockKind, PointsToIndex, PrimitiveLocalTag,
-    ReceiverMutability, SpawnKind,
+    CirTerminator, FutureAcquireKind, LockKind, PointsToIndex, PrimitiveLocalTag, SpawnKind,
 };
 pub use db::{
     AtomicOrd, DiagnosticDb, ExecUnitDecl, ExecUnitId, ExecUnitKind, FileId, ResourceDecl,

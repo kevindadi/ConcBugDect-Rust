@@ -7,45 +7,33 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 use pn_check::{
-    CheckConfig, CheckFinding, CheckMode, CheckReport, CheckStats, SpecFormula,
-    SymbolicDeadlockVerdict, run_checks,
+    CheckConfig, CheckMode, CheckReport, SpecFormula, SymbolicDeadlockVerdict, run_checks,
 };
 use pn_engine::{
-    CsrStateGraph, ExploreConfig, NetLayout, PropertyPreservingReducer, SearchStrategy, StaticPor,
-    VisibleSet, explore,
+    CsrStateGraph, ExploreConfig, PropertyPreservingReducer, SearchStrategy, StaticPor, VisibleSet,
+    explore,
 };
 use pn_ir::{ApproximationWarning, CirProgram, CompiledNet, DiagnosticDb};
-use pn_model::{
-    AuditTarget, AuditTargetKind, LowerOptions, ModelRegistry, build_audit_slice,
-    compile_cir_to_net, screen_library_candidates, screen_test_candidates,
-};
-use pn_report::{
-    RefinedTrace, ReportEmitConfig, ReportFormat, SliceAggregateStats, emit_all_outputs,
-    emit_all_outputs_pre_refined, refine_finding_trace,
-};
+use pn_model::{LowerOptions, ModelRegistry, compile_cir_to_net};
+use pn_report::{ReportEmitConfig, ReportFormat, emit_all_outputs};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::Compilation;
-use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, LOCAL_CRATE};
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface;
-use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::{GenericArgs, Instance, TyCtxt};
+use rustc_middle::ty::{Instance, TyCtxt};
 use serde::Serialize;
 
-use crate::config::{AliasUnknownPolicy, LibAuditMode};
-use crate::frontend::crate_scope::{discover_workspace_info, should_ignore_function};
+use crate::config::AliasUnknownPolicy;
 use crate::frontend::{CallGraph, CrateExpansionPolicy, KeyApiRegex};
 use crate::memory::alias_engine::AliasEngine;
 use crate::options::{DetectorKind, Options, StopAfter};
-use crate::util::format_name;
 use crate::util::mem_watcher::MemoryWatcher;
 
 #[derive(Clone)]
 pub struct PTACallbacks {
     pub options: Options,
     pub output_directory: PathBuf,
-    test_run: bool,
 }
 
 impl PTACallbacks {
@@ -55,7 +43,6 @@ impl PTACallbacks {
         Self {
             options,
             output_directory: diagnostics_output,
-            test_run: false,
         }
     }
 
@@ -139,10 +126,6 @@ impl rustc_driver::Callbacks for PTACallbacks {
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
         config.opts.optimize = rustc_session::config::OptLevel::No;
         config.opts.debuginfo = rustc_session::config::DebugInfo::None;
-
-        if config.opts.test {
-            debug!("in test only mode");
-        }
     }
 
     fn after_analysis<'tcx>(
@@ -167,7 +150,7 @@ impl rustc_driver::Callbacks for PTACallbacks {
 
         self.analyze_with_pta(compiler, tcx);
 
-        if self.options.stop_after != StopAfter::None || self.test_run {
+        if self.options.stop_after != StopAfter::None {
             Compilation::Stop
         } else {
             Compilation::Continue
@@ -186,26 +169,41 @@ impl PTACallbacks {
 
         let current_crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
         let is_test_crate = tcx.sess.opts.test;
-        let is_bin_crate = tcx
-            .crate_types()
-            .iter()
-            .any(|ct| format!("{ct:?}") == "Executable")
-            || tcx.entry_fn(()).is_some();
+        if is_test_crate {
+            debug!(
+                "skip Petri net analysis for test harness crate `{current_crate_name}` (`--test` is not supported; an executable entry function is required)"
+            );
+            return;
+        }
+
+        let has_entry_fn = tcx.entry_fn(()).is_some();
         let pkg_name = std::env::var("CARGO_PKG_NAME").ok();
+
+        if !has_entry_fn {
+            if self.options.targets_current_crate(&current_crate_name) {
+                warn!(
+                    "Skipping crate `{current_crate_name}`: no entry function (`fn main`) found. ConcBugDetector requires an executable entry function and does not analyze library crates."
+                );
+            } else {
+                debug!(
+                    "skip Petri net analysis for library crate `{current_crate_name}` (no entry function)"
+                );
+            }
+            return;
+        }
 
         if !self.options.targets_invocation(
             &current_crate_name,
             pkg_name.as_deref(),
             is_test_crate,
-            is_bin_crate,
+            has_entry_fn,
         ) {
             debug!(
-                "skip Petri net construction for crate {} (target crate: {}, kind: {:?}, test={}, bin={})",
+                "skip Petri net construction for crate {} (target crate: {}, kind: {:?}, has_entry_fn={})",
                 current_crate_name,
                 self.options.crate_name,
                 self.options.target_kind,
-                is_test_crate,
-                is_bin_crate,
+                has_entry_fn,
             );
             return;
         }
@@ -214,7 +212,7 @@ impl PTACallbacks {
         self.ensure_output_directory();
 
         let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
-        let mut instances: Vec<Instance<'tcx>> = cgus
+        let instances: Vec<Instance<'tcx>> = cgus
             .iter()
             .flat_map(|cgu| {
                 cgu.items().iter().filter_map(|(mono_item, _)| {
@@ -240,8 +238,8 @@ impl PTACallbacks {
             &self.options,
             manifest_dir.as_deref(),
         );
-        // When analyzing integration tests (`tests/*.rs`) or examples (`examples/*.rs`),
-        // automatically allow expanding the package's own library crate (`CARGO_PKG_NAME`).
+        // When analyzing example binaries (`examples/*.rs`), automatically allow
+        // expanding the package's own library crate (`CARGO_PKG_NAME`).
         if !matches!(self.options.target_kind, crate::options::TargetKindFilter::Default)
             && !expansion_policy.whitelist_only
             && let Some(ref pkg) = pkg_name
@@ -253,53 +251,14 @@ impl PTACallbacks {
                 expansion_policy.explicit_crates.insert(norm_pkg);
             }
         }
-        let ws_info = manifest_dir
-            .as_deref()
-            .map(discover_workspace_info)
-            .unwrap_or_default();
-        let should_run_lib_audit_pre = match self.options.config.lib_audit {
-            LibAuditMode::Always => true,
-            LibAuditMode::Never => false,
-            LibAuditMode::Auto => {
-                !is_bin_crate
-                    && !is_test_crate
-                    && !ws_info.is_multi_crate_workspace
-                    && !ws_info.has_bin_target
-            }
-        };
-        let allow_polymorphic =
-            should_run_lib_audit_pre && !is_test_crate && self.options.config.enable_polymorphic_lib;
-
-        if allow_polymorphic {
-            let poly_extra =
-                collect_polymorphic_lib_instances(tcx, &instances, &expansion_policy);
-            if !poly_extra.is_empty() {
-                info!(
-                    "Supplementing standalone library `{}` with {} polymorphic generic MIR item(s)",
-                    current_crate_name,
-                    poly_extra.len()
-                );
-                instances.extend(poly_extra);
-            }
-        }
-
-        let test_entry_defs = discover_test_entry_defs(tcx, &instances);
-        if is_test_crate {
-            info!(
-                "Discovered {} #[test] harness entry function(s) in crate `{}`",
-                test_entry_defs.len(),
-                current_crate_name
-            );
-        }
 
         let mut callgraph = CallGraph::new();
         let key_api_regex = KeyApiRegex::new(&self.options.config);
-        callgraph.analyze_with_mode(
+        callgraph.analyze(
             instances.clone(),
             tcx,
             &key_api_regex,
             &expansion_policy,
-            allow_polymorphic,
         );
 
         if self.options.dump_options.dump_mir {
@@ -335,16 +294,21 @@ impl PTACallbacks {
             );
             alias_engine = AliasEngine::new(tcx, &callgraph, &self.options.config, &expansion_policy);
         }
-        let (cir, mut db) = crate::frontend::mir_to_cir::extract_mir_cir_with_options(
+        let (cir, mut db) = crate::frontend::mir_to_cir::extract_mir_cir(
             tcx,
             &callgraph,
             &mut alias_engine,
             &self.options,
             &key_api_regex,
             &expansion_policy,
-            allow_polymorphic,
-            &test_entry_defs,
         );
+        if cir.entry_func.is_none() {
+            warn!(
+                "Skipping crate `{current_crate_name}`: entry function MIR was not lowered into CIR."
+            );
+            mem_watcher.stop();
+            return;
+        }
 
         if self.options.dump_options.dump_cir {
             let path = self.output_directory.join("cir.txt");
@@ -430,111 +394,6 @@ impl PTACallbacks {
             compute_p_invariants: true,
             enable_symbolic_check: self.options.config.enable_symbolic_check,
         };
-
-        let is_concrete_entry = is_bin_crate || cir_prog.entry_func.is_some();
-        let should_run_lib_audit = match self.options.config.lib_audit {
-            LibAuditMode::Always => true,
-            LibAuditMode::Never => false,
-            LibAuditMode::Auto => {
-                !is_concrete_entry
-                    && !is_test_crate
-                    && !ws_info.is_multi_crate_workspace
-                    && !ws_info.has_bin_target
-            }
-        } && self.options.stop_after == StopAfter::None;
-
-        if is_test_crate && !test_entry_defs.is_empty() && self.options.stop_after == StopAfter::None
-        {
-            let test_cap = self.options.config.lib_audit_max_targets.max(256);
-            let (mut targets, test_stats) = screen_test_candidates(cir_prog, &db, test_cap);
-            info!(
-                "Test-harness audit for `{}`: funcs={}, concurrent_tests_selected={}",
-                cir_prog.crate_name, test_stats.total_funcs, test_stats.targets_selected
-            );
-            if self.options.config.lib_audit == LibAuditMode::Always {
-                let (lib_targets, lib_stats) = screen_library_candidates(
-                    cir_prog,
-                    &db,
-                    self.options.config.lib_audit_max_targets,
-                );
-                let mut seen_kinds: FxHashSet<AuditTargetKind> =
-                    targets.iter().map(|t| t.kind.clone()).collect();
-                for lt in lib_targets {
-                    if seen_kinds.insert(lt.kind.clone()) {
-                        targets.push(lt);
-                    }
-                }
-                info!(
-                    "Merged explicit --lib-audit targets into test run: abba_pairs={}, shared_pairs={}, total_targets={}",
-                    lib_stats.lock_order_pairs,
-                    lib_stats.shared_resource_pairs,
-                    targets.len()
-                );
-            }
-            self.run_targets_audit_pipeline(
-                &callgraph,
-                cir_prog,
-                &mut db,
-                db_ckpt,
-                &registry,
-                &specs,
-                &check_cfg,
-                por_mode,
-                needs_shared_mem,
-                self.options.config.cegar_max_iters,
-                targets,
-                "Test-harness audit",
-            );
-            mem_watcher.stop();
-            return;
-        }
-
-        if !should_run_lib_audit && !is_concrete_entry {
-            info!(
-                "Skipping two-stage library audit for crate `{}` (lib_audit={:?}, multi_crate_workspace={}, has_bin_target={})",
-                current_crate_name,
-                self.options.config.lib_audit,
-                ws_info.is_multi_crate_workspace,
-                ws_info.has_bin_target
-            );
-        }
-
-        if should_run_lib_audit {
-            let (targets, screen_stats) = screen_library_candidates(
-                cir_prog,
-                &db,
-                self.options.config.lib_audit_max_targets,
-            );
-            info!(
-                "Two-stage library audit for `{}`: funcs={} (pub={}), selected={} targets \
-                 [single={}, abba_pairs={}, shared_pairs={}, filtered_priv={}, filtered_borrow={}]",
-                cir_prog.crate_name,
-                screen_stats.total_funcs,
-                screen_stats.public_funcs,
-                screen_stats.targets_selected,
-                screen_stats.single_entries,
-                screen_stats.lock_order_pairs,
-                screen_stats.shared_resource_pairs,
-                screen_stats.pairs_filtered_private,
-                screen_stats.pairs_filtered_borrow
-            );
-            self.run_targets_audit_pipeline(
-                &callgraph,
-                cir_prog,
-                &mut db,
-                db_ckpt,
-                &registry,
-                &specs,
-                &check_cfg,
-                por_mode,
-                needs_shared_mem,
-                self.options.config.cegar_max_iters,
-                targets,
-                "Two-stage library audit",
-            );
-            mem_watcher.stop();
-            return;
-        }
 
         let max_iters = if self.options.stop_after == StopAfter::AfterPetriNet
             || self.options.stop_after == StopAfter::AfterStateGraph
@@ -811,187 +670,6 @@ impl PTACallbacks {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_targets_audit_pipeline<'tcx>(
-        &self,
-        callgraph: &CallGraph<'tcx>,
-        cir: &CirProgram,
-        db: &mut DiagnosticDb,
-        db_ckpt: (usize, usize, usize),
-        registry: &ModelRegistry,
-        specs: &[SpecFormula],
-        check_cfg: &CheckConfig,
-        por_mode: pn_engine::PorMode,
-        needs_shared_mem: bool,
-        max_iters: usize,
-        targets: Vec<AuditTarget>,
-        pipeline_label: &str,
-    ) {
-        let audit_start = Instant::now();
-
-        let mut agg_findings: Vec<CheckFinding> = Vec::new();
-        let mut agg_traces: Vec<Option<RefinedTrace>> = Vec::new();
-        let mut agg_slice_nets: Vec<CompiledNet> = Vec::new();
-        let mut seen_keys: FxHashSet<(String, Vec<(u32, u32)>)> = FxHashSet::default();
-        let mut agg_stats = SliceAggregateStats::default();
-        let mut total_deadlock_states = 0usize;
-        let mut total_p_inv = 0usize;
-        let mut total_lp_pruned = 0usize;
-        let mut total_net_construct = Duration::ZERO;
-        let mut total_net_reduce: Option<Duration> = None;
-        let mut total_sg_build = Duration::ZERO;
-        let mut max_cegar_iters = 0usize;
-        let mut total_cegar_preds = 0usize;
-        let mut last_sym_verdict: Option<SymbolicDeadlockVerdict> = None;
-        let mut collected_warnings: Vec<ApproximationWarning> = Vec::new();
-
-        for (slice_idx, target) in targets.iter().enumerate() {
-            if self.options.config.lib_audit == LibAuditMode::Auto
-                && audit_start.elapsed() > Duration::from_secs(60)
-            {
-                warn!(
-                    "{} auto budget (60s) reached after {}/{} slices",
-                    pipeline_label,
-                    slice_idx,
-                    targets.len()
-                );
-                agg_stats.truncated = true;
-                break;
-            }
-
-            info!(
-                "Lib-audit slice {}/{} (prio={}): {}",
-                slice_idx + 1,
-                targets.len(),
-                target.priority,
-                target.reason
-            );
-            let slice_cir = build_audit_slice(cir, db, target);
-            let Some(bundle) = self.verify_cir_with_cegar(
-                callgraph,
-                &slice_cir,
-                db,
-                db_ckpt,
-                registry,
-                specs,
-                check_cfg,
-                por_mode,
-                needs_shared_mem,
-                max_iters,
-                false,
-            ) else {
-                continue;
-            };
-
-            agg_stats.places += bundle.net.places.len();
-            agg_stats.transitions += bundle.net.transitions.len();
-            agg_stats.states += bundle.csr_graph.state_count();
-            agg_stats.edges += bundle.csr_graph.edge_count();
-            agg_stats.truncated |= bundle.csr_graph.truncated;
-            total_deadlock_states += bundle.csr_graph.deadlock_states.len();
-            total_p_inv += bundle.check_report.stats.p_invariants_found;
-            total_lp_pruned += bundle.check_report.stats.lp_pruned_targets;
-            total_net_construct += bundle.net_construct_time;
-            if let Some(rd) = bundle.net_reduce_time {
-                *total_net_reduce.get_or_insert(Duration::ZERO) += rd;
-            }
-            total_sg_build += bundle.sg_build_time;
-            max_cegar_iters = max_cegar_iters.max(bundle.cegar_iterations);
-            total_cegar_preds += bundle.cegar_refined_predicates;
-            if bundle.check_report.stats.symbolic_deadlock.is_some() {
-                last_sym_verdict = bundle.check_report.stats.symbolic_deadlock.clone();
-            }
-            collected_warnings.extend(db.warnings().iter().cloned());
-
-            let por = StaticPor::build(&bundle.net, &bundle.spec_trans_post);
-            for finding in bundle.check_report.findings {
-                let mut span_locs: Vec<(u32, u32)> = finding
-                    .spans
-                    .iter()
-                    .filter_map(|sp| db.anchor(sp.anchor).map(|a| (a.file.0, a.start_line)))
-                    .collect();
-                span_locs.sort_unstable();
-                span_locs.dedup();
-                let dedup_key = (finding.kind.code().to_string(), span_locs);
-                if seen_keys.insert(dedup_key) {
-                    // Refine trace BEFORE `db.restore(db_ckpt)` on the next slice so all
-                    // exec_unit / resource names resolve cleanly into `RefinedTrace`.
-                    let tr = refine_finding_trace(&bundle.net, db, &bundle.csr_graph, &por, &finding);
-                    agg_findings.push(finding);
-                    agg_traces.push(tr);
-                    agg_slice_nets.push(bundle.net.clone());
-                }
-            }
-        }
-
-        db.restore(db_ckpt);
-        for w in collected_warnings {
-            db.push_warning(w);
-        }
-
-        let agg_report = CheckReport {
-            findings: agg_findings,
-            p_semiflows: Vec::new(),
-            stats: CheckStats {
-                p_invariants_found: total_p_inv,
-                lp_pruned_targets: total_lp_pruned,
-                detectors_run: check_cfg
-                    .modes
-                    .iter()
-                    .map(|m| format!("{m:?}"))
-                    .collect(),
-                spec_vacuous_warnings: Vec::new(),
-                symbolic_deadlock: last_sym_verdict,
-                elapsed: audit_start.elapsed(),
-            },
-        };
-
-        self.write_summary_metrics(
-            callgraph,
-            db,
-            agg_stats.places,
-            agg_stats.transitions,
-            agg_stats.states,
-            agg_stats.edges,
-            total_deadlock_states,
-            agg_stats.truncated,
-            Some(&agg_report),
-            total_net_construct,
-            total_net_reduce,
-            total_sg_build,
-            max_cegar_iters,
-            total_cegar_preds,
-        );
-
-        let fallback_net = agg_slice_nets.first().cloned().unwrap_or_else(|| {
-            CompiledNet::from_parts(Vec::new(), Vec::new(), Vec::new(), None, None, None)
-        });
-        let fallback_graph = CsrStateGraph::from_raw(
-            &fallback_net,
-            NetLayout::from_net(&fallback_net),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            agg_stats.truncated,
-            total_sg_build,
-        );
-        let emit_cfg = self.emit_cfg();
-        if let Err(err) = emit_all_outputs_pre_refined(
-            &fallback_net,
-            db,
-            &fallback_graph,
-            &agg_report,
-            &agg_traces,
-            &agg_slice_nets,
-            Some(agg_stats),
-            &emit_cfg,
-        ) {
-            error!("failed to emit lib-audit analysis reports: {err}");
-        }
-    }
-
     fn dump_mir_dots<'tcx>(&self, tcx: TyCtxt<'tcx>, instances: &[Instance<'tcx>]) {
         use crate::util::mir_dot::write_mir_dot;
 
@@ -1184,93 +862,6 @@ impl UnwindCompat for crate::config::PnConfig {
     fn unwind_enabled_compat(&self) -> bool {
         false
     }
-}
-
-/// Supplement monomorphized CGU items with uninstantiated local polymorphic MIR bodies
-/// discovered via `tcx.mir_keys(())` so generic library crates (e.g. `spin`, `heapless`,
-/// `lock_api`, `oneshot`) do not collapse to zero analyzed functions.
-fn collect_polymorphic_lib_instances<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    mono_instances: &[Instance<'tcx>],
-    expansion_policy: &CrateExpansionPolicy,
-) -> Vec<Instance<'tcx>> {
-    let covered: FxHashSet<DefId> = mono_instances.iter().map(|i| i.def_id()).collect();
-    let mut extra = Vec::new();
-    for &local_def_id in tcx.mir_keys(()) {
-        let def_id = local_def_id.to_def_id();
-        if covered.contains(&def_id) {
-            continue;
-        }
-        if !matches!(
-            tcx.def_kind(def_id),
-            DefKind::Fn | DefKind::AssocFn | DefKind::Closure
-        ) {
-            continue;
-        }
-        if !tcx.is_mir_available(def_id) {
-            continue;
-        }
-        if tcx.optimized_mir(def_id).source.promoted.is_some() {
-            continue;
-        }
-        if !expansion_policy.allows_def_for_cir(tcx, def_id)
-            || should_ignore_function(&format_name(def_id))
-        {
-            continue;
-        }
-        extra.push(Instance::new_raw(
-            def_id,
-            GenericArgs::identity_for_item(tcx, def_id),
-        ));
-    }
-    extra
-}
-
-/// Discover `#[test]` entry functions synthesized by the Rust test harness by matching
-/// local wrapper closures that invoke `test::assert_test_result` (or live under a
-/// `const` typed as `TestDescAndFn`).
-fn discover_test_entry_defs<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instances: &[Instance<'tcx>],
-) -> FxHashSet<DefId> {
-    let mut entries = FxHashSet::default();
-    if !tcx.sess.opts.test {
-        return entries;
-    }
-    for inst in instances {
-        let def_id = inst.def_id();
-        if !def_id.is_local() || !tcx.is_closure_like(def_id) {
-            continue;
-        }
-        let parent = tcx.parent(def_id);
-        let is_test_const_closure = tcx.def_kind(parent) == DefKind::Const
-            && format!("{:?}", tcx.type_of(parent).instantiate_identity())
-                .contains("TestDescAndFn");
-        let mut calls_assert_test_result = false;
-        let mut found_fn = None;
-        if tcx.is_mir_available(def_id) {
-            let body = tcx.instance_mir(inst.def);
-            for bb in body.basic_blocks.iter() {
-                if let TerminatorKind::Call { func, .. } = &bb.terminator.kind
-                    && let Some((callee_did, _)) = func.const_fn_def()
-                {
-                    let callee_path = tcx.def_path_str(callee_did);
-                    let callee_crate = tcx.crate_name(callee_did.krate);
-                    if callee_crate.as_str() == "test"
-                        && callee_path.ends_with("assert_test_result")
-                    {
-                        calls_assert_test_result = true;
-                    } else if callee_did.is_local() && found_fn.is_none() {
-                        found_fn = Some(callee_did);
-                    }
-                }
-            }
-        }
-        if calls_assert_test_result || is_test_const_closure {
-            entries.insert(found_fn.unwrap_or(def_id));
-        }
-    }
-    entries
 }
 
 #[cfg(test)]

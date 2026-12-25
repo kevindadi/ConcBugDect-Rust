@@ -294,17 +294,6 @@ impl<'tcx> CallGraph<'tcx> {
         key_api_regex: &KeyApiRegex,
         expansion_policy: &CrateExpansionPolicy,
     ) {
-        self.analyze_with_mode(instances, tcx, key_api_regex, expansion_policy, false);
-    }
-
-    pub fn analyze_with_mode(
-        &mut self,
-        instances: Vec<Instance<'tcx>>,
-        tcx: TyCtxt<'tcx>,
-        key_api_regex: &KeyApiRegex,
-        expansion_policy: &CrateExpansionPolicy,
-        allow_polymorphic: bool,
-    ) {
         let mut scheduled = FxHashSet::default();
         let mut pending = instances
             .into_iter()
@@ -331,7 +320,7 @@ impl<'tcx> CallGraph<'tcx> {
             collector.visit_body(body);
             for (callee, location) in collector.finish() {
                 let expand_callee = matches!(callee.def, ty::InstanceKind::Item(_))
-                    && (allow_polymorphic || !callee.args.has_non_region_param())
+                    && !callee.args.has_non_region_param()
                     && expansion_policy.should_expand_def(tcx, callee.def_id(), key_api_regex);
                 let callee_idx = self.insert_instance(if expand_callee {
                     CallGraphNode::WithBody(callee)

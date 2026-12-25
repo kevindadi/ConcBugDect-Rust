@@ -4,7 +4,7 @@ use pn_ir::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::alias_unifier::unify_alias_keys_tracked;
+use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct SharedMemModel;
@@ -42,18 +42,23 @@ impl PrimitiveModel for SharedMemModel {
             return;
         }
         let aks: Vec<AliasKey> = shared_vars.iter().map(|s| s.0).collect();
-        let (groups, conservative_merges) =
-            unify_alias_keys_tracked(&aks, &prog.pts, opts.conservative_unknown_alias);
-        if conservative_merges > 0 {
+        let plan = resolve_alloc_resources(&aks, &prog.pts, opts.conservative_unknown_alias);
+        if plan.conservative_merges > 0 {
             db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
                 detail: format!(
-                    "SharedMem: {conservative_merges} conservative cross-function unknown alias merge(s)"
+                    "SharedMem: {} conservative cross-function unknown alias merge(s)",
+                    plan.conservative_merges
                 ),
             });
         }
-        for (gi, group) in groups.into_iter().enumerate() {
-            let (_, is_static_mut, first_sym, first_anchor) = shared_vars[group[0]];
-            let var_sym = group.iter().find_map(|&i| shared_vars[i].2).or(first_sym);
+        for (gi, resolved) in plan.resources.iter().enumerate() {
+            let (_, _, first_sym, first_anchor) = shared_vars[resolved.members[0]];
+            let is_static_mut = resolved.members.iter().any(|&i| shared_vars[i].1);
+            let var_sym = resolved
+                .members
+                .iter()
+                .find_map(|&i| shared_vars[i].2)
+                .or(first_sym);
             let name = match var_sym {
                 Some(sym) => format!("{}#{gi}", db.resolve(sym)),
                 None => format!("SharedMem_{gi}"),
@@ -66,10 +71,13 @@ impl PrimitiveModel for SharedMemModel {
                 1,
                 1,
             );
-            for idx in group {
-                res.shared_mem_lookup
-                    .insert(shared_vars[idx].0, res_id, &prog.pts);
-            }
+            let member_aks: Vec<AliasKey> = resolved
+                .members
+                .iter()
+                .map(|&idx| shared_vars[idx].0)
+                .collect();
+            res.shared_mem_lookup
+                .insert_resource(&resolved.alloc_ids, &member_aks, res_id, &prog.pts);
         }
     }
 
