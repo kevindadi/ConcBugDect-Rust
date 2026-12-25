@@ -43,7 +43,11 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 
 These invariants represent deliberate design decisions and MUST be preserved:
 
-1. **1-Safe MIR-Faithful Static Net (`FuncStart(1)`)**: Each MIR function compiles to a single static subnet rather than being cloned into multiple static instances (avoiding state explosion). Concurrent multi-instance races belong to unfolding/runtime-level techniques rather than static MIR function cloning.
+1. **Strict MIR-Faithful Static Net Topology — NO Multi-Instance Modeling (`FuncStart(1)`)**:
+   - The compiled Petri net (`CompiledNet`) MUST remain a faithful, 1-to-1 structural mirror of Rust MIR: every MIR function/closure compiles to **exactly one** static subnet (`FuncStart(1)` → basic blocks → `FuncEnd(1)`).
+   - **NEVER** clone, duplicate, or statically unfold a MIR function/closure into multiple static subnet copies in the net model (`crates/pn-model`) to represent concurrent multi-instance calls (including prohibiting CPN-to-P/T static function unfolding).
+   - **Simulation-Only Multi-Instance Boundary**: If concurrent multi-instance execution of the same MIR function is ever supported in the future, it MUST NOT appear in the static net topology/modeling; multi-instance identity may ONLY be represented dynamically during **simulation / execution** (e.g., via tokens carrying instance identity/context over the single MIR-faithful net structure).
+   - *(Clarification: `FuncSummary` in `summary.rs` only performs sound control-flow compression for small acyclic non-coroutine helper leaves, and `lib_audit`'s synthetic `RayonJoin` wrapper is strictly an audit-driver harness rather than general multi-instance function modeling.)*
 2. **Selective MIR Lowering & Extensible `DataRace` Plugins**: Full MIR translation is intentionally out of scope. The frontend lowers concurrency primitives (`Type.api`), locks, atomics, `unsafe` raw-pointer operations, and cross-thread interior mutability (`Cell`/`RefCell`/`Rc::clone`/`core::ptr::*`) via the extensible `SharedMemRecognizer` code-plugin registry (`src/frontend/shared_mem.rs`).
 3. **Channel Modeling Boundary**: Type-paired `ChannelModel` (`(ChannelKind, elem_ty)`) is intentionally kept independent of PTA `AllocSite` unification.
 4. **Sequentially Consistent (SC) Interleaving Semantics Only**: ConcBugDect-Rust does not model hardware weak-memory store buffers (`StoreBuffer`/`OrderingSeg`/`SeqCstGlobal`/`AtomicFlush` were removed). `PN020` inspects Release/Acquire ordering annotations over SC traces.
