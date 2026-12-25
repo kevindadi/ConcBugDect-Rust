@@ -54,7 +54,7 @@ flowchart LR
 | Crate | 核心符号 | 职责 |
 | --- | --- | --- |
 | `crates/pn-ir` | `CirProgram`、`PointsToIndex`、`DiagnosticDb`、`CompiledNet`、`NetBuilder` | 定义编译器无关 IR、源码锚点与近似警告数据库，以及支持多弧种类的 Petri 网拓扑表示 |
-| `crates/pn-model` | `unify_alias_keys()`、`FuncSummaryTable`、`screen_library_candidates()`、`PrimitiveModel`、`ModelRegistry`、`compile_cir_to_net()` | 基于 `ena` 并查集（含 `find_bridge_keys`）统一资源身份、自底向上生成 `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` 摘要、执行两阶段 `lib_audit`/`#[test]` 切片，并通过 7 个插件编译为 `CompiledNet` |
+| `crates/pn-model` | `resolve_alloc_resources()`、`FuncSummaryTable`、`PrimitiveModel`、`ModelRegistry`、`compile_cir_to_net()` | 基于 PTA `AllocId` 的无传递折叠资源规划（等价孪生折叠 + Sperner 极大宿主集吸收）、自底向上生成 `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` 摘要，并通过 7 个插件编译为 `CompiledNet` |
 | `crates/pn-engine` | `CompactMarking`、`PropertyPreservingReducer`、`StaticPor`、`PorMode`、`explore()`、`CsrStateGraph` | 位压缩标记、保护 `cir_trace_tags` 与 `--spec` 可观测量、支持 `PorMode`（C0–C4/强 C3 环路条件）与无锁并行探索 |
 | `crates/pn-check` | `p_semiflows()`、`StateEquationPruner`、`analyze_deadlock_structurally()`、`find_spurious_predicates()`、`run_checks()` | Farkas `i128` P-半流、LP 剪枝、`N*` Siphon/Trap 结构死锁证明、惰性 CEGAR、时序引擎与 `PN001`–`PN050` |
 | `crates/pn-report` | `refine_finding_trace()`、`emit_all_outputs()` | Foata 最小上下文切换迹精化、Wait-For 环提取、`ariadne` 文本、纯离线 `report.html`、SARIF 2.1.0 与 1-hop DOT 切片 |
@@ -119,8 +119,8 @@ flowchart TD
 关键阶段说明：
 1. **构建脚本防护与目标过滤**：`PTACallbacks::after_analysis` 会在输出目录路径包含 `"/build/"` 时直接返回 `Compilation::Continue`，以跳过 Cargo build script（`build.rs`），并在 `no_codegen` 或当前调用不匹配 `options.targets_invocation(...)` 时跳过建模。
 2. **编译器选项强制覆盖**：`PTACallbacks::config` 固定设置 `OptLevel::No` 与 `DebugInfo::None`，保证 MIR 保留完整的局部作用域、临时变量与基本块结构（同时会在基础运算/索引块中插入大量 `TerminatorKind::Assert`，见 [误报与漏报分析](false-positives-and-negatives.md)）。
-3. **跨 crate 范围、多态库补充与间接调用一轮扩展**：`CallGraph::analyze_with_mode` 应用 `CrateExpansionPolicy`（默认 `--expand-scope workspace`），并为独立库 crate 通过 `tcx.mir_keys(())` 补充未单态化的多态泛型 MIR（可用 `--no-polymorphic-lib` 关闭）。先基于初始 `CallGraph` 求解一遍 PTA，收集 `FnPtr` 与闭包 trait 调用目标并扩充 `CallGraph`，若发现新目标则重建一次 `AliasEngine` 后再执行 `extract_mir_cir_with_options`。
-4. **POR 门控、库/测试切片与惰性 CEGAR 闭环**：当未开启 `--por` 或模式含 `DataRace`/`All`（`needs_shared_mem_for_race`）时，`callback.rs` 强制 `PorMode::Off`；其余模式在涉及 `CTL` 规约或 `Deadlock`/`Starvation`/`Async`/`Check` 时选择 `PorMode::Branching`，其余（`Atomic`/`Order`/非 CTL `--spec`）选择 `PorMode::Liveness`。对 `#[test]` crate（`discover_test_entry_defs`）或独立库（`should_run_lib_audit`），调度至 `run_targets_audit_pipeline` 经粗筛后逐切片独立验证。若 `cegar_max_iters > 0`，`PTACallbacks` 通过 `DiagnosticDb::checkpoint()`/`restore` 迭代激活 `find_spurious_predicates` 识别出的惰性枚举/否定布尔/协程谓词。
+3. **入口函数门控、跨 crate 范围与间接调用一轮扩展**：`PTACallbacks` 严格要求目标 crate 存在可执行入口函数（`tcx.entry_fn(()).is_some()`），并跳过库 crate 与 `--test` 测试桩（`--examples` / `--example <NAME>` 因具备 `fn main()` 仍受支持）。`CallGraph::analyze` 应用 `CrateExpansionPolicy`（默认 `--expand-scope workspace`）。先基于初始 `CallGraph` 求解一遍 PTA，收集 `FnPtr` 与闭包 trait 调用目标并扩充 `CallGraph`，若发现新目标则重建一次 `AliasEngine` 后再执行 `extract_mir_cir`。
+4. **POR 门控与惰性 CEGAR 闭环**：当未开启 `--por` 或模式含 `DataRace`/`All`（`needs_shared_mem_for_race`）时，`callback.rs` 强制 `PorMode::Off`；其余模式在涉及 `CTL` 规约或 `Deadlock`/`Starvation`/`Async`/`Check` 时选择 `PorMode::Branching`，其余（`Atomic`/`Order`/非 CTL `--spec`）选择 `PorMode::Liveness`。若 `cegar_max_iters > 0`，`PTACallbacks` 通过 `DiagnosticDb::checkpoint()`/`restore` 迭代激活 `find_spurious_predicates` 识别出的惰性枚举/否定布尔/协程谓词。
 
 ---
 
@@ -134,9 +134,8 @@ flowchart TD
 - `cycle_retention_policy`：支持 `break_all`、`resource_touching`（默认）、`keep_all`（若显式设置 `break_cfg_cycles = false` 且策略仍为默认，则回退为 `keep_all`）。
 - `reduce_net`（默认 `true`，`--no-reduce` 关闭）、`por_enabled`（默认 `false`，`--por` 开启）、`state_eq_prune`（默认 `true`，`--no-state-eq-prune` 关闭）、`threads`（默认 `1`，`--threads <N>`）、`timer_ordering`（默认 `false`，`--timer-order` 开启）。
 - `cegar_max_iters`（默认 `4`，`--cegar-iters <N>` / `--no-cegar`）、`enable_modular_summaries`（默认 `true`，`--no-summaries` 关闭）、`enable_symbolic_check`（默认 `false`，`--symbolic-check` 开启）。
-- `pta_k`（默认 `1`，`--pta-k <N>`）与 `alias_unknown_policy`（默认 `conservative`，`--alias-unknown-policy`，由 `PointsToIndex::may_alias` 与 `unify_alias_keys_tracked` 实际生效）。
+- `pta_k`（默认 `1`，`--pta-k <N>`）与 `alias_unknown_policy`（默认 `conservative`，`--alias-unknown-policy`，由 `PointsToIndex::may_alias` 与 `resolve_alloc_resources` 实际生效）。
 - `expand_scope`（默认 `workspace`，可选 `local`，`--expand-scope`）与 `expand_crates`（`--expand-crates`），配合 `-l`/`-b` 控制跨 crate MIR 展开边界。
-- `lib_audit`（默认 `auto`，可选 `always`/`never`；`--lib-audit`/`--no-lib-audit`）、`lib_audit_max_targets`（默认 `64`，`--lib-audit-max-targets`）与 `enable_polymorphic_lib`（默认 `true`，`--no-polymorphic-lib`）。
 - `specs`：`BTreeMap<String, String>`，支持在 TOML 中配置命名时序规约；与 CLI `--spec` 及代码属性 `#[pn::spec("...")]` 合并验证。
 
 ### 3.2 `DiagnosticDb` 与置信度评级

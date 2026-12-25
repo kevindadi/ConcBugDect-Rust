@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **编译器前端（`src/`）**：`pn`（`RUSTC_WRAPPER`）、`cargo-pn`、`PTACallbacks`、`frontend/`（`CallGraph`、协程状态布局、Tokio Future 溯源、`BlockingCollector`）与 `memory/`（k-CFA Andersen PTA）。
-- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（别名并查集、模块化 `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` 摘要、两阶段库审计 `lib_audit` 与 7 个建模插件）、`pn-engine`（位压缩标记、净网约简、`PorMode` C0–C4/C3 环路条件静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、Siphon/Trap 死锁证明、惰性 CEGAR、时序引擎与检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
+- **分析后端（`crates/`）**：`pn-ir`（IR 与诊断库）、`pn-model`（基于 PTA `AllocId` 的无传递折叠资源规划、模块化 `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` 摘要与 7 个建模插件）、`pn-engine`（位压缩标记、净网约简、`PorMode` C0–C4/C3 环路条件静态 POR 与并行探索）、`pn-check`（P-半流/LP 剪枝、Siphon/Trap 死锁证明、惰性 CEGAR、时序引擎与带 `VerificationBasis` 标注的检测器）、`pn-report`（Foata 反例精化、离线 `report.html`、SARIF 2.1.0 等）。
 
 ## 支持原语与检测规则
 
@@ -70,7 +70,7 @@ cargo test --test regression -- --nocapture
 
 - **架构与设计文档**：[docs/README.md](docs/zh-CN/README.md)（包含 [总体架构](docs/zh-CN/architecture.md)、[MIR 与 PTA 前端](docs/zh-CN/mir-frontend-and-pta.md)、[Petri 网建模](docs/zh-CN/petri-net-modeling.md)、[验证引擎与报告](docs/zh-CN/verification-and-reporting.md)、[误报与漏报分析](docs/zh-CN/false-positives-and-negatives.md) 及 `docs/diagrams/*.mmd`）。
 - **LLM 协同指南**：[AGENTS.md](AGENTS.md)、[src/AGENTS.md](src/AGENTS.md)、[crates/AGENTS.md](crates/AGENTS.md)。
-- **真实世界缺陷基准**：[real-bugs/README.md](real-bugs/README.md) — 39 个真实世界并发缺陷（49 个可执行目标：31 个核心用例、8 个拓展用例）的审计后评测结果（核心 driver `28/31` 命中预期、`0` 错误/超时）与诚实局限分析。
-- **基准样例产物索引**：[bench/README.md](bench/README.md) — 全部 50 个基准样例的预生成 DOT 图（`callgraph.dot`、`petrinet*.dot`、`stategraph.dot`、`incident_*_slice.dot`、本地 `mir/*.dot`）与多格式检测报告（`report.{txt,html,sarif,json}`、`cir.txt`、`points_to_report.txt`）。
+- **真实世界缺陷基准**：[real-bugs/README.md](real-bugs/README.md) — 39 个真实世界并发缺陷（可执行入口二进制 driver：31 个核心用例、8 个拓展用例）的严格审计评测结果（核心 `25/31` `DETECTED_CLEAN`、`2` `DETECTED_NOISY`、`4` `MISSED`、`0` 错误/超时）与诚实局限分析。
+- **基准样例产物索引**：[bench/README.md](bench/README.md) — 全部 47 个可执行基准样例的预生成 DOT 图（`callgraph.dot`、`petrinet*.dot`、`stategraph.dot`、`incident_*_slice.dot`、本地 `mir/*.dot`）与多格式检测报告（`report.{txt,html,sarif,json}`、`cir.txt`、`points_to_report.txt`）。
 
 License: [MIT](LICENSE)

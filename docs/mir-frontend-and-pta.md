@@ -9,7 +9,7 @@ Standalone Mermaid source: [diagrams/frontend-pta.mmd](diagrams/frontend-pta.mmd
 ```mermaid
 flowchart TD
     subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
-        MONO_FN["CGU MonoItem::Fn (+ tcx.mir_keys polymorphic lib)"]
+        MONO_FN["CGU MonoItem::Fn (entry_fn required)"]
         CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_custom_drop_defs_matching"]
         IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
         SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]
@@ -44,7 +44,7 @@ flowchart TD
 
 ## 1. CallGraph Construction & Scope Selection (`src/frontend/callgraph.rs`)
 
-1. **Mono-Item Worklist BFS & Cross-Crate Scope**: `CallGraph::analyze_with_mode` seeds every `MonoItem::Fn` from `tcx.collect_and_partition_mono_items(())` (skipping promoted MIR), supplemented for standalone libraries by uninstantiated polymorphic generic MIR via `tcx.mir_keys(())` (unless `--no-polymorphic-lib`). Callees whose MIR is available expand into `CallGraphNode::WithBody` when permitted by `CrateExpansionPolicy::should_expand_def` (always local crate; sibling Cargo workspace crates by default under `--expand-scope workspace`, stopping at modeled primitive boundaries unless unlocked via `--expand-crates` / `-l`); disallowed or opaque callees become `WithoutBody`.
+1. **Mono-Item Worklist BFS & Cross-Crate Scope**: `CallGraph::analyze` seeds every `MonoItem::Fn` from `tcx.collect_and_partition_mono_items(())` (skipping promoted MIR and requiring an executable `entry_fn`). Callees whose MIR is available expand into `CallGraphNode::WithBody` when permitted by `CrateExpansionPolicy::should_expand_def` (always local crate; sibling Cargo workspace crates by default under `--expand-scope workspace`, stopping at modeled primitive boundaries unless unlocked via `--expand-crates` / `-l`); disallowed or opaque callees become `WithoutBody`.
 2. **Thread Control & Nested Callables**:
    - `CallSiteCollector::visit_terminator` classifies calls via `classify_thread_control` (`#[pn::pn_*]` attributes, `RAYON_JOIN_PATTERNS`, and `KeyApiRegex`) plus `classify_async_join_by_ty` (since `.await` lowers to `core::future::Future::poll`, join detection inspects whether the awaited argument type is `JoinHandle`).
    - `handle_spawn_call` inspects `args.iter().take(2)` via `operand_closure_instance` (`Closure`, `Coroutine`, `CoroutineClosure` via `tcx.coroutine_for_closure`, or `FnDef`) to populate `spawn_calls`.

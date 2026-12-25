@@ -73,15 +73,13 @@ flowchart LR
 
 ## 2. `crates/pn-model` Compilation Pipeline & Plugins
 
-### 2.1 `AliasUnifier` & `InvertedAliasLookup` (`crates/pn-model/src/alias_unifier.rs`)
+### 2.1 Canonical `AllocId` Resource Plan & `InvertedAliasLookup` (`crates/pn-model/src/alias_unifier.rs`)
 
-- `find_bridge_keys` identifies may-alias bridge locals (when `n <= 256` and a local's points-to set intersects two mutually disjoint allocation sets) and excludes them from lock Union-Find so conditional lock selection (`if c { &m1 } else { &m2 }`) does not transitively collapse independent locks; bridge locks are routed through `multi_guard_held`.
-- `unify_alias_keys` / `unify_alias_keys_tracked` use `ena::unify::InPlaceUnificationTable` and inverted indices to group candidate `AliasKey`s:
-  1. `by_alloc`: merges keys sharing any PTA `AllocId` (`RoaringBitmap`) without filtering by `field`/`array_idx`.
-  2. `by_local`: merges keys sharing `(func_id, local)` without allowing `field: None` to bridge distinct `Some(f)` entries, and rejecting `array_idx` conflicts.
-  3. `by_tparam`: merges keys sharing `type_param_groups` unless `field` or `array_idx` conflicts.
-  4. `conservative_on_empty`: when enabled (`--alias-unknown-policy conservative`), conservatively unions cross-function keys lacking both `points_to` and `type_param_groups` entries (unless `field`/`array_idx` conflicts) and records `ApproximationWarning::UnknownAliasConservative`.
-- `InvertedAliasLookup<V>` supports exact-key fast-path lookup followed by multi-target union across `by_alloc`, `by_local`, and `by_tparam`.
+- `resolve_alloc_resources` replaces transitive Union-Find over PTA pointees with non-transitive canonical `AllocId`-based resource allocation (`AllocResourcePlan`), so conditional may-alias bridge keys (`if c { &m1 } else { &m2 }`) never transitively collapse independent resources regardless of key count:
+  1. **Twin collapsing & inclusion-maximal (Sperner) owner-set subsumption**: `AllocId`s with identical owner sets collapse into one canonical resource, and any `AllocId` whose owner set is a strict subset of another `AllocId`'s owner set (e.g., function-local stack-wrapper `Var` slots whose derefs all target the shared `Arc` heap) is subsumed. Incomparable bridge targets `{k_a, k_br}` and `{k_b, k_br}` remain strictly separate, with multi-target keys (`candidate_resources[idx].len() > 1`) routed through `multi_guard_held` / `multi_permit_held`.
+  2. **Per-resource summary precision**: `ResolvedResource::is_summary` is computed strictly from that resource's canonical `alloc_ids` (`pts.is_summary_alloc`), so a bridge key touching one summary lock and one singleton lock never promotes the singleton lock to summary capacity.
+  3. **Fallback grouping**: keys without PTA `AllocId` facts group by `(func_id, local)` (rejecting `field`/`array_idx` conflicts), `type_param_groups`, and (when `--alias-unknown-policy conservative`) cross-function unknown merging (emitting `ApproximationWarning::UnknownAliasConservative`).
+- `InvertedAliasLookup<V>` stores multi-valued `exact` mappings alongside `by_alloc` (indexed solely by canonical `resolved.alloc_ids`), `by_local`, and `by_tparam` (respecting `array_idx` conflicts) for multi-target `find_matches` queries.
 
 ### 2.2 `PrimitiveModel` Plugins & 5-Pass Compilation (`crates/pn-model/src/plugin.rs`)
 

@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TD
     subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
-        MONO_FN["CGU MonoItem::Fn (+ tcx.mir_keys polymorphic lib)"]
+        MONO_FN["CGU MonoItem::Fn (entry_fn required)"]
         CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_custom_drop_defs_matching"]
         IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
         SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]
@@ -44,7 +44,7 @@ flowchart TD
 
 ## 1. 调用图构建与翻译范围选择（`src/frontend/callgraph.rs`）
 
-1. **单态化条目、跨 crate 范围与广度展开**：`CallGraph::analyze_with_mode` 从当前 crate 所有 CGU 的 `MonoItem::Fn` 启动工作队列（跳过 promoted MIR），对独立库默认通过 `tcx.mir_keys(())` 补充未单态化的多态泛型 MIR（可用 `--no-polymorphic-lib` 关闭）。仅当被调函数具有可用 MIR 且通过 `CrateExpansionPolicy::should_expand_def`（本地 crate 恒展开；默认 `--expand-scope workspace` 自动展开同 workspace 兄弟 crate 并在已建模原语 API 边界停止，除非用 `--expand-crates` / `-l` 显式穿透）时展开为 `CallGraphNode::WithBody`，其余记为 `WithoutBody`。
+1. **单态化条目、跨 crate 范围与广度展开**：`CallGraph::analyze` 从当前可执行目标（要求存在 `entry_fn`）所有 CGU 的 `MonoItem::Fn` 启动工作队列（跳过 promoted MIR）。仅当被调函数具有可用 MIR 且通过 `CrateExpansionPolicy::should_expand_def`（本地 crate 恒展开；默认 `--expand-scope workspace` 自动展开同 workspace 兄弟 crate 并在已建模原语 API 边界停止，除非用 `--expand-crates` / `-l` 显式穿透）时展开为 `CallGraphNode::WithBody`，其余记为 `WithoutBody`。
 2. **并发控制与嵌套可调用对象识别**：
    - `CallSiteCollector::visit_terminator` 调用 `classify_thread_control`（匹配 `#[pn::pn_spawn|pn_join|...]`、`RAYON_JOIN_PATTERNS` 与 `KeyApiRegex`）及 `classify_async_join_by_ty`（因 `.await` 经由 `core::future::Future::poll` 泛化实现，需检查被 poll 参数类型是否为 `tokio::task::JoinHandle`）。
    - `handle_spawn_call` 检查前 2 个参数中的 `Closure`、`Coroutine`、`CoroutineClosure`（经 `tcx.coroutine_for_closure` 解析）与 `FnDef` 并记录在 `spawn_calls` 中。

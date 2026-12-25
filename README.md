@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **Driver & MIR Frontend (`src/`)**: `pn` (`RUSTC_WRAPPER`), `cargo-pn`, `PTACallbacks`, `frontend/` (`CallGraph`, coroutine state layout, Tokio Future tracking, `BlockingCollector`), and `memory/` (k-CFA Andersen PTA).
-- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (alias unifier, modular `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, two-stage `lib_audit`, & 7 modeling plugins), `pn-engine` (bit-packed markings, net reduction, `PorMode` C0–C4/C3-cycle static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, Siphon/Trap deadlock prover, lazy CEGAR, temporal engines & detectors), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
+- **Analysis Backend (`crates/`)**: `pn-ir` (IR & diagnostic DB), `pn-model` (`AllocId`-based resource plan, modular `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, & 7 modeling plugins), `pn-engine` (bit-packed markings, net reduction, `PorMode` C0–C4/C3-cycle static POR, parallel explorer), `pn-check` (P-semiflows/LP pruning, Siphon/Trap deadlock prover, lazy CEGAR, temporal engines & detectors with `VerificationBasis`), and `pn-report` (Foata refinement, offline `report.html`, SARIF 2.1.0, DOT slices).
 
 ## Supported Primitives & Detectors
 
@@ -70,7 +70,7 @@ cargo test --test regression -- --nocapture
 
 - **Design & Analysis Docs**: [docs/README.md](docs/README.md) ([简体中文文档](docs/zh-CN/README.md)) — [Architecture](docs/architecture.md), [MIR & PTA Frontend](docs/mir-frontend-and-pta.md), [Petri Net Modeling](docs/petri-net-modeling.md), [Verification & Reporting](docs/verification-and-reporting.md), [False Positives & Negatives](docs/false-positives-and-negatives.md), and `docs/diagrams/*.mmd`.
 - **LLM Context Guides**: [AGENTS.md](AGENTS.md), [src/AGENTS.md](src/AGENTS.md), [crates/AGENTS.md](crates/AGENTS.md).
-- **Real-World Bug Suite**: [real-bugs/README.md](real-bugs/README.md) — 39 real-world concurrency bugs (49 executable targets: 31 core, 8 stretch) with post-audit evaluation results (`28/31` core driver `DETECTED_EXPECTED`, `0` errors/timeouts) and honest gap analysis.
-- **Benchmark Artifacts**: [bench/README.md](bench/README.md) — all 50 benchmark crates with pre-generated DOT graphs (`callgraph.dot`, `petrinet*.dot`, `stategraph.dot`, `incident_*_slice.dot`, local `mir/*.dot`) and multi-format reports (`report.{txt,html,sarif,json}`, `cir.txt`, `points_to_report.txt`).
+- **Real-World Bug Suite**: [real-bugs/README.md](real-bugs/README.md) — 39 real-world concurrency bugs (entry-function binary drivers: 31 core, 8 stretch) with strict post-audit evaluation (`25/31` core `DETECTED_CLEAN`, `2` `DETECTED_NOISY`, `4` `MISSED`, `0` errors/timeouts) and honest gap analysis.
+- **Benchmark Artifacts**: [bench/README.md](bench/README.md) — all 47 runnable executable benchmark crates with pre-generated DOT graphs (`callgraph.dot`, `petrinet*.dot`, `stategraph.dot`, `incident_*_slice.dot`, local `mir/*.dot`) and multi-format reports (`report.{txt,html,sarif,json}`, `cir.txt`, `points_to_report.txt`).
 
 License: [MIT](LICENSE)

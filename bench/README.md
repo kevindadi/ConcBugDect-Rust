@@ -1,8 +1,8 @@
 # Benchmark Suite Artifacts
 
-This directory contains all 50 runnable benchmark crates for ConcBugDect-Rust together with their pre-generated Graphviz DOT graphs and multi-format detection reports under each crate's `output/` directory.
+This directory contains all 47 runnable executable benchmark crates for ConcBugDect-Rust together with their pre-generated Graphviz DOT graphs and multi-format detection reports under each crate's `output/` directory.
 
-- **Crates analyzed**: 50/50 succeeded (`0` failures, `0` state-space truncations)
+- **Crates analyzed**: 47/47 succeeded (`0` failures, `0` state-space truncations)
 - **Workspace note**: `bench/workspace-deadlock` analyzes the binary crate together with its member library `ws-store` (`bench/workspace-deadlock/store`).
 - **MIR DOT filtering**: `output/mir/*.dot` keeps only local-crate functions (plus `ws_store__*` for `workspace-deadlock`); std/core/alloc/tokio internal MIR graphs are omitted to keep the repository lightweight.
 - **Viewing DOT files**: render any graph locally with Graphviz, e.g.:
@@ -22,8 +22,8 @@ dot -Tsvg bench/deadlock/intra/output/stategraph.dot -o stategraph.svg
 | `report.json` / `summary.json` | Structured findings and verification summary |
 | `cir.txt` / `points_to_report.txt` | Lowered Concurrency IR dump and k-CFA points-to index report |
 | `callgraph.dot` | Whole-program call graph |
-| `petrinet_raw.dot`, `petrinet_reduce_*.dot`, `petrinet.dot` | Unreduced, per-pass reduced, and final P/T Petri net (not emitted at top level for two-stage `--lib-audit`) |
-| `stategraph.dot` | Explored reachable state graph (not emitted at top level for two-stage `--lib-audit`) |
+| `petrinet_raw.dot`, `petrinet_reduce_*.dot`, `petrinet.dot` | Unreduced, per-pass reduced, and final P/T Petri net |
+| `stategraph.dot` | Explored reachable state graph |
 | `incident_<k>_slice.dot` | Counterexample slice graph for finding `#k` |
 | `mir/*.dot` | Control-flow MIR DOT graphs for local-crate functions |
 
@@ -93,14 +93,6 @@ dot -Tsvg bench/deadlock/intra/output/stategraph.dot -o stategraph.svg
 | [`tokio-timer-order-deadlock`](tokio-async/tokio-timer-order-deadlock/src/main.rs) | `all --timer-order` | 3 | `PN001,PN003` | [txt](tokio-async/tokio-timer-order-deadlock/output/report.txt) / [html](tokio-async/tokio-timer-order-deadlock/output/report.html) / [sarif](tokio-async/tokio-timer-order-deadlock/output/report.sarif) / [json](tokio-async/tokio-timer-order-deadlock/output/report.json) / [cir](tokio-async/tokio-timer-order-deadlock/output/cir.txt) / [pta](tokio-async/tokio-timer-order-deadlock/output/points_to_report.txt) | [cg](tokio-async/tokio-timer-order-deadlock/output/callgraph.dot) / [pn](tokio-async/tokio-timer-order-deadlock/output/petrinet.dot) / [sg](tokio-async/tokio-timer-order-deadlock/output/stategraph.dot) / [slice1](tokio-async/tokio-timer-order-deadlock/output/incident_1_slice.dot) (3) / [mir](tokio-async/tokio-timer-order-deadlock/output/mir/) (4) |
 | [`tokio-timer-order-ok`](tokio-async/tokio-timer-order-ok/src/main.rs) | `all --timer-order` | 0 | - | [txt](tokio-async/tokio-timer-order-ok/output/report.txt) / [html](tokio-async/tokio-timer-order-ok/output/report.html) / [sarif](tokio-async/tokio-timer-order-ok/output/report.sarif) / [json](tokio-async/tokio-timer-order-ok/output/report.json) / [cir](tokio-async/tokio-timer-order-ok/output/cir.txt) / [pta](tokio-async/tokio-timer-order-ok/output/points_to_report.txt) | [cg](tokio-async/tokio-timer-order-ok/output/callgraph.dot) / [pn](tokio-async/tokio-timer-order-ok/output/petrinet.dot) / [sg](tokio-async/tokio-timer-order-ok/output/stategraph.dot) / [mir](tokio-async/tokio-timer-order-ok/output/mir/) (4) |
 
-## Library Audit (`bench/lib-audit/`)
-
-| Benchmark | Mode | Bugs | Rules | Reports | Graphs |
-| --- | --- | ---: | --- | --- | --- |
-| [`atomic-lib`](lib-audit/atomic-lib/src/lib.rs) | `all --lib-audit` | 1 | `PN020` | [txt](lib-audit/atomic-lib/output/report.txt) / [html](lib-audit/atomic-lib/output/report.html) / [sarif](lib-audit/atomic-lib/output/report.sarif) / [json](lib-audit/atomic-lib/output/report.json) / [cir](lib-audit/atomic-lib/output/cir.txt) / [pta](lib-audit/atomic-lib/output/points_to_report.txt) | [cg](lib-audit/atomic-lib/output/callgraph.dot) / [slice1](lib-audit/atomic-lib/output/incident_1_slice.dot) (1) / [mir](lib-audit/atomic-lib/output/mir/) (2) |
-| [`deadlock-lib`](lib-audit/deadlock-lib/src/lib.rs) | `all --lib-audit` | 5 | `PN001,PN003,PN004` | [txt](lib-audit/deadlock-lib/output/report.txt) / [html](lib-audit/deadlock-lib/output/report.html) / [sarif](lib-audit/deadlock-lib/output/report.sarif) / [json](lib-audit/deadlock-lib/output/report.json) / [cir](lib-audit/deadlock-lib/output/cir.txt) / [pta](lib-audit/deadlock-lib/output/points_to_report.txt) | [cg](lib-audit/deadlock-lib/output/callgraph.dot) / [slice1](lib-audit/deadlock-lib/output/incident_1_slice.dot) (5) / [mir](lib-audit/deadlock-lib/output/mir/) (8) |
-| [`generic-lib`](lib-audit/generic-lib/src/lib.rs) | `all --lib-audit` | 4 | `PN001,PN003,PN020` | [txt](lib-audit/generic-lib/output/report.txt) / [html](lib-audit/generic-lib/output/report.html) / [sarif](lib-audit/generic-lib/output/report.sarif) / [json](lib-audit/generic-lib/output/report.json) / [cir](lib-audit/generic-lib/output/cir.txt) / [pta](lib-audit/generic-lib/output/points_to_report.txt) | [cg](lib-audit/generic-lib/output/callgraph.dot) / [slice1](lib-audit/generic-lib/output/incident_1_slice.dot) (4) / [mir](lib-audit/generic-lib/output/mir/) (6) |
-
 ## Workspace (`bench/workspace-deadlock/`)
 
 | Benchmark | Mode | Bugs | Rules | Reports | Graphs |
@@ -113,6 +105,5 @@ dot -Tsvg bench/deadlock/intra/output/stategraph.dot -o stategraph.svg
 - **`async-no-deadlock`**: Negative guard for deadlock mode (`0` bugs under `-m deadlock`). Because the sample intentionally holds a `parking_lot::MutexGuard` across `tokio::time::sleep().await`, running it under `-m all` or `-m async` reports 2 `PN040` findings (one per task).
 - **`inter`**: Reports deadlocks in `std_mutex` and `std_rwlock` and stops before later `parking_lot` / `spin` calls because `foo1.std_rwlock_write_1()` deadlocks unconditionally at line 164 of `main()`, making subsequent statements unreachable.
 - **`invalid-free` / `panic`**: Non-concurrency fixtures imported from Lockbud; concurrency analysis correctly reports `0` findings.
-- **`lib-audit/*`**: Two-stage library auditing analyzes concurrent entry-point slices rather than building one whole-program net, so `callgraph.dot` and `incident_*_slice.dot` are emitted instead of top-level `petrinet.dot` / `stategraph.dot`.
-- **Reproducing**: Run `target/release/pn` via `RUSTC_WRAPPER` with `PN_FLAGS="-p <pkg> -m <mode> --pn-analysis-dir <dir> --format text,html,sarif,json --viz-mir --viz-callgraph --viz-petrinet --viz-stategraph --viz-cir --viz-pointsto"` (adding `--lib-audit` for `bench/lib-audit/*` and `--timer-order` for `tokio-timer-order-*`).
+- **Reproducing**: Run `target/release/pn` via `RUSTC_WRAPPER` with `PN_FLAGS="-p <pkg> -m <mode> --pn-analysis-dir <dir> --format text,html,sarif,json --viz-mir --viz-callgraph --viz-petrinet --viz-stategraph --viz-cir --viz-pointsto"` (adding `--timer-order` for `tokio-timer-order-*`).
 

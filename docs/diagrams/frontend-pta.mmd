@@ -1,6 +1,6 @@
 flowchart TD
     subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
-        MONO_FN["CGU MonoItem::Fn (+ tcx.mir_keys polymorphic lib)"]
+        MONO_FN["CGU MonoItem::Fn (entry_fn required)"]
         CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_custom_drop_defs_matching"]
         IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
         SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]

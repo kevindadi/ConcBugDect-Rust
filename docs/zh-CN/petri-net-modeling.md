@@ -73,15 +73,13 @@ flowchart LR
 
 ## 2. `crates/pn-model` 编译管线与插件机制
 
-### 2.1 `AliasUnifier` 与 `InvertedAliasLookup`（`crates/pn-model/src/alias_unifier.rs`）
+### 2.1 基于 PTA `AllocId` 的资源规划与 `InvertedAliasLookup`（`crates/pn-model/src/alias_unifier.rs`）
 
-- `find_bridge_keys` 识别 may-alias 桥接局部（当 `n <= 256` 且某局部指向集同时与两个互不相交的非空指向集相交时）并将其排除出锁并查集，避免条件选锁（`if c { &m1 } else { &m2 }`）传递折叠独立锁；桥接锁路由至 `multi_guard_held` 跟踪。
-- `unify_alias_keys` / `unify_alias_keys_tracked` 使用 `ena::unify::InPlaceUnificationTable` 和倒排索引将候选 `AliasKey` 合并为统一资源分组：
-  1. `by_alloc`：共享任意 PTA `AllocId`（`RoaringBitmap`）的键直接合并（不校验 `field` / `array_idx`）。
-  2. `by_local`：同一 `(func_id, local)` 在无 `field` / `array_idx` 冲突时合并，且不允许 `field: None` 桥接多个不同 `Some(f)` 字段。
-  3. `by_tparam`：同一 `type_param_groups` 分组在无 `field` / `array_idx` 冲突时合并。
-  4. `conservative_on_empty`：开启时（`--alias-unknown-policy conservative`），在无 `field` / `array_idx` 冲突的前提下，保守合并跨函数且既无 `points_to` 又无 `type_param_groups` 信息的未知键，并记录 `ApproximationWarning::UnknownAliasConservative`。
-- `InvertedAliasLookup<V>` 为下层插件提供精确键优先、`by_alloc` / `by_local` / `by_tparam` 联合兜底的多目标查询 `find_matches`。
+- `resolve_alloc_resources` 以无传递折叠的规范 `AllocId` 资源规划（`AllocResourcePlan`）取代旧的 PTA 指向集传递并查集，从而在任意规模的键集合下避免条件选锁（`if c { &m1 } else { &m2 }`）引发独立资源的传递合并：
+  1. **等价孪生折叠与极大宿主集（Sperner）吸收**：宿主键集合完全相同的 `AllocId` 合并为一个规范资源；若某 `AllocId` 的宿主键集合严格真包含于另一 `AllocId`（例如函数内多次解引用同一共享 `Arc` 堆对象的局部 `Var` 包装槽），则予以吸收。不可比的桥接目标（如 `{k_a, k_br}` 与 `{k_b, k_br}`）保持严格分离，多目标键（`candidate_resources[idx].len() > 1`）路由至 `multi_guard_held` / `multi_permit_held`。
+  2. **按资源精确判定摘要属性**：`ResolvedResource::is_summary` 仅依据该资源自身的规范 `alloc_ids`（`pts.is_summary_alloc`）计算，桥接键同时指向摘要锁与单例锁时不会将单例锁误提升为摘要容量。
+  3. **无 PTA 信息时的兜底分组**：缺乏 PTA `AllocId` 的键按 `(func_id, local)`（拒绝 `field`/`array_idx` 冲突）、`type_param_groups` 以及（开启 `--alias-unknown-policy conservative` 时）跨函数未知合并分组，并记录 `ApproximationWarning::UnknownAliasConservative`。
+- `InvertedAliasLookup<V>` 维护多值 `exact` 映射及 `by_alloc`（仅索引规范 `resolved.alloc_ids`）、`by_local`、`by_tparam`（校验 `array_idx` 冲突），供下层插件执行多目标 `find_matches` 查询。
 
 ### 2.2 `PrimitiveModel` 插件与 5 阶段编译（`crates/pn-model/src/plugin.rs`）
 
