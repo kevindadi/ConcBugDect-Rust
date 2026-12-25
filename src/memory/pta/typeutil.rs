@@ -24,11 +24,184 @@ use crate::frontend::crate_scope::CrateExpansionPolicy;
 
 /// Maximum nesting depth explored when flattening an aggregate value into leaf
 /// field paths. Mirrors the spirit of `FIELD_DEPTH_CAP`.
-const FLATTEN_DEPTH: usize = 6;
+const FLATTEN_DEPTH: usize = 12;
 
-/// Upper bound on flattened leaf paths emitted for a single type to prevent
-/// combinatorial blowup on large structs/enums.
-const MAX_LEAF_PATHS: usize = 64;
+/// Upper bound on flattened leaf paths expanded before coarsening remaining
+/// subtrees to their enclosing prefix path (never silently dropping fields).
+const MAX_LEAF_PATHS: usize = 256;
+
+/// Maximum leaf fanout (`N * elem_leaves`) permitted for a fixed-size array
+/// `[T; N]` to expand into per-element `ProjElem::ConstIndex(0..N)` slots.
+/// Larger or higher-fanout arrays fall back uniformly to `ProjElem::Index`
+/// across both `flatten` and `builder.rs` so they always agree 100%.
+const CONST_ARRAY_LEAF_BUDGET: usize = 32;
+
+/// Shared predicate deciding whether fixed-size array type `ty` (`[T; N]`)
+/// uses element-precise `ProjElem::ConstIndex(0..N)` slots or collapses
+/// uniformly to wildcard `ProjElem::Index`.
+///
+/// Depends strictly on `ty` itself (never on enclosing struct context), so
+/// `flatten`, `place_proj_kinds`, `assign_aggregate`, and `Rvalue::Repeat`
+/// are guaranteed to agree on every array type.
+pub fn const_indexable_array_len<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    expansion_policy: &CrateExpansionPolicy,
+) -> Option<u32> {
+    let TyKind::Array(elem, len) = *ty.kind() else {
+        return None;
+    };
+    if len.has_non_region_param() {
+        return None;
+    }
+    let n = len.try_to_target_usize(tcx)?;
+    if n == 0 || n > super::loc::CONST_INDEX_CAP as u64 {
+        return None;
+    }
+    let elem_leaves = count_type_leaves(
+        tcx,
+        typing_env,
+        elem,
+        0,
+        expansion_policy,
+        CONST_ARRAY_LEAF_BUDGET + 1,
+    );
+    if (n as usize).saturating_mul(elem_leaves.max(1)) > CONST_ARRAY_LEAF_BUDGET {
+        return None;
+    }
+    Some(n as u32)
+}
+
+fn count_type_leaves<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    depth: usize,
+    expansion_policy: &CrateExpansionPolicy,
+    limit: usize,
+) -> usize {
+    if depth > 0 && is_pure_scalar_ty(ty) {
+        return 0;
+    }
+    if depth >= FLATTEN_DEPTH || limit == 0 {
+        return 1;
+    }
+    match ty.kind() {
+        TyKind::Tuple(elems) => {
+            let mut total = 0usize;
+            for e in elems.iter() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    e,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::Adt(def, args) if def.is_struct() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                return 1;
+            }
+            let mut total = 0usize;
+            for f in &def.non_enum_variant().fields {
+                let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    fty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::Adt(def, args) if def.is_enum() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                return 1;
+            }
+            let mut total = 0usize;
+            let mut has_fields = false;
+            for variant in def.variants() {
+                for f in &variant.fields {
+                    has_fields = true;
+                    let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                    total = total.saturating_add(count_type_leaves(
+                        tcx,
+                        env,
+                        fty,
+                        depth + 1,
+                        expansion_policy,
+                        limit.saturating_sub(total),
+                    ));
+                    if total >= limit {
+                        return limit;
+                    }
+                }
+            }
+            if has_fields { total } else { 1 }
+        }
+        TyKind::Closure(_, args) => {
+            let mut total = 1usize;
+            for uty in args.as_closure().upvar_tys() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    uty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::Array(elem, len) => {
+            if is_pure_scalar_ty(*elem) {
+                return 0;
+            }
+            let elem_cnt = count_type_leaves(
+                tcx,
+                env,
+                *elem,
+                depth + 1,
+                expansion_policy,
+                limit,
+            )
+            .max(1);
+            if !len.has_non_region_param()
+                && let Some(n) = len.try_to_target_usize(tcx)
+                && n > 0
+                && n <= super::loc::CONST_INDEX_CAP as u64
+                && (n as usize).saturating_mul(elem_cnt) <= CONST_ARRAY_LEAF_BUDGET
+            {
+                ((n as usize) + 1).saturating_mul(elem_cnt).min(limit)
+            } else {
+                elem_cnt.min(limit)
+            }
+        }
+        TyKind::Slice(elem) => {
+            if is_pure_scalar_ty(*elem) {
+                0
+            } else {
+                count_type_leaves(tcx, env, *elem, depth + 1, expansion_policy, limit)
+            }
+        }
+        _ => 1,
+    }
+}
 
 /// Per-analysis cache mapping region-erased monomorphic types to their flattened leaf paths.
 pub type LeafFieldCache<'tcx> = FxHashMap<Ty<'tcx>, SmallVec<[FieldPath; 8]>>;
@@ -196,22 +369,18 @@ fn flatten<'tcx>(
     expansion_policy: &CrateExpansionPolicy,
     out: &mut SmallVec<[FieldPath; 8]>,
 ) {
-    if out.len() >= MAX_LEAF_PATHS {
-        return;
-    }
     if depth > 0 && is_pure_scalar_ty(ty) {
         return;
     }
-    if depth >= FLATTEN_DEPTH {
+    if depth >= FLATTEN_DEPTH || out.len() >= MAX_LEAF_PATHS {
+        // Soundly coarsen to the enclosing prefix path rather than dropping
+        // the subtree when depth or leaf-budget cap is reached.
         out.push(path);
         return;
     }
     match ty.kind() {
         TyKind::Tuple(elems) => {
             for (i, e) in elems.iter().enumerate() {
-                if out.len() >= MAX_LEAF_PATHS {
-                    break;
-                }
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, e, p, depth + 1, arena, expansion_policy, out);
             }
@@ -223,9 +392,6 @@ fn flatten<'tcx>(
             }
             let variant = def.non_enum_variant();
             for (i, f) in variant.fields.iter().enumerate() {
-                if out.len() >= MAX_LEAF_PATHS {
-                    break;
-                }
                 let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, fty, p, depth + 1, arena, expansion_policy, out);
@@ -238,20 +404,14 @@ fn flatten<'tcx>(
             }
             let mut has_fields = false;
             for variant in def.variants() {
-                if out.len() >= MAX_LEAF_PATHS {
-                    break;
-                }
                 for (i, f) in variant.fields.iter().enumerate() {
-                    if out.len() >= MAX_LEAF_PATHS {
-                        break;
-                    }
                     has_fields = true;
                     let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
                     let p = arena.extend_path(path, ProjElem::Field(i as u32));
                     flatten(tcx, env, fty, p, depth + 1, arena, expansion_policy, out);
                 }
             }
-            if !has_fields && out.len() < MAX_LEAF_PATHS {
+            if !has_fields {
                 out.push(path);
             }
         }
@@ -261,14 +421,24 @@ fn flatten<'tcx>(
             // or pure-scalar.
             out.push(path);
             for (i, uty) in args.as_closure().upvar_tys().iter().enumerate() {
-                if out.len() >= MAX_LEAF_PATHS {
-                    break;
-                }
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
             }
         }
-        TyKind::Array(elem, _) | TyKind::Slice(elem) => {
+        TyKind::Array(elem, _) => {
+            if is_pure_scalar_ty(*elem) {
+                return;
+            }
+            if let Some(n) = const_indexable_array_len(tcx, env, ty, expansion_policy) {
+                for i in 0..n {
+                    let p = arena.extend_path(path, ProjElem::ConstIndex(i));
+                    flatten(tcx, env, *elem, p, depth + 1, arena, expansion_policy, out);
+                }
+            }
+            let p = arena.extend_path(path, ProjElem::Index);
+            flatten(tcx, env, *elem, p, depth + 1, arena, expansion_policy, out);
+        }
+        TyKind::Slice(elem) => {
             if is_pure_scalar_ty(*elem) {
                 return;
             }

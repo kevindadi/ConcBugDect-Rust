@@ -113,6 +113,9 @@ pub struct PointerAnalysis<'tcx> {
     solver: SolverState,
     /// Number of constraints already ingested into `solver`.
     synced_constraints: usize,
+    /// Instances with exactly one direct static incoming call site in the
+    /// call graph, eligible for single-callsite context tunneling under `k >= 1`.
+    single_callsite_instances: FxHashSet<Instance<'tcx>>,
     expansion_policy: CrateExpansionPolicy,
 }
 
@@ -167,8 +170,15 @@ impl<'tcx> PointerAnalysis<'tcx> {
             def_path_cache: FxHashMap::default(),
             solver: SolverState::default(),
             synced_constraints: 0,
+            single_callsite_instances: FxHashSet::default(),
             expansion_policy,
         }
+    }
+
+    /// Update the set of instances that have only one direct incoming call site
+    /// in the call graph (used for principled single-callsite context tunneling).
+    pub fn set_single_callsite_instances(&mut self, set: FxHashSet<Instance<'tcx>>) {
+        self.single_callsite_instances = set;
     }
 
     /// Returns `true` if `instance` has already been translated in at least one
@@ -409,7 +419,14 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             func: caller_func,
                             bb: pc.bb,
                         };
-                        let callee_ctx = self.policy.extend(caller_ctx.clone(), site);
+                        let callee_func = self.funcs.intern(callee);
+                        let is_single = self.single_callsite_instances.contains(&callee);
+                        let callee_ctx = self.policy.extend_for_callee(
+                            caller_ctx.clone(),
+                            site,
+                            callee_func,
+                            is_single,
+                        );
                         self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
                         if !self.built.contains(&(callee, callee_ctx.clone())) {
                             queue.push_back((callee, callee_ctx));
@@ -721,7 +738,16 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         func: caller_func,
                         bb: pc.bb,
                     };
-                    let callee_ctx = self.policy.extend(caller_ctx.clone(), site);
+                    let callee_func = self.funcs.intern(callee);
+                    // Do not tunnel single-callsite context at indirect calls: a target
+                    // invoked indirectly may have multiple dynamic call sites not yet
+                    // present as direct CallGraph edges.
+                    let callee_ctx = self.policy.extend_for_callee(
+                        caller_ctx.clone(),
+                        site,
+                        callee_func,
+                        false,
+                    );
                     self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
                     any_bound = true;
                     if !self.built.contains(&(callee, callee_ctx.clone())) {
@@ -826,7 +852,14 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             func: vc.caller_func,
                             bb: vc.pc.bb,
                         };
-                        let callee_ctx = self.policy.extend(vc.caller_ctx.clone(), site);
+                        let callee_func = self.funcs.intern(callee);
+                        // Do not tunnel single-callsite context at virtual dispatch sites.
+                        let callee_ctx = self.policy.extend_for_callee(
+                            vc.caller_ctx.clone(),
+                            site,
+                            callee_func,
+                            false,
+                        );
                         self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &vc.pc);
                         any_bound = true;
                         if !self.built.contains(&(callee, callee_ctx.clone())) {
@@ -1271,6 +1304,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 ProjElem::Field(i) => s.push_str(&format!(".{}", i)),
                 ProjElem::Deref => s.push_str(".*"),
                 ProjElem::Index => s.push_str("[*]"),
+                ProjElem::ConstIndex(i) => s.push_str(&format!("[{}]", i)),
             }
         }
         s

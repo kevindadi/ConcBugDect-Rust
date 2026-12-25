@@ -5,13 +5,16 @@ use super::context::Context;
 use super::intern::Interner;
 
 /// Projection element, decoupled from rustc `PlaceElem` so the core stays
-/// rustc-free. Array/slice indices are merged into a single `Index` (sound
-/// over-approximation); constant indices may be modeled later for precision.
+/// rustc-free. Fixed-size array constant indices `< CONST_INDEX_CAP` use
+/// `ConstIndex(k)` for element-level precision; dynamic/slice/out-of-range
+/// indices use `Index`, which soundly intersects all `ConstIndex(k)` children
+/// on the same base object in the solver.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjElem {
     Field(u32),
     Deref,
     Index,
+    ConstIndex(u32),
 }
 
 /// Interned id for a sequence of `ProjElem` (an access path suffix).
@@ -23,7 +26,11 @@ pub type ContextId = u32;
 /// Maximum number of Field/Index elements on any object access path. Beyond
 /// this, projection over-approximates by returning the object unprojected,
 /// guaranteeing solver termination (bounds the projected-location universe).
-pub const FIELD_DEPTH_CAP: usize = 8;
+pub const FIELD_DEPTH_CAP: usize = 16;
+
+/// Upper bound on statically distinguished constant array indices (`0..16`).
+/// Indices `>= CONST_INDEX_CAP` collapse into wildcard `ProjElem::Index`.
+pub const CONST_INDEX_CAP: u32 = 16;
 
 /// Allocation site: identifies a heap object abstractly by its creation point.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -75,13 +82,21 @@ pub enum CiKey {
 }
 
 /// Owns the interners for field paths, heap/var contexts, and abstract locations,
-/// plus an O(1) secondary index from `(func, base)` to empty-path `Var` nodes.
+/// plus an O(1) secondary index from `(func, base)` to empty-path `Var` nodes
+/// and a parent -> `ConstIndex(k)` child index for sound wildcard `Index` intersection.
 #[derive(Default)]
 pub struct LocArena {
     paths: Interner<Vec<ProjElem>>,
     contexts: Interner<Context>,
     locs: Interner<AbstractLoc>,
     var_empty_index: FxHashMap<(u32, u32), SmallVec<[LocId; 4]>>,
+    /// Maps a base `LocId` (e.g. `V_arr`) to all `ConstIndex(k)` child `LocId`s
+    /// interned directly beneath it (e.g. `V_arr[0]`, `V_arr[1]`).
+    const_index_children: FxHashMap<LocId, SmallVec<[LocId; 4]>>,
+    /// Append-only log of newly registered `(parent_loc, child_const_index_loc)`
+    /// pairs so `SolverState` can incrementally notify active wildcard `Index`
+    /// watchers whenever a new `ConstIndex` location is materialized.
+    const_index_events: Vec<(LocId, LocId)>,
 }
 
 impl LocArena {
@@ -93,6 +108,10 @@ impl LocArena {
         let mut v = self.paths.get(base).clone();
         v.push(elem);
         self.paths.intern(v)
+    }
+
+    pub fn intern_path_slice(&mut self, elems: &[ProjElem]) -> FieldPath {
+        self.paths.intern(elems.to_vec())
     }
 
     pub fn path(&self, id: FieldPath) -> &[ProjElem] {
@@ -112,6 +131,89 @@ impl LocArena {
         self.contexts.intern(Context::empty())
     }
 
+    /// Centralized location interning: keeps `var_empty_index` and
+    /// `const_index_children` strictly in sync for every newly interned `LocId`.
+    fn intern_loc(&mut self, loc: AbstractLoc) -> LocId {
+        if let Some(existing) = self.locs.get_id(&loc) {
+            return existing;
+        }
+        let id = self.locs.intern(loc);
+        let path = match loc {
+            AbstractLoc::Var {
+                func, base, path, ..
+            } => {
+                if self.paths.get(path).is_empty() {
+                    self.var_empty_index.entry((func, base)).or_default().push(id);
+                }
+                path
+            }
+            AbstractLoc::Heap { path, .. } | AbstractLoc::Global { path, .. } => path,
+        };
+        if self
+            .paths
+            .get(path)
+            .iter()
+            .any(|e| matches!(e, ProjElem::ConstIndex(_)))
+        {
+            self.register_const_index_links(loc, path);
+        }
+        id
+    }
+
+    fn register_const_index_links(&mut self, loc: AbstractLoc, path: FieldPath) {
+        let elems = self.paths.get(path).clone();
+        for (i, elem) in elems.iter().enumerate() {
+            if !matches!(elem, ProjElem::ConstIndex(_)) {
+                continue;
+            }
+            let parent_path = self.paths.intern(elems[..i].to_vec());
+            let child_path = self.paths.intern(elems[..=i].to_vec());
+            let with_path = |p: FieldPath| match loc {
+                AbstractLoc::Var {
+                    ctx, func, base, ..
+                } => AbstractLoc::Var {
+                    ctx,
+                    func,
+                    base,
+                    path: p,
+                },
+                AbstractLoc::Heap { ctx, site, .. } => AbstractLoc::Heap {
+                    ctx,
+                    site,
+                    path: p,
+                },
+                AbstractLoc::Global { def_index, .. } => AbstractLoc::Global {
+                    def_index,
+                    path: p,
+                },
+            };
+            let parent_id = self.intern_loc(with_path(parent_path));
+            let child_id = self.intern_loc(with_path(child_path));
+            let entry = self.const_index_children.entry(parent_id).or_default();
+            if !entry.contains(&child_id) {
+                entry.push(child_id);
+                self.const_index_events.push((parent_id, child_id));
+            }
+        }
+    }
+
+    /// All `ConstIndex(k)` direct children interned beneath `parent`.
+    pub fn const_index_children(&self, parent: LocId) -> &[LocId] {
+        self.const_index_children
+            .get(&parent)
+            .map(SmallVec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Newly registered `(parent_loc, child_const_index_loc)` pairs since `offset`.
+    pub fn const_index_events_from(&self, offset: usize) -> &[(LocId, LocId)] {
+        self.const_index_events.get(offset..).unwrap_or(&[])
+    }
+
+    pub fn const_index_events_len(&self) -> usize {
+        self.const_index_events.len()
+    }
+
     pub fn var(&mut self, func: u32, base: u32, path: FieldPath) -> LocId {
         let ctx_id = self.empty_context_id();
         self.var_ctx_id(ctx_id, func, base, path)
@@ -123,20 +225,12 @@ impl LocArena {
     }
 
     pub fn var_ctx_id(&mut self, ctx: ContextId, func: u32, base: u32, path: FieldPath) -> LocId {
-        let loc = AbstractLoc::Var {
+        self.intern_loc(AbstractLoc::Var {
             ctx,
             func,
             base,
             path,
-        };
-        if let Some(existing) = self.locs.get_id(&loc) {
-            return existing;
-        }
-        let id = self.locs.intern(loc);
-        if self.paths.get(path).is_empty() {
-            self.var_empty_index.entry((func, base)).or_default().push(id);
-        }
-        id
+        })
     }
 
     /// O(1) lookup of all context-qualified empty-path `Var` nodes for `(func, base)`.
@@ -158,7 +252,7 @@ impl LocArena {
     }
 
     pub fn heap_ctx_id(&mut self, ctx: ContextId, site: AllocSite, path: FieldPath) -> LocId {
-        self.locs.intern(AbstractLoc::Heap { ctx, site, path })
+        self.intern_loc(AbstractLoc::Heap { ctx, site, path })
     }
 
     pub fn context(&self, id: ContextId) -> &Context {
@@ -166,11 +260,11 @@ impl LocArena {
     }
 
     pub fn global(&mut self, def_index: u64, path: FieldPath) -> LocId {
-        self.locs.intern(AbstractLoc::Global { def_index, path })
+        self.intern_loc(AbstractLoc::Global { def_index, path })
     }
 
-    /// Append `suffix` (Field/Index elems only) to the access path of object
-    /// `loc`. Returns the interned projected location. Over-approximates by
+    /// Append `suffix` (Field/Index/ConstIndex elems only) to the access path of
+    /// object `loc`. Returns the interned projected location. Over-approximates by
     /// returning `loc` unchanged when the result would exceed `FIELD_DEPTH_CAP`.
     pub fn project(&mut self, loc: LocId, suffix: FieldPath) -> Option<LocId> {
         let suffix_elems = self.paths.get(suffix).clone();
@@ -209,7 +303,7 @@ impl LocArena {
                 path: new_path,
             },
         };
-        Some(self.locs.intern(projected))
+        Some(self.intern_loc(projected))
     }
 
     pub fn loc(&self, id: LocId) -> &AbstractLoc {
@@ -358,5 +452,24 @@ mod tests {
         let indexed = arena.var_empty_locs(3, 1);
         assert_eq!(indexed, &[v0, v1, v2]);
         assert!(arena.var_empty_locs(3, 2).is_empty());
+    }
+
+    #[test]
+    fn const_index_registers_parent_child_links_even_through_nested_fields() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let ci0 = arena.extend_path(empty, ProjElem::ConstIndex(0));
+        let ci0_f0 = arena.extend_path(ci0, ProjElem::Field(0));
+        let ci1 = arena.extend_path(empty, ProjElem::ConstIndex(1));
+
+        // Interning `arr[0].0` directly must still register `arr -> arr[0]`.
+        let _arr_0_f0 = arena.var(0, 5, ci0_f0);
+        let arr = arena.var(0, 5, empty);
+        let arr_0 = arena.var(0, 5, ci0);
+        let arr_1 = arena.var(0, 5, ci1);
+
+        assert_eq!(arena.const_index_children(arr), &[arr_0, arr_1]);
+        assert_eq!(arena.const_index_events_len(), 2);
+        assert_ne!(arr_0, arr_1);
     }
 }

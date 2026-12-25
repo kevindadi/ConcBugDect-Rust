@@ -19,7 +19,7 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use super::constraint::{Constraint, ConstraintSet};
-use super::loc::{FieldPath, LocArena, LocId};
+use super::loc::{FieldPath, LocArena, LocId, ProjElem};
 
 /// Per-search node visit cap for online Lazy Cycle Detection so a non-cyclic
 /// reachable region never stalls propagation. Any SCC already completed before
@@ -593,6 +593,12 @@ pub struct SolverState {
     in_wl: Vec<bool>,
     checked_lcd_edges: FxHashSet<(LocId, LocId)>,
     pending_lcd: Vec<(LocId, LocId)>,
+    /// Active wildcard `ProjElem::Index` watchers keyed by the base object
+    /// `LocId` (never collapsed by UF), storing `(dst_loc, rest_suffix)` so
+    /// any `ConstIndex(k)` child created later still flows soundly into `dst`.
+    wildcard_index_watchers: FxHashMap<LocId, SmallVec<[(LocId, FieldPath); 2]>>,
+    /// Number of `LocArena::const_index_events` already processed.
+    synced_const_index_events: usize,
     has_solved_once: bool,
     needs_offline_scc: bool,
 }
@@ -705,6 +711,7 @@ impl SolverState {
     /// Advance the solver to least fixed point over all ingested constraints.
     pub fn solve(&mut self, arena: &mut LocArena) {
         self.ensure_len(arena.loc_count());
+        self.drain_const_index_events(arena);
         if self.needs_offline_scc {
             self.collapse_copy_sccs_offline();
         }
@@ -789,33 +796,125 @@ impl SolverState {
             });
 
             // 4. Offset constraints `dst ⊇ { o·suffix : o ∈ delta }`.
+            //    When `suffix` contains a dynamic wildcard `ProjElem::Index`,
+            //    also intersect all existing (and future, via watchers)
+            //    `ConstIndex(k)` children of the indexed base object so
+            //    constant and dynamic array accesses remain 100% sound.
             let mut max_proj = 0u32;
             let mut any_proj = false;
+            let mut expanded: SmallVec<[LocId; 4]> = SmallVec::new();
             for &(dst, suffix) in &self.offsets[n as usize] {
                 let rdst = uf_find(&mut self.parent, dst);
+                let has_wildcard = arena
+                    .path(suffix)
+                    .iter()
+                    .any(|e| matches!(e, ProjElem::Index));
                 let dst_set = &mut self.pts[rdst as usize];
                 let before = dst_set.len();
-                for o in delta.iter() {
-                    if let Some(proj) = arena.project(o, suffix) {
-                        dst_set.insert(proj);
-                        if proj > max_proj {
-                            max_proj = proj;
+                if !has_wildcard {
+                    for o in delta.iter() {
+                        if let Some(proj) = arena.project(o, suffix) {
+                            dst_set.insert(proj);
+                            if proj > max_proj {
+                                max_proj = proj;
+                            }
+                            any_proj = true;
                         }
-                        any_proj = true;
+                    }
+                } else {
+                    for o in delta.iter() {
+                        expanded.clear();
+                        expand_wildcard_offset(
+                            arena,
+                            o,
+                            suffix,
+                            rdst,
+                            &mut self.wildcard_index_watchers,
+                            &mut expanded,
+                        );
+                        for &proj in &expanded {
+                            dst_set.insert(proj);
+                            if proj > max_proj {
+                                max_proj = proj;
+                            }
+                            any_proj = true;
+                        }
                     }
                 }
                 if dst_set.len() > before {
                     enqueue(&mut self.worklist, &mut self.in_wl, rdst);
                 }
             }
-            if any_proj && (max_proj as usize) >= self.parent.len() {
-                self.ensure_len(max_proj as usize + 1);
+            let needed = arena.loc_count().max(if any_proj {
+                max_proj as usize + 1
+            } else {
+                0
+            });
+            if needed > self.parent.len() {
+                self.ensure_len(needed);
+            }
+            if arena.const_index_events_len() > self.synced_const_index_events {
+                self.drain_const_index_events(arena);
             }
 
             // 5. Online Lazy Cycle Detection (executed after releasing edge borrows).
             if !self.pending_lcd.is_empty() {
                 self.run_online_lcd();
             }
+        }
+    }
+
+    /// Notify active wildcard `Index` watchers whenever new `ConstIndex(k)`
+    /// children are materialized in `arena` (handles arbitrary solve order
+    /// between constant and dynamic array accesses).
+    fn drain_const_index_events(&mut self, arena: &mut LocArena) {
+        let mut expanded: SmallVec<[LocId; 4]> = SmallVec::new();
+        let mut max_proj = 0u32;
+        let mut any_proj = false;
+        while self.synced_const_index_events < arena.const_index_events_len() {
+            let events: SmallVec<[(LocId, LocId); 8]> = arena
+                .const_index_events_from(self.synced_const_index_events)
+                .iter()
+                .copied()
+                .collect();
+            self.synced_const_index_events = arena.const_index_events_len();
+            for (parent_obj, child_ci) in events {
+                let Some(watchers) = self.wildcard_index_watchers.get(&parent_obj).cloned() else {
+                    continue;
+                };
+                for (dst, rest_suffix) in watchers {
+                    let rdst = uf_find(&mut self.parent, dst);
+                    expanded.clear();
+                    expand_wildcard_offset(
+                        arena,
+                        child_ci,
+                        rest_suffix,
+                        rdst,
+                        &mut self.wildcard_index_watchers,
+                        &mut expanded,
+                    );
+                    let dst_set = &mut self.pts[rdst as usize];
+                    let before = dst_set.len();
+                    for &proj in &expanded {
+                        dst_set.insert(proj);
+                        if proj > max_proj {
+                            max_proj = proj;
+                        }
+                        any_proj = true;
+                    }
+                    if dst_set.len() > before {
+                        enqueue(&mut self.worklist, &mut self.in_wl, rdst);
+                    }
+                }
+            }
+        }
+        let needed = arena.loc_count().max(if any_proj {
+            max_proj as usize + 1
+        } else {
+            0
+        });
+        if needed > self.parent.len() {
+            self.ensure_len(needed);
         }
     }
 
@@ -1121,6 +1220,66 @@ impl SolverState {
             if self.pts[rep as usize].len() > self.old_pts[rep as usize].len() {
                 enqueue(&mut self.worklist, &mut self.in_wl, rep);
             }
+        }
+    }
+}
+
+/// Project `obj` by `suffix`, expanding any wildcard `ProjElem::Index` steps
+/// to BOTH the wildcard slot (`obj·Index`) AND every `ProjElem::ConstIndex(k)`
+/// child of the indexed base object (registering a watcher for children created
+/// later). When `rest_path` contains further `ProjElem::Index` steps (e.g. 2D
+/// arrays `arr[i][j]` or `slices[i].arr[j]`), also recurses through the
+/// wildcard child `base_obj·Index` so nested `ConstIndex` slots under `Index`
+/// (e.g. `arr[i][0]`) are soundly matched and watched.
+fn expand_wildcard_offset(
+    arena: &mut LocArena,
+    obj: LocId,
+    suffix: FieldPath,
+    rdst: LocId,
+    watchers: &mut FxHashMap<LocId, SmallVec<[(LocId, FieldPath); 2]>>,
+    out: &mut SmallVec<[LocId; 4]>,
+) {
+    let elems = arena.path(suffix).to_vec();
+    let Some(idx_pos) = elems.iter().position(|e| matches!(e, ProjElem::Index)) else {
+        if let Some(p) = arena.project(obj, suffix) {
+            out.push(p);
+        }
+        return;
+    };
+    // 1. Always emit the exact wildcard projection itself (`obj·prefix·Index·rest`),
+    //    preserving `FIELD_DEPTH_CAP` over-approximation behavior.
+    if let Some(p) = arena.project(obj, suffix) {
+        out.push(p);
+    }
+    // 2. Locate the base object immediately before `Index`, register a watcher
+    //    for future `ConstIndex(k)` children, and expand all existing children.
+    let prefix_path = arena.intern_path_slice(&elems[..idx_pos]);
+    let rest_elems = &elems[idx_pos + 1..];
+    let rest_path = arena.intern_path_slice(rest_elems);
+    let Some(base_obj) = arena.project(obj, prefix_path) else {
+        return;
+    };
+    let entry = watchers.entry(base_obj).or_default();
+    if !entry.contains(&(rdst, rest_path)) {
+        entry.push((rdst, rest_path));
+    }
+    let children: SmallVec<[LocId; 4]> = arena
+        .const_index_children(base_obj)
+        .iter()
+        .copied()
+        .collect();
+    for child in children {
+        expand_wildcard_offset(arena, child, rest_path, rdst, watchers, out);
+    }
+    // 3. If `rest_elems` contains another wildcard `Index` (nested arrays /
+    //    slices of arrays), recurse through `base_obj·Index` so `O[*][0]` or
+    //    `O[*].f[0]` is both expanded and watched for future `ConstIndex` nodes.
+    if rest_elems.iter().any(|e| matches!(e, ProjElem::Index)) {
+        let index_only = arena.intern_path_slice(&[ProjElem::Index]);
+        if let Some(wildcard_child) = arena.project(base_obj, index_only)
+            && wildcard_child != base_obj
+        {
+            expand_wildcard_offset(arena, wildcard_child, rest_path, rdst, watchers, out);
         }
     }
 }
@@ -1537,6 +1696,153 @@ mod tests {
             assert_eq!(
                 actual_locs, exp_locs,
                 "differential mismatch at var {v_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn const_index_separates_siblings_and_soundly_intersects_dynamic_index() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let ci0 = arena.extend_path(empty, ProjElem::ConstIndex(0));
+        let ci1 = arena.extend_path(empty, ProjElem::ConstIndex(1));
+        let dyn_idx = arena.extend_path(empty, ProjElem::Index);
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let ci0_f0 = arena.extend_path(ci0, ProjElem::Field(0));
+        let dyn_f0 = arena.extend_path(dyn_idx, ProjElem::Field(0));
+
+        let arr = arena.var(0, 1, empty);
+        let arr_ref = arena.var(0, 2, empty);
+        let p0 = arena.var(0, 3, empty);
+        let p1 = arena.var(0, 4, empty);
+        let p_dyn = arena.var(0, 5, empty);
+        let p_dyn_f0 = arena.var(0, 6, empty);
+        let val0 = arena.var(0, 7, empty);
+        let val_dyn = arena.var(0, 8, empty);
+        let read0 = arena.var(0, 9, empty);
+        let read_dyn = arena.var(0, 10, empty);
+        let h0 = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let h_dyn = arena.heap(AllocSite { func: 0, bb: 0, idx: 2 }, empty);
+
+        // Phase A: dynamic `Offset(Index)` solved FIRST before `ConstIndex` exists,
+        // verifying watcher backfill when `ConstIndex(0)`/`ConstIndex(1)` appear later!
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf { dst: arr_ref, obj: arr });
+        cs.add(Constraint::Offset { dst: p_dyn, src: arr_ref, suffix: dyn_idx });
+        cs.add(Constraint::Offset { dst: p_dyn_f0, src: arr_ref, suffix: dyn_f0 });
+
+        let mut state = SolverState::with_capacity(arena.loc_count());
+        state.add_constraints(cs.slice_from(0), arena.loc_count());
+        let synced = cs.len();
+        state.solve(&mut arena);
+
+        // Phase B: constant index accesses + stores (both constant and dynamic).
+        cs.add(Constraint::Offset { dst: p0, src: arr_ref, suffix: ci0 });
+        cs.add(Constraint::Offset { dst: p1, src: arr_ref, suffix: ci1 });
+        cs.add(Constraint::AddressOf { dst: val0, obj: h0 });
+        cs.add(Constraint::AddressOf { dst: val_dyn, obj: h_dyn });
+        cs.add(Constraint::Store { dst: p0, src: val0 });
+        cs.add(Constraint::Store { dst: p_dyn, src: val_dyn });
+        cs.add(Constraint::Load { dst: read0, src: p0 });
+        cs.add(Constraint::Load { dst: read_dyn, src: p_dyn });
+
+        state.add_constraints(cs.slice_from(synced), arena.loc_count());
+        state.solve(&mut arena);
+        let pts = state.snapshot();
+
+        // Constant indices 0 and 1 stay strictly disjoint.
+        assert!(!pts.may_alias(p0, p1));
+        // Dynamic index aliases BOTH constant indices (sound!).
+        assert!(pts.may_alias(p_dyn, p0));
+        assert!(pts.may_alias(p_dyn, p1));
+        // Dynamic write (`*p_dyn = h_dyn`) reaches constant read (`*p0`)!
+        assert!(pts.points_to(read0).contains(h0));
+        assert!(pts.points_to(read0).contains(h_dyn));
+        // Constant write (`*p0 = h0`) reaches dynamic read (`*p_dyn`)!
+        assert!(pts.points_to(read_dyn).contains(h0));
+        assert!(pts.points_to(read_dyn).contains(h_dyn));
+        // Nested wildcard `arr[*].0` includes `arr[0].0`!
+        let expected_ci0_f0 = arena.var(0, 1, ci0_f0);
+        let _ = f0;
+        assert!(pts.points_to(p_dyn_f0).contains(expected_ci0_f0));
+    }
+
+    #[test]
+    fn nested_wildcard_offset_matches_const_index_under_dynamic_index_in_both_orders() {
+        // Test BOTH `arr[i][0] = m; arr[i][j]` AND `slices[i].arr[0] = m; slices[i].arr[j]`
+        // in BOTH solve orders (dynamic-dynamic first, then dynamic-const; and reverse).
+        for dyn_first in [true, false] {
+            let mut arena = LocArena::default();
+            let empty = arena.empty_path();
+            let idx_idx = arena.intern_path_slice(&[ProjElem::Index, ProjElem::Index]);
+            let idx_c0 = arena.intern_path_slice(&[ProjElem::Index, ProjElem::ConstIndex(0)]);
+            let idx_f0_idx = arena.intern_path_slice(&[
+                ProjElem::Index,
+                ProjElem::Field(0),
+                ProjElem::Index,
+            ]);
+            let idx_f0_c0 = arena.intern_path_slice(&[
+                ProjElem::Index,
+                ProjElem::Field(0),
+                ProjElem::ConstIndex(0),
+            ]);
+
+            let obj = arena.heap(AllocSite { func: 0, bb: 0, idx: 0 }, empty);
+            let m_obj = arena.heap(AllocSite { func: 0, bb: 1, idx: 0 }, empty);
+            let p_root = arena.var(0, 1, empty);
+            let p_val = arena.var(0, 2, empty);
+            let p_ij = arena.var(0, 3, empty);
+            let p_i0 = arena.var(0, 4, empty);
+            let read_ij = arena.var(0, 5, empty);
+            let p_sf_ij = arena.var(0, 6, empty);
+            let p_sf_i0 = arena.var(0, 7, empty);
+            let read_sf_ij = arena.var(0, 8, empty);
+
+            let mut cs = ConstraintSet::default();
+            cs.add(Constraint::AddressOf { dst: p_root, obj });
+            cs.add(Constraint::AddressOf { dst: p_val, obj: m_obj });
+
+            let mut state = SolverState::with_capacity(arena.loc_count());
+            if dyn_first {
+                cs.add(Constraint::Offset { dst: p_ij, src: p_root, suffix: idx_idx });
+                cs.add(Constraint::Load { dst: read_ij, src: p_ij });
+                cs.add(Constraint::Offset { dst: p_sf_ij, src: p_root, suffix: idx_f0_idx });
+                cs.add(Constraint::Load { dst: read_sf_ij, src: p_sf_ij });
+                state.add_constraints(cs.slice_from(0), arena.loc_count());
+                let synced = cs.len();
+                state.solve(&mut arena);
+
+                cs.add(Constraint::Offset { dst: p_i0, src: p_root, suffix: idx_c0 });
+                cs.add(Constraint::Store { dst: p_i0, src: p_val });
+                cs.add(Constraint::Offset { dst: p_sf_i0, src: p_root, suffix: idx_f0_c0 });
+                cs.add(Constraint::Store { dst: p_sf_i0, src: p_val });
+                state.add_constraints(cs.slice_from(synced), arena.loc_count());
+                state.solve(&mut arena);
+            } else {
+                cs.add(Constraint::Offset { dst: p_i0, src: p_root, suffix: idx_c0 });
+                cs.add(Constraint::Store { dst: p_i0, src: p_val });
+                cs.add(Constraint::Offset { dst: p_sf_i0, src: p_root, suffix: idx_f0_c0 });
+                cs.add(Constraint::Store { dst: p_sf_i0, src: p_val });
+                state.add_constraints(cs.slice_from(0), arena.loc_count());
+                let synced = cs.len();
+                state.solve(&mut arena);
+
+                cs.add(Constraint::Offset { dst: p_ij, src: p_root, suffix: idx_idx });
+                cs.add(Constraint::Load { dst: read_ij, src: p_ij });
+                cs.add(Constraint::Offset { dst: p_sf_ij, src: p_root, suffix: idx_f0_idx });
+                cs.add(Constraint::Load { dst: read_sf_ij, src: p_sf_ij });
+                state.add_constraints(cs.slice_from(synced), arena.loc_count());
+                state.solve(&mut arena);
+            }
+
+            let pts = state.snapshot();
+            assert!(
+                pts.points_to(read_ij).contains(m_obj),
+                "arr[i][0] write must reach arr[i][j] read (dyn_first={dyn_first})"
+            );
+            assert!(
+                pts.points_to(read_sf_ij).contains(m_obj),
+                "slices[i].arr[0] write must reach slices[i].arr[j] read (dyn_first={dyn_first})"
             );
         }
     }

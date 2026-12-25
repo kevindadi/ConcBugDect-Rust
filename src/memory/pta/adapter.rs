@@ -5,13 +5,14 @@
 //! [`PointerAnalysis`]. This lets Petri-net construction switch to the new
 //! engine without changing call sites (migration happens in a later task).
 //!
-//! `AliasId::array_index` (which distinguishes `arr[0]` from `arr[1]`) is not
-//! honored: the engine merges array indices, a sound over-approximation that
-//! can only widen alias results relative to the legacy analysis.
+//! Fixed-size arrays with bounded constant indices (`< CONST_INDEX_CAP`) are
+//! distinguished element-sensitively via `ProjElem::ConstIndex`, while dynamic
+//! and slice indices merge into `ProjElem::Index` and soundly intersect all
+//! `ConstIndex` elements on the same object.
 
 extern crate rustc_middle;
 
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::mir::{
     Const, ConstValue, Local, Operand, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
@@ -20,7 +21,7 @@ use rustc_middle::ty::{Instance, TyKind, TypeVisitableExt, TypingEnv};
 
 use super::analysis::PointerAnalysis;
 use super::result::PointsToResult;
-use crate::frontend::callgraph::{CallGraph, CallGraphNode, InstanceId};
+use crate::frontend::callgraph::{CallGraph, CallGraphNode, CallSiteLocation, InstanceId};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::pointsto::{AliasId, ApproximateAliasKind};
 
@@ -150,11 +151,34 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
     }
 
     fn sync_callgraph_instances(&mut self, callgraph: &CallGraph<'tcx>) {
+        use petgraph::visit::EdgeRef;
+
+        let tcx = self.pta.tcx();
+        let entry_def = tcx.entry_fn(()).map(|(def_id, _)| def_id);
+        let mut single_callsite: FxHashSet<Instance<'tcx>> = FxHashSet::default();
+
         for idx in callgraph.graph.node_indices() {
             if let Some(node) = callgraph.index_to_instance(idx) {
                 self.cg_instances.insert(idx, *node.instance());
+                if let CallGraphNode::WithBody(inst) = node
+                    && entry_def != Some(inst.def_id())
+                    && !tcx.is_closure_like(inst.def_id())
+                {
+                    let mut incoming = callgraph
+                        .graph
+                        .edges_directed(idx, petgraph::Direction::Incoming);
+                    if let Some(first) = incoming.next()
+                        && incoming.next().is_none()
+                        && first.source() != idx
+                        && first.weight().len() == 1
+                        && matches!(first.weight()[0], CallSiteLocation::Direct(_))
+                    {
+                        single_callsite.insert(*inst);
+                    }
+                }
             }
         }
+        self.pta.set_single_callsite_instances(single_callsite);
     }
 
     fn instance_of(&self, aid: AliasId) -> Option<Instance<'tcx>> {

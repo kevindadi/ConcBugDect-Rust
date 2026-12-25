@@ -28,9 +28,9 @@ use rustc_span::Spanned;
 
 use super::constraint::{Constraint, ConstraintSet};
 use super::context::Context;
-use super::loc::{AllocSite, ContextId, FieldPath, LocArena, LocId, ProjElem};
+use super::loc::{AllocSite, CONST_INDEX_CAP, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
-use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
+use super::typeutil::{LeafFieldCache, const_indexable_array_len, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::ownership;
 
@@ -109,6 +109,7 @@ pub enum ProjKind {
     Field(u32),
     Deref,
     Index,
+    ConstIndex(u32),
 }
 
 /// Resolves MIR places into field-sensitive constraint nodes.
@@ -194,6 +195,7 @@ impl<'a> PlaceWalk<'a> {
             let pe = match e {
                 ProjKind::Field(f) => ProjElem::Field(*f),
                 ProjKind::Index => ProjElem::Index,
+                ProjKind::ConstIndex(i) => ProjElem::ConstIndex(*i),
                 ProjKind::Deref => unreachable!("deref is not a path elem"),
             };
             p = self.arena.extend_path(p, pe);
@@ -215,7 +217,7 @@ impl<'a> PlaceWalk<'a> {
         let mut pending: Vec<ProjKind> = Vec::new();
         for e in proj {
             match e {
-                ProjKind::Field(_) | ProjKind::Index => pending.push(*e),
+                ProjKind::Field(_) | ProjKind::Index | ProjKind::ConstIndex(_) => pending.push(*e),
                 ProjKind::Deref => {
                     cur = self.apply_pending(cur, &mut pending); // field offset first
                     let next = self.fresh();
@@ -287,6 +289,29 @@ pub fn build_body<'a, 'tcx>(
     unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
 ) -> Vec<PendingCall<'tcx>> {
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
+    let mut next_temp = u32::try_from(body.local_decls.len())
+        .unwrap_or(1_000_000)
+        .max(1_000_000);
+    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
+    let ssa_plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut next_temp);
+
+    // Emit SSA phi-merge edges and pure-sink back-edges into each original MIR
+    // local slot (ensuring external queries on original locals remain sound
+    // without ever feeding back into intra-procedural SSA versions).
+    if !ssa_plan.eligible.is_empty() {
+        let empty = arena.empty_path();
+        for &(phi_dst, src_ver) in &ssa_plan.phi_copies {
+            let dst = arena.var_ctx_id(ctx_id, func, phi_dst, empty);
+            let src = arena.var_ctx_id(ctx_id, func, src_ver, empty);
+            constraints.add(Constraint::Copy { dst, src });
+        }
+        for &(orig_local, def_ver) in &ssa_plan.orig_sink_copies {
+            let dst = arena.var_ctx_id(ctx_id, func, orig_local, empty);
+            let src = arena.var_ctx_id(ctx_id, func, def_ver, empty);
+            constraints.add(Constraint::Copy { dst, src });
+        }
+    }
+
     let mut builder = ConstraintBuilder {
         tcx,
         body,
@@ -307,17 +332,37 @@ pub fn build_body<'a, 'tcx>(
         model_cache,
         def_path_cache,
         unsize_sites,
+        const_usize_locals,
+        cur_ssa: FxHashMap::default(),
         pending: Vec::new(),
         call_counter: 0,
-        next_temp: u32::try_from(body.local_decls.len())
-            .unwrap_or(1_000_000)
-            .max(1_000_000),
+        next_temp,
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
-        for stmt in &data.statements {
+        let bb_u32 = bb.as_u32();
+        builder.cur_ssa.clear();
+        if !ssa_plan.eligible.is_empty() {
+            for &local in &ssa_plan.eligible {
+                if let Some(ver) = ssa_plan.bb_entry_ver.get(&(local, bb_u32)).copied() {
+                    builder.cur_ssa.insert(local, ver);
+                }
+            }
+        }
+        for (stmt_idx, stmt) in data.statements.iter().enumerate() {
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (place, rvalue) = &**assign;
-                builder.process_assignment(place, rvalue);
+                let ssa_def = if place.projection.is_empty() {
+                    ssa_plan
+                        .stmt_def_ver
+                        .get(&(place.local.as_u32(), bb_u32, stmt_idx))
+                        .copied()
+                } else {
+                    None
+                };
+                builder.process_assignment(place, rvalue, ssa_def);
+                if let Some(new_ver) = ssa_def {
+                    builder.cur_ssa.insert(place.local.as_u32(), new_ver);
+                }
             }
         }
         let term = &data.terminator;
@@ -328,12 +373,390 @@ pub fn build_body<'a, 'tcx>(
             ..
         } = &term.kind
         {
-            builder.process_call(bb.as_u32(), callee, args, destination, registry);
+            let ssa_def = if destination.projection.is_empty() {
+                ssa_plan
+                    .term_def_ver
+                    .get(&(destination.local.as_u32(), bb_u32))
+                    .copied()
+            } else {
+                None
+            };
+            builder.process_call(bb_u32, callee, args, destination, ssa_def, registry);
         } else if let TerminatorKind::Drop { place, .. } = &term.kind {
-            builder.process_drop(bb.as_u32(), place);
+            builder.process_drop(bb_u32, place);
         }
     }
     builder.pending
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SsaTermKind {
+    NonCall,
+    /// `Call` terminator whose normal return edge (if non-diverging) targets `normal`.
+    /// Any other outgoing successor (cleanup/unwind edge) carries the pre-call version.
+    Call { normal: Option<usize> },
+}
+
+/// Rustc-free input to intra-procedural SSA version planning over a CFG.
+struct SsaCfgInput {
+    num_bbs: usize,
+    succs: Vec<Vec<usize>>,
+    /// Per basic block terminator kind (distinguishing normal post-call exits
+    /// from cleanup/unwind pre-call exits, including diverging calls where `normal == None`).
+    term_kind: Vec<SsaTermKind>,
+    eligible_locals: Vec<u32>,
+    /// Per basic block, ordered statement indices that define an eligible local: `(stmt_idx, local)`.
+    stmt_defs: Vec<Vec<(usize, u32)>>,
+    /// Per basic block, optional `Call` destination eligible local.
+    term_defs: Vec<Option<u32>>,
+}
+
+/// Solved intra-procedural SSA version renaming plan for non-address-taken
+/// multi-def pointer/reference locals.
+#[derive(Default)]
+struct SsaPlan {
+    eligible: Vec<u32>,
+    /// `(orig_local, bb)` -> active SSA version at basic-block entry.
+    bb_entry_ver: FxHashMap<(u32, u32), u32>,
+    /// `(orig_local, bb, stmt_idx)` -> fresh SSA version defined by that `Assign`.
+    stmt_def_ver: FxHashMap<(u32, u32, usize), u32>,
+    /// `(orig_local, bb)` -> fresh SSA version defined by that `Call` destination.
+    term_def_ver: FxHashMap<(u32, u32), u32>,
+    /// `(phi_dst_ver, src_ver)` edges to emit as `Copy` constraints.
+    phi_copies: Vec<(u32, u32)>,
+    /// `(orig_local, def_ver)` pure-sink edges so direct queries on `orig_local`
+    /// still observe the full flow-insensitive union.
+    orig_sink_copies: Vec<(u32, u32)>,
+}
+
+/// Compute a sound intra-procedural SSA version plan over an arbitrary CFG
+/// (including branches, loops, irreducible loops, and call-unwind edges).
+fn compute_ssa_cfg_plan(input: &SsaCfgInput, next_temp: &mut u32) -> SsaPlan {
+    let mut plan = SsaPlan::default();
+    if input.num_bbs == 0 || input.eligible_locals.is_empty() {
+        return plan;
+    }
+    plan.eligible = input.eligible_locals.clone();
+
+    // 1. Reachable blocks + Reverse Post-Order (RPO) from bb0.
+    let n = input.num_bbs;
+    let mut visited = vec![false; n];
+    let mut postorder: Vec<usize> = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((u, pos)) = stack.last_mut() {
+        let u_idx = *u;
+        if *pos < input.succs[u_idx].len() {
+            let v = input.succs[u_idx][*pos];
+            *pos += 1;
+            if v < n && !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(u_idx);
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let mut rpo_idx = vec![usize::MAX; n];
+    for (order, &bb) in rpo.iter().enumerate() {
+        rpo_idx[bb] = order;
+    }
+
+    // Reachable deduplicated predecessor lists.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &u in &rpo {
+        for &v in &input.succs[u] {
+            if v < n && visited[v] && !preds[v].contains(&u) {
+                preds[v].push(u);
+            }
+        }
+    }
+
+    let mut alloc_ver = || {
+        let v = *next_temp;
+        *next_temp += 1;
+        v
+    };
+
+    // 2. Per eligible local: insert phi merge versions at multi-pred / back-edge
+    //    blocks, simulate RPO defs, and wire phi predecessor copies.
+    for &local in &input.eligible_locals {
+        let mut entry_phi: Vec<Option<u32>> = vec![None; n];
+        for &bb in &rpo {
+            let needs_phi = preds[bb].len() >= 2
+                || preds[bb].iter().any(|&p| rpo_idx[p] >= rpo_idx[bb]);
+            if needs_phi {
+                entry_phi[bb] = Some(alloc_ver());
+            }
+        }
+
+        let mut exit_normal: Vec<Option<u32>> = vec![None; n];
+        let mut exit_unwind: Vec<Option<u32>> = vec![None; n];
+
+        let edge_ver = |p: usize,
+                        succ: usize,
+                        en: &[Option<u32>],
+                        eu: &[Option<u32>]|
+         -> Option<u32> {
+            match input.term_kind[p] {
+                SsaTermKind::Call { normal } => {
+                    if normal == Some(succ) {
+                        en[p]
+                    } else {
+                        eu[p]
+                    }
+                }
+                SsaTermKind::NonCall => en[p],
+            }
+        };
+
+        for &bb in &rpo {
+            let mut cur = if let Some(phi) = entry_phi[bb] {
+                Some(phi)
+            } else if preds[bb].len() == 1 {
+                edge_ver(preds[bb][0], bb, &exit_normal, &exit_unwind)
+            } else {
+                None
+            };
+            if let Some(v) = cur {
+                plan.bb_entry_ver.insert((local, bb as u32), v);
+            }
+            for &(stmt_idx, def_local) in &input.stmt_defs[bb] {
+                if def_local == local {
+                    let v = alloc_ver();
+                    plan.stmt_def_ver.insert((local, bb as u32, stmt_idx), v);
+                    plan.orig_sink_copies.push((local, v));
+                    cur = Some(v);
+                }
+            }
+            let pre_term = cur;
+            if input.term_defs[bb] == Some(local) {
+                let v = alloc_ver();
+                plan.term_def_ver.insert((local, bb as u32), v);
+                plan.orig_sink_copies.push((local, v));
+                exit_normal[bb] = Some(v);
+                exit_unwind[bb] = pre_term;
+            } else {
+                exit_normal[bb] = pre_term;
+                exit_unwind[bb] = pre_term;
+            }
+        }
+
+        for &bb in &rpo {
+            let Some(phi) = entry_phi[bb] else {
+                continue;
+            };
+            for &p in &preds[bb] {
+                if let Some(src_v) = edge_ver(p, bb, &exit_normal, &exit_unwind)
+                    && src_v != phi
+                {
+                    plan.phi_copies.push((phi, src_v));
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+/// Discover non-param, non-address-taken single-definition `usize` constant
+/// locals (`< CONST_INDEX_CAP`) so fixed-size array MIR indexing (`arr[_idx]`
+/// where `_idx = const 0usize`) resolves to `ProjKind::ConstIndex(k)`.
+fn compute_const_usize_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+) -> FxHashMap<rustc_middle::mir::Local, u32> {
+    let arg_count = body.arg_count;
+    let mut def_count: FxHashMap<rustc_middle::mir::Local, u32> = FxHashMap::default();
+    let mut const_val: FxHashMap<rustc_middle::mir::Local, u32> = FxHashMap::default();
+    let mut disqualified: FxHashSet<rustc_middle::mir::Local> = FxHashSet::default();
+
+    for bb_data in body.basic_blocks.iter() {
+        for stmt in &bb_data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (place, rvalue) = &**assign;
+                if place.local.as_usize() > arg_count {
+                    *def_count.entry(place.local).or_insert(0) += 1;
+                    if !place.projection.is_empty() {
+                        disqualified.insert(place.local);
+                    } else if let Rvalue::Use(Operand::Constant(c), _) = rvalue
+                        && matches!(c.ty().kind(), ty::TyKind::Uint(ty::UintTy::Usize))
+                        && !c.const_.has_non_region_param()
+                        && let Some(val) = c.const_.try_eval_target_usize(tcx, typing_env)
+                        && val < CONST_INDEX_CAP as u64
+                    {
+                        const_val.insert(place.local, val as u32);
+                    }
+                }
+                if let Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) = rvalue {
+                    disqualified.insert(src.local);
+                }
+            }
+        }
+        match &bb_data.terminator.kind {
+            TerminatorKind::Call { destination, .. } => {
+                *def_count.entry(destination.local).or_insert(0) += 1;
+                disqualified.insert(destination.local);
+            }
+            TerminatorKind::Yield { resume_arg, .. } => {
+                *def_count.entry(resume_arg.local).or_insert(0) += 1;
+                disqualified.insert(resume_arg.local);
+            }
+            TerminatorKind::InlineAsm { operands, .. } => {
+                for op in operands {
+                    match op {
+                        rustc_middle::mir::InlineAsmOperand::Out { place: Some(p), .. }
+                        | rustc_middle::mir::InlineAsmOperand::InOut {
+                            out_place: Some(p),
+                            ..
+                        } => {
+                            disqualified.insert(p.local);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    const_val
+        .into_iter()
+        .filter(|(local, _)| !disqualified.contains(local) && def_count.get(local) == Some(&1))
+        .collect()
+}
+
+/// Build an intra-procedural [`SsaPlan`] for non-param, non-address-taken
+/// `Ref`/`RawPtr` locals that have `>= 2` whole-local definitions in `body`.
+fn build_mir_ssa_plan<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    caller: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    next_temp: &mut u32,
+) -> SsaPlan {
+    let arg_count = body.arg_count;
+    let mut candidates: FxHashSet<u32> = FxHashSet::default();
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        if local.as_usize() <= arg_count {
+            continue;
+        }
+        let ty = crate::util::safe_instantiate_mir_ty(tcx, caller, typing_env, decl.ty);
+        if matches!(ty.kind(), ty::TyKind::Ref(..) | ty::TyKind::RawPtr(..)) {
+            candidates.insert(local.as_u32());
+        }
+    }
+    if candidates.is_empty() {
+        return SsaPlan::default();
+    }
+
+    let n = body.basic_blocks.len();
+    let mut def_count: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut addr_taken: FxHashSet<u32> = FxHashSet::default();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut term_kind: Vec<SsaTermKind> = vec![SsaTermKind::NonCall; n];
+    let mut stmt_defs: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+    let mut term_defs: Vec<Option<u32>> = vec![None; n];
+
+    for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
+        let u = bb.index();
+        for tgt in bb_data.terminator.successors() {
+            if tgt.index() < n {
+                succs[u].push(tgt.index());
+            }
+        }
+        for (stmt_idx, stmt) in bb_data.statements.iter().enumerate() {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (place, rvalue) = &**assign;
+                let lhs_id = place.local.as_u32();
+                if candidates.contains(&lhs_id) {
+                    if place.projection.is_empty() {
+                        *def_count.entry(lhs_id).or_insert(0) += 1;
+                        stmt_defs[u].push((stmt_idx, lhs_id));
+                    } else if place.projection.first() != Some(&ProjectionElem::Deref) {
+                        addr_taken.insert(lhs_id);
+                    }
+                }
+                // Distinguish `&r` (address-taken stack slot -> exclude) from
+                // `&(*r)` / `&(*r).f` reborrow (first projection is `Deref` -> read-only).
+                if let Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) = rvalue {
+                    let src_id = src.local.as_u32();
+                    if candidates.contains(&src_id)
+                        && src.projection.first() != Some(&ProjectionElem::Deref)
+                    {
+                        addr_taken.insert(src_id);
+                    }
+                }
+            }
+        }
+        match &bb_data.terminator.kind {
+            TerminatorKind::Call {
+                destination,
+                target,
+                ..
+            } => {
+                term_kind[u] = SsaTermKind::Call {
+                    normal: target.map(|t| t.index()),
+                };
+                let dst_id = destination.local.as_u32();
+                if candidates.contains(&dst_id) {
+                    if destination.projection.is_empty() {
+                        *def_count.entry(dst_id).or_insert(0) += 1;
+                        term_defs[u] = Some(dst_id);
+                    } else if destination.projection.first() != Some(&ProjectionElem::Deref) {
+                        addr_taken.insert(dst_id);
+                    }
+                }
+            }
+            TerminatorKind::Yield { resume_arg, .. } => {
+                addr_taken.insert(resume_arg.local.as_u32());
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let pid = place.local.as_u32();
+                if candidates.contains(&pid) && place.projection.is_empty() {
+                    addr_taken.insert(pid);
+                }
+            }
+            TerminatorKind::InlineAsm { operands, .. } => {
+                for op in operands {
+                    match op {
+                        rustc_middle::mir::InlineAsmOperand::Out { place: Some(p), .. }
+                        | rustc_middle::mir::InlineAsmOperand::InOut {
+                            out_place: Some(p),
+                            ..
+                        } => {
+                            addr_taken.insert(p.local.as_u32());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut eligible_locals: Vec<u32> = def_count
+        .into_iter()
+        .filter_map(|(l, cnt)| (cnt >= 2 && !addr_taken.contains(&l)).then_some(l))
+        .collect();
+    if eligible_locals.is_empty() {
+        return SsaPlan::default();
+    }
+    eligible_locals.sort_unstable();
+
+    let input = SsaCfgInput {
+        num_bbs: n,
+        succs,
+        term_kind,
+        eligible_locals,
+        stmt_defs,
+        term_defs,
+    };
+    compute_ssa_cfg_plan(&input, next_temp)
 }
 
 pub(crate) fn compute_mir_loop_bbs<'tcx>(body: &Body<'tcx>) -> FxHashSet<u32> {
@@ -425,6 +848,10 @@ struct ConstraintBuilder<'a, 'tcx> {
     model_cache: &'a mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &'a mut FxHashMap<DefId, Rc<str>>,
     unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    /// Single-def constant `usize` locals (`< CONST_INDEX_CAP`) for fixed-array indexing.
+    const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
+    /// Active SSA version per eligible `Ref`/`RawPtr` local at the current program point.
+    cur_ssa: FxHashMap<u32, u32>,
     /// Call sites awaiting interprocedural resolution by the driver.
     pending: Vec<PendingCall<'tcx>>,
     /// Monotonic counter giving each call site a distinct fresh heap object.
@@ -437,9 +864,11 @@ struct ConstraintBuilder<'a, 'tcx> {
 
 impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     /// Convert a rustc MIR projection into the rustc-free [`ProjKind`] slice the
-    /// place walk consumes. Index / ConstantIndex / Subslice / Downcast /
-    /// OpaqueCast etc. collapse into a single `Index` (sound over-approximation).
-    /// Extend an interned field path by the elements of another leaf path.
+    /// place walk consumes. Fixed-size arrays qualifying under the shared
+    /// `const_indexable_array_len` predicate use `ConstIndex(k)` for constant
+    /// offsets; slices, larger/high-fanout arrays, and dynamic indices use
+    /// `Index` (which soundly intersects `ConstIndex` children in the solver).
+    /// `Subslice` preserves slice dimensionality and is a projection no-op.
     fn extend_path_with(&mut self, base: FieldPath, suffix: FieldPath) -> FieldPath {
         let elems: Vec<ProjElem> = self.arena.path(suffix).to_vec();
         let mut p = base;
@@ -449,15 +878,71 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         p
     }
 
+    /// Resolve the active SSA version for reading `local` at the current program point.
+    #[inline]
+    fn read_local(&self, local: u32) -> u32 {
+        self.cur_ssa.get(&local).copied().unwrap_or(local)
+    }
+
     fn place_proj_kinds(&self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
         let mut out: SmallVec<[ProjKind; 4]> = SmallVec::new();
         for (base, elem) in place.iter_projections() {
             match elem {
                 ProjectionElem::Field(f, _) => out.push(ProjKind::Field(f.as_u32())),
                 ProjectionElem::Deref => out.push(ProjKind::Deref),
-                ProjectionElem::Index(_)
-                | ProjectionElem::ConstantIndex { .. }
-                | ProjectionElem::Subslice { .. } => out.push(ProjKind::Index),
+                ProjectionElem::Index(idx_local) => {
+                    let base_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        base.ty(self.body, self.tcx).ty,
+                    );
+                    // Use the shared `const_indexable_array_len` predicate so
+                    // reads, writes, and `typeutil::flatten` always agree 100%.
+                    if let Some(arr_len) = const_indexable_array_len(
+                        self.tcx,
+                        self.typing_env,
+                        base_ty,
+                        self.expansion_policy,
+                    ) && let Some(&cidx) = self.const_usize_locals.get(&idx_local)
+                        && cidx < arr_len
+                    {
+                        out.push(ProjKind::ConstIndex(cidx));
+                    } else {
+                        out.push(ProjKind::Index);
+                    }
+                }
+                ProjectionElem::ConstantIndex {
+                    offset,
+                    from_end: false,
+                    ..
+                } => {
+                    let base_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        base.ty(self.body, self.tcx).ty,
+                    );
+                    if let Some(arr_len) = const_indexable_array_len(
+                        self.tcx,
+                        self.typing_env,
+                        base_ty,
+                        self.expansion_policy,
+                    ) && offset < arr_len as u64
+                    {
+                        out.push(ProjKind::ConstIndex(offset as u32));
+                    } else {
+                        out.push(ProjKind::Index);
+                    }
+                }
+                ProjectionElem::ConstantIndex { from_end: true, .. } => {
+                    out.push(ProjKind::Index);
+                }
+                // `Subslice` (`&arr[1..]` / `ref rest @ ..`) preserves slice
+                // dimensionality (`[T]` -> `[T]`), so pushing `Index` here would
+                // double-index subsequent `rest[i]` accesses (`[*][*]`). Treat as
+                // no-op; subsequent indexing on `TyKind::Slice` emits a single `Index`.
+                ProjectionElem::Subslice { .. } => {}
                 ProjectionElem::Downcast(_, _) => {
                     if matches!(
                         base.ty(self.body, self.tcx).ty.kind(),
@@ -499,8 +984,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         match op {
             Operand::Move(p) | Operand::Copy(p) => {
                 let proj = self.place_proj_kinds(p);
+                let local = self.read_local(p.local.as_u32());
                 let mut w = self.walk();
-                Some(w.place_value(p.local.as_u32(), &proj))
+                Some(w.place_value(local, &proj))
             }
             Operand::Constant(c) => self
                 .static_ref_global(c.const_)
@@ -660,10 +1146,11 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         });
     }
 
-    /// For aggregate (struct / enum / tuple) assignments, additionally propagate
-    /// each field-path prefix (`y.p ⊇ x.p`, including stores through `&mut` derefs
-    /// such as `*slot = taken`). A plain base `Copy` only carries the base slot's
-    /// points-to set, which silently drops nested pointer fields across moves/stores.
+    /// For aggregate (struct / enum / tuple / fixed-size array) assignments,
+    /// additionally propagate each field-path prefix (`y.p ⊇ x.p`, including
+    /// stores through `&mut` derefs such as `*slot = taken`). A plain base `Copy`
+    /// only carries the base slot's points-to set, which silently drops nested
+    /// pointer fields or array elements across moves/returns/stores.
     fn expand_aggregate_copy(
         &mut self,
         place: &Place<'tcx>,
@@ -672,7 +1159,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         op: &Operand<'tcx>,
     ) {
         let ty = place.ty(self.body, self.tcx).ty;
-        self.expand_aggregate_copy_ty(ty, lhs_proj, lhs_local, op, false);
+        self.expand_aggregate_copy_ty(ty, lhs_proj, lhs_local, op);
     }
 
     fn expand_aggregate_copy_ty(
@@ -681,22 +1168,22 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         lhs_proj: &[ProjKind],
         lhs_local: u32,
         op: &Operand<'tcx>,
-        allow_array: bool,
     ) {
         let Some(src) = op.place() else {
             return;
         };
         let src_proj = self.place_proj_kinds(&src);
-        let src_local = src.local.as_u32();
+        let src_local = self.read_local(src.local.as_u32());
         if src_local == lhs_local && src_proj.as_slice() == lhs_proj {
             return;
         }
         let ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, raw_ty);
         if !matches!(
             ty.kind(),
-            rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
-        ) && !(allow_array && matches!(ty.kind(), rustc_middle::ty::TyKind::Array(..)))
-        {
+            rustc_middle::ty::TyKind::Adt(..)
+                | rustc_middle::ty::TyKind::Tuple(..)
+                | rustc_middle::ty::TyKind::Array(..)
+        ) {
             return;
         }
 
@@ -709,6 +1196,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 .filter_map(|e| match e {
                     ProjKind::Field(f) => Some(ProjElem::Field(*f)),
                     ProjKind::Index => Some(ProjElem::Index),
+                    ProjKind::ConstIndex(i) => Some(ProjElem::ConstIndex(*i)),
                     ProjKind::Deref => None,
                 })
                 .collect()
@@ -728,6 +1216,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 .filter_map(|e| match e {
                     ProjKind::Field(f) => Some(ProjElem::Field(*f)),
                     ProjKind::Index => Some(ProjElem::Index),
+                    ProjKind::ConstIndex(i) => Some(ProjElem::ConstIndex(*i)),
                     ProjKind::Deref => None,
                 })
                 .collect()
@@ -837,9 +1326,19 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         }
     }
 
-    fn process_assignment(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>) {
+    fn process_assignment(
+        &mut self,
+        place: &Place<'tcx>,
+        rvalue: &Rvalue<'tcx>,
+        ssa_def: Option<u32>,
+    ) {
         let lhs_proj = self.place_proj_kinds(place);
-        let lhs_local = place.local.as_u32();
+        let lhs_local = if lhs_proj.is_empty() {
+            ssa_def.unwrap_or(place.local.as_u32())
+        } else {
+            // Projected LHS (e.g. `*r = val` or `(*r).f = val`) reads `r` as a pointer.
+            self.read_local(place.local.as_u32())
+        };
         match rvalue {
             Rvalue::Aggregate(kind, fields) => match &**kind {
                 AggregateKind::Closure(def_id, substs) => {
@@ -872,14 +1371,21 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     }
                 }
                 other => {
-                    self.assign_aggregate(lhs_local, &lhs_proj, other, fields);
+                    let lhs_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        place.ty(self.body, self.tcx).ty,
+                    );
+                    self.assign_aggregate(lhs_local, &lhs_proj, lhs_ty, other, fields);
                 }
             },
             Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) => {
                 let src_addr = {
                     let proj = self.place_proj_kinds(src);
+                    let src_local = self.read_local(src.local.as_u32());
                     let mut w = self.walk();
-                    w.place_addr(src.local.as_u32(), &proj)
+                    w.place_addr(src_local, &proj)
                 };
                 self.store_value(&lhs_proj, lhs_local, src_addr);
             }
@@ -944,7 +1450,45 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     self.store_value(&lhs_proj, lhs_local, v);
                 }
             }
-            Rvalue::Repeat(op, _) | Rvalue::UnaryOp(_, op) => {
+            Rvalue::Repeat(op, _) => {
+                if let Some(v) = self.operand_value(op) {
+                    self.store_value(&lhs_proj, lhs_local, v);
+                    let mut idx_proj: SmallVec<[ProjKind; 4]> = SmallVec::from_slice(&lhs_proj);
+                    idx_proj.push(ProjKind::Index);
+                    self.store_value(&idx_proj, lhs_local, v);
+                    let expand_nested = self
+                        .expansion_policy
+                        .allows_def_for_cir(self.tcx, self.caller.def_id());
+                    if expand_nested && let Some(src) = op.place() {
+                        let elem_ty = src.ty(self.body, self.tcx).ty;
+                        self.expand_aggregate_copy_ty(elem_ty, &idx_proj, lhs_local, op);
+                    }
+                    let lhs_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        place.ty(self.body, self.tcx).ty,
+                    );
+                    if let Some(n) = const_indexable_array_len(
+                        self.tcx,
+                        self.typing_env,
+                        lhs_ty,
+                        self.expansion_policy,
+                    ) {
+                        for i in 0..n {
+                            let mut cproj: SmallVec<[ProjKind; 4]> =
+                                SmallVec::from_slice(&lhs_proj);
+                            cproj.push(ProjKind::ConstIndex(i));
+                            self.store_value(&cproj, lhs_local, v);
+                            if expand_nested && let Some(src) = op.place() {
+                                let elem_ty = src.ty(self.body, self.tcx).ty;
+                                self.expand_aggregate_copy_ty(elem_ty, &cproj, lhs_local, op);
+                            }
+                        }
+                    }
+                }
+            }
+            Rvalue::UnaryOp(_, op) => {
                 if let Some(v) = self.operand_value(op) {
                     self.store_value(&lhs_proj, lhs_local, v);
                 }
@@ -952,8 +1496,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             Rvalue::CopyForDeref(src) | Rvalue::Discriminant(src) => {
                 let v = {
                     let proj = self.place_proj_kinds(src);
+                    let src_local = self.read_local(src.local.as_u32());
                     let mut w = self.walk();
-                    w.place_value(src.local.as_u32(), &proj)
+                    w.place_value(src_local, &proj)
                 };
                 self.store_value(&lhs_proj, lhs_local, v);
             }
@@ -973,27 +1518,38 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         &mut self,
         dst_local: u32,
         lhs_proj: &[ProjKind],
+        lhs_ty: ty::Ty<'tcx>,
         kind: &AggregateKind<'tcx>,
         fields: &rustc_index::IndexVec<rustc_abi::FieldIdx, Operand<'tcx>>,
     ) {
         let expand_nested = self
             .expansion_policy
             .allows_def_for_cir(self.tcx, self.caller.def_id());
-        let is_array = expand_nested && matches!(kind, AggregateKind::Array(_));
+        let is_array = matches!(kind, AggregateKind::Array(_));
+        let const_arr_len = if is_array {
+            const_indexable_array_len(self.tcx, self.typing_env, lhs_ty, self.expansion_policy)
+        } else {
+            None
+        };
         for (i, op) in fields.iter_enumerated() {
             let Some(value) = self.operand_value(op) else {
                 continue;
             };
             let mut proj: SmallVec<[ProjKind; 4]> = SmallVec::from_slice(lhs_proj);
             if is_array {
-                proj.push(ProjKind::Index);
+                let idx = i.as_u32();
+                if const_arr_len.is_some_and(|n| idx < n) {
+                    proj.push(ProjKind::ConstIndex(idx));
+                } else {
+                    proj.push(ProjKind::Index);
+                }
             } else {
                 proj.push(ProjKind::Field(i.as_u32()));
             }
             self.store_value(&proj, dst_local, value);
             if expand_nested && let Some(src) = op.place() {
                 let field_ty = src.ty(self.body, self.tcx).ty;
-                self.expand_aggregate_copy_ty(field_ty, &proj, dst_local, op, true);
+                self.expand_aggregate_copy_ty(field_ty, &proj, dst_local, op);
             }
         }
     }
@@ -1061,7 +1617,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ty);
                 if matches!(
                     ty.kind(),
-                    rustc_middle::ty::TyKind::Adt(..) | rustc_middle::ty::TyKind::Tuple(..)
+                    rustc_middle::ty::TyKind::Adt(..)
+                        | rustc_middle::ty::TyKind::Tuple(..)
+                        | rustc_middle::ty::TyKind::Array(..)
                 ) {
                     let base_proj = self.place_proj_kinds(&place);
                     let has_deref = base_proj.iter().any(|k| matches!(k, ProjKind::Deref));
@@ -1077,6 +1635,11 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                     base_path =
                                         self.arena.extend_path(base_path, ProjElem::Index);
                                 }
+                                ProjKind::ConstIndex(ci) => {
+                                    base_path = self
+                                        .arena
+                                        .extend_path(base_path, ProjElem::ConstIndex(ci));
+                                }
                                 ProjKind::Deref => {}
                             }
                         }
@@ -1089,37 +1652,47 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         self.expansion_policy,
                         self.leaf_cache,
                     );
+                    let mut seen_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
+                    let place_local = self.read_local(place.local.as_u32());
                     for p in paths {
-                        if self.arena.path(p).is_empty() {
-                            continue;
-                        }
-                        let combined = self.extend_path_with(field_path, p);
-                        self.closure_env_paths
-                            .entry(def_id)
-                            .or_default()
-                            .push(combined);
-                        if let Some(dst) = self.arena.project(clo_heap, combined) {
-                            let src = if !has_deref {
-                                let src_path = self.extend_path_with(base_path, p);
-                                self.arena.var_ctx_id(
-                                    self.ctx_id,
-                                    self.func,
-                                    place.local.as_u32(),
-                                    src_path,
-                                )
-                            } else {
-                                let mut full_proj: SmallVec<[ProjKind; 8]> =
-                                    SmallVec::from_slice(&base_proj);
-                                for &pe in self.arena.path(p) {
-                                    match pe {
-                                        ProjElem::Field(f) => full_proj.push(ProjKind::Field(f)),
-                                        ProjElem::Index => full_proj.push(ProjKind::Index),
-                                        ProjElem::Deref => full_proj.push(ProjKind::Deref),
+                        let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                        let mut prefix = empty;
+                        for e in elems {
+                            prefix = self.arena.extend_path(prefix, e);
+                            if !seen_prefixes.insert(prefix) {
+                                continue;
+                            }
+                            let combined = self.extend_path_with(field_path, prefix);
+                            self.closure_env_paths
+                                .entry(def_id)
+                                .or_default()
+                                .push(combined);
+                            if let Some(dst) = self.arena.project(clo_heap, combined) {
+                                let src = if !has_deref {
+                                    let src_path = self.extend_path_with(base_path, prefix);
+                                    self.arena.var_ctx_id(
+                                        self.ctx_id,
+                                        self.func,
+                                        place_local,
+                                        src_path,
+                                    )
+                                } else {
+                                    let mut full_proj: SmallVec<[ProjKind; 8]> =
+                                        SmallVec::from_slice(&base_proj);
+                                    for &pe in self.arena.path(prefix) {
+                                        match pe {
+                                            ProjElem::Field(f) => full_proj.push(ProjKind::Field(f)),
+                                            ProjElem::Index => full_proj.push(ProjKind::Index),
+                                            ProjElem::ConstIndex(ci) => {
+                                                full_proj.push(ProjKind::ConstIndex(ci))
+                                            }
+                                            ProjElem::Deref => full_proj.push(ProjKind::Deref),
+                                        }
                                     }
-                                }
-                                self.walk().place_value(place.local.as_u32(), &full_proj)
-                            };
-                            self.constraints.add(Constraint::Copy { dst, src });
+                                    self.walk().place_value(place_local, &full_proj)
+                                };
+                                self.constraints.add(Constraint::Copy { dst, src });
+                            }
                         }
                     }
                 }
@@ -1178,8 +1751,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 });
             }
             let self_addr = {
+                let place_local = self.read_local(place.local.as_u32());
                 let mut w = self.walk();
-                w.place_addr(place.local.as_u32(), &dtor_proj)
+                w.place_addr(place_local, &dtor_proj)
             };
             self.call_counter += 1;
             let empty = self.arena.empty_path();
@@ -1213,19 +1787,17 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         callee: &Operand<'tcx>,
         args: &[Spanned<Operand<'tcx>>],
         destination: &Place<'tcx>,
+        ssa_def: Option<u32>,
         registry: &ModelRegistry,
     ) {
         let (dest, dest_proj_addr) = {
             let proj = self.place_proj_kinds(destination);
             if proj.is_empty() {
                 let empty = self.arena.empty_path();
+                let dst_local = ssa_def.unwrap_or(destination.local.as_u32());
                 (
-                    self.arena.var_ctx_id(
-                        self.ctx_id,
-                        self.func,
-                        destination.local.as_u32(),
-                        empty,
-                    ),
+                    self.arena
+                        .var_ctx_id(self.ctx_id, self.func, dst_local, empty),
                     None,
                 )
             } else {
@@ -1234,8 +1806,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // back through `addr`, and keep `addr` so `.0` / `.0.1` slots
                 // populated by `Option`/`Result` models are also forwarded.
                 let (addr, temp) = {
+                    let dst_local = self.read_local(destination.local.as_u32());
                     let mut w = self.walk();
-                    let addr = w.place_addr(destination.local.as_u32(), &proj);
+                    let addr = w.place_addr(dst_local, &proj);
                     let temp = w.fresh();
                     (addr, temp)
                 };
@@ -2093,5 +2666,115 @@ mod place_tests {
             builder_temp, interproc_temp,
             "interprocedural temp LocId must never collide with func 0 PlaceWalk temps"
         );
+    }
+
+    #[test]
+    fn ssa_cfg_plan_separates_reassignment_and_merges_branches_loops_and_unwinds() {
+        // CFG:
+        // bb0: r = def0 (stmt 0), call -> normal: bb1, unwind: bb4 (defines r via term_def!)
+        // bb1: branch -> bb2, bb3
+        // bb2: r = def2 (stmt 0) -> bb3
+        // bb3: loop header / join (preds: bb1, bb2, bb3 itself!) -> stmt 0 defines r = def3; loops to bb3
+        // bb4: cleanup block from bb0 call unwind (must see def0, NOT bb0's term_def!)
+        //      and ends with a DIVERGING call (`normal: None`, unwind -> bb5) that defines `r`:
+        // bb5: unwind from diverging call in bb4 (must STILL see def0, NOT bb4's unexecuted term_def!)
+        let mut next_temp = 1_000_000u32;
+        let r_local = 5u32;
+        let input = SsaCfgInput {
+            num_bbs: 6,
+            succs: vec![
+                vec![1, 4], // bb0 -> bb1 (normal), bb4 (unwind)
+                vec![2, 3], // bb1 -> bb2, bb3
+                vec![3],    // bb2 -> bb3
+                vec![3],    // bb3 -> bb3 (self-loop back-edge!)
+                vec![5],    // bb4 -> bb5 (diverging call unwind!)
+                vec![],     // bb5
+            ],
+            term_kind: vec![
+                SsaTermKind::Call { normal: Some(1) },
+                SsaTermKind::NonCall,
+                SsaTermKind::NonCall,
+                SsaTermKind::NonCall,
+                SsaTermKind::Call { normal: None },
+                SsaTermKind::NonCall,
+            ],
+            eligible_locals: vec![r_local],
+            stmt_defs: vec![
+                vec![(0, r_local)], // bb0 stmt 0
+                vec![],
+                vec![(0, r_local)], // bb2 stmt 0
+                vec![(0, r_local)], // bb3 stmt 0
+                vec![],
+                vec![],
+            ],
+            term_defs: vec![Some(r_local), None, None, None, Some(r_local), None],
+        };
+
+        let plan = compute_ssa_cfg_plan(&input, &mut next_temp);
+        let v_bb0_stmt = plan.stmt_def_ver[&(r_local, 0, 0)];
+        let v_bb0_call = plan.term_def_ver[&(r_local, 0)];
+        let v_bb4_div_call = plan.term_def_ver[&(r_local, 4)];
+        let v_bb2_stmt = plan.stmt_def_ver[&(r_local, 2, 0)];
+        let v_bb3_stmt = plan.stmt_def_ver[&(r_local, 3, 0)];
+
+        // bb1 (normal call successor) sees post-call version; bb4 (unwind) AND
+        // bb5 (unwind of diverging call in bb4) BOTH see pre-call `v_bb0_stmt`!
+        assert_eq!(plan.bb_entry_ver[&(r_local, 1)], v_bb0_call);
+        assert_eq!(plan.bb_entry_ver[&(r_local, 4)], v_bb0_stmt);
+        assert_eq!(plan.bb_entry_ver[&(r_local, 5)], v_bb0_stmt);
+        assert_ne!(v_bb4_div_call, v_bb0_stmt);
+        assert_ne!(v_bb0_call, v_bb0_stmt);
+
+        // bb3 (multi-pred join + loop header) receives a phi merged from bb1, bb2, AND bb3!
+        let phi_bb3 = plan.bb_entry_ver[&(r_local, 3)];
+        assert!(plan.phi_copies.contains(&(phi_bb3, v_bb0_call)));
+        assert!(plan.phi_copies.contains(&(phi_bb3, v_bb2_stmt)));
+        assert!(plan.phi_copies.contains(&(phi_bb3, v_bb3_stmt)));
+
+        // Solve constraints to confirm strong update between bb0_stmt and bb0_call,
+        // while bb3 phi and orig_local receive the sound union.
+        let mut arena = LocArena::default();
+        let mut cs = ConstraintSet::default();
+        let empty = arena.empty_path();
+        let h0 = arena.heap(AllocSite { func: 0, bb: 0, idx: 0 }, empty);
+        let h1 = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let h2 = arena.heap(AllocSite { func: 0, bb: 2, idx: 0 }, empty);
+        let h3 = arena.heap(AllocSite { func: 0, bb: 3, idx: 0 }, empty);
+
+        let slot = |a: &mut LocArena, base: u32| a.var(0, base, empty);
+        for &(dst_b, src_b) in &plan.phi_copies {
+            let (d, s) = (slot(&mut arena, dst_b), slot(&mut arena, src_b));
+            cs.add(Constraint::Copy { dst: d, src: s });
+        }
+        for &(orig_b, ver_b) in &plan.orig_sink_copies {
+            let (d, s) = (slot(&mut arena, orig_b), slot(&mut arena, ver_b));
+            cs.add(Constraint::Copy { dst: d, src: s });
+        }
+        let s0 = slot(&mut arena, v_bb0_stmt);
+        let s1 = slot(&mut arena, v_bb0_call);
+        let s2 = slot(&mut arena, v_bb2_stmt);
+        let s3 = slot(&mut arena, v_bb3_stmt);
+        let sphi = slot(&mut arena, phi_bb3);
+        let sorig = slot(&mut arena, r_local);
+        cs.add(Constraint::AddressOf { dst: s0, obj: h0 });
+        cs.add(Constraint::AddressOf { dst: s1, obj: h1 });
+        cs.add(Constraint::AddressOf { dst: s2, obj: h2 });
+        cs.add(Constraint::AddressOf { dst: s3, obj: h3 });
+
+        let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
+        // Strong update: s0 and s1 stay strictly disjoint!
+        assert!(pts.points_to(s0).contains(h0));
+        assert!(!pts.points_to(s0).contains(h1));
+        assert!(pts.points_to(s1).contains(h1));
+        assert!(!pts.points_to(s1).contains(h0));
+        // Join/loop phi soundly merges h1, h2, h3 (and NOT overwritten h0).
+        assert!(!pts.points_to(sphi).contains(h0));
+        assert!(pts.points_to(sphi).contains(h1));
+        assert!(pts.points_to(sphi).contains(h2));
+        assert!(pts.points_to(sphi).contains(h3));
+        // Original local sink soundly holds union of all versions {h0, h1, h2, h3}.
+        for h in [h0, h1, h2, h3] {
+            assert!(pts.points_to(sorig).contains(h));
+        }
     }
 }
