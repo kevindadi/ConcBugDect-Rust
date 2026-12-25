@@ -27,6 +27,23 @@ impl TransId {
     }
 }
 
+/// Distinguishes how a `PN042` (`PlaceRoleKind::UncommittedEffect`) obligation was
+/// derived during lowering so formal model-checked cancel-safety violations stay
+/// clearly separated from syntactic/heuristic pattern lints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UncommittedEffectKind {
+    /// Modeled protocol state left uncommitted across cancellation (e.g., `Barrier::wait`
+    /// arriving on a modeled barrier resource before sibling cancellation).
+    ModeledProtocol,
+    /// Syntactic API marker for a known non-cancel-safe async method (e.g., `AsyncReadExt::read_exact`
+    /// or unresolved barrier arm).
+    SyntacticApiMarker,
+    /// Heuristic reachability check marking any atomic/channel/shared-mem transition that
+    /// can reach a `.await` suspend point inside a cancellable `select!` branch.
+    #[default]
+    HeuristicSideEffect,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaceRoleKind {
     FuncStart(ExecUnitId),
@@ -76,6 +93,8 @@ pub enum PlaceRoleKind {
     UncommittedEffect {
         unit: ExecUnitId,
         site: u32,
+        #[serde(default)]
+        kind: UncommittedEffectKind,
     },
 }
 

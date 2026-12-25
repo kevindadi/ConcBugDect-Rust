@@ -1060,6 +1060,8 @@ impl PTACallbacks {
             p_invariants: usize,
             lp_pruned: usize,
             findings_count: usize,
+            formal_findings_count: usize,
+            static_lint_findings_count: usize,
             cegar_iterations: usize,
             cegar_refined_predicates: usize,
             symbolic_deadlock: Option<String>,
@@ -1110,6 +1112,22 @@ impl PTACallbacks {
                 p_invariants: check_report.map(|r| r.stats.p_invariants_found).unwrap_or(0),
                 lp_pruned: check_report.map(|r| r.stats.lp_pruned_targets).unwrap_or(0),
                 findings_count: check_report.map(|r| r.findings.len()).unwrap_or(0),
+                formal_findings_count: check_report
+                    .map(|r| {
+                        r.findings
+                            .iter()
+                            .filter(|f| f.kind.verification_basis().is_formal())
+                            .count()
+                    })
+                    .unwrap_or(0),
+                static_lint_findings_count: check_report
+                    .map(|r| {
+                        r.findings
+                            .iter()
+                            .filter(|f| !f.kind.verification_basis().is_formal())
+                            .count()
+                    })
+                    .unwrap_or(0),
                 cegar_iterations,
                 cegar_refined_predicates,
                 symbolic_deadlock: check_report

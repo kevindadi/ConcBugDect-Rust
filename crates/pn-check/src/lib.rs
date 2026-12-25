@@ -19,7 +19,7 @@ pub use cegar::find_spurious_predicates;
 pub use ctl::{CtlCheckResult, check_ctl};
 pub use detectors::{
     BlockedUnitSnapshot, CheckConfig, CheckFinding, CheckMode, CheckReport, CheckStats,
-    FindingKind, Severity, SpanLabel, run_checks,
+    FindingKind, Severity, SpanLabel, VerificationBasis, run_checks,
 };
 pub use dsl::{DslParseError, parse_spec, parse_spec_named};
 pub use eval_ctx::{EvalContext, collect_spec_observables};

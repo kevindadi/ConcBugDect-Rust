@@ -4,7 +4,7 @@ use fixedbitset::FixedBitSet;
 use pn_engine::CsrStateGraph;
 use pn_ir::{
     CompiledNet, DiagnosticDb, ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
-    SharedAccessEvent, Spur, TransId,
+    SharedAccessEvent, Spur, TransId, UncommittedEffectKind,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -63,6 +63,7 @@ pub struct CancelSafetyEvent {
     pub cancelled_unit: ExecUnitId,
     pub effect_place: PlaceId,
     pub site: u32,
+    pub effect_kind: UncommittedEffectKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +116,10 @@ impl<'a> EvalContext<'a> {
             FxHashMap::default();
         let mut park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
             FxHashMap::default();
-        let mut uncommitted_effects: FxHashMap<ExecUnitId, Vec<(PlaceId, u32)>> =
-            FxHashMap::default();
+        let mut uncommitted_effects: FxHashMap<
+            ExecUnitId,
+            Vec<(PlaceId, u32, UncommittedEffectKind)>,
+        > = FxHashMap::default();
 
         for p in &net.places {
             match p.role {
@@ -134,11 +137,11 @@ impl<'a> EvalContext<'a> {
                     unit_places.entry(unit).or_default().push(p.id);
                     park_places.entry((unit, res)).or_default().push(p.id);
                 }
-                PlaceRoleKind::UncommittedEffect { unit, site } => {
+                PlaceRoleKind::UncommittedEffect { unit, site, kind } => {
                     uncommitted_effects
                         .entry(unit)
                         .or_default()
-                        .push((p.id, site));
+                        .push((p.id, site, kind));
                 }
                 _ => {}
             }
@@ -331,7 +334,7 @@ impl<'a> EvalContext<'a> {
                         let toks = graph.state_tokens(s);
                         for &cu in cancelled_units {
                             if let Some(places) = uncommitted_effects.get(&cu) {
-                                for &(ep, site) in places {
+                                for &(ep, site, effect_kind) in places {
                                     if toks.get(ep.index()).copied().unwrap_or(0) > 0 {
                                         cancel_safety_events.push(CancelSafetyEvent {
                                             state: s,
@@ -340,6 +343,7 @@ impl<'a> EvalContext<'a> {
                                             cancelled_unit: cu,
                                             effect_place: ep,
                                             site,
+                                            effect_kind,
                                         });
                                     }
                                 }

@@ -2521,7 +2521,11 @@ fn attach_uncommitted_effects_for_unit(
         }
         let eff_p = net.add_place(
             format!("{fn_name}_eff_t{}", tid.0),
-            PlaceRoleKind::UncommittedEffect { unit, site: tid.0 },
+            PlaceRoleKind::UncommittedEffect {
+                unit,
+                site: tid.0,
+                kind: pn_ir::UncommittedEffectKind::HeuristicSideEffect,
+            },
             0,
             Some(1),
             anchor,
@@ -2541,6 +2545,7 @@ fn attach_uncommitted_effects_for_unit(
             PlaceRoleKind::UncommittedEffect {
                 unit,
                 site: arr_t.0,
+                kind: pn_ir::UncommittedEffectKind::ModeledProtocol,
             },
             0,
             Some(1),
@@ -2567,6 +2572,77 @@ fn attach_uncommitted_effects_for_unit(
     }
 }
 
+fn register_multi_guard_held_entry(
+    prog: &CirProgram,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    caller_func_id: u32,
+    unit: ExecUnitId,
+    kind: pn_ir::LockKind,
+    guard_key: AliasKey,
+    receiver_key: AliasKey,
+    anchor: SourceAnchorId,
+) {
+    if res.lock_guard_to_resource.contains_key(&guard_key) {
+        return;
+    }
+    let mut seen_res = FxHashSet::default();
+    let mut cands = Vec::new();
+    for m in res
+        .lock_receiver_lookup
+        .find_matches(&receiver_key, &prog.pts)
+    {
+        if seen_res.insert(m.0) {
+            cands.push(m);
+            if cands.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if !cands.is_empty() {
+        let entry = res
+            .multi_guard_held
+            .entry((caller_func_id, guard_key))
+            .or_default();
+        for (res_id, pool_place, resolved_kind) in cands {
+            if entry.iter().any(|e| e.0 == res_id) {
+                continue;
+            }
+            let eff = if resolved_kind.is_rwlock() {
+                kind
+            } else {
+                resolved_kind
+            };
+            let place_name = if guard_key.func_id == caller_func_id {
+                format!(
+                    "multi_held_u{}_r{}_l{}_{}",
+                    unit.index(),
+                    res_id.index(),
+                    guard_key.local,
+                    guard_key.field.unwrap_or(0)
+                )
+            } else {
+                format!(
+                    "multi_held_u{}_r{}_f{}_l{}_{}",
+                    unit.index(),
+                    res_id.index(),
+                    guard_key.func_id,
+                    guard_key.local,
+                    guard_key.field.unwrap_or(0)
+                )
+            };
+            let held_p = net.add_place(
+                place_name,
+                PlaceRoleKind::HeldGuard { unit, res: res_id },
+                0,
+                Some(1),
+                anchor,
+            );
+            entry.push((res_id, pool_place, held_p, eff));
+        }
+    }
+}
+
 fn prepare_multi_target_held_places(
     prog: &CirProgram,
     net: &mut NetBuilder,
@@ -2585,46 +2661,66 @@ fn prepare_multi_target_held_places(
                     receiver_key,
                     anchor,
                     ..
-                } if !res.lock_guard_to_resource.contains_key(guard_key) => {
-                    let mut seen_res = FxHashSet::default();
-                    let mut cands = Vec::new();
-                    for m in res.lock_receiver_lookup.find_matches(receiver_key, &prog.pts) {
-                        if seen_res.insert(m.0) {
-                            cands.push(m);
-                            if cands.len() >= 8 {
-                                break;
-                            }
-                        }
-                    }
-                    if !cands.is_empty() {
-                        let entry = res
-                            .multi_guard_held
-                            .entry((func.id, *guard_key))
-                            .or_default();
-                        for (res_id, pool_place, resolved_kind) in cands {
-                            if entry.iter().any(|e| e.0 == res_id) {
-                                continue;
-                            }
-                            let eff = if resolved_kind.is_rwlock() {
-                                *kind
-                            } else {
-                                resolved_kind
-                            };
-                            let held_p = net.add_place(
-                                format!(
-                                    "multi_held_u{}_r{}_l{}_{}",
-                                    unit.index(),
-                                    res_id.index(),
-                                    guard_key.local,
-                                    guard_key.field.unwrap_or(0)
-                                ),
-                                PlaceRoleKind::HeldGuard { unit, res: res_id },
-                                0,
-                                Some(1),
-                                *anchor,
-                            );
-                            entry.push((res_id, pool_place, held_p, eff));
-                        }
+                } => {
+                    register_multi_guard_held_entry(
+                        prog,
+                        net,
+                        res,
+                        func.id,
+                        unit,
+                        *kind,
+                        *guard_key,
+                        *receiver_key,
+                        *anchor,
+                    );
+                }
+                CirTerminator::Call { callee_funcs, .. } if callee_funcs.len() == 1 => {
+                    // Summarized `InlineLeaf`/`InlineGraph` helpers are lowered directly
+                    // into the caller's `func.id` and `unit`, so any bridge-key lock they
+                    // acquire must also have its `multi_guard_held` tracker pre-allocated
+                    // under `(caller.id, guard_key)` to avoid falling back to `_inline_noop`
+                    // on `LockRelease` and leaking the lock.
+                    let inlined_acquires: Vec<(pn_ir::LockKind, AliasKey, AliasKey, SourceAnchorId)> =
+                        match res.func_summaries.get(&callee_funcs[0]) {
+                            Some(FuncSummary::InlineLeaf { steps }) => steps
+                                .iter()
+                                .filter_map(|step| match step {
+                                    SummaryStep::LockAcquire {
+                                        kind,
+                                        guard_key,
+                                        receiver_key,
+                                        anchor,
+                                    } => Some((*kind, *guard_key, *receiver_key, *anchor)),
+                                    _ => None,
+                                })
+                                .collect(),
+                            Some(FuncSummary::InlineGraph { nodes, .. }) => nodes
+                                .iter()
+                                .filter_map(|node| match &node.term {
+                                    InlineTerm::LockAcquire {
+                                        kind,
+                                        guard_key,
+                                        receiver_key,
+                                        anchor,
+                                        ..
+                                    } => Some((*kind, *guard_key, *receiver_key, *anchor)),
+                                    _ => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                    for (kind, guard_key, receiver_key, anchor) in inlined_acquires {
+                        register_multi_guard_held_entry(
+                            prog,
+                            net,
+                            res,
+                            func.id,
+                            unit,
+                            kind,
+                            guard_key,
+                            receiver_key,
+                            anchor,
+                        );
                     }
                 }
                 CirTerminator::SemaphoreAcquire {

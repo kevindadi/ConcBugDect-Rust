@@ -19,7 +19,7 @@ pub use db::{
 };
 pub use net::{
     CirTraceTag, CompiledNet, NetArc, NetArcKind, NetBuilder, PlaceId, PlaceMeta, PlaceRoleKind,
-    SemanticAction, SharedAccessEvent, TransId, TransMeta,
+    SemanticAction, SharedAccessEvent, TransId, TransMeta, UncommittedEffectKind,
 };
 pub use warning::{ApproximationWarning, ConfidenceLevel};
 

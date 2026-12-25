@@ -1314,3 +1314,218 @@ fn main() {
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
 }
+
+#[test]
+fn correctness_and_basis_e2e_regression_suite() {
+    let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
+    let path_env = augmented_path();
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_correctness_target");
+    let src_root = std::env::temp_dir().join("conc_bug_dect_correctness_src");
+    let out_root = std::env::temp_dir().join("conc_bug_dect_correctness_out");
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+    std::fs::create_dir_all(&shared_target).expect("create shared target dir");
+    std::fs::create_dir_all(&src_root).expect("create temp src root");
+    std::fs::create_dir_all(&out_root).expect("create temp out root");
+
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "raw-ptr-mut-ref-datarace-bug",
+            "datarace",
+            r#"use std::thread;
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut i32);
+unsafe impl Send for SendPtr {}
+
+fn main() {
+    let mut val = Box::new(0i32);
+    let p = SendPtr(&mut *val as *mut i32);
+    let t1 = thread::spawn(move || {
+        let p = p;
+        unsafe {
+            let r = &mut *p.0;
+            *r = 42;
+        }
+    });
+    let t2 = thread::spawn(move || {
+        let p = p;
+        unsafe {
+            let _v = *p.0;
+        }
+    });
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+        ),
+        (
+            "condvar-notify-one-lost-wakeup-bug",
+            "deadlock",
+            r#"use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let p1 = Arc::clone(&pair);
+    let p2 = Arc::clone(&pair);
+    let t1 = thread::spawn(move || {
+        let (lock, cvar) = &*p1;
+        let guard = lock.lock().unwrap();
+        let _guard = cvar.wait(guard).unwrap();
+    });
+    let t2 = thread::spawn(move || {
+        let (_, cvar) = &*p2;
+        cvar.notify_one();
+    });
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+        ),
+        (
+            "weakmp-mutex-synced-ok",
+            "atomic",
+            r#"use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+struct Shared {
+    mu: Mutex<()>,
+    data: AtomicUsize,
+    flag: AtomicUsize,
+}
+
+fn main() {
+    let s = Arc::new(Shared {
+        mu: Mutex::new(()),
+        data: AtomicUsize::new(0),
+        flag: AtomicUsize::new(0),
+    });
+    let s1 = Arc::clone(&s);
+    let s2 = Arc::clone(&s);
+    let t1 = thread::spawn(move || {
+        let _g = s1.mu.lock().unwrap();
+        s1.data.store(42, Ordering::Relaxed);
+        s1.flag.store(1, Ordering::Relaxed);
+    });
+    let t2 = thread::spawn(move || {
+        let _g = s2.mu.lock().unwrap();
+        let _f = s2.flag.load(Ordering::Relaxed);
+        let _d = s2.data.load(Ordering::Relaxed);
+    });
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+        ),
+        (
+            "weakmp-unsynced-bug",
+            "atomic",
+            r#"use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+struct Shared {
+    data: AtomicUsize,
+    flag: AtomicUsize,
+}
+
+fn main() {
+    let s = Arc::new(Shared {
+        data: AtomicUsize::new(0),
+        flag: AtomicUsize::new(0),
+    });
+    let s1 = Arc::clone(&s);
+    let s2 = Arc::clone(&s);
+    let t1 = thread::spawn(move || {
+        s1.data.store(42, Ordering::Relaxed);
+        s1.flag.store(1, Ordering::Relaxed);
+    });
+    let t2 = thread::spawn(move || {
+        let _f = s2.flag.load(Ordering::Relaxed);
+        let _d = s2.data.load(Ordering::Relaxed);
+    });
+    let _ = t1.join();
+    let _ = t2.join();
+}
+"#,
+        ),
+    ];
+
+    for (name, mode, src) in cases {
+        let crate_dir = write_temp_crate(&src_root, name, "", src);
+        let manifest = crate_dir.join("Cargo.toml");
+        let report_dir = out_root.join(name);
+        std::fs::create_dir_all(&report_dir).expect("create report dir");
+        let pn_flags = format!(
+            "-m {mode} -p {name} --pn-analysis-dir {}",
+            to_forward_slashes(&out_root)
+        );
+        let output = Command::new("cargo")
+            .args(["build", "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .env("RUSTC_WRAPPER", &pn_bin)
+            .env("PN_FLAGS", &pn_flags)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run cargo build for {name}: {e}"));
+        assert!(
+            output.status.success(),
+            "cargo build failed for `{name}`:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report_txt = std::fs::read_to_string(report_dir.join("report.txt"))
+            .unwrap_or_else(|e| panic!("missing report.txt for `{name}`: {e}"));
+        let summary_txt = std::fs::read_to_string(report_dir.join("summary.json"))
+            .unwrap_or_else(|e| panic!("missing summary.json for `{name}`: {e}"));
+        let summary: serde_json::Value =
+            serde_json::from_str(&summary_txt).expect("valid summary.json");
+        let bug_count = parse_bug_count(&report_txt)
+            .unwrap_or_else(|| panic!("missing Bug count for `{name}`:\n{report_txt}"));
+        eprintln!("[correctness] {name:<36} mode={mode:<8} -> Bug count: {bug_count}");
+
+        match name {
+            "raw-ptr-mut-ref-datarace-bug" => {
+                assert!(
+                    bug_count >= 1 && report_txt.contains("PN010"),
+                    "expected PN010 DataRace for `&mut *raw_ptr` write vs read:\n{report_txt}"
+                );
+                assert!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(0) >= 1);
+                assert_eq!(summary["metrics"]["static_lint_findings_count"].as_u64().unwrap_or(99), 0);
+            }
+            "condvar-notify-one-lost-wakeup-bug" => {
+                assert!(
+                    bug_count >= 1
+                        && (report_txt.contains("PN001") || report_txt.contains("PN005")),
+                    "expected PN001/PN005 lost wakeup for ephemeral Condvar::notify_one:\n{report_txt}"
+                );
+                assert!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(0) >= 1);
+            }
+            "weakmp-mutex-synced-ok" => {
+                assert_eq!(
+                    bug_count, 0,
+                    "Mutex-synchronized Relaxed message passing must NOT report WeakMP:\n{report_txt}"
+                );
+            }
+            "weakmp-unsynced-bug" => {
+                assert!(
+                    bug_count >= 1 && report_txt.contains("PN020"),
+                    "Unsynchronized Relaxed message passing must report PN020 WeakMP:\n{report_txt}"
+                );
+                assert!(
+                    report_txt.contains("Basis: static pattern lint"),
+                    "PN020 report must explicitly disclose static pattern lint basis:\n{report_txt}"
+                );
+                assert!(summary["metrics"]["static_lint_findings_count"].as_u64().unwrap_or(0) >= 1);
+                assert_eq!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(99), 0);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+}

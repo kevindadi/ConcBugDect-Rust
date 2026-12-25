@@ -49,30 +49,33 @@ pub fn build_sarif(
     _cfg: &ReportEmitConfig,
 ) -> Result<Sarif, serde_json::Error> {
     let rules = vec![
-        ("PN001", "GlobalDeadlock", "Global deadlock across blocking primitives"),
-        ("PN002", "CycleDeadlock", "Cycle deadlock or spin livelock"),
-        ("PN003", "PartialDeadlock", "Partial deadlock blocking a subset of tasks"),
-        ("PN004", "DoubleLock", "Non-reentrant double lock acquisition"),
-        ("PN005", "LostWakeup", "Lost notification wakeup on Condvar/Notify"),
-        ("PN006", "Starvation", "Unfair lock scheduling starvation"),
-        ("PN010", "DataRace", "Unsynchronized concurrent memory access"),
-        ("PN020", "AtomicityViolation", "Non-atomic interleaved read/write sequence"),
-        ("PN030", "OrderViolation", "Temporal ordering protocol violation"),
-        ("PN040", "SyncLockAcrossAwait", "Blocking sync lock held across .await point"),
-        ("PN041", "ChannelDeadlock", "Channel bounded/closed protocol violation"),
-        ("PN042", "CancelSafetyViolation", "Non-cancel-safe partial mutation dropped by tokio::select!"),
-        ("PN043", "BlockingInAsync", "Synchronous blocking call inside async runtime context"),
-        ("PN044", "ChannelShutdownHang", "Channel receiver hangs waiting for EOF due to leaked Sender clone"),
-        ("PN050", "SpecViolation", "User temporal logic specification violation"),
+        ("PN001", "GlobalDeadlock", "Global deadlock across blocking primitives", "petri_net_model_check"),
+        ("PN002", "CycleDeadlock", "Cycle deadlock or spin livelock", "petri_net_model_check"),
+        ("PN003", "PartialDeadlock", "Partial deadlock blocking a subset of tasks", "petri_net_model_check"),
+        ("PN004", "DoubleLock", "Non-reentrant double lock acquisition", "petri_net_model_check"),
+        ("PN005", "LostWakeup", "Lost notification wakeup on Condvar/Notify", "petri_net_model_check"),
+        ("PN006", "Starvation", "Unfair lock scheduling starvation", "petri_net_model_check"),
+        ("PN010", "DataRace", "Unsynchronized concurrent memory access", "petri_net_model_check"),
+        ("PN020", "AtomicityViolation", "Static trace-pattern lint for interleaved atomic sequences or weak-memory message passing", "static_pattern_lint"),
+        ("PN030", "OrderViolation", "Temporal ordering protocol violation", "petri_net_model_check"),
+        ("PN040", "SyncLockAcrossAwait", "Blocking sync lock held across .await point", "petri_net_model_check"),
+        ("PN041", "ChannelClosedSendOrDeadlock", "Send or blocked send on a closed channel", "petri_net_model_check"),
+        ("PN042", "CancelSafetyViolation", "Non-cancel-safe protocol or heuristic uncommitted effect dropped by tokio::select!", "mixed"),
+        ("PN043", "BlockingInAsync", "Static API pattern lint: synchronous blocking call inside async runtime context", "static_pattern_lint"),
+        ("PN044", "ChannelShutdownHang", "Channel receiver hangs waiting for EOF due to leaked Sender clone", "petri_net_model_check"),
+        ("PN050", "SpecViolation", "User temporal logic specification violation", "petri_net_model_check"),
     ];
 
     let rules_json: Vec<Value> = rules
         .into_iter()
-        .map(|(id, name, desc)| {
+        .map(|(id, name, desc, basis)| {
             json!({
                 "id": id,
                 "name": name,
-                "shortDescription": { "text": desc }
+                "shortDescription": { "text": desc },
+                "properties": {
+                    "verificationBasis": basis
+                }
             })
         })
         .collect();
@@ -132,6 +135,9 @@ pub fn build_sarif(
             "level": severity_to_sarif_level(finding.severity),
             "message": {
                 "text": format!("{} — {}", finding.title, finding.summary)
+            },
+            "properties": {
+                "verificationBasis": finding.kind.verification_basis().as_str()
             }
         });
         if let Value::Object(ref mut map) = res_obj {

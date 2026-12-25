@@ -1236,6 +1236,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                     PlaceRoleKind::UncommittedEffect {
                                         unit: br_unit,
                                         site: bb,
+                                        kind: pn_ir::UncommittedEffectKind::SyntacticApiMarker,
                                     },
                                     0,
                                     Some(1),
@@ -1300,6 +1301,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                         PlaceRoleKind::UncommittedEffect {
                                             unit: br_unit,
                                             site: bb,
+                                            kind: pn_ir::UncommittedEffectKind::ModeledProtocol,
                                         },
                                         0,
                                         Some(1),
@@ -1657,6 +1659,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     PlaceRoleKind::UncommittedEffect {
                         unit: ctx.unit,
                         site: bb,
+                        kind: pn_ir::UncommittedEffectKind::SyntacticApiMarker,
                     },
                     0,
                     Some(1),

@@ -306,11 +306,111 @@ fn sarif_validates_and_html_is_strictly_self_contained() {
     assert_eq!(sarif.runs.len(), 1);
     assert_eq!(sarif.runs[0].results.as_ref().unwrap().len(), 1);
 
+    let sarif_val = serde_json::to_value(&sarif).expect("SARIF value");
+    let rules = sarif_val["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("rules array");
+    let pn041 = rules
+        .iter()
+        .find(|r| r["id"] == "PN041")
+        .expect("PN041 rule present");
+    assert_eq!(pn041["name"], "ChannelClosedSendOrDeadlock");
+    assert_eq!(
+        sarif_val["runs"][0]["results"][0]["properties"]["verificationBasis"],
+        "petri_net_model_check"
+    );
+
     let html = render_html_report(&net, &db, &graph, &report, &refined, &cfg);
     assert!(html.contains("__PN_REPORT_DATA__") == false);
     assert!(html.contains("ConcBugDetector Report"));
+    assert!(html.contains("petri_net_model_check"));
     assert!(
         !html.contains("http://") && !html.contains("https://"),
         "HTML report must not contain external HTTP/HTTPS links"
     );
+}
+
+#[test]
+fn static_lint_findings_disclose_basis_and_all_mode_emits_atomicity_report() {
+    let (net, db, graph, por, mut report) = build_ab_ba_sample();
+    report.findings.push(CheckFinding {
+        kind: FindingKind::BlockingInAsync {
+            unit: pn_ir::ExecUnitId(0),
+            api_name: "std::thread::sleep".to_string(),
+        },
+        severity: Severity::Error,
+        title: "Blocking call `std::thread::sleep` inside async context".to_string(),
+        summary: "Async unit calls std::thread::sleep.".to_string(),
+        hint: "Use tokio::time::sleep.".to_string(),
+        spans: Vec::new(),
+        blocked_units: Vec::new(),
+        trace: None,
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pn_report_basis_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cfg = ReportEmitConfig {
+        crate_name: "basis_demo".to_string(),
+        modes_label: "All".to_string(),
+        output_dir: tmp_dir.clone(),
+        formats: vec![
+            ReportFormat::Text,
+            ReportFormat::Html,
+            ReportFormat::Sarif,
+            ReportFormat::Json,
+        ],
+        emit_stdout_color: false,
+        emit_slice_dots: false,
+    };
+
+    pn_report::emit_all_outputs(&net, &db, &graph, &por, &report, &cfg)
+        .expect("emit_all_outputs must succeed");
+
+    // 1. `-m all` must emit atomicity_report.txt
+    assert!(
+        tmp_dir.join("atomicity_report.txt").is_file(),
+        "modes_label='All' must emit atomicity_report.txt"
+    );
+
+    // 2. Plain text report discloses static pattern lint basis for PN043
+    let report_txt = std::fs::read_to_string(tmp_dir.join("report.txt")).unwrap();
+    assert!(
+        report_txt.contains("Basis: static pattern lint"),
+        "terminal report must disclose static pattern lint basis for PN043:\n{report_txt}"
+    );
+
+    // 3. report.json records separate formal & static-lint counts
+    let json_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp_dir.join("report.json")).unwrap())
+            .unwrap();
+    assert_eq!(json_val["formal_findings_count"], 1);
+    assert_eq!(json_val["static_lint_findings_count"], 1);
+    assert_eq!(
+        json_val["finding_verification_bases"],
+        serde_json::json!(["petri_net_model_check", "static_pattern_lint"])
+    );
+
+    // 4. SARIF tags result 0 as petri_net_model_check and result 1 as static_pattern_lint
+    let sarif_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp_dir.join("report.sarif")).unwrap())
+            .unwrap();
+    assert_eq!(
+        sarif_val["runs"][0]["results"][0]["properties"]["verificationBasis"],
+        "petri_net_model_check"
+    );
+    assert_eq!(
+        sarif_val["runs"][0]["results"][1]["properties"]["verificationBasis"],
+        "static_pattern_lint"
+    );
+
+    // 5. HTML stays offline and includes both basis labels
+    let html = std::fs::read_to_string(tmp_dir.join("report.html")).unwrap();
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(html.contains("Static Lint"));
+    assert!(html.contains("Formal PN"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

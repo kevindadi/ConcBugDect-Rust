@@ -120,11 +120,14 @@ pub fn render_html_report_with_slices(
         let finding_net = slice_nets.get(idx).unwrap_or(net);
         let net_slice = build_net_slice_json(finding_net, trace);
 
+        let basis = f.kind.verification_basis();
         incidents_json.push(json!({
             "index": idx + 1,
             "code": f.kind.code(),
             "category": f.kind.category(),
             "severity": format!("{:?}", f.severity),
+            "verificationBasis": basis.as_str(),
+            "verificationBasisLabel": basis.short_label(),
             "title": f.title,
             "summary": f.summary,
             "hint": f.hint,
@@ -136,6 +139,13 @@ pub fn render_html_report_with_slices(
             "netSlice": net_slice
         }));
     }
+
+    let formal_findings = report
+        .findings
+        .iter()
+        .filter(|f| f.kind.verification_basis().is_formal())
+        .count();
+    let static_lint_findings = report.findings.len().saturating_sub(formal_findings);
 
     let (st_places, st_trans, st_states, st_edges, st_trunc) = match override_stats {
         Some(agg) => (agg.places, agg.transitions, agg.states, agg.edges, agg.truncated),
@@ -152,6 +162,8 @@ pub fn render_html_report_with_slices(
         "crateName": cfg.crate_name,
         "modes": cfg.modes_label,
         "bugCount": report.findings.len(),
+        "formalFindingsCount": formal_findings,
+        "staticLintFindingsCount": static_lint_findings,
         "confidence": format!("{:?}", db.confidence()),
         "stats": {
             "places": st_places,
@@ -317,6 +329,9 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; }
   .badge-err { background: rgba(248,113,113,.15); color: var(--danger); border: 1px solid var(--danger); }
   .badge-ok { background: rgba(74,222,128,.15); color: var(--ok); border: 1px solid var(--ok); }
+  .basis-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; margin-left: 6px; vertical-align: middle; }
+  .basis-formal { background: rgba(56,189,248,.14); color: var(--accent); border: 1px solid rgba(56,189,248,.45); }
+  .basis-lint { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid rgba(251,191,36,.55); }
   .layout { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 68px); }
   .sidebar { border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; background: var(--panel-2); }
   .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
@@ -367,8 +382,13 @@ function init() {
   const st = DATA.stats || {};
   const badgeClass = DATA.bugCount > 0 ? "badge-err" : "badge-ok";
   const badgeTxt = DATA.bugCount > 0 ? DATA.bugCount + " Bug(s) Found" : "0 Bugs (OK)";
+  const basisSummary = DATA.bugCount > 0
+    ? `<span class="metric"><strong>${DATA.formalFindingsCount||0}</strong>formal PN</span>` +
+      `<span class="metric"><strong>${DATA.staticLintFindingsCount||0}</strong>static lint</span>`
+    : "";
   document.getElementById("metrics-bar").innerHTML =
     `<span class="badge ${badgeClass}">${badgeTxt}</span>` +
+    basisSummary +
     `<span class="metric"><strong>${st.states||0}</strong>states</span>` +
     `<span class="metric"><strong>${st.edges||0}</strong>edges</span>` +
     `<span class="metric"><strong>${st.pInvariants||0}</strong>P-invariants</span>` +
@@ -394,12 +414,14 @@ function renderSidebar() {
     sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${DATA.stats.states||0} reachable states.</p></div>`;
     return;
   }
-  sb.innerHTML = DATA.incidents.map((inc, i) =>
-    `<div class="incident-item ${i===selectedIdx?'active':''}" onclick="selectIncident(${i})">` +
-    `<div class="incident-code">#${inc.index} · ${esc(inc.code)} (${esc(inc.category)})</div>` +
-    `<div style="font-size:13px;font-weight:600;margin-top:4px">${esc(inc.title)}</div>` +
-    `</div>`
-  ).join("");
+  sb.innerHTML = DATA.incidents.map((inc, i) => {
+    const bCls = inc.verificationBasis === "static_pattern_lint" ? "basis-lint" : "basis-formal";
+    const bLbl = inc.verificationBasisLabel || "Formal PN";
+    return `<div class="incident-item ${i===selectedIdx?'active':''}" onclick="selectIncident(${i})">` +
+      `<div class="incident-code">#${inc.index} · ${esc(inc.code)} (${esc(inc.category)})<span class="basis-pill ${bCls}">${esc(bLbl)}</span></div>` +
+      `<div style="font-size:13px;font-weight:600;margin-top:4px">${esc(inc.title)}</div>` +
+      `</div>`;
+  }).join("");
 }
 
 function selectIncident(i) {
@@ -477,9 +499,11 @@ function renderMain() {
     `<td>${st.stepNo}${st.isLoopEntry?' ↻':st.contextSwitch?' ⚡':''}</td>` +
     `<td>${esc(st.unitName)}</td><td>${esc(st.description)}</td><td><code>${esc(st.loc)}</code></td></tr>`
   ).join("");
+  const bCls = inc.verificationBasis === "static_pattern_lint" ? "basis-lint" : "basis-formal";
+  const bLbl = inc.verificationBasisLabel || "Formal PN";
   main.innerHTML =
     `<div class="card">` +
-    `<div class="incident-code">${esc(inc.code)} · ${esc(inc.severity)}</div>` +
+    `<div class="incident-code">${esc(inc.code)} · ${esc(inc.severity)}<span class="basis-pill ${bCls}">${esc(bLbl)}</span></div>` +
     `<h3 style="margin:6px 0">${esc(inc.title)}</h3>` +
     `<p style="margin:6px 0;color:var(--muted)">${esc(inc.summary)}</p>` +
     `<div style="font-size:13px;color:var(--ok)">Hint: ${esc(inc.hint)}</div>` +

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write as _;
 
 use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
-use pn_check::{CheckFinding, CheckReport, Severity};
+use pn_check::{CheckFinding, CheckReport, Severity, VerificationBasis};
 use pn_ir::{CompiledNet, DiagnosticDb, FileId, SourceAnchorId};
 use rustc_hash::FxHashMap;
 
@@ -180,6 +180,13 @@ pub fn render_finding_text(
         if !finding.hint.is_empty() {
             let _ = writeln!(out, "  help: {}", finding.hint);
         }
+    }
+
+    if finding.kind.verification_basis() == VerificationBasis::StaticPatternLint {
+        let _ = writeln!(
+            out,
+            "  Basis: static pattern lint (heuristic/syntactic check; not a formal Petri-net proof)"
+        );
     }
 
     // Render Wait-For Cycle / Blocked Units if present

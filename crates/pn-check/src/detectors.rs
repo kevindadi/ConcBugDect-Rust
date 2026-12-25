@@ -5,7 +5,7 @@ use fixedbitset::FixedBitSet;
 use pn_engine::CsrStateGraph;
 use pn_ir::{
     CompiledNet, DiagnosticDb, ExecUnitId, PlaceRoleKind, ResourceId, SemanticAction,
-    SourceAnchorId, TransId,
+    SourceAnchorId, TransId, UncommittedEffectKind,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -69,6 +69,38 @@ pub enum Severity {
     Info,
 }
 
+/// Distinguishes formal Petri-net state-space / temporal model-checking findings
+/// from lightweight syntactic or heuristic pattern lints layered over traces/APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VerificationBasis {
+    /// Verified by formal Petri-net reachability, CTL/LTL/ptLTL, co-enabled transitions,
+    /// or modeled protocol invariants.
+    PetriNetModelCheck,
+    /// Detected by a lightweight static pattern lint (API allowlist, SC trace-pattern
+    /// heuristic, or syntactic cancel-safety marker) rather than a complete formal proof.
+    StaticPatternLint,
+}
+
+impl VerificationBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PetriNetModelCheck => "petri_net_model_check",
+            Self::StaticPatternLint => "static_pattern_lint",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PetriNetModelCheck => "Formal PN",
+            Self::StaticPatternLint => "Static Lint",
+        }
+    }
+
+    pub fn is_formal(self) -> bool {
+        matches!(self, Self::PetriNetModelCheck)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FindingKind {
     GlobalDeadlock,
@@ -105,6 +137,8 @@ pub enum FindingKind {
     CancelSafetyViolation {
         unit: ExecUnitId,
         site: u32,
+        #[serde(default)]
+        effect_kind: UncommittedEffectKind,
     },
     BlockingInAsync {
         unit: ExecUnitId,
@@ -156,6 +190,36 @@ impl FindingKind {
             Self::BlockingInAsync { .. } => "PN043",
             Self::ChannelShutdownHang { .. } => "PN044",
             Self::SpecViolation { .. } => "PN050",
+        }
+    }
+
+    pub fn verification_basis(&self) -> VerificationBasis {
+        match self {
+            Self::BlockingInAsync { .. } | Self::AtomicityViolation { .. } => {
+                VerificationBasis::StaticPatternLint
+            }
+            Self::CancelSafetyViolation {
+                effect_kind: UncommittedEffectKind::ModeledProtocol,
+                ..
+            } => VerificationBasis::PetriNetModelCheck,
+            Self::CancelSafetyViolation {
+                effect_kind:
+                    UncommittedEffectKind::SyntacticApiMarker
+                    | UncommittedEffectKind::HeuristicSideEffect,
+                ..
+            } => VerificationBasis::StaticPatternLint,
+            Self::GlobalDeadlock
+            | Self::CycleDeadlock
+            | Self::PartialDeadlock { .. }
+            | Self::DoubleLock { .. }
+            | Self::LostWakeup { .. }
+            | Self::Starvation { .. }
+            | Self::DataRace { .. }
+            | Self::OrderViolation { .. }
+            | Self::SyncLockAcrossAwait { .. }
+            | Self::ChannelClosedSendOrDeadlock { .. }
+            | Self::ChannelShutdownHang { .. }
+            | Self::SpecViolation { .. } => VerificationBasis::PetriNetModelCheck,
         }
     }
 }
@@ -576,6 +640,143 @@ fn detect_double_locks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
     out
 }
 
+/// Sound backward structural dependency cone check for `state_limit` truncation.
+///
+/// Returns `true` iff from `fail_s` the explored state graph can reach a truncated
+/// frontier state where at least one transition in the backward causal cone of
+/// `wait_places` is enabled in the net marking yet was dropped from `out_edges`.
+///
+/// Because transitions outside the cone can never add tokens to any `Input`/`Read`/
+/// `BroadcastTo` source place of a cone transition nor remove tokens from any
+/// `Inhibitor` place of a cone transition, if this returns `false` then NO omitted
+/// path in the untruncated net can ever empty `wait_places`.
+fn can_truncation_hide_escape(
+    ctx: &EvalContext<'_>,
+    fail_s: u32,
+    wait_places: &[pn_ir::PlaceId],
+) -> bool {
+    if !ctx.graph.truncated || ctx.graph.truncated_states.is_empty() || wait_places.is_empty() {
+        return false;
+    }
+
+    let n_places = ctx.net.places.len();
+    let n_trans = ctx.net.transitions.len();
+
+    // Precompute per-place producers (can increase tokens) and consumers (can decrease tokens).
+    let mut increasers: Vec<Vec<TransId>> = vec![Vec::new(); n_places];
+    let mut decreasers: Vec<Vec<TransId>> = vec![Vec::new(); n_places];
+    for t in &ctx.net.transitions {
+        for arc in ctx.net.arcs_of_trans(t.id) {
+            match arc.kind {
+                pn_ir::NetArcKind::Output(_) => {
+                    increasers[arc.place.index()].push(t.id);
+                }
+                pn_ir::NetArcKind::Input(_) | pn_ir::NetArcKind::Reset => {
+                    decreasers[arc.place.index()].push(t.id);
+                }
+                pn_ir::NetArcKind::BroadcastTo(dst) => {
+                    decreasers[arc.place.index()].push(t.id);
+                    increasers[dst.index()].push(t.id);
+                }
+                pn_ir::NetArcKind::Read(_) | pn_ir::NetArcKind::Inhibitor(_) => {}
+            }
+        }
+    }
+
+    // Backward fixpoint over transitions that can causally enable emptying `wait_places`.
+    let mut cone_trans = FixedBitSet::with_capacity(n_trans);
+    let mut worklist: VecDeque<TransId> = VecDeque::new();
+    for &wp in wait_places {
+        for &tid in &decreasers[wp.index()] {
+            if !cone_trans.contains(tid.index()) {
+                cone_trans.insert(tid.index());
+                worklist.push_back(tid);
+            }
+        }
+    }
+    if worklist.is_empty() {
+        // No transition in the entire net can ever empty `wait_places`.
+        return false;
+    }
+
+    while let Some(tid) = worklist.pop_front() {
+        for arc in ctx.net.arcs_of_trans(tid) {
+            match arc.kind {
+                pn_ir::NetArcKind::Input(_)
+                | pn_ir::NetArcKind::Read(_)
+                | pn_ir::NetArcKind::BroadcastTo(_) => {
+                    for &dep in &increasers[arc.place.index()] {
+                        if !cone_trans.contains(dep.index()) {
+                            cone_trans.insert(dep.index());
+                            worklist.push_back(dep);
+                        }
+                    }
+                }
+                pn_ir::NetArcKind::Inhibitor(_) => {
+                    for &dep in &decreasers[arc.place.index()] {
+                        if !cone_trans.contains(dep.index()) {
+                            cone_trans.insert(dep.index());
+                            worklist.push_back(dep);
+                        }
+                    }
+                }
+                pn_ir::NetArcKind::Output(_) | pn_ir::NetArcKind::Reset => {}
+            }
+        }
+    }
+
+    let cone_list: Vec<TransId> = cone_trans.ones().map(|i| TransId(i as u32)).collect();
+    let mut seen = FixedBitSet::with_capacity(ctx.num_states);
+    let mut q = VecDeque::new();
+    if (fail_s as usize) < ctx.num_states {
+        seen.insert(fail_s as usize);
+        q.push_back(fail_s);
+    }
+    let mut buf = vec![0u16; ctx.graph.layout.num_places];
+
+    while let Some(cur) = q.pop_front() {
+        if ctx.graph.is_truncated_frontier(cur) {
+            ctx.graph.states[cur as usize].unpack_into(&ctx.graph.layout, &mut buf);
+            for &tid in &cone_list {
+                if is_trans_enabled_at_marking(ctx.net, &buf, tid)
+                    && !ctx.graph.out_edges(cur).any(|(_, out_t)| out_t == tid)
+                {
+                    return true;
+                }
+            }
+        }
+        for (d, _) in ctx.graph.out_edges(cur) {
+            if (d as usize) < ctx.num_states && !seen.contains(d as usize) {
+                seen.insert(d as usize);
+                q.push_back(d);
+            }
+        }
+    }
+    false
+}
+
+fn is_trans_enabled_at_marking(net: &CompiledNet, marking: &[u16], tid: TransId) -> bool {
+    for arc in net.arcs_of_trans(tid) {
+        let tok = marking.get(arc.place.index()).copied().unwrap_or(0);
+        match arc.kind {
+            pn_ir::NetArcKind::Input(w) | pn_ir::NetArcKind::Read(w) => {
+                if tok < w {
+                    return false;
+                }
+            }
+            pn_ir::NetArcKind::Inhibitor(w) => {
+                if tok >= w {
+                    return false;
+                }
+            }
+            pn_ir::NetArcKind::Output(_)
+            | pn_ir::NetArcKind::Reset
+            | pn_ir::NetArcKind::BroadcastTo(_) => {}
+        }
+    }
+    true
+}
+
 fn detect_partial_deadlocks(
     ctx: &EvalContext<'_>,
     pruner: Option<&StateEquationPruner<'_>>,
@@ -618,10 +819,20 @@ fn detect_partial_deadlocks(
         )));
         let res_ctl = check_ctl(ctx, &prop, &[]);
         if !res_ctl.holds {
-            // Check whether failing state is simply a global deadlock already reported or truncated frontier.
+            // Check whether failing state is simply a global deadlock already reported or
+            // whether truncation dropped a causally relevant escape transition.
             let fail_s = res_ctl.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
+            let wait_places: Vec<pn_ir::PlaceId> = ctx
+                .net
+                .places
+                .iter()
+                .filter(|cand| {
+                    matches!(cand.role, PlaceRoleKind::ContendWait { unit: u, res: r } if u == unit && r == res)
+                })
+                .map(|cand| cand.id)
+                .collect();
             if ctx.graph.deadlock_states.contains(&fail_s)
-                || ctx.graph.can_reach_truncated_frontier(fail_s)
+                || can_truncation_hide_escape(ctx, fail_s, &wait_places)
             {
                 continue;
             }
@@ -710,7 +921,16 @@ fn detect_lost_wakeups(
         let r = check_ctl(ctx, &prop, &[]);
         if !r.holds {
             let fail_s = r.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
-            if ctx.graph.can_reach_truncated_frontier(fail_s) {
+            let wait_places: Vec<pn_ir::PlaceId> = ctx
+                .net
+                .places
+                .iter()
+                .filter(|cand| {
+                    matches!(cand.role, PlaceRoleKind::ParkWait { unit: u, res: r } if u == unit && r == res)
+                })
+                .map(|cand| cand.id)
+                .collect();
+            if can_truncation_hide_escape(ctx, fail_s, &wait_places) {
                 continue;
             }
             let anchor = ctx
@@ -1099,6 +1319,7 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             kind: FindingKind::CancelSafetyViolation {
                 unit: ev.cancelled_unit,
                 site: ev.site,
+                effect_kind: ev.effect_kind,
             },
             severity: Severity::Error,
             title: format!("`tokio::select!` cancellation drops uncommitted effect in {uname}"),
@@ -1373,7 +1594,16 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             let r = check_ctl(ctx, &prop, &[]);
             if !r.holds {
                 let fail_s = r.witness.as_ref().map(|w| w.terminal_state).unwrap_or(0);
-                if ctx.graph.can_reach_truncated_frontier(fail_s) {
+                let wait_places: Vec<pn_ir::PlaceId> = ctx
+                    .net
+                    .places
+                    .iter()
+                    .filter(|cand| {
+                        matches!(cand.role, PlaceRoleKind::ParkWait { unit: u, res: r } if u == unit && r == res)
+                    })
+                    .map(|cand| cand.id)
+                    .collect();
+                if can_truncation_hide_escape(ctx, fail_s, &wait_places) {
                     continue;
                 }
                 let toks = ctx.graph.state_tokens(fail_s);
@@ -1418,66 +1648,84 @@ fn detect_async_hazards(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
 
 fn detect_order_violations(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
     let mut out = Vec::new();
-    // Order Rule 1 (ptLTL): For every lock resource, any `Release` (unlock) must be preceded
-    // historically (`O(...)`) by an `AcquireEnter`/`AcquireTry` on that same resource (`unlock -> O(lock)`).
+    // Order Rule 1 (ptLTL): For every lock resource and every execution unit that
+    // releases it, any `Release` (unlock) by that unit must be preceded historically
+    // (`O(...)`) by an `AcquireEnter`/`AcquireTry` by the *same* unit on that same
+    // resource (`unlock(u, r) -> O(lock(u, r))`). Binding per unit prevents another
+    // thread's prior lock from masking an unmatched unlock in `u`.
     for r in ctx.db.resources() {
         if !r.kind.is_lock() {
             continue;
         }
-        let has_unlock = ctx.net.transitions.iter().any(|t| {
-            matches!(t.action, SemanticAction::Release { res, .. } if res == r.id)
-        });
-        if !has_unlock {
-            continue;
-        }
-        let body = LtlFormula::Implies(
-            Box::new(LtlFormula::Atom(AtomPred::Fired(TransFilter::And(
-                Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
-                Box::new(TransFilter::Verb("unlock".to_string())),
-            )))),
-            Box::new(LtlFormula::O(Box::new(LtlFormula::Atom(AtomPred::Fired(
-                TransFilter::And(
-                    Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
-                    Box::new(TransFilter::Or(
-                        Box::new(TransFilter::Verb("lock".to_string())),
-                        Box::new(TransFilter::Verb("read_lock".to_string())),
+        let mut releasing_units: Vec<ExecUnitId> = ctx
+            .net
+            .transitions
+            .iter()
+            .filter_map(|t| match t.action {
+                SemanticAction::Release { unit, res, .. } if res == r.id => Some(unit),
+                _ => None,
+            })
+            .collect();
+        releasing_units.sort_unstable();
+        releasing_units.dedup();
+
+        for unit in releasing_units {
+            let body = LtlFormula::Implies(
+                Box::new(LtlFormula::Atom(AtomPred::Fired(TransFilter::And(
+                    Box::new(TransFilter::Unit(UnitRef::Id(unit.0))),
+                    Box::new(TransFilter::And(
+                        Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
+                        Box::new(TransFilter::Verb("unlock".to_string())),
                     )),
-                ),
-            ))))),
-        );
-        if let Ok(Some(trace)) = ptltl::check_globally_past(ctx, &body) {
-            let anchor = trace
-                .steps
-                .last()
-                .map(|s| ctx.net.transitions[s.trans.index()].anchor)
-                .unwrap_or(r.decl_anchor);
-            out.push(CheckFinding {
-                kind: FindingKind::OrderViolation {
-                    rule: "unlock_before_lock".to_string(),
-                    res: Some(r.id),
-                },
-                severity: Severity::Error,
-                title: format!(
-                    "Order violation: `{}` released without prior lock",
-                    r.display_name
-                ),
-                summary: format!(
-                    "Execution reaches an unlock/release on `{}` along a path with no prior acquire.",
-                    r.display_name
-                ),
-                hint: "Ensure lock guards follow RAII scoping and aren't unlocked or transferred prematurely.".to_string(),
-                spans: if anchor.is_valid() {
-                    vec![SpanLabel {
-                        anchor,
-                        label: format!("release of `{}` without matching prior acquire", r.display_name),
-                        primary: true,
-                    }]
-                } else {
-                    Vec::new()
-                },
-                blocked_units: Vec::new(),
-                trace: Some(trace),
-            });
+                )))),
+                Box::new(LtlFormula::O(Box::new(LtlFormula::Atom(AtomPred::Fired(
+                    TransFilter::And(
+                        Box::new(TransFilter::Unit(UnitRef::Id(unit.0))),
+                        Box::new(TransFilter::And(
+                            Box::new(TransFilter::Resource(ResRef::Id(r.id.0))),
+                            Box::new(TransFilter::Or(
+                                Box::new(TransFilter::Verb("lock".to_string())),
+                                Box::new(TransFilter::Verb("read_lock".to_string())),
+                            )),
+                        )),
+                    ),
+                ))))),
+            );
+            if let Ok(Some(trace)) = ptltl::check_globally_past(ctx, &body) {
+                let anchor = trace
+                    .steps
+                    .last()
+                    .map(|s| ctx.net.transitions[s.trans.index()].anchor)
+                    .unwrap_or(r.decl_anchor);
+                let uname = unit_label(ctx.db, unit);
+                out.push(CheckFinding {
+                    kind: FindingKind::OrderViolation {
+                        rule: "unlock_before_lock".to_string(),
+                        res: Some(r.id),
+                    },
+                    severity: Severity::Error,
+                    title: format!(
+                        "Order violation: `{}` released by {uname} without prior lock",
+                        r.display_name
+                    ),
+                    summary: format!(
+                        "{uname} reaches an unlock/release on `{}` along a path with no prior acquire by {uname}.",
+                        r.display_name
+                    ),
+                    hint: "Ensure lock guards follow RAII scoping and aren't unlocked or transferred prematurely.".to_string(),
+                    spans: if anchor.is_valid() {
+                        vec![SpanLabel {
+                            anchor,
+                            label: format!("release of `{}` by {uname} without matching prior acquire", r.display_name),
+                            primary: true,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    blocked_units: Vec::new(),
+                    trace: Some(trace),
+                });
+            }
         }
     }
     out
@@ -1941,6 +2189,7 @@ mod tests {
             PlaceRoleKind::UncommittedEffect {
                 unit: u_bad,
                 site: 1,
+                kind: UncommittedEffectKind::HeuristicSideEffect,
             },
             0,
             Some(1),
@@ -2115,6 +2364,13 @@ mod tests {
             Some(1),
             SourceAnchorId::NONE,
         );
+        let p_notifier = b.add_place(
+            "notifier".into(),
+            PlaceRoleKind::Control(u0),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
         let p_done = b.add_place(
             "u0_end".into(),
             PlaceRoleKind::FuncEnd(u0),
@@ -2123,7 +2379,8 @@ mod tests {
             SourceAnchorId::NONE,
         );
 
-        // Two enabled transitions from initial state S0, truncated at state_limit=1.
+        // Enabled transitions from initial state S0 (`t_acq` directly escapes `p_wait_mtx`;
+        // `t_notify` produces `p_cv_sig` enabling `t_wake`), truncated at state_limit=1.
         let t_acq = b.add_transition(
             "acq_mtx".into(),
             Some(u0),
@@ -2137,6 +2394,19 @@ mod tests {
         b.add_input(p_wait_mtx, t_acq, 1);
         b.add_input(p_mtx, t_acq, 1);
         b.add_output(t_acq, p_done, 1);
+
+        let t_notify = b.add_transition(
+            "notify_cv".into(),
+            Some(u0),
+            SemanticAction::Notify {
+                unit: u0,
+                res: cv,
+                notify_all: false,
+            },
+            SourceAnchorId::NONE,
+        );
+        b.add_input(p_notifier, t_notify, 1);
+        b.add_output(t_notify, p_cv_sig, 1);
 
         let t_wake = b.add_transition(
             "wake_cv".into(),
@@ -2172,7 +2442,98 @@ mod tests {
                     | FindingKind::PartialDeadlock { .. }
                     | FindingKind::LostWakeup { .. }
             )),
-            "truncated frontier must suppress PN001/PN003/PN005, got {:?}",
+            "truncated frontier must suppress PN001/PN003/PN005 when causal escapes are dropped, got {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn unrelated_truncated_loop_does_not_suppress_pn003_pn005_or_pn044() {
+        let mut db = DiagnosticDb::new();
+        let f_loop = db.intern("bg_loop");
+        let f_mtx = db.intern("stuck_mtx");
+        let f_cv = db.intern("stuck_cv");
+        let f_rx = db.intern("stuck_rx");
+        let u_loop = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "bg_loop".into(), f_loop, SourceAnchorId::NONE);
+        let u_mtx = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "stuck_mtx".into(), f_mtx, SourceAnchorId::NONE);
+        let u_cv = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "stuck_cv".into(), f_cv, SourceAnchorId::NONE);
+        let u_rx = db.add_exec_unit(pn_ir::ExecUnitKind::AsyncTask, "stuck_rx".into(), f_rx, SourceAnchorId::NONE);
+
+        let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let cv = db.add_resource("cv".into(), None, pn_ir::ResourceKind::Condvar, SourceAnchorId::NONE, 0, 1);
+        let ch = db.add_resource("ch".into(), None, pn_ir::ResourceKind::ChannelUnbounded, SourceAnchorId::NONE, 0, 16);
+
+        let mut b = NetBuilder::new();
+        // Unrelated looping counter that hits state_limit = 4.
+        let p_loop_ctrl = b.add_place("loop_ctrl".into(), PlaceRoleKind::Control(u_loop), 1, Some(1), SourceAnchorId::NONE);
+        let p_loop_cnt = b.add_place("loop_cnt".into(), PlaceRoleKind::Control(u_loop), 0, Some(10), SourceAnchorId::NONE);
+        let t_inc = b.add_transition("loop_inc".into(), Some(u_loop), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_loop_ctrl, t_inc, 1);
+        b.add_output(t_inc, p_loop_ctrl, 1);
+        b.add_output(t_inc, p_loop_cnt, 1);
+
+        // Permanently stuck ContendWait (PN003): mutex pool is 0 with no releaser.
+        let p_wait_mtx = b.add_place("wait_mtx".into(), PlaceRoleKind::ContendWait { unit: u_mtx, res: mtx }, 1, Some(1), SourceAnchorId::NONE);
+        let p_mtx_pool = b.add_place("mtx_pool".into(), PlaceRoleKind::ResourcePool(mtx), 0, Some(1), SourceAnchorId::NONE);
+        let p_mtx_end = b.add_place("mtx_end".into(), PlaceRoleKind::FuncEnd(u_mtx), 0, Some(1), SourceAnchorId::NONE);
+        let t_acq = b.add_transition("acq".into(), Some(u_mtx), SemanticAction::AcquireEnter { unit: u_mtx, res: mtx, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p_wait_mtx, t_acq, 1);
+        b.add_input(p_mtx_pool, t_acq, 1);
+        b.add_output(t_acq, p_mtx_end, 1);
+
+        // Permanently stuck ParkWait on Condvar (PN005): signal is 0 with no notifier.
+        let p_park_cv = b.add_place("park_cv".into(), PlaceRoleKind::ParkWait { unit: u_cv, res: cv }, 1, Some(1), SourceAnchorId::NONE);
+        let p_cv_sig = b.add_place("cv_sig".into(), PlaceRoleKind::ResourcePool(cv), 0, Some(1), SourceAnchorId::NONE);
+        let p_cv_end = b.add_place("cv_end".into(), PlaceRoleKind::FuncEnd(u_cv), 0, Some(1), SourceAnchorId::NONE);
+        let t_wake = b.add_transition("wake_cv".into(), Some(u_cv), SemanticAction::WaitWake { unit: u_cv, res: cv }, SourceAnchorId::NONE);
+        b.add_input(p_park_cv, t_wake, 1);
+        b.add_input(p_cv_sig, t_wake, 1);
+        b.add_output(t_wake, p_cv_end, 1);
+
+        // Permanently stuck Channel receiver with live sender (PN044): no sender/closer transition.
+        let p_park_rx = b.add_place("park_rx".into(), PlaceRoleKind::ParkWait { unit: u_rx, res: ch }, 1, Some(1), SourceAnchorId::NONE);
+        let p_ch_items = b.add_place("ch_items".into(), PlaceRoleKind::ResourcePool(ch), 0, Some(16), SourceAnchorId::NONE);
+        let p_ch_live = b.add_place("ch_live".into(), PlaceRoleKind::ChannelLiveSenders(ch), 1, Some(16), SourceAnchorId::NONE);
+        let p_rx_end = b.add_place("rx_end".into(), PlaceRoleKind::FuncEnd(u_rx), 0, Some(1), SourceAnchorId::NONE);
+        let t_recv = b.add_transition("recv_ch".into(), Some(u_rx), SemanticAction::ChannelRecv { unit: u_rx, res: ch }, SourceAnchorId::NONE);
+        b.add_input(p_park_rx, t_recv, 1);
+        b.add_input(p_ch_items, t_recv, 1);
+        b.add_output(t_recv, p_rx_end, 1);
+        let t_eof = b.add_transition("eof_ch".into(), Some(u_rx), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_park_rx, t_eof, 1);
+        b.add_arc(p_ch_live, t_eof, pn_ir::NetArcKind::Inhibitor(1));
+        b.add_output(t_eof, p_rx_end, 1);
+
+        let net = b.build();
+        let graph = explore(
+            &net,
+            &ExploreConfig {
+                state_limit: Some(4),
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert!(graph.truncated);
+        assert!(graph.can_reach_truncated_frontier(0));
+
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Deadlock, CheckMode::Async],
+            ..CheckConfig::default()
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(
+            report.findings.iter().any(|f| matches!(f.kind, FindingKind::PartialDeadlock { .. })),
+            "unrelated truncated loop must NOT suppress genuine PN003 PartialDeadlock: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| matches!(f.kind, FindingKind::LostWakeup { res, .. } if res == cv)),
+            "unrelated truncated loop must NOT suppress genuine PN005 LostWakeup: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| matches!(f.kind, FindingKind::ChannelShutdownHang { res, .. } if res == ch)),
+            "unrelated truncated loop must NOT suppress genuine PN044 ChannelShutdownHang: {:?}",
             report.findings
         );
     }
@@ -2548,5 +2909,116 @@ mod tests {
             .filter(|f| matches!(f.kind, FindingKind::SyncLockAcrossAwait { .. }))
             .collect();
         assert_eq!(findings.len(), 2, "same anchor should dedup while distinct anchor remains, got {findings:?}");
+    }
+
+    #[test]
+    fn pn030_detects_cross_thread_unlock_without_own_prior_lock() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("holder");
+        let f1 = db.intern("stranger");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "holder".into(), f0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "stranger".into(), f1, SourceAnchorId::NONE);
+        let mtx = db.add_resource("mtx".into(), None, pn_ir::ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        let mut b = NetBuilder::new();
+        let p0_0 = b.add_place("p0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0_1 = b.add_place("p0_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0_end = b.add_place("p0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1_0 = b.add_place("p1_0".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p1_end = b.add_place("p1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p_mtx = b.add_place("mtx".into(), PlaceRoleKind::ResourcePool(mtx), 1, Some(1), SourceAnchorId::NONE);
+
+        // u0 locks mtx, then enables u1, which releases mtx without ever locking it itself!
+        let t_lock = b.add_transition("u0_lock".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: mtx, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p0_0, t_lock, 1);
+        b.add_input(p_mtx, t_lock, 1);
+        b.add_output(t_lock, p0_1, 1);
+        b.add_output(t_lock, p1_0, 1);
+
+        let t_stranger_unlock = b.add_transition("u1_unlock".into(), Some(u1), SemanticAction::Release { unit: u1, res: mtx, is_write: true, is_cleanup: false }, SourceAnchorId::NONE);
+        b.add_input(p1_0, t_stranger_unlock, 1);
+        b.add_output(t_stranger_unlock, p_mtx, 1);
+        b.add_output(t_stranger_unlock, p1_end, 1);
+
+        let t_u0_done = b.add_transition("u0_done".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+        b.add_input(p0_1, t_u0_done, 1);
+        b.add_output(t_u0_done, p0_end, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let cfg = CheckConfig {
+            modes: vec![CheckMode::Order],
+            ..CheckConfig::default()
+        };
+        let report = run_checks(&net, &db, &graph, &cfg);
+        assert!(
+            report.findings.iter().any(|f| matches!(f.kind, FindingKind::OrderViolation { res: Some(r), .. } if r == mtx)),
+            "u0's prior lock must NOT mask u1's unlock-without-lock PN030 violation: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn verification_basis_separates_formal_model_checking_from_static_lints() {
+        assert_eq!(
+            FindingKind::GlobalDeadlock.verification_basis(),
+            VerificationBasis::PetriNetModelCheck
+        );
+        assert_eq!(
+            FindingKind::DataRace {
+                res: ResourceId(0),
+                unit1: ExecUnitId(0),
+                unit2: ExecUnitId(1),
+                access1_is_write: true,
+                access2_is_write: false,
+            }
+            .verification_basis(),
+            VerificationBasis::PetriNetModelCheck
+        );
+        assert_eq!(
+            FindingKind::CancelSafetyViolation {
+                unit: ExecUnitId(0),
+                site: 1,
+                effect_kind: UncommittedEffectKind::ModeledProtocol,
+            }
+            .verification_basis(),
+            VerificationBasis::PetriNetModelCheck
+        );
+        assert_eq!(
+            FindingKind::CancelSafetyViolation {
+                unit: ExecUnitId(0),
+                site: 2,
+                effect_kind: UncommittedEffectKind::SyntacticApiMarker,
+            }
+            .verification_basis(),
+            VerificationBasis::StaticPatternLint
+        );
+        assert_eq!(
+            FindingKind::CancelSafetyViolation {
+                unit: ExecUnitId(0),
+                site: 3,
+                effect_kind: UncommittedEffectKind::HeuristicSideEffect,
+            }
+            .verification_basis(),
+            VerificationBasis::StaticPatternLint
+        );
+        assert_eq!(
+            FindingKind::BlockingInAsync {
+                unit: ExecUnitId(0),
+                api_name: "std::thread::sleep".to_string(),
+            }
+            .verification_basis(),
+            VerificationBasis::StaticPatternLint
+        );
+        assert_eq!(
+            FindingKind::AtomicityViolation {
+                pattern: "AV1".to_string(),
+                res: ResourceId(0),
+                victim: ExecUnitId(0),
+                intruder: ExecUnitId(1),
+            }
+            .verification_basis(),
+            VerificationBasis::StaticPatternLint
+        );
     }
 }

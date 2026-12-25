@@ -81,7 +81,7 @@ pub fn emit_all_outputs_pre_refined(
         if modes_lower.contains("datarace") || modes_lower.contains("all") {
             emit_pair("datarace_report.txt", Some("datarace"), "DataRace")?;
         }
-        if modes_lower.contains("atomic") {
+        if modes_lower.contains("atomic") || modes_lower.contains("all") {
             emit_pair("atomicity_report.txt", Some("atomic"), "AtomicityViolation")?;
         }
         if modes_lower.contains("async") || modes_lower.contains("all") {
@@ -150,10 +150,27 @@ pub fn emit_all_outputs_pre_refined(
     }
 
     if cfg.formats.contains(&ReportFormat::Json) {
+        let formal_findings_count = report
+            .findings
+            .iter()
+            .filter(|f| f.kind.verification_basis().is_formal())
+            .count();
+        let static_lint_findings_count = report
+            .findings
+            .len()
+            .saturating_sub(formal_findings_count);
+        let finding_verification_bases: Vec<&'static str> = report
+            .findings
+            .iter()
+            .map(|f| f.kind.verification_basis().as_str())
+            .collect();
         let json_payload = serde_json::json!({
             "crate_name": cfg.crate_name,
             "modes": cfg.modes_label,
             "bug_count": report.findings.len(),
+            "formal_findings_count": formal_findings_count,
+            "static_lint_findings_count": static_lint_findings_count,
+            "finding_verification_bases": finding_verification_bases,
             "findings": report.findings,
             "refined_traces": refined_traces,
         });
