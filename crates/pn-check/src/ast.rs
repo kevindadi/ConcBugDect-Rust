@@ -1,3 +1,18 @@
+//! Unified temporal-logic and witness-trace Abstract Syntax Tree (AST).
+//!
+//! Defines the shared proposition and formula types consumed across the specification DSL
+//! parser ([`crate::dsl`]), branching-time CTL/Fair-CTL checker ([`crate::ctl`]), linear-time
+//! SE-LTL checker ([`crate::ltl`]), past-time monitor ([`crate::ptltl`]), and built-in
+//! concurrency bug detectors ([`crate::detectors`]):
+//! - [`AtomPred`]: unified state propositions (`Deadlocked`, `AllFinished`, `PlaceCard`,
+//!   `Enabled`, `UnitActive`, `UnitFinished`, `Holds`, `Contends`, `Waiting`, etc.) and
+//!   edge propositions (`Fired`, `Stepped`).
+//! - [`CtlFormula`] / [`LtlFormula`] / [`FairnessConstraint`] / [`SpecFormula`]: branching
+//!   and linear temporal logic formulas with optional Justice (`GF(p)`) and Compassion
+//!   (`GF(trigger) -> GF(response)`) fairness assumptions.
+//! - [`WitnessTrace`] / [`TraceKind`] / [`TraceStep`]: finite counterexample prefixes and
+//!   infinite lasso witnesses (`stem` + repeating `cycle`) returned by all checkers.
+
 use pn_ir::TransId;
 use serde::{Deserialize, Serialize};
 

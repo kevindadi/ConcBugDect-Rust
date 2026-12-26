@@ -1,13 +1,27 @@
 //! Adapter bridging [`PointerAnalysis`] to the compiler frontend (`CallGraph`
-//! fixed-point expansion and on-demand `pn_ir::PointsToIndex` export).
+//! fixed-point expansion and compiler-independent `pn_ir::PointsToIndex` export).
 //!
-//! Only synchronization-primitive and shared-memory [`pn_ir::AliasKey`]s
-//! collected by the frontend are queried and serialized into
-//! [`pn_ir::PointsToIndex`]. Fixed-size arrays with bounded constant indices
-//! (`< CONST_INDEX_CAP`) are distinguished element-sensitively via
-//! `ProjElem::ConstIndex`, while dynamic and slice indices merge into
-//! `ProjElem::Index` and soundly intersect all `ConstIndex` elements on the
-//! same object.
+//! # Architecture & Key Invariants
+//!
+//! - **Two-stage call-graph seeding**: [`PtaAliasAnalysis::build_from_callgraph`]
+//!   seeds entry / zero-in-degree roots first so reachable callees are built
+//!   strictly under real k-CFA call-site contexts before translating detached
+//!   stragglers under `Context::empty()`.
+//! - **Read-only, order-independent export**: [`PtaAliasAnalysis::export_points_to_index`]
+//!   queries only the synchronization-primitive and shared-memory [`pn_ir::AliasKey`]s
+//!   collected by the frontend without mutating `LocArena`.
+//! - **Symmetric lattice-meet wildcard reconciliation**: Equal-length paths
+//!   containing `ProjElem::Index` are reconciled against overlapping siblings on
+//!   the same `CiBase` using their exact lattice meet ([`pta_path_meet`]). This
+//!   ensures multi-dimensional array projections such as `[Index, ConstIndex(0)]`
+//!   and `[ConstIndex(0), Index]` share the meet allocation `[ConstIndex(0),
+//!   ConstIndex(0)]` while keeping disjoint slices (`[Index, ConstIndex(0)]` vs
+//!   `[Index, ConstIndex(1)]`) strictly disjoint (zero false transitivity).
+//! - **Truncated-path & scoped shared-memory reconciliation**: Truncated
+//!   `AliasPath` keys (`AliasProj::Truncated`) inherit deeper overlapping sibling
+//!   objects on the same base (complementing `analysis.rs`'s `LocArena` expansion
+//!   for virtual scalar paths), and `SharedMemAccess` keys additionally receive
+//!   strict descendant `AllocId`s without widening lock/sync-container keys.
 
 extern crate rustc_middle;
 
@@ -287,6 +301,7 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         let mut tparam_intern: HashMap<String, u32> = HashMap::new();
         let mut seen_keys: FxHashSet<AliasKey> = FxHashSet::default();
         let mut exported_records: Vec<(AliasKey, Vec<ExportObjKey>)> = Vec::new();
+        let mut truncated_records: Vec<(AliasKey, Vec<ExportObjKey>)> = Vec::new();
         let mut exported_by_base: FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>> =
             FxHashMap::default();
         let mut exported_seen_obj: FxHashSet<ExportObjKey> = FxHashSet::default();
@@ -359,6 +374,9 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
 
             if is_shared_mem {
                 shared_mem_records.push((ak, obj_vec.clone()));
+            }
+            if truncated {
+                truncated_records.push((ak, obj_vec.clone()));
             }
             if obj_vec
                 .iter()
@@ -434,34 +452,21 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
             }
         }
 
-        // Order-independent reconciliation between wildcard `Index` objects and
-        // `ConstIndex(k)` sibling objects on the same base (covers virtual scalar
-        // array projections that were never interned into `LocArena`).
-        if any_wildcard_obj {
-            for (ak, objs) in &exported_records {
-                let mut extra: Vec<u32> = Vec::new();
-                for obj in objs {
-                    if !obj.path.iter().any(|e| matches!(e, ProjElem::Index)) {
-                        continue;
-                    }
-                    if let Some(siblings) = exported_by_base.get(&obj.base) {
-                        for (sib_path, sib_id) in siblings {
-                            if sib_path.len() == obj.path.len()
-                                && *sib_path != obj.path
-                                && pta_path_wildcard_subsumes(&obj.path, sib_path)
-                            {
-                                extra.push(*sib_id);
-                            }
-                        }
-                    }
-                }
-                if !extra.is_empty() {
-                    let bm = out.points_to.entry(*ak).or_default();
-                    for id in extra {
-                        bm.insert(id);
-                    }
-                }
-            }
+        // Order-independent, symmetric lattice-meet reconciliation between
+        // wildcard `Index` objects and overlapping sibling objects on the same
+        // base (handles both 1D `[Index]` vs `[ConstIndex(k)]` and N-D partial
+        // wildcards `[Index, ConstIndex(0)]` vs `[ConstIndex(0), Index]` without
+        // introducing false transitivity between `[Index, 0]` and `[Index, 1]`),
+        // plus descendant reconciliation for truncated `AliasPath` keys.
+        if any_wildcard_obj || !truncated_records.is_empty() {
+            reconcile_wildcard_and_truncated_bitmaps(
+                &exported_records,
+                &truncated_records,
+                &exported_by_base,
+                &summary_by_base,
+                &mut alloc_intern,
+                &mut out,
+            );
         }
 
         // Scoped prefix-to-descendant `AllocId` propagation strictly for
@@ -536,15 +541,107 @@ fn pta_path_is_overlapping_prefix(prefix: &[ProjElem], full: &[ProjElem]) -> boo
         .all(|(&a, &b)| pta_elem_overlaps(a, b))
 }
 
-fn pta_path_wildcard_subsumes(wild: &[ProjElem], concrete: &[ProjElem]) -> bool {
-    if wild.len() != concrete.len() {
-        return false;
+/// Symmetric lattice meet (most general unifier) of two equal-length access
+/// paths. Returns `None` if lengths differ or any position is disjoint.
+///
+/// For any two overlapping wildcard paths (e.g. `[Index, ConstIndex(0)]` and
+/// `[ConstIndex(0), Index]`), `meet(a, b) == meet(b, a)` yields their exact
+/// overlapping cell `[ConstIndex(0), ConstIndex(0)]`. Using the meet's `AllocId`
+/// guarantees symmetric may-alias without creating false transitivity between
+/// disjoint slices (`[Index, ConstIndex(0)]` vs `[Index, ConstIndex(1)]`).
+fn pta_path_meet(a: &[ProjElem], b: &[ProjElem]) -> Option<SmallVec<[ProjElem; 4]>> {
+    if a.len() != b.len() {
+        return None;
     }
-    wild.iter().zip(concrete.iter()).all(|(&w, &c)| match (w, c) {
-        (a, b) if a == b => true,
-        (ProjElem::Index, ProjElem::ConstIndex(_)) => true,
-        _ => false,
-    })
+    let mut out = SmallVec::with_capacity(a.len());
+    for (&ea, &eb) in a.iter().zip(b.iter()) {
+        let m = match (ea, eb) {
+            (x, y) if x == y => x,
+            (ProjElem::Index, ProjElem::ConstIndex(k))
+            | (ProjElem::ConstIndex(k), ProjElem::Index) => ProjElem::ConstIndex(k),
+            _ => return None,
+        };
+        out.push(m);
+    }
+    Some(out)
+}
+
+fn reconcile_wildcard_and_truncated_bitmaps(
+    exported_records: &[(AliasKey, Vec<ExportObjKey>)],
+    truncated_records: &[(AliasKey, Vec<ExportObjKey>)],
+    exported_by_base: &FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>>,
+    summary_by_base: &FxHashMap<CiBase, Vec<SmallVec<[ProjElem; 4]>>>,
+    alloc_intern: &mut std::collections::HashMap<ExportObjKey, u32>,
+    out: &mut pn_ir::PointsToIndex,
+) {
+    for (ak, objs) in exported_records {
+        let mut extra: Vec<(u32, bool)> = Vec::new();
+        for obj in objs {
+            if !obj.path.iter().any(|e| matches!(e, ProjElem::Index)) {
+                continue;
+            }
+            if let Some(siblings) = exported_by_base.get(&obj.base) {
+                for (sib_path, sib_id) in siblings {
+                    if sib_path.len() != obj.path.len() || *sib_path == obj.path {
+                        continue;
+                    }
+                    let Some(meet_path) = pta_path_meet(&obj.path, sib_path) else {
+                        continue;
+                    };
+                    if meet_path == *sib_path {
+                        extra.push((*sib_id, false));
+                    } else {
+                        let meet_obj = ExportObjKey {
+                            base: obj.base,
+                            path: meet_path,
+                        };
+                        let is_sum = summary_by_base.get(&obj.base).is_some_and(|prefixes| {
+                            prefixes
+                                .iter()
+                                .any(|pre| pta_path_is_overlapping_prefix(pre, &meet_obj.path))
+                        });
+                        let next_id = alloc_intern.len() as u32;
+                        let id = *alloc_intern.entry(meet_obj).or_insert(next_id);
+                        extra.push((id, is_sum));
+                    }
+                }
+            }
+        }
+        if !extra.is_empty() {
+            {
+                let bm = out.points_to.entry(*ak).or_default();
+                for &(id, _) in &extra {
+                    bm.insert(id);
+                }
+            }
+            for (id, is_sum) in extra {
+                if is_sum {
+                    out.mark_summary_alloc(id);
+                }
+            }
+        }
+    }
+
+    for (ak, objs) in truncated_records {
+        let mut extra: Vec<u32> = Vec::new();
+        for obj in objs {
+            if let Some(siblings) = exported_by_base.get(&obj.base) {
+                for (sib_path, sib_id) in siblings {
+                    if sib_path.len() > obj.path.len()
+                        && pta_path_is_overlapping_prefix(&obj.path, sib_path)
+                    {
+                        extra.push(*sib_id);
+                    }
+                }
+            }
+        }
+        if !extra.is_empty() {
+            let bm = out.points_to.entry(*ak).or_default();
+            for id in extra {
+                bm.insert(id);
+            }
+        }
+    }
 }
 
 /// Trace an unresolved `AliasKey` local up to 6 intraprocedural MIR assignment/deref steps
@@ -723,4 +820,182 @@ fn extract_mir_proj_steps<'tcx>(
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roaring::RoaringBitmap;
+    use std::collections::HashMap;
+
+    #[test]
+    fn wildcard_meet_reconciliation_handles_2d_arrays_without_false_transitivity() {
+        let base = CiBase::Var { func: 0, base: 1 };
+        let path_row0: SmallVec<[ProjElem; 4]> =
+            smallvec::smallvec![ProjElem::ConstIndex(0), ProjElem::Index];
+        let path_col0: SmallVec<[ProjElem; 4]> =
+            smallvec::smallvec![ProjElem::Index, ProjElem::ConstIndex(0)];
+        let path_col1: SmallVec<[ProjElem; 4]> =
+            smallvec::smallvec![ProjElem::Index, ProjElem::ConstIndex(1)];
+        let path_cell11: SmallVec<[ProjElem; 4]> =
+            smallvec::smallvec![ProjElem::ConstIndex(1), ProjElem::ConstIndex(1)];
+
+        assert_eq!(
+            pta_path_meet(&path_row0, &path_col0),
+            Some(smallvec::smallvec![ProjElem::ConstIndex(0), ProjElem::ConstIndex(0)])
+        );
+        assert_eq!(
+            pta_path_meet(&path_col0, &path_row0),
+            Some(smallvec::smallvec![ProjElem::ConstIndex(0), ProjElem::ConstIndex(0)])
+        );
+        assert_eq!(pta_path_meet(&path_col0, &path_col1), None);
+
+        let obj_row0 = ExportObjKey { base, path: path_row0.clone() };
+        let obj_col0 = ExportObjKey { base, path: path_col0.clone() };
+        let obj_col1 = ExportObjKey { base, path: path_col1.clone() };
+        let obj_cell11 = ExportObjKey { base, path: path_cell11.clone() };
+
+        let ak_row0 = AliasKey {
+            func_id: 0,
+            local: 1,
+            proj: AliasPath::from_slice(&[AliasProj::ConstIndex(0), AliasProj::Index]),
+            site_bb: None,
+        };
+        let ak_col0 = AliasKey {
+            func_id: 0,
+            local: 1,
+            proj: AliasPath::from_slice(&[AliasProj::Index, AliasProj::ConstIndex(0)]),
+            site_bb: None,
+        };
+        let ak_col1 = AliasKey {
+            func_id: 0,
+            local: 1,
+            proj: AliasPath::from_slice(&[AliasProj::Index, AliasProj::ConstIndex(1)]),
+            site_bb: None,
+        };
+        let ak_cell11 = AliasKey {
+            func_id: 0,
+            local: 1,
+            proj: AliasPath::from_slice(&[AliasProj::ConstIndex(1), AliasProj::ConstIndex(1)]),
+            site_bb: None,
+        };
+
+        let mut alloc_intern: HashMap<ExportObjKey, u32> = HashMap::new();
+        alloc_intern.insert(obj_row0.clone(), 0);
+        alloc_intern.insert(obj_col0.clone(), 1);
+        alloc_intern.insert(obj_col1.clone(), 2);
+        alloc_intern.insert(obj_cell11.clone(), 3);
+
+        let mut out = pn_ir::PointsToIndex::default();
+        let bm = |id: u32| {
+            let mut b = RoaringBitmap::new();
+            b.insert(id);
+            b
+        };
+        out.insert_points_to(ak_row0, bm(0));
+        out.insert_points_to(ak_col0, bm(1));
+        out.insert_points_to(ak_col1, bm(2));
+        out.insert_points_to(ak_cell11, bm(3));
+
+        let exported_records = vec![
+            (ak_row0, vec![obj_row0]),
+            (ak_col0, vec![obj_col0]),
+            (ak_col1, vec![obj_col1]),
+        ];
+        let mut exported_by_base: FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>> =
+            FxHashMap::default();
+        exported_by_base.insert(
+            base,
+            vec![
+                (path_row0, 0),
+                (path_col0, 1),
+                (path_col1, 2),
+                (path_cell11, 3),
+            ],
+        );
+        let summary_by_base = FxHashMap::default();
+
+        reconcile_wildcard_and_truncated_bitmaps(
+            &exported_records,
+            &[],
+            &exported_by_base,
+            &summary_by_base,
+            &mut alloc_intern,
+            &mut out,
+        );
+
+        let bm_row0 = &out.points_to[&ak_row0];
+        let bm_col0 = &out.points_to[&ak_col0];
+        let bm_col1 = &out.points_to[&ak_col1];
+        let bm_cell11 = &out.points_to[&ak_cell11];
+
+        // Symmetric 2D wildcard overlap: `arr[0][*]` aliases both `arr[*][0]` and `arr[*][1]`.
+        assert!(!bm_row0.is_disjoint(bm_col0));
+        assert!(!bm_row0.is_disjoint(bm_col1));
+        // Disjoint columns `arr[*][0]` and `arr[*][1]` MUST remain strictly disjoint!
+        assert!(bm_col0.is_disjoint(bm_col1));
+        // Concrete `arr[1][1]` aliases `arr[*][1]` and stays disjoint from `arr[0][*]` and `arr[*][0]`.
+        assert!(!bm_col1.is_disjoint(bm_cell11));
+        assert!(bm_row0.is_disjoint(bm_cell11));
+        assert!(bm_col0.is_disjoint(bm_cell11));
+    }
+
+    #[test]
+    fn truncated_alias_path_reconciles_with_virtual_depth16_descendant() {
+        let base = CiBase::Var { func: 0, base: 7 };
+        let path15: SmallVec<[ProjElem; 4]> = (0..15).map(|_| ProjElem::Field(0)).collect();
+        let mut path16 = path15.clone();
+        path16.push(ProjElem::Field(2));
+        let mut other16: SmallVec<[ProjElem; 4]> = (0..15).map(|_| ProjElem::Field(1)).collect();
+        other16.push(ProjElem::Field(2));
+
+        let obj15 = ExportObjKey { base, path: path15.clone() };
+        let obj16 = ExportObjKey { base, path: path16.clone() };
+        let obj_other = ExportObjKey { base, path: other16.clone() };
+
+        let mut ap15 = AliasPath::EMPTY;
+        for _ in 0..17 {
+            ap15.push(AliasProj::Field(0));
+        }
+        let ak_trunc = AliasKey {
+            func_id: 0,
+            local: 7,
+            proj: ap15,
+            site_bb: None,
+        };
+        let ak_deep = AliasKey::new(0, 8);
+        let ak_other = AliasKey::new(0, 9);
+
+        let mut alloc_intern = HashMap::new();
+        alloc_intern.insert(obj15.clone(), 0);
+        alloc_intern.insert(obj16, 1);
+        alloc_intern.insert(obj_other, 2);
+
+        let mut out = pn_ir::PointsToIndex::default();
+        let bm = |id: u32| {
+            let mut b = RoaringBitmap::new();
+            b.insert(id);
+            b
+        };
+        out.insert_points_to(ak_trunc, bm(0));
+        out.insert_points_to(ak_deep, bm(1));
+        out.insert_points_to(ak_other, bm(2));
+
+        let mut exported_by_base: FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>> =
+            FxHashMap::default();
+        exported_by_base.insert(base, vec![(path15, 0), (path16, 1), (other16, 2)]);
+        let summary_by_base = FxHashMap::default();
+
+        reconcile_wildcard_and_truncated_bitmaps(
+            &[],
+            &[(ak_trunc, vec![obj15])],
+            &exported_by_base,
+            &summary_by_base,
+            &mut alloc_intern,
+            &mut out,
+        );
+
+        assert!(!out.points_to[&ak_trunc].is_disjoint(&out.points_to[&ak_deep]));
+        assert!(out.points_to[&ak_trunc].is_disjoint(&out.points_to[&ak_other]));
+    }
 }

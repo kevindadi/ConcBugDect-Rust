@@ -12,15 +12,21 @@
 //!   - `Drop` -> `LockRelease` | `SemaphoreRelease` | `ChannelClose` | `DropGlueCall` | `Drop`
 //!   - `Call` -> priority-dispatched to `Panic`, lock/semaphore/condvar/notify/barrier/once/
 //!     channel/atomic/spawn/join/`AsyncCombinator`/`AsyncTimerWait`/`AsyncTimeout`/
-//!     `CancelUnsafeOp`/`BlockingSyscall`/`DropGlueCall`, or general `Call`
+//!     `CancelUnsafeOp`/`BlockingSyscall`/`DropGlueCall`, or general `Call` (including direct
+//!     `tokio::sync::oneshot::Receiver::await` lowering in `::poll` without double-emitting
+//!     async `mpsc::send`/`recv`)
 //!   - `UnwindResume` -> `Unwind`; `UnwindTerminate` -> `Panic { unwind: None }`;
 //!     `CoroutineDrop` -> `CoroutineDrop`
 //!   - `Assert` / `FalseEdge` / `FalseUnwind` / `Yield` / `InlineAsm` -> `Fallthrough`
 //!     (assertion unwind edges, generator yield/drop targets, and asm side effects are abstracted)
 //!   - `Unreachable` / `TailCall` -> `Terminal`
 //! - **`StatementKind` mapping**:
-//!   - `Assign` -> copy/ref/future-origin tracking, `SharedMemRecognizerRegistry` ->
-//!     `CirStmtOp::SharedMemAccess`, and bool/enum predicate tracking -> `CirStmtOp::PredicateAssign`
+//!   - `Assign` -> copy/ref/future-origin tracking, enum-unpacked sync lock-guard materialization
+//!     (`if let Ok(g) = m.lock()`, `match`, `m.lock()?`, `try_lock()`, splitting synthetic CIR
+//!     blocks when needed so post-acquire ops execute inside the critical section),
+//!     `SharedMemRecognizerRegistry` -> `CirStmtOp::SharedMemAccess` (preserving projections and
+//!     SSA basic-block tags), and bool/enum/coroutine-bool predicate tracking ->
+//!     `CirStmtOp::PredicateAssign`
 //!   - `SetDiscriminant` -> lazy enum `PredicateAssign` and `Poll::Pending` detection
 //!   - All other statements (`StorageLive`/`Dead`, `FakeRead`, `Retag`, `Nop`, etc.) are no-ops.
 //!
@@ -53,8 +59,9 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{
-    AggregateKind, BasicBlock, Body, Const, ConstValue, Local, Operand, Place, ProjectionElem,
-    RETURN_PLACE, Rvalue, StatementKind, TerminatorKind, UnOp, VarDebugInfoContents,
+    AggregateKind, BasicBlock, Body, BorrowKind, Const, ConstValue, Local, Operand, Place,
+    PlaceRef, ProjectionElem, RETURN_PLACE, RawPtrKind, Rvalue, StatementKind, TerminatorKind,
+    UnOp, VarDebugInfoContents,
 };
 use rustc_middle::ty::{
     self, Instance, InstanceKind, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
@@ -63,7 +70,10 @@ use rustc_span::{BytePos, Span};
 
 use crate::config::CycleRetentionPolicy;
 use crate::frontend::api_regex::{ChannelCtorKind, ChannelEndpointFamily, KeyApiRegex};
-use crate::frontend::blocking::{BlockingCollector, CondVarId, LockGuardId, LockGuardTy};
+use crate::frontend::blocking::{
+    BlockingCollector, CondVarId, LockGuardId, LockGuardTy, is_builtin_sync_lock_acquire,
+    is_guard_wrapper_forward,
+};
 use crate::frontend::callgraph::{
     CallGraph, CallGraphNode, InstanceId, ThreadControlKind, classify_async_join_by_ty,
     classify_thread_control, collect_custom_drop_defs_matching,
@@ -154,8 +164,11 @@ pub fn extract_mir_cir<'tcx>(
         let def_id = instance.def_id();
         let body = tcx.instance_mir(instance.def);
 
-        // Extract optional #[pn::spec("...")] attributes on this function.
-        for val in crate::util::extract_pn_attr_str(tcx, def_id, "pn_spec") {
+        // Extract optional #[pn::spec("...")] / #[pn::pn_spec("...")] attributes on this function.
+        for val in crate::util::extract_pn_attr_str(tcx, def_id, "spec")
+            .into_iter()
+            .chain(crate::util::extract_pn_attr_str(tcx, def_id, "pn_spec"))
+        {
             let sym = db.intern(&tcx.def_path_str(def_id));
             let anchor = intern_span(tcx, &mut db, def_id, body.span, None);
             embedded_specs.push((sym, val, anchor));
@@ -188,8 +201,17 @@ pub fn extract_mir_cir<'tcx>(
         &inst_by_func_id,
     );
 
+    let current_crate_name = tcx
+        .crate_name(rustc_hir::def_id::LOCAL_CRATE)
+        .to_string();
+    let cir_crate_name = if options.targets_current_crate(&current_crate_name) {
+        options.crate_name.clone()
+    } else {
+        current_crate_name
+    };
+
     let prog = CirProgram {
-        crate_name: options.crate_name.clone(),
+        crate_name: cir_crate_name,
         entry_func,
         funcs,
         pts,
@@ -392,10 +414,11 @@ type PlaceSlot = (Local, Option<u32>, Option<u32>);
 
 fn canonical_place_field<'tcx>(
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    body: &Body<'tcx>,
     place: &Place<'tcx>,
 ) -> Option<u32> {
     if let Some(cl) = coro_layout
-        && let Some(field) = cl.canonical_field(place)
+        && let Some(field) = cl.canonical_field(body, place)
     {
         return Some(field);
     }
@@ -404,10 +427,11 @@ fn canonical_place_field<'tcx>(
 
 fn canonical_place_slot<'tcx>(
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    body: &Body<'tcx>,
     place: &Place<'tcx>,
 ) -> PlaceSlot {
     if let Some(cl) = coro_layout {
-        match cl.resolve_place(place) {
+        match cl.resolve_place(body, place) {
             Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                 return (place.local, None, Some(encode_saved_local(saved_local)));
             }
@@ -501,7 +525,7 @@ fn extract_single_func<'tcx>(
     let mut local_u64_const: FxHashMap<Local, u64> = FxHashMap::default();
     let mut semaphore_init_permits: FxHashMap<Local, u16> = FxHashMap::default();
     let mut barrier_init_parties: FxHashMap<Local, u16> = FxHashMap::default();
-    let mut condvar_wait_results: FxHashSet<Local> = FxHashSet::default();
+    let mut condvar_wait_slots: FxHashSet<(Local, Option<u32>)> = FxHashSet::default();
     let mut local_duration_ns: FxHashMap<Local, u64> = FxHashMap::default();
     let mut interval_period_ns: FxHashMap<PlaceSlot, u64> = FxHashMap::default();
     let mut interval_ticks_seen: FxHashMap<PlaceSlot, u32> = FxHashMap::default();
@@ -684,12 +708,12 @@ fn extract_single_func<'tcx>(
                 let (dest, _) = &**assign;
                 let ty = match coro_layout
                     .as_ref()
-                    .and_then(|cl| cl.resolve_place(&dest))
+                    .and_then(|cl| cl.resolve_place(body, dest))
                 {
                     Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), dest.ty(body, tcx).ty),
+                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, dest.ty(body, tcx).ty),
                 };
-                let f = canonical_place_field(coro_layout.as_ref(), &dest);
+                let f = canonical_place_field(coro_layout.as_ref(), body, dest);
                 if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                     known_tokio_guard_slots.insert((dest.local, f));
                 } else if is_tokio_semaphore_permit_ty(tcx, ty, key_api_regex) {
@@ -702,12 +726,12 @@ fn extract_single_func<'tcx>(
             TerminatorKind::Drop { place, .. } => {
                 let ty = match coro_layout
                     .as_ref()
-                    .and_then(|cl| cl.resolve_place(&place))
+                    .and_then(|cl| cl.resolve_place(body, place))
                 {
                     Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), place.ty(body, tcx).ty),
+                    _ => crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, place.ty(body, tcx).ty),
                 };
-                let f = canonical_place_field(coro_layout.as_ref(), &place);
+                let f = canonical_place_field(coro_layout.as_ref(), body, place);
                 if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                     known_tokio_guard_slots.insert((place.local, f));
                     dropped_guard_slots.insert((place.local, f));
@@ -718,17 +742,18 @@ fn extract_single_func<'tcx>(
             }
             TerminatorKind::Call { func, args, .. } => {
                 if let Some((callee_def, _)) = func.const_fn_def()
-                    && tcx.def_path_str(callee_def).contains("::drop")
+                    && !func_id_by_def.contains_key(&callee_def)
+                    && is_canonical_drop_call(&tcx.def_path_str(callee_def))
                     && let Some(p) = args.first().and_then(|a| a.node.place())
                 {
                     let ty = match coro_layout
                         .as_ref()
-                        .and_then(|cl| cl.resolve_place(&p))
+                        .and_then(|cl| cl.resolve_place(body, &p))
                     {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => crate::util::safe_instantiate_mir_ty(tcx, instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), p.ty(body, tcx).ty),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, p.ty(body, tcx).ty),
                     };
-                    let f = canonical_place_field(coro_layout.as_ref(), &p);
+                    let f = canonical_place_field(coro_layout.as_ref(), body, &p);
                     if is_tokio_guard_ty(tcx, ty, key_api_regex) {
                         known_tokio_guard_slots.insert((p.local, f));
                         dropped_guard_slots.insert((p.local, f));
@@ -744,12 +769,10 @@ fn extract_single_func<'tcx>(
 
     // Three-pass pre-pass for copy/ref chains, 2-hop coroutine Future origins, poll->guard extraction, and Vec<JoinHandle>.
     let flow_key = |p: &Place<'tcx>| -> (Local, Option<u32>) {
-        let saved = coro_layout.as_ref().and_then(|cl| match cl.resolve_place(p) {
-            Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
-                Some(encode_saved_local(saved_local))
-            }
-            _ => None,
-        });
+        let saved = coro_layout
+            .as_ref()
+            .and_then(|cl| cl.resolve_enclosing_saved_local(body, p))
+            .map(encode_saved_local);
         (p.local, saved)
     };
     let mut assign_forward_from_slot: FxHashMap<
@@ -761,16 +784,16 @@ fn extract_single_func<'tcx>(
             for stmt in &bb.statements {
                 if let StatementKind::Assign(assign) = &stmt.kind {
                     let (dest, rvalue) = &**assign;
-                    let dest_slot = canonical_place_slot(coro_layout.as_ref(), &dest);
-                    let dest_field = canonical_place_field(coro_layout.as_ref(), &dest);
+                    let dest_slot = canonical_place_slot(coro_layout.as_ref(), body, dest);
+                    let dest_field = canonical_place_field(coro_layout.as_ref(), body, dest);
                     match rvalue {
                         Rvalue::Ref(_, _, p) | Rvalue::CopyForDeref(p) => {
-                            let p_slot = canonical_place_slot(coro_layout.as_ref(), &p);
+                            let p_slot = canonical_place_slot(coro_layout.as_ref(), body, p);
                             local_ref_source.insert(dest.local, p.local);
                             local_ref_place_slot.insert(dest.local, p_slot);
-                            local_copy_source.insert(dest.local, (p.local, place_field(&p)));
-                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
-                                condvar_wait_results.insert(dest.local);
+                            local_copy_source.insert(dest.local, (p.local, place_field(p)));
+                            if condvar_wait_slots.contains(&flow_key(p)) {
+                                condvar_wait_slots.insert(flow_key(dest));
                             }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
@@ -839,6 +862,7 @@ fn extract_single_func<'tcx>(
                                                 && let Some(fo) = future_origins
                                                     .get(&canonical_place_slot(
                                                         coro_layout.as_ref(),
+                                                        body,
                                                         &p,
                                                     ))
                                                     .or_else(|| {
@@ -860,6 +884,7 @@ fn extract_single_func<'tcx>(
                                                 future_origins
                                                     .get(&canonical_place_slot(
                                                         coro_layout.as_ref(),
+                                                        body,
                                                         &p,
                                                     ))
                                                     .or_else(|| {
@@ -879,6 +904,7 @@ fn extract_single_func<'tcx>(
                                                 future_origins
                                                     .get(&canonical_place_slot(
                                                         coro_layout.as_ref(),
+                                                        body,
                                                         &p,
                                                     ))
                                                     .or_else(|| {
@@ -904,8 +930,11 @@ fn extract_single_func<'tcx>(
                                 AggregateKind::Closure(..) => {
                                     for op in fields {
                                         if let Some(p) = op.place() {
-                                            let p_slot =
-                                                canonical_place_slot(coro_layout.as_ref(), &p);
+                                            let p_slot = canonical_place_slot(
+                                                coro_layout.as_ref(),
+                                                body,
+                                                &p,
+                                            );
                                             if tuple_branch_durations.contains_key(&p_slot)
                                                 || tuple_branch_barriers.contains_key(&p_slot)
                                             {
@@ -919,7 +948,7 @@ fn extract_single_func<'tcx>(
                             }
                         }
                         Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) => {
-                            local_copy_source.insert(dest.local, (p.local, place_field(&p)));
+                            local_copy_source.insert(dest.local, (p.local, place_field(p)));
                             if select_out_discr_locals.contains(&p.local) {
                                 select_out_discr_locals.insert(dest.local);
                             }
@@ -932,13 +961,13 @@ fn extract_single_func<'tcx>(
                             if let Some(&bp) = barrier_init_parties.get(&p.local) {
                                 barrier_init_parties.insert(dest.local, bp);
                             }
-                            if p.projection.is_empty() && condvar_wait_results.contains(&p.local) {
-                                condvar_wait_results.insert(dest.local);
+                            if condvar_wait_slots.contains(&flow_key(p)) {
+                                condvar_wait_slots.insert(flow_key(dest));
                             }
                             if let Some(&ns) = local_duration_ns.get(&p.local) {
                                 local_duration_ns.insert(dest.local, ns);
                             }
-                            let p_slot = canonical_place_slot(coro_layout.as_ref(), &p);
+                            let p_slot = canonical_place_slot(coro_layout.as_ref(), body, p);
                             if let Some(&period) = interval_period_ns
                                 .get(&p_slot)
                                 .or_else(|| interval_period_ns.get(&(p.local, None, None)))
@@ -1002,7 +1031,8 @@ fn extract_single_func<'tcx>(
                                 typing_env,
                             )
                         }) {
-                            let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                            let dest_slot =
+                                canonical_place_slot(coro_layout.as_ref(), body, destination);
                             interval_period_ns.insert(dest_slot, period_ns);
                             interval_period_ns.insert((destination.local, None, None), period_ns);
                         }
@@ -1037,7 +1067,7 @@ fn extract_single_func<'tcx>(
                         || key_api_regex.condvar_wait.is_match(&format_name(callee_def)))
                         && !body.local_decls[destination.local].ty.is_unit()
                     {
-                        condvar_wait_results.insert(destination.local);
+                        condvar_wait_slots.insert(flow_key(destination));
                     }
                     if callee_path.contains("::push") {
                         if let (Some(vec_ref), Some(handle_arg)) = (
@@ -1058,7 +1088,8 @@ fn extract_single_func<'tcx>(
                     } else if let Some((kind, recv_arg_idx)) =
                         key_api_regex.classify_tokio_future_create(&callee_path)
                     {
-                        let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                        let dest_slot =
+                            canonical_place_slot(coro_layout.as_ref(), body, destination);
                         match kind {
                             FutureAcquireKind::TokioSleep => {
                                 let duration_ns = if callee_path.ends_with("::sleep") {
@@ -1106,7 +1137,7 @@ fn extract_single_func<'tcx>(
                                                 break;
                                             }
                                         }
-                                        canonical_place_slot(coro_layout.as_ref(), &p)
+                                        canonical_place_slot(coro_layout.as_ref(), body, &p)
                                     })
                                     .unwrap_or((destination.local, None, None));
                                 let period_ns = interval_period_ns
@@ -1267,12 +1298,13 @@ fn extract_single_func<'tcx>(
                         }
                     } else if let Some(fo) = extract_into_future_forward(
                         coro_layout.as_ref(),
+                        body,
                         &callee_path,
-                        &args,
+                        args,
                         &future_origins,
                     ) {
                         future_origins.insert(
-                            canonical_place_slot(coro_layout.as_ref(), &destination),
+                            canonical_place_slot(coro_layout.as_ref(), body, destination),
                             fo,
                         );
                     }
@@ -1281,8 +1313,9 @@ fn extract_single_func<'tcx>(
                             || callee_path.ends_with("::as_mut")))
                         && let Some(arg0) = args.first().and_then(|a| a.node.place())
                     {
-                        let arg0_slot = canonical_place_slot(coro_layout.as_ref(), &arg0);
-                        let dest_slot = canonical_place_slot(coro_layout.as_ref(), &destination);
+                        let arg0_slot = canonical_place_slot(coro_layout.as_ref(), body, &arg0);
+                        let dest_slot =
+                            canonical_place_slot(coro_layout.as_ref(), body, destination);
                         if let Some(durs) = tuple_branch_durations.get(&arg0_slot).cloned() {
                             tuple_branch_durations.insert(dest_slot, durs);
                         }
@@ -1307,7 +1340,11 @@ fn extract_single_func<'tcx>(
                     if is_result_or_option_unwrap
                         && let Some(arg0) = args.first().and_then(|a| a.node.place())
                     {
-                        let dest_field = canonical_place_field(coro_layout.as_ref(), destination);
+                        if condvar_wait_slots.contains(&flow_key(&arg0)) {
+                            condvar_wait_slots.insert(flow_key(destination));
+                        }
+                        let dest_field =
+                            canonical_place_field(coro_layout.as_ref(), body, destination);
                         assign_forward_from_slot
                             .entry(flow_key(&arg0))
                             .or_default()
@@ -1393,7 +1430,7 @@ fn extract_single_func<'tcx>(
             if path.contains("::poll")
                 && let Some(fut_place) = args.first().and_then(|a| a.node.place())
             {
-                let slot = canonical_place_slot(coro_layout.as_ref(), &fut_place);
+                let slot = canonical_place_slot(coro_layout.as_ref(), body, &fut_place);
                 if let Some(fo) = future_origins
                     .get(&slot)
                     .or_else(|| future_origins.get(&(fut_place.local, None, None)))
@@ -1402,7 +1439,7 @@ fn extract_single_func<'tcx>(
                         || {
                             vec![(
                                 destination.local,
-                                canonical_place_field(coro_layout.as_ref(), &destination),
+                                canonical_place_field(coro_layout.as_ref(), body, destination),
                             )]
                         },
                     );
@@ -1499,6 +1536,7 @@ fn extract_single_func<'tcx>(
     // Main pass over basic blocks -> CirBlock
     let shared_mem_registry = crate::frontend::shared_mem::SharedMemRecognizerRegistry::builtin();
     let mut blocks = Vec::with_capacity(body.basic_blocks.len());
+    let mut pending_assign_acquires: Vec<PendingAssignLockAcquire> = Vec::new();
     let mut any_concurrent = !blocking.lockguards.is_empty() || !blocking.condvars.is_empty();
 
     for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
@@ -1507,17 +1545,66 @@ fn extract_single_func<'tcx>(
         let bb_anchor = intern_span(tcx, db, def_id, bb_span, None);
 
         let mut ops = Vec::new();
-        if !bb.is_cleanup {
-            for stmt in &bb.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if let Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) = rvalue {
-                        if let Some(&vroot) = option_vec_source.get(&p.local) {
-                            handle_vec_source.insert(dest.local, vroot);
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if let Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) = rvalue {
+                    if !bb.is_cleanup
+                        && let Some(&vroot) = option_vec_source.get(&p.local)
+                    {
+                        handle_vec_source.insert(dest.local, vroot);
+                    }
+                    // Materialize `LockAcquire` for sync lock guards unpacked from
+                    // `Result` / `Option` / `ControlFlow` via `Assign` (`if let Ok(g) = m.lock()`,
+                    // `match m.lock()`, `m.lock()?`, `if let Some(g) = m.try_lock()`),
+                    // paired 1-to-1 with `Drop(g)` without double-emitting on `.unwrap()` or
+                    // `Condvar::wait` results.
+                    if let Some(wrapper_place) =
+                        extract_enum_wrapper_source(tcx, instance, typing_env, body, p)
+                    {
+                        let wrapper_slot = flow_key_place_ref(coro_layout.as_ref(), body, wrapper_place);
+                        if !condvar_wait_slots.contains(&wrapper_slot) {
+                            let dest_field = canonical_place_field(coro_layout.as_ref(), body, dest);
+                            let dest_gid =
+                                LockGuardId::with_field(instance_id, dest.local, dest_field);
+                            if let Some(info) = blocking.lockguards.get(&dest_gid)
+                                && let Some(&recv_alias) = blocking.lock_objects.get(&dest_gid)
+                            {
+                                let guard_key = AliasKey::with_field(
+                                    func_id,
+                                    dest.local.as_u32(),
+                                    dest_field,
+                                );
+                                let recv_key = to_alias_key(recv_alias);
+                                all_alias_keys.push(recv_key);
+                                any_concurrent = true;
+                                let acq_anchor = intern_span(
+                                    tcx,
+                                    db,
+                                    def_id,
+                                    stmt.source_info.span,
+                                    local_var_names.get(&dest.local).copied(),
+                                );
+                                pending_assign_acquires.push(PendingAssignLockAcquire {
+                                    bb_id,
+                                    shared_ops_before: ops.len(),
+                                    kind: map_sync_lock_kind(&info.lockguard_ty),
+                                    guard_key,
+                                    receiver_key: recv_key,
+                                    anchor: acq_anchor,
+                                });
+                            }
                         }
                     }
-                    let stmt_anchor =
-                        intern_span(tcx, db, def_id, stmt.source_info.span, local_var_names.get(&dest.local).copied());
+                }
+                if !bb.is_cleanup {
+                    let stmt_anchor = intern_span(
+                        tcx,
+                        db,
+                        def_id,
+                        stmt.source_info.span,
+                        local_var_names.get(&dest.local).copied(),
+                    );
                     for ev in shared_mem_registry.recognize_assign(
                         tcx,
                         instance,
@@ -1533,6 +1620,7 @@ fn extract_single_func<'tcx>(
                             body,
                             func_id,
                             bb_id,
+                            &ssa_eligible_locals,
                             ev,
                             stmt_anchor,
                             db,
@@ -1565,6 +1653,7 @@ fn extract_single_func<'tcx>(
                 &bb.terminator,
                 is_coroutine,
                 coro_layout.as_ref(),
+                detected_channel_bounds,
                 key_api_regex,
                 expansion_policy,
                 &blocking,
@@ -1587,7 +1676,7 @@ fn extract_single_func<'tcx>(
                 &guard_canonical_slot,
                 &channel_pair_by_local,
                 &barrier_init_parties,
-                &condvar_wait_results,
+                &condvar_wait_slots,
                 &mut tokio_guards,
                 &mut sem_permits,
                 &union_drop_releases,
@@ -1679,17 +1768,18 @@ fn extract_single_func<'tcx>(
 
     populate_channel_recv_eof_targets(tcx, body, is_coroutine, &mut blocks);
 
-    let pred_meta = populate_bool_predicates(
+    let (pred_meta, pred_front_inserts) = populate_bool_predicates(
         tcx,
         body,
         coro_layout.as_ref(),
         &blocking,
         is_coroutine,
         any_concurrent,
-        &local_copy_source,
         &mut blocks,
         &mut cir_locals,
     );
+
+    materialize_assign_lock_acquires(&mut blocks, pending_assign_acquires, &pred_front_inserts);
 
     apply_cfg_cycle_policy(&mut blocks, cycle_policy);
 
@@ -1709,13 +1799,175 @@ fn extract_single_func<'tcx>(
     }
 }
 
-fn resolve_copy_root_local(
-    local: Local,
-    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
-) -> Local {
+/// Recorded sync lock-guard materialization from an enum-unpacking `Assign`
+/// statement (`_g = move ((_res as Ok).0)` / `Some` / `ControlFlow::Continue`).
+#[derive(Clone, Debug)]
+struct PendingAssignLockAcquire {
+    bb_id: u32,
+    shared_ops_before: usize,
+    kind: LockKind,
+    guard_key: AliasKey,
+    receiver_key: AliasKey,
+    anchor: SourceAnchorId,
+}
+
+/// Materialize recorded assign-unpacked sync `LockAcquire` operations into the
+/// CIR CFG, splitting a synthetic continuation block whenever the original block
+/// has a non-`Goto` terminator or statements executing *after* guard unpack so
+/// post-acquire accesses stay strictly inside the critical section.
+fn materialize_assign_lock_acquires(
+    blocks: &mut Vec<CirBlock>,
+    pending: Vec<PendingAssignLockAcquire>,
+    pred_front_inserts: &FxHashMap<usize, usize>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut by_bb: FxHashMap<u32, Vec<PendingAssignLockAcquire>> = FxHashMap::default();
+    let mut bb_order: Vec<u32> = Vec::new();
+    for item in pending {
+        if !by_bb.contains_key(&item.bb_id) {
+            bb_order.push(item.bb_id);
+        }
+        by_bb.entry(item.bb_id).or_default().push(item);
+    }
+
+    for bb_id in bb_order {
+        let Some(items) = by_bb.remove(&bb_id) else {
+            continue;
+        };
+        let mut cur_idx = bb_id as usize;
+        let front_shift = pred_front_inserts.get(&cur_idx).copied().unwrap_or(0);
+        let mut ops_consumed = 0usize;
+
+        for item in items {
+            if cur_idx >= blocks.len() {
+                break;
+            }
+            let target_abs = front_shift.saturating_add(item.shared_ops_before);
+            let split_at = target_abs
+                .saturating_sub(ops_consumed)
+                .min(blocks[cur_idx].ops.len());
+
+            if split_at == blocks[cur_idx].ops.len()
+                && let CirTerminator::Goto { target } = blocks[cur_idx].term
+            {
+                blocks[cur_idx].term = CirTerminator::LockAcquire {
+                    kind: item.kind,
+                    guard_key: item.guard_key,
+                    receiver_key: item.receiver_key,
+                    target: Some(target),
+                    unwind: None,
+                    anchor: item.anchor,
+                };
+                ops_consumed = ops_consumed.saturating_add(split_at);
+                continue;
+            }
+
+            let synth_id = blocks.len() as u32;
+            let tail_ops = blocks[cur_idx].ops.split_off(split_at);
+            let orig_term = std::mem::replace(
+                &mut blocks[cur_idx].term,
+                CirTerminator::LockAcquire {
+                    kind: item.kind,
+                    guard_key: item.guard_key,
+                    receiver_key: item.receiver_key,
+                    target: Some(synth_id),
+                    unwind: None,
+                    anchor: item.anchor,
+                },
+            );
+            let is_cleanup = blocks[cur_idx].is_cleanup;
+            let blk_anchor = blocks[cur_idx].anchor;
+            blocks.push(CirBlock {
+                id: synth_id,
+                is_cleanup,
+                ops: tail_ops,
+                term: orig_term,
+                anchor: blk_anchor,
+            });
+            ops_consumed = ops_consumed.saturating_add(split_at);
+            cur_idx = synth_id as usize;
+        }
+    }
+}
+
+/// If `src` extracts a payload through an enum `Downcast` on a non-guard wrapper
+/// (`Result::Ok`, `Option::Some`, `ControlFlow::Continue`), return the wrapper
+/// `PlaceRef` immediately preceding that enum downcast. Coroutine state variant
+/// downcasts (`TyKind::Coroutine`) are excluded so reloading an already-acquired
+/// guard across an `.await` never double-emits `LockAcquire`.
+fn extract_enum_wrapper_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    src: &Place<'tcx>,
+) -> Option<PlaceRef<'tcx>> {
+    let mut found = None;
+    for (base, elem) in src.iter_projections() {
+        if matches!(elem, ProjectionElem::Downcast(..)) {
+            let base_ty = crate::util::safe_instantiate_mir_ty(
+                tcx,
+                instance,
+                typing_env,
+                base.ty(body, tcx).ty,
+            );
+            if let TyKind::Adt(adt, _) = base_ty.kind()
+                && adt.is_enum()
+                && LockGuardTy::from_local_ty(base_ty, tcx).is_none()
+            {
+                found = Some(base);
+            }
+        }
+    }
+    found
+}
+
+fn flow_key_place_ref<'tcx>(
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    body: &Body<'tcx>,
+    place_ref: PlaceRef<'tcx>,
+) -> (Local, Option<u32>) {
+    if place_ref.projection.is_empty() {
+        return (place_ref.local, None);
+    }
+    if let Some(cl) = coro_layout {
+        for (base, elem) in place_ref.iter_projections() {
+            if let ProjectionElem::Field(f, _) = elem {
+                let base_place_ty = base.ty(body, cl.tcx);
+                if let Some(variant_idx) = base_place_ty.variant_index {
+                    let base_ty = crate::util::safe_instantiate_mir_ty(
+                        cl.tcx,
+                        cl.instance,
+                        cl.typing_env,
+                        base_place_ty.ty,
+                    );
+                    if let TyKind::Coroutine(cid, _) = *base_ty.kind()
+                        && cid == cl.def_id
+                        && let Some(&saved_local) = cl
+                            .layout
+                            .variant_fields
+                            .get(variant_idx)
+                            .and_then(|fields| fields.get(f))
+                    {
+                        return (place_ref.local, Some(encode_saved_local(saved_local)));
+                    }
+                }
+            }
+        }
+    }
+    (place_ref.local, None)
+}
+
+fn resolve_safe_copy_root(local: Local, safe_copy_source: &FxHashMap<Local, Local>) -> Local {
     let mut cur = local;
+    let mut visited = FxHashSet::default();
     for _ in 0..8 {
-        if let Some(&(src, None)) = local_copy_source.get(&cur) {
+        if !visited.insert(cur) {
+            break;
+        }
+        if let Some(&src) = safe_copy_source.get(&cur) {
             cur = src;
         } else {
             break;
@@ -1763,6 +2015,92 @@ fn classify_enum_predicate_ty<'tcx>(
     })
 }
 
+/// Record all blocks where each local is read (used to verify block-local
+/// alias safety for single-assignment copy/negation temporaries).
+fn collect_local_read_blocks<'tcx>(body: &'tcx Body<'tcx>) -> FxHashMap<Local, FxHashSet<BasicBlock>> {
+    use crate::frontend::mir_utils::{operand_place, rvalue_read_places};
+
+    let mut reads: FxHashMap<Local, FxHashSet<BasicBlock>> = FxHashMap::default();
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if !dest.projection.is_empty() {
+                    reads.entry(dest.local).or_default().insert(bb_idx);
+                }
+                for p in rvalue_read_places(rvalue) {
+                    reads.entry(p.local).or_default().insert(bb_idx);
+                }
+            }
+        }
+        match &bb.terminator.kind {
+            TerminatorKind::SwitchInt { discr, .. } => {
+                if let Some(p) = operand_place(discr) {
+                    reads.entry(p.local).or_default().insert(bb_idx);
+                }
+            }
+            TerminatorKind::Call { func, args, .. } => {
+                if let Some(p) = operand_place(func) {
+                    reads.entry(p.local).or_default().insert(bb_idx);
+                }
+                for a in args {
+                    if let Some(p) = operand_place(&a.node) {
+                        reads.entry(p.local).or_default().insert(bb_idx);
+                    }
+                }
+            }
+            TerminatorKind::Assert { cond, .. } => {
+                if let Some(p) = operand_place(cond) {
+                    reads.entry(p.local).or_default().insert(bb_idx);
+                }
+            }
+            TerminatorKind::Drop { place, .. } => {
+                reads.entry(place.local).or_default().insert(bb_idx);
+            }
+            TerminatorKind::Yield { value, .. } => {
+                if let Some(p) = operand_place(value) {
+                    reads.entry(p.local).or_default().insert(bb_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    reads
+}
+
+/// Returns `true` if `target` is reassigned or mutably borrowed after `after_stmt_idx`
+/// within `bb` (including by the block's `Call` terminator destination).
+fn local_written_after_in_bb(
+    bb: &rustc_middle::mir::BasicBlockData<'_>,
+    after_stmt_idx: usize,
+    target: Local,
+) -> bool {
+    for stmt in bb.statements.iter().skip(after_stmt_idx + 1) {
+        if let StatementKind::Assign(assign) = &stmt.kind {
+            let (dest, rvalue) = &**assign;
+            if dest.local == target {
+                return true;
+            }
+            match rvalue {
+                Rvalue::Ref(_, BorrowKind::Mut { .. }, p)
+                | Rvalue::RawPtr(RawPtrKind::Mut, p)
+                    if p.local == target =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let TerminatorKind::Call { destination, .. } = &bb.terminator.kind
+        && destination.local == target
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn populate_bool_predicates<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
@@ -1770,17 +2108,78 @@ fn populate_bool_predicates<'tcx>(
     blocking: &BlockingCollector<'_, '_, 'tcx>,
     is_coroutine: bool,
     any_concurrent: bool,
-    local_copy_source: &FxHashMap<Local, (Local, Option<u32>)>,
     blocks: &mut [CirBlock],
     _cir_locals: &mut [CirLocal],
-) -> FxHashMap<u32, (u8, bool)> {
+) -> (FxHashMap<u32, (u8, bool)>, FxHashMap<usize, usize>) {
     let mut decl_meta: FxHashMap<u32, (u8, bool)> = FxHashMap::default();
+    let mut front_inserts: FxHashMap<usize, usize> = FxHashMap::default();
     if !(any_concurrent || !blocking.lockguards.is_empty() || !blocking.condvars.is_empty()) {
-        return decl_meta;
+        return (decl_meta, front_inserts);
     }
 
-    // Track negated bool temps (`_t = !flag`), enum discriminant locals (`_d = discriminant(e)`),
-    // and coroutine-saved bool loads (`_t = ((*env as ...).f)`).
+    // Count direct assignments and detect mutable borrows per plain local so
+    // reassigned or `&mut`/`*mut`-aliased locals are never unsoundly folded into
+    // copy/negation aliases.
+    let mut assign_counts: FxHashMap<Local, usize> = FxHashMap::default();
+    let mut mut_borrowed_locals: FxHashSet<Local> = FxHashSet::default();
+    for bb in body.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if dest.projection.is_empty() {
+                    *assign_counts.entry(dest.local).or_insert(0) += 1;
+                }
+                match rvalue {
+                    Rvalue::Ref(_, BorrowKind::Mut { .. }, p)
+                    | Rvalue::RawPtr(RawPtrKind::Mut, p)
+                        if p.projection.is_empty() =>
+                    {
+                        mut_borrowed_locals.insert(p.local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let TerminatorKind::Call { destination, .. } = &bb.terminator.kind
+            && destination.projection.is_empty()
+        {
+            *assign_counts.entry(destination.local).or_insert(0) += 1;
+        }
+    }
+    let read_blocks = collect_local_read_blocks(body);
+
+    let is_safe_alias_temp = |dest_local: Local,
+                              src_local: Local,
+                              bb_idx: BasicBlock,
+                              bb: &rustc_middle::mir::BasicBlockData<'tcx>,
+                              stmt_idx: usize|
+     -> bool {
+        if dest_local == src_local {
+            return false;
+        }
+        if assign_counts.get(&dest_local).copied().unwrap_or(0) != 1
+            || mut_borrowed_locals.contains(&dest_local)
+        {
+            return false;
+        }
+        let src_immutable = assign_counts.get(&src_local).copied().unwrap_or(0) <= 1
+            && !mut_borrowed_locals.contains(&src_local);
+        if src_immutable {
+            return true;
+        }
+        // When `src_local` is mutated elsewhere, only alias a single-assignment
+        // temporary that is read exclusively within `bb_idx` and before any
+        // subsequent write/mut-borrow to `src_local` in `bb_idx`.
+        let only_read_in_bb = read_blocks
+            .get(&dest_local)
+            .is_none_or(|bset| bset.iter().all(|&b| b == bb_idx));
+        only_read_in_bb && !local_written_after_in_bb(bb, stmt_idx, src_local)
+    };
+
+    // Build predicate-safe copy map first, then track negated bool temps (`_t = !flag`),
+    // enum discriminant locals (`_d = discriminant(e)`), and coroutine-saved bool loads
+    // (`_t = ((*env as ...).f)`).
+    let mut safe_copy_source: FxHashMap<Local, Local> = FxHashMap::default();
     let mut negated_bool_source: FxHashMap<Local, Local> = FxHashMap::default();
     let mut discr_source: FxHashMap<Local, ((Local, Option<u32>), EnumPredicateTypeInfo)> =
         FxHashMap::default();
@@ -1794,11 +2193,33 @@ fn populate_bool_predicates<'tcx>(
         }
     }
 
-    for bb in body.basic_blocks.iter() {
+    // Pass 1: single-assignment, non-mutated copy temps (`_t = copy _flag`).
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
         if bb.is_cleanup {
             continue;
         }
-        for stmt in &bb.statements {
+        for (stmt_idx, stmt) in bb.statements.iter().enumerate() {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, rvalue) = &**assign;
+                if !dest.projection.is_empty() {
+                    continue;
+                }
+                if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
+                    && src.projection.is_empty()
+                    && is_safe_alias_temp(dest.local, src.local, bb_idx, bb, stmt_idx)
+                {
+                    safe_copy_source.insert(dest.local, src.local);
+                }
+            }
+        }
+    }
+
+    // Pass 2: negated bool temps, enum discriminants, and coroutine-saved bool loads.
+    for (bb_idx, bb) in body.basic_blocks.iter_enumerated() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for (stmt_idx, stmt) in bb.statements.iter().enumerate() {
             if let StatementKind::Assign(assign) = &stmt.kind {
                 let (dest, rvalue) = &**assign;
                 if !dest.projection.is_empty() {
@@ -1806,31 +2227,42 @@ fn populate_bool_predicates<'tcx>(
                 }
                 match rvalue {
                     Rvalue::UnaryOp(UnOp::Not, Operand::Copy(src) | Operand::Move(src))
-                        if src.projection.is_empty() && body.local_decls[src.local].ty.is_bool() =>
+                        if src.projection.is_empty()
+                            && body.local_decls[src.local].ty.is_bool() =>
                     {
-                        let root = resolve_copy_root_local(src.local, local_copy_source);
-                        negated_bool_source.insert(dest.local, root);
+                        let root = resolve_safe_copy_root(src.local, &safe_copy_source);
+                        // Never alias self-negation (`flag = !flag`) or reassigned/mut-borrowed
+                        // locals; those emit havoc (`PredicateAssign { variant: None }`) instead.
+                        if is_safe_alias_temp(dest.local, root, bb_idx, bb, stmt_idx) {
+                            negated_bool_source.insert(dest.local, root);
+                        }
                     }
                     Rvalue::Discriminant(adt_p) => {
-                        let (slot, adt_ty) = match coro_layout.and_then(|cl| cl.resolve_place(adt_p)) {
+                        let (slot, adt_ty) = match coro_layout.and_then(|cl| cl.resolve_place(body, adt_p)) {
                             Some(CoroutinePlaceSlot::SavedLocal {
                                 saved_local, ty, ..
                             }) => ((adt_p.local, Some(encode_saved_local(saved_local))), ty),
                             _ if adt_p.projection.is_empty() => {
-                                let r = resolve_copy_root_local(adt_p.local, local_copy_source);
+                                let r = resolve_safe_copy_root(adt_p.local, &safe_copy_source);
                                 ((r, None), body.local_decls[r].ty)
                             }
                             _ => continue,
                         };
                         if let Some(info) = classify_enum_predicate_ty(tcx, adt_ty) {
                             enum_slot_info.insert(slot, info.clone());
-                            discr_source.insert(dest.local, (slot, info));
+                            if assign_counts.get(&dest.local).copied().unwrap_or(0) == 1
+                                && !mut_borrowed_locals.contains(&dest.local)
+                            {
+                                discr_source.insert(dest.local, (slot, info));
+                            }
                         }
                     }
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
-                        if let Some(CoroutinePlaceSlot::SavedLocal {
-                            saved_local, ty, ..
-                        }) = coro_layout.and_then(|cl| cl.resolve_place(src))
+                        if assign_counts.get(&dest.local).copied().unwrap_or(0) == 1
+                            && !mut_borrowed_locals.contains(&dest.local)
+                            && let Some(CoroutinePlaceSlot::SavedLocal {
+                                saved_local, ty, ..
+                            }) = coro_layout.and_then(|cl| cl.resolve_place(body, src))
                             && ty.is_bool()
                         {
                             coro_bool_source.insert(
@@ -1866,20 +2298,24 @@ fn populate_bool_predicates<'tcx>(
             && let Some(p) = discr.place()
             && p.projection.is_empty()
         {
-            let root = resolve_copy_root_local(p.local, local_copy_source);
-            if body.local_decls[root].ty.is_bool() {
-                let target_root = negated_bool_source.get(&root).copied().unwrap_or(root);
-                *switch_counts.entry(target_root).or_insert(0) += 1;
-            } else if !bb.is_cleanup {
-                if let Some((slot, info)) = discr_source.get(&root) {
-                    let entry = lazy_switch_counts
-                        .entry(*slot)
-                        .or_insert((0, info.num_variants));
-                    entry.0 += 1;
-                } else if let Some(&slot) = coro_bool_source.get(&root) {
-                    let entry = lazy_switch_counts.entry(slot).or_insert((0, 2));
-                    entry.0 += 1;
-                }
+            let root = resolve_safe_copy_root(p.local, &safe_copy_source);
+            let bool_root = negated_bool_source.get(&root).copied().unwrap_or(root);
+            // Check `coro_bool_source` BEFORE `ty.is_bool()` because a temp loaded
+            // from a coroutine-saved bool always has `ty.is_bool() == true`!
+            if !bb.is_cleanup
+                && let Some(&slot) = coro_bool_source.get(&bool_root)
+            {
+                let entry = lazy_switch_counts.entry(slot).or_insert((0, 2));
+                entry.0 += 1;
+            } else if body.local_decls[root].ty.is_bool() {
+                *switch_counts.entry(bool_root).or_insert(0) += 1;
+            } else if !bb.is_cleanup
+                && let Some((slot, info)) = discr_source.get(&root)
+            {
+                let entry = lazy_switch_counts
+                    .entry(*slot)
+                    .or_insert((0, info.num_variants));
+                entry.0 += 1;
             }
         }
     }
@@ -1896,7 +2332,7 @@ fn populate_bool_predicates<'tcx>(
                     if bb.is_cleanup {
                         continue;
                     }
-                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(body, place)) {
                         Some(CoroutinePlaceSlot::SavedLocal {
                             saved_local, ty, ..
                         }) if classify_enum_predicate_ty(tcx, ty).is_some() => {
@@ -1921,7 +2357,7 @@ fn populate_bool_predicates<'tcx>(
                         continue;
                     } else if let Some(CoroutinePlaceSlot::SavedLocal {
                         saved_local, ty, ..
-                    }) = coro_layout.and_then(|cl| cl.resolve_place(dest))
+                    }) = coro_layout.and_then(|cl| cl.resolve_place(body, dest))
                     {
                         if ty.is_bool()
                             && matches!(rvalue, Rvalue::Use(Operand::Constant(c), _) if c.const_.try_to_scalar_int().is_some())
@@ -1977,7 +2413,7 @@ fn populate_bool_predicates<'tcx>(
     tracked_lazy.sort_by_key(|((l, f), _)| (l.as_u32(), f.unwrap_or(u32::MAX)));
 
     if tracked_locals.is_empty() && tracked_lazy.is_empty() {
-        return decl_meta;
+        return (decl_meta, front_inserts);
     }
 
     let mut pred_id_by_local: FxHashMap<Local, u32> = FxHashMap::default();
@@ -2009,7 +2445,7 @@ fn populate_bool_predicates<'tcx>(
                     if bb.is_cleanup {
                         continue;
                     }
-                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+                    let slot = match coro_layout.and_then(|cl| cl.resolve_place(body, place)) {
                         Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                             Some((place.local, Some(encode_saved_local(saved_local))))
                         }
@@ -2032,6 +2468,43 @@ fn populate_bool_predicates<'tcx>(
                 }
                 StatementKind::Assign(assign) => {
                     let (dest, rvalue) = &**assign;
+                    // Taking `&mut` / `*mut` to a tracked bool or lazy enum/coro-bool
+                    // slot may mutate it indirectly, so invalidate (havoc) the predicate.
+                    if let Rvalue::Ref(_, BorrowKind::Mut { .. }, borrowed)
+                    | Rvalue::RawPtr(RawPtrKind::Mut, borrowed) = rvalue
+                    {
+                        if borrowed.projection.is_empty()
+                            && let Some(&pred_id) = pred_id_by_local.get(&borrowed.local)
+                            && let Some(cir_blk) = blocks.get_mut(bb_id)
+                        {
+                            cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                                pred_id,
+                                variant: None,
+                                anchor: cir_blk.anchor,
+                            });
+                        } else if !bb.is_cleanup {
+                            let slot = match coro_layout
+                                .and_then(|cl| cl.resolve_place(body, borrowed))
+                            {
+                                Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
+                                    Some((borrowed.local, Some(encode_saved_local(saved_local))))
+                                }
+                                _ if borrowed.projection.is_empty() => Some((borrowed.local, None)),
+                                _ => None,
+                            };
+                            if let Some(s) = slot
+                                && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&s)
+                                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                            {
+                                cir_blk.ops.push(CirStmtOp::PredicateAssign {
+                                    pred_id,
+                                    variant: None,
+                                    anchor: cir_blk.anchor,
+                                });
+                            }
+                        }
+                    }
+
                     if dest.projection.is_empty()
                         && let Some(&pred_id) = pred_id_by_local.get(&dest.local)
                     {
@@ -2039,10 +2512,12 @@ fn populate_bool_predicates<'tcx>(
                             Rvalue::Use(Operand::Constant(c), _) => c
                                 .const_
                                 .try_to_scalar_int()
-                                .and_then(|s| (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)),
+                                .and_then(|s| {
+                                    (s.to_bits(s.size()) <= 1).then_some(s.to_bits(s.size()) as u8)
+                                }),
                             Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
                                 if src.projection.is_empty()
-                                    && resolve_copy_root_local(src.local, local_copy_source)
+                                    && resolve_safe_copy_root(src.local, &safe_copy_source)
                                         == dest.local =>
                             {
                                 continue;
@@ -2057,7 +2532,7 @@ fn populate_bool_predicates<'tcx>(
                             });
                         }
                     } else if !bb.is_cleanup {
-                        let slot = match coro_layout.and_then(|cl| cl.resolve_place(dest)) {
+                        let slot = match coro_layout.and_then(|cl| cl.resolve_place(body, dest)) {
                             Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                                 Some((dest.local, Some(encode_saved_local(saved_local))))
                             }
@@ -2078,7 +2553,9 @@ fn populate_bool_predicates<'tcx>(
                                     Rvalue::Use(Operand::Constant(c), _) => c
                                         .const_
                                         .try_to_scalar_int()
-                                        .and_then(|si| info.discr_to_slot.get(&si.to_bits(si.size())).copied()),
+                                        .and_then(|si| {
+                                            info.discr_to_slot.get(&si.to_bits(si.size())).copied()
+                                        }),
                                     _ => None,
                                 }
                             } else {
@@ -2125,8 +2602,9 @@ fn populate_bool_predicates<'tcx>(
                         anchor: tgt_blk.anchor,
                     },
                 );
+                *front_inserts.entry(tgt.index()).or_insert(0) += 1;
             } else if !bb.is_cleanup {
-                let slot = match coro_layout.and_then(|cl| cl.resolve_place(destination)) {
+                let slot = match coro_layout.and_then(|cl| cl.resolve_place(body, destination)) {
                     Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                         Some((destination.local, Some(encode_saved_local(saved_local))))
                     }
@@ -2144,6 +2622,7 @@ fn populate_bool_predicates<'tcx>(
                             anchor: tgt_blk.anchor,
                         },
                     );
+                    *front_inserts.entry(tgt.index()).or_insert(0) += 1;
                 }
             }
         }
@@ -2153,10 +2632,55 @@ fn populate_bool_predicates<'tcx>(
             && let Some(p) = discr.place()
             && p.projection.is_empty()
         {
-            let root = resolve_copy_root_local(p.local, local_copy_source);
+            let root = resolve_safe_copy_root(p.local, &safe_copy_source);
             let is_neg = negated_bool_source.contains_key(&root);
             let bool_root = negated_bool_source.get(&root).copied().unwrap_or(root);
-            if let Some(&pred_id) = pred_id_by_local.get(&bool_root)
+            if !bb.is_cleanup
+                && let Some(&slot) = coro_bool_source.get(&bool_root)
+                && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&slot)
+                && let Some(cir_blk) = blocks.get_mut(bb_id)
+                && let CirTerminator::Switch {
+                    targets: cir_targets,
+                    predicate_guard,
+                    ..
+                } = &mut cir_blk.term
+                && predicate_guard.is_none()
+            {
+                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
+                let mut explicit_vals = Vec::new();
+                for (val, b) in targets.iter() {
+                    let v = (val <= 1).then_some(if is_neg { 1 - val as u8 } else { val as u8 });
+                    explicit_vals.push(val);
+                    bb_variant
+                        .entry(b.as_u32())
+                        .and_modify(|e| {
+                            if *e != v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if explicit_vals.len() == 1 && explicit_vals[0] <= 1 {
+                    let raw_other = 1 - explicit_vals[0] as u8;
+                    let other_v = Some(if is_neg { 1 - raw_other } else { raw_other });
+                    let other_bb = targets.otherwise().as_u32();
+                    bb_variant
+                        .entry(other_bb)
+                        .and_modify(|e| {
+                            if *e != other_v {
+                                *e = None;
+                            }
+                        })
+                        .or_insert(other_v);
+                }
+                let guards: Vec<Option<u8>> = cir_targets
+                    .iter()
+                    .map(|t| bb_variant.get(t).copied().flatten())
+                    .collect();
+                if guards.iter().any(Option::is_some) {
+                    *predicate_guard = Some((pred_id, guards));
+                }
+            } else if let Some(&pred_id) = pred_id_by_local.get(&bool_root)
                 && let Some(cir_blk) = blocks.get_mut(bb_id)
                 && let CirTerminator::Switch {
                     targets: cir_targets,
@@ -2245,54 +2769,10 @@ fn populate_bool_predicates<'tcx>(
                 if guards.iter().any(Option::is_some) {
                     *predicate_guard = Some((pred_id, guards));
                 }
-            } else if !bb.is_cleanup
-                && let Some(&slot) = coro_bool_source.get(&root)
-                && let Some(&(pred_id, _)) = lazy_pred_id_by_slot.get(&slot)
-                && let Some(cir_blk) = blocks.get_mut(bb_id)
-                && let CirTerminator::Switch {
-                    targets: cir_targets,
-                    predicate_guard,
-                    ..
-                } = &mut cir_blk.term
-                && predicate_guard.is_none()
-            {
-                let mut bb_variant: FxHashMap<u32, Option<u8>> = FxHashMap::default();
-                let mut explicit_vals = Vec::new();
-                for (val, b) in targets.iter() {
-                    let v = (val <= 1).then_some(val as u8);
-                    explicit_vals.push(val);
-                    bb_variant
-                        .entry(b.as_u32())
-                        .and_modify(|e| {
-                            if *e != v {
-                                *e = None;
-                            }
-                        })
-                        .or_insert(v);
-                }
-                if explicit_vals.len() == 1 && explicit_vals[0] <= 1 {
-                    let other_v = Some(1 - explicit_vals[0] as u8);
-                    let other_bb = targets.otherwise().as_u32();
-                    bb_variant
-                        .entry(other_bb)
-                        .and_modify(|e| {
-                            if *e != other_v {
-                                *e = None;
-                            }
-                        })
-                        .or_insert(other_v);
-                }
-                let guards: Vec<Option<u8>> = cir_targets
-                    .iter()
-                    .map(|t| bb_variant.get(t).copied().flatten())
-                    .collect();
-                if guards.iter().any(Option::is_some) {
-                    *predicate_guard = Some((pred_id, guards));
-                }
             }
         }
     }
-    decl_meta
+    (decl_meta, front_inserts)
 }
 
 fn populate_channel_recv_eof_targets<'tcx>(
@@ -2395,8 +2875,21 @@ fn populate_channel_recv_eof_targets<'tcx>(
                     }
                 }
                 if is_poll_discr {
-                    // Advance along Poll::Ready (discriminant 0).
-                    if let Some(ready_bb) = targets.iter().find(|(v, _)| *v == 0).map(|(_, b)| b.as_u32()) {
+                    // Advance along Poll::Ready (discriminant 0), handling both
+                    // explicit `0: bb_ready` and `[1: bb_pending, otherwise: bb_ready]`.
+                    let ready_bb = targets
+                        .iter()
+                        .find(|(v, _)| *v == 0)
+                        .map(|(_, b)| b.as_u32())
+                        .or_else(|| {
+                            let explicit: Vec<_> = targets.iter().collect();
+                            if explicit.len() == 1 && explicit[0].0 == 1 {
+                                Some(targets.otherwise().as_u32())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ready_bb) = ready_bb {
                         cur_bb = ready_bb;
                         continue;
                     }
@@ -2461,10 +2954,30 @@ fn populate_channel_recv_eof_targets<'tcx>(
             *eof_target = Some(eof_bb);
         }
         if let Some(sw_blk) = blocks.get_mut(sw_idx)
-            && let CirTerminator::Switch { targets, .. } = &mut sw_blk.term
+            && let CirTerminator::Switch {
+                targets,
+                predicate_guard,
+                ..
+            } = &mut sw_blk.term
             && targets.len() >= 2
+            && targets.iter().any(|&t| t != strip_bb)
         {
-            targets.retain(|&t| t != strip_bb);
+            if let Some((_, guards)) = predicate_guard {
+                let mut new_targets = Vec::with_capacity(targets.len());
+                let mut new_guards = Vec::with_capacity(guards.len());
+                for (idx, &t) in targets.iter().enumerate() {
+                    if t != strip_bb {
+                        new_targets.push(t);
+                        if let Some(g) = guards.get(idx).copied() {
+                            new_guards.push(g);
+                        }
+                    }
+                }
+                *targets = new_targets;
+                *guards = new_guards;
+            } else {
+                targets.retain(|&t| t != strip_bb);
+            }
         }
     }
 }
@@ -2612,8 +3125,30 @@ fn strip_cfg_back_edge(block: &mut CirBlock, head_bb: u32) {
                 anchor: fallback_anchor,
             };
         }
-        CirTerminator::Switch { targets, .. } => {
-            targets.retain(|&t| t != head_bb);
+        CirTerminator::Switch {
+            targets,
+            predicate_guard,
+            ..
+        } => {
+            if let Some((_, guards)) = predicate_guard {
+                let mut new_targets = Vec::with_capacity(targets.len());
+                let mut new_guards = Vec::with_capacity(guards.len());
+                for (idx, &t) in targets.iter().enumerate() {
+                    if t != head_bb {
+                        new_targets.push(t);
+                        if let Some(g) = guards.get(idx).copied() {
+                            new_guards.push(g);
+                        }
+                    }
+                }
+                *targets = new_targets;
+                *guards = new_guards;
+                if !guards.iter().any(Option::is_some) {
+                    *predicate_guard = None;
+                }
+            } else {
+                targets.retain(|&t| t != head_bb);
+            }
             if targets.is_empty() {
                 block.term = CirTerminator::Terminal {
                     label: "cycle_cut".to_string(),
@@ -2772,6 +3307,7 @@ fn lower_mir_terminator<'tcx>(
     term: &rustc_middle::mir::Terminator<'tcx>,
     is_coroutine: bool,
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    detected_channel_bounds: DetectedChannelBounds,
     key_api_regex: &KeyApiRegex,
     expansion_policy: &CrateExpansionPolicy,
     blocking: &BlockingCollector<'_, '_, 'tcx>,
@@ -2794,7 +3330,7 @@ fn lower_mir_terminator<'tcx>(
     guard_canonical_slot: &FxHashMap<(Local, Option<u32>), (Local, Option<u32>)>,
     channel_pair_by_local: &FxHashMap<Local, Spur>,
     barrier_init_parties: &FxHashMap<Local, u16>,
-    condvar_wait_results: &FxHashSet<Local>,
+    condvar_wait_slots: &FxHashSet<(Local, Option<u32>)>,
     tokio_guards: &mut FxHashMap<(Local, Option<u32>), (LockKind, AliasKey)>,
     sem_permits: &mut FxHashMap<(Local, Option<u32>), (u16, AliasKey)>,
     union_drop_releases: &[CirDropRelease],
@@ -2921,8 +3457,8 @@ fn lower_mir_terminator<'tcx>(
                 rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
                 _ => None,
             };
-            let field = canonical_place_field(coro_layout, place);
-            let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(place)) {
+            let field = canonical_place_field(coro_layout, body, place);
+            let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, place)) {
                 Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
                 _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), place.ty(body, tcx).ty),
             };
@@ -2988,7 +3524,7 @@ fn lower_mir_terminator<'tcx>(
                     tcx,
                     db,
                     drop_ty,
-                    DetectedChannelBounds::default(),
+                    detected_channel_bounds,
                     key_api_regex,
                 )
             {
@@ -3110,16 +3646,22 @@ fn lower_mir_terminator<'tcx>(
             if !body.basic_blocks[bb_idx].is_cleanup {
                 for ev in shared_mem_registry.recognize_call(
                     tcx,
+                    *instance,
+                    call_typing_env,
+                    body,
                     callee_def_id,
                     &callee_def_path,
                     callee_substs,
                     args,
                     destination,
+                    const_usize_locals,
+                    expansion_policy,
                 ) {
                     emit_shared_mem_event(
                         body,
                         func_id,
                         bb_idx.as_u32(),
+                        ssa_eligible_locals,
                         ev,
                         anchor,
                         db,
@@ -3154,22 +3696,38 @@ fn lower_mir_terminator<'tcx>(
                 };
             }
 
-            // 1. Sync lock acquisition (including unwrap forwarding).
-            let dest_field = canonical_place_field(coro_layout, destination);
+            let is_analyzable_user_fn = resolved_callee_def_id
+                .is_some_and(|d| func_id_by_def.contains_key(&d))
+                || func_id_by_def.contains_key(&callee_def_id);
+            let callee_method = callee_def_path.rsplit("::").next().unwrap_or("");
+            let is_cleanup_bb = body.basic_blocks[bb_idx].is_cleanup;
+
+            // 1. Sync lock acquisition (including unwrap/expect/into_inner forwarding).
+            // Never hijack analyzable user/workspace helper functions returning a guard
+            // (`func_id_by_def`) unless the call is a recognized std/parking_lot/spin
+            // lock or `Result`/`Option`/`Try`/`PoisonError` unwrap primitive.
+            let dest_field = canonical_place_field(coro_layout, body, destination);
             let dest_gid = LockGuardId::with_field(instance_id, destination.local, dest_field);
             let arg_is_guard = args.iter().any(|a| {
                 a.node
                     .place()
                     .map(|p| {
-                        let f = canonical_place_field(coro_layout, &p);
-                        condvar_wait_results.contains(&p.local)
+                        let f = canonical_place_field(coro_layout, body, &p);
+                        let fk = flow_key_place_ref(coro_layout, body, p.as_ref());
+                        condvar_wait_slots.contains(&fk)
                             || blocking
                                 .lockguards
                                 .contains_key(&LockGuardId::with_field(instance_id, p.local, f))
                     })
                     .unwrap_or(false)
             });
-            if !arg_is_guard {
+            let is_recognized_lock_or_unwrap = is_builtin_sync_lock_acquire(callee_def_id, tcx)
+                || resolved_callee_def_id
+                    .is_some_and(|d| is_builtin_sync_lock_acquire(d, tcx))
+                || is_guard_wrapper_forward(callee_def_id, tcx)
+                || resolved_callee_def_id.is_some_and(|d| is_guard_wrapper_forward(d, tcx))
+                || has_pn_attribute(tcx, callee_def_id, "pn_lock_acquire");
+            if !arg_is_guard && (!is_analyzable_user_fn || is_recognized_lock_or_unwrap) {
                 if let Some(info) = blocking.lockguards.get(&dest_gid) {
                     *any_concurrent = true;
                     let guard_key =
@@ -3191,13 +3749,14 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 2. Explicit std::mem::drop(guard)
-            if callee_fmt.contains("::drop") {
+            // 2. Explicit `std::mem::drop(guard)` / `Drop::drop` (never hijack user functions
+            // in `func_id_by_def` or functions merely starting with `drop_`).
+            if !is_analyzable_user_fn && is_canonical_drop_call(&callee_def_path) {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let f = canonical_place_field(coro_layout, &arg0);
-                    let arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                    let f = canonical_place_field(coro_layout, body, &arg0);
+                    let arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, &arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, call_typing_env, arg0.ty(body, tcx).ty),
                     };
                     let gid = LockGuardId::with_field(instance_id, arg0.local, f);
                     if (f.is_none() || LockGuardTy::from_local_ty(arg_ty, tcx).is_some())
@@ -3207,7 +3766,7 @@ fn lower_mir_terminator<'tcx>(
                             guard_key: AliasKey::with_field(func_id, arg0.local.as_u32(), f),
                             kind: map_sync_lock_kind(&info.lockguard_ty),
                             target: target_bb,
-                            is_cleanup: false,
+                            is_cleanup: is_cleanup_bb,
                             anchor,
                         };
                     }
@@ -3225,7 +3784,7 @@ fn lower_mir_terminator<'tcx>(
                                 guard_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
                                 kind,
                                 target: target_bb,
-                                is_cleanup: false,
+                                is_cleanup: is_cleanup_bb,
                                 anchor,
                             };
                         }
@@ -3244,7 +3803,7 @@ fn lower_mir_terminator<'tcx>(
                                 permit_key: AliasKey::with_field(func_id, cl.as_u32(), cf),
                                 permits,
                                 target: target_bb,
-                                is_cleanup: false,
+                                is_cleanup: is_cleanup_bb,
                                 anchor,
                             };
                         }
@@ -3257,7 +3816,7 @@ fn lower_mir_terminator<'tcx>(
                         tcx,
                         db,
                         arg_ty,
-                        DetectedChannelBounds::default(),
+                        detected_channel_bounds,
                         key_api_regex,
                     ) {
                         *any_concurrent = true;
@@ -3295,7 +3854,7 @@ fn lower_mir_terminator<'tcx>(
                             return CirTerminator::DropGlueCall {
                                 callee_funcs,
                                 local: arg0.local.as_u32(),
-                                is_cleanup: false,
+                                is_cleanup: is_cleanup_bb,
                                 target: target_bb,
                                 unwind: unwind_bb,
                                 anchor,
@@ -3306,11 +3865,14 @@ fn lower_mir_terminator<'tcx>(
             }
 
             // 2b. Channel Receiver::close (`PN041` closed-channel detection)
-            if callee_def_path.ends_with("::close") || callee_fmt.contains("::close") {
+            if !is_analyzable_user_fn
+                && callee_method == "close"
+                && is_channel_primitive_path(&callee_def_path)
+            {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, &arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, call_typing_env, arg0.ty(body, tcx).ty),
                     };
                     if let Some(PrimitiveLocalTag::ChannelEndpoint {
                         endpoint: ChannelEndpoint::Receiver,
@@ -3320,7 +3882,7 @@ fn lower_mir_terminator<'tcx>(
                         tcx,
                         db,
                         peel_refs(raw_arg_ty),
-                        DetectedChannelBounds::default(),
+                        detected_channel_bounds,
                         key_api_regex,
                     ) {
                         let ck = place_alias_key(
@@ -3348,12 +3910,15 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 2b. Channel Sender::clone (`D-003` live sender tracking)
-            if callee_def_path.ends_with("::clone") || callee_fmt.contains("::clone") {
+            // 2c. Channel Sender::clone (`D-003` live sender tracking)
+            if !is_analyzable_user_fn
+                && callee_method == "clone"
+                && is_std_or_primitive_clone_path(&callee_def_path)
+            {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(&arg0)) {
+                    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, &arg0)) {
                         Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
-                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), arg0.ty(body, tcx).ty),
+                        _ => crate::util::safe_instantiate_mir_ty(tcx, *instance, call_typing_env, arg0.ty(body, tcx).ty),
                     };
                     if let Some(PrimitiveLocalTag::ChannelEndpoint {
                         endpoint: ChannelEndpoint::Sender,
@@ -3363,7 +3928,7 @@ fn lower_mir_terminator<'tcx>(
                         tcx,
                         db,
                         peel_refs(raw_arg_ty),
-                        DetectedChannelBounds::default(),
+                        detected_channel_bounds,
                         key_api_regex,
                     ) {
                         let ck = place_alias_key(
@@ -3390,10 +3955,10 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 3. Tokio 2-hop Future::poll completion!
+            // 3. Tokio 2-hop Future::poll completion & direct Future primitives (`oneshot::Receiver`)
             if callee_def_path.contains("::poll") || callee_fmt.contains("::poll") {
                 if let Some(fut_place) = args.first().and_then(|a| a.node.place()) {
-                    let slot = canonical_place_slot(coro_layout, &fut_place);
+                    let slot = canonical_place_slot(coro_layout, body, &fut_place);
                     let fo_opt = future_origins
                         .get(&slot)
                         .or_else(|| future_origins.get(&(fut_place.local, None, None)))
@@ -3514,10 +4079,50 @@ fn lower_mir_terminator<'tcx>(
                             }
                         }
                     } else {
-                        // Awaiting a non-primitive Future (e.g. user `async fn` / `async {}` block):
-                        // only execute the coroutine when polled, not when constructed/wrapped.
-                        let raw_fut_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id), fut_place.ty(body, tcx).ty);
+                        // Awaiting a non-2-hop Future:
+                        // 1. Direct `tokio::sync::oneshot::Receiver::await` implements `Future`
+                        //    directly (no constructor call in `future_origins`) -> lower to `ChannelRecv`.
+                        // 2. User `async fn` / `async {}` coroutine -> execute when polled.
+                        let raw_fut_ty = crate::util::safe_instantiate_mir_ty(
+                            tcx,
+                            *instance,
+                            call_typing_env,
+                            fut_place.ty(body, tcx).ty,
+                        );
                         let inner_fut_ty = unwrap_combinator_future_ty(tcx, raw_fut_ty);
+                        if let Some(PrimitiveLocalTag::ChannelEndpoint {
+                            channel_kind: ChannelKind::TokioOneshot,
+                            endpoint: ChannelEndpoint::Receiver,
+                            pair_key,
+                        }) = classify_channel_local(
+                            tcx,
+                            db,
+                            peel_refs(inner_fut_ty),
+                            detected_channel_bounds,
+                            key_api_regex,
+                        ) {
+                            let ck = place_alias_key(
+                                tcx,
+                                body,
+                                *instance,
+                                call_typing_env,
+                                func_id,
+                                &fut_place,
+                                bb_idx.as_u32(),
+                                ssa_eligible_locals,
+                                const_usize_locals,
+                                expansion_policy,
+                            );
+                            all_alias_keys.push(ck);
+                            *any_concurrent = true;
+                            return CirTerminator::ChannelRecv {
+                                chan_key: ck,
+                                pair_key: Some(pair_key),
+                                target: target_bb,
+                                eof_target: None,
+                                anchor,
+                            };
+                        }
                         let coro_fid = match *inner_fut_ty.kind() {
                             TyKind::Coroutine(cid, _) => func_id_by_def.get(&cid).copied(),
                             TyKind::CoroutineClosure(cid, _) => func_id_by_def
@@ -3637,7 +4242,7 @@ fn lower_mir_terminator<'tcx>(
                     // `parking_lot::Condvar::wait` takes `&mut guard` (a MIR ref temp).
                     // Peel copy/ref chains to recover the registered LockGuard local.
                     let mut guard_local = gd.local;
-                    let mut guard_field = canonical_place_field(coro_layout, &gd);
+                    let mut guard_field = canonical_place_field(coro_layout, body, &gd);
                     for _ in 0..8 {
                         if blocking.lockguards.contains_key(&LockGuardId::with_field(
                             instance_id,
@@ -3763,33 +4368,93 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
 
-            // 7. Channels (sync send/recv + tokio oneshot::Sender::send)
-            if has_pn_attribute(tcx, callee_def_id, "pn_channel_send")
-                || key_api_regex.channel_send.is_match(&callee_fmt)
-                || key_api_regex.is_tokio_oneshot_send(&callee_def_path)
+            // 7. Channels (sync send/recv + tokio `UnboundedSender::send` / `try_send` /
+            //    `blocking_send` / `blocking_recv` / `oneshot::Sender::send`).
+            //    Skip async Tokio `mpsc::Sender::send` / `Receiver::recv` future constructors
+            //    here because Step 3 (`Future::poll`) emits them once when awaited.
+            let is_async_mpsc_future_ctor = matches!(
+                key_api_regex.classify_tokio_future_create(&callee_def_path),
+                Some((
+                    FutureAcquireKind::TokioMpscSend | FutureAcquireKind::TokioMpscRecv,
+                    _
+                ))
+            );
+            if !is_async_mpsc_future_ctor
+                && (has_pn_attribute(tcx, callee_def_id, "pn_channel_send")
+                    || key_api_regex.channel_send.is_match(&callee_fmt)
+                    || key_api_regex.channel_send.is_match(&callee_def_path)
+                    || key_api_regex.is_tokio_oneshot_send(&callee_def_path))
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    let ck = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
+                    let pair_key = resolve_channel_pair_key(
+                        tcx,
+                        db,
+                        *instance,
+                        call_typing_env,
+                        body,
+                        coro_layout,
+                        &arg0,
+                        channel_pair_by_local,
+                        detected_channel_bounds,
+                        key_api_regex,
+                    );
                     all_alias_keys.push(ck);
                     *any_concurrent = true;
                     return CirTerminator::ChannelSend {
                         chan_key: ck,
-                        pair_key: channel_pair_by_local.get(&arg0.local).copied(),
+                        pair_key,
                         target: target_bb,
                         anchor,
                     };
                 }
             }
-            if has_pn_attribute(tcx, callee_def_id, "pn_channel_recv")
-                || key_api_regex.channel_recv.is_match(&callee_fmt)
+            if !is_async_mpsc_future_ctor
+                && (has_pn_attribute(tcx, callee_def_id, "pn_channel_recv")
+                    || key_api_regex.channel_recv.is_match(&callee_fmt)
+                    || key_api_regex.channel_recv.is_match(&callee_def_path))
             {
                 if let Some(arg0) = args.first().and_then(|a| a.node.place()) {
-                    let ck = AliasKey::new(func_id, arg0.local.as_u32());
+                    let ck = place_alias_key(
+                        tcx,
+                        body,
+                        *instance,
+                        call_typing_env,
+                        func_id,
+                        &arg0,
+                        bb_idx.as_u32(),
+                        ssa_eligible_locals,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
+                    let pair_key = resolve_channel_pair_key(
+                        tcx,
+                        db,
+                        *instance,
+                        call_typing_env,
+                        body,
+                        coro_layout,
+                        &arg0,
+                        channel_pair_by_local,
+                        detected_channel_bounds,
+                        key_api_regex,
+                    );
                     all_alias_keys.push(ck);
                     *any_concurrent = true;
                     return CirTerminator::ChannelRecv {
                         chan_key: ck,
-                        pair_key: channel_pair_by_local.get(&arg0.local).copied(),
+                        pair_key,
                         target: target_bb,
                         eof_target: None,
                         anchor,
@@ -3883,7 +4548,16 @@ fn lower_mir_terminator<'tcx>(
                     } else {
                         let fids: Vec<u32> = args
                             .iter()
-                            .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .filter_map(|a| {
+                                resolve_operand_func_id(
+                                    tcx,
+                                    *instance,
+                                    call_typing_env,
+                                    body,
+                                    &a.node,
+                                    func_id_by_def,
+                                )
+                            })
                             .collect();
                         let bs = fids
                             .iter()
@@ -3913,7 +4587,15 @@ fn lower_mir_terminator<'tcx>(
             let awaited_ty = args
                 .first()
                 .and_then(|a| a.node.place())
-                .map(|p| format!("{:?}", p.ty(body, tcx).ty))
+                .map(|p| {
+                    let inst_ty = crate::util::safe_instantiate_mir_ty(
+                        tcx,
+                        *instance,
+                        call_typing_env,
+                        p.ty(body, tcx).ty,
+                    );
+                    format!("{inst_ty:?}")
+                })
                 .unwrap_or_default();
             if let Some(tc_kind) =
                 classify_thread_control(tcx, callee_def_id, &callee_fmt, key_api_regex)
@@ -3927,10 +4609,26 @@ fn lower_mir_terminator<'tcx>(
                         let arg_idx = if tc_kind == ThreadControlKind::ScopeSpawn { 1 } else { 0 };
                         let callee_func = args
                             .get(arg_idx)
-                            .and_then(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .and_then(|a| {
+                                resolve_operand_func_id(
+                                    tcx,
+                                    *instance,
+                                    call_typing_env,
+                                    body,
+                                    &a.node,
+                                    func_id_by_def,
+                                )
+                            })
                             .or_else(|| {
                                 args.iter().find_map(|a| {
-                                    resolve_operand_func_id(tcx, body, &a.node, func_id_by_def)
+                                    resolve_operand_func_id(
+                                        tcx,
+                                        *instance,
+                                        call_typing_env,
+                                        body,
+                                        &a.node,
+                                        func_id_by_def,
+                                    )
                                 })
                             });
                         let handle_key = AliasKey::new(func_id, destination.local.as_u32());
@@ -4022,7 +4720,16 @@ fn lower_mir_terminator<'tcx>(
                     ThreadControlKind::RayonJoin => {
                         let callees = args
                             .iter()
-                            .filter_map(|a| resolve_operand_func_id(tcx, body, &a.node, func_id_by_def))
+                            .filter_map(|a| {
+                                resolve_operand_func_id(
+                                    tcx,
+                                    *instance,
+                                    call_typing_env,
+                                    body,
+                                    &a.node,
+                                    func_id_by_def,
+                                )
+                            })
                             .collect();
                         return CirTerminator::RayonJoin {
                             callees,
@@ -4066,12 +4773,16 @@ fn lower_mir_terminator<'tcx>(
                             AtomicApi::ReadWrite => {
                                 if callee_fmt.contains("compare_exchange") && args.len() >= 5 {
                                     3
+                                } else if callee_fmt.contains("fetch_update") && args.len() >= 4 {
+                                    // `fetch_update(&self, set_order, fetch_order, f)` puts
+                                    // `set_order` at `args[1]` (not the closure at `args[3]`).
+                                    1
                                 } else {
                                     args.len().saturating_sub(1)
                                 }
                             }
                         };
-                        let ord = extract_atomic_ordering(body, args.get(ord_idx));
+                        let ord = extract_atomic_ordering(tcx, body, args.get(ord_idx));
                         let op = match api {
                             AtomicApi::Read => AtomicOpKind::Load,
                             AtomicApi::Write => AtomicOpKind::Store,
@@ -4110,7 +4821,14 @@ fn lower_mir_terminator<'tcx>(
             if callee_def_path.contains("Runtime::block_on") || callee_def_path.ends_with("::block_on") {
                 let mut callee_funcs = Vec::new();
                 for a in args {
-                    if let Some(fid) = resolve_operand_func_id(tcx, body, &a.node, func_id_by_def) {
+                    if let Some(fid) = resolve_operand_func_id(
+                        tcx,
+                        *instance,
+                        call_typing_env,
+                        body,
+                        &a.node,
+                        func_id_by_def,
+                    ) {
                         callee_funcs.push(fid);
                         *any_concurrent = true;
                         break;
@@ -4157,9 +4875,14 @@ fn lower_mir_terminator<'tcx>(
                     callee_funcs.push(fid);
                 } else if !is_future_wrapper_call {
                     for a in args.iter() {
-                        if let Some(fid) =
-                            resolve_sync_callable_func_id(tcx, body, &a.node, func_id_by_def)
-                        {
+                        if let Some(fid) = resolve_sync_callable_func_id(
+                            tcx,
+                            *instance,
+                            call_typing_env,
+                            body,
+                            &a.node,
+                            func_id_by_def,
+                        ) {
                             callee_funcs.push(fid);
                             break;
                         }
@@ -4218,11 +4941,107 @@ fn place_alias_key<'tcx>(
     key
 }
 
+/// Returns `true` only for canonical drop functions (`std::mem::drop`,
+/// `core::mem::drop`, `drop_in_place`, `Drop::drop`, or std/tokio/sync
+/// primitive `::drop` methods), never user helpers like `drop_guard`.
+fn is_canonical_drop_call(callee_def_path: &str) -> bool {
+    if matches!(
+        callee_def_path,
+        "core::mem::drop"
+            | "std::mem::drop"
+            | "core::ptr::drop_in_place"
+            | "std::ptr::drop_in_place"
+            | "core::ops::drop::Drop::drop"
+            | "std::ops::Drop::drop"
+    ) {
+        return true;
+    }
+    let method = callee_def_path.rsplit("::").next().unwrap_or("");
+    method == "drop"
+        && (callee_def_path.starts_with("std::")
+            || callee_def_path.starts_with("core::")
+            || callee_def_path.starts_with("alloc::")
+            || callee_def_path.starts_with("tokio::")
+            || callee_def_path.starts_with("parking_lot::")
+            || callee_def_path.starts_with("lock_api::")
+            || callee_def_path.starts_with("spin::")
+            || callee_def_path.starts_with("crossbeam"))
+}
+
+/// Returns `true` when `callee_def_path` belongs to a known channel library
+/// (`std::sync::mpsc`, `tokio::sync`, `crossbeam`, etc.) so user functions
+/// named `close(&mut rx)` are never hijacked as `ChannelClose`.
+fn is_channel_primitive_path(callee_def_path: &str) -> bool {
+    callee_def_path.starts_with("tokio::sync::")
+        || callee_def_path.starts_with("std::sync::mpsc::")
+        || callee_def_path.starts_with("crossbeam_channel::")
+        || callee_def_path.starts_with("crossbeam::channel::")
+}
+
+/// Returns `true` when `callee_def_path` is a canonical `Clone::clone` or
+/// standard/channel-library inherent `::clone` method, never a user function
+/// named `clone` or `clone_sender`.
+fn is_std_or_primitive_clone_path(callee_def_path: &str) -> bool {
+    matches!(
+        callee_def_path,
+        "core::clone::Clone::clone" | "std::clone::Clone::clone"
+    ) || callee_def_path.starts_with("std::")
+        || callee_def_path.starts_with("core::")
+        || callee_def_path.starts_with("alloc::")
+        || callee_def_path.starts_with("tokio::")
+        || callee_def_path.starts_with("crossbeam")
+}
+
+/// Resolve the channel `pair_key` for a channel endpoint place, using the
+/// precomputed `channel_pair_by_local` map for bare locals and falling back to
+/// `classify_channel_local` on the place's instantiated type for projections
+/// (e.g. `self.tx` or coroutine-saved channel slots).
+#[allow(clippy::too_many_arguments)]
+fn resolve_channel_pair_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    db: &mut DiagnosticDb,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    place: &Place<'tcx>,
+    channel_pair_by_local: &FxHashMap<Local, Spur>,
+    detected_channel_bounds: DetectedChannelBounds,
+    key_api_regex: &KeyApiRegex,
+) -> Option<Spur> {
+    if place.projection.is_empty()
+        && let Some(&pk) = channel_pair_by_local.get(&place.local)
+    {
+        return Some(pk);
+    }
+    let raw_arg_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, place)) {
+        Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
+        _ => crate::util::safe_instantiate_mir_ty(
+            tcx,
+            instance,
+            typing_env,
+            place.ty(body, tcx).ty,
+        ),
+    };
+    if let Some(PrimitiveLocalTag::ChannelEndpoint { pair_key, .. }) = classify_channel_local(
+        tcx,
+        db,
+        peel_refs(raw_arg_ty),
+        detected_channel_bounds,
+        key_api_regex,
+    ) {
+        Some(pair_key)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_shared_mem_event<'tcx>(
     body: &Body<'tcx>,
     func_id: u32,
     bb_id: u32,
+    ssa_eligible_locals: &FxHashSet<Local>,
     ev: crate::frontend::shared_mem::SharedMemEvent,
     anchor: SourceAnchorId,
     db: &mut DiagnosticDb,
@@ -4240,7 +5059,10 @@ fn emit_shared_mem_event<'tcx>(
         interior_mut_shared_locals.insert(ev.local);
         *any_concurrent = true;
     }
-    let ak = AliasKey::with_proj(func_id, ev.local.as_u32(), ev.proj);
+    let mut ak = AliasKey::with_proj(func_id, ev.local.as_u32(), ev.proj);
+    if ssa_eligible_locals.contains(&ev.local) {
+        ak = ak.with_site(bb_id);
+    }
     all_alias_keys.push(ak);
     shared_mem_alias_keys.insert(ak);
     ops.push(CirStmtOp::SharedMemAccess {
@@ -4268,6 +5090,7 @@ fn map_sync_lock_kind(ty: &LockGuardTy<'_>) -> LockKind {
 
 fn extract_into_future_forward<'tcx>(
     coro_layout: Option<&CoroutineLayoutResolver<'tcx>>,
+    body: &Body<'tcx>,
     callee_path: &str,
     args: &[rustc_span::Spanned<Operand<'tcx>>],
     origins: &FxHashMap<PlaceSlot, FutureState>,
@@ -4279,7 +5102,7 @@ fn extract_into_future_forward<'tcx>(
     {
         if let Some(p) = args.first().and_then(|a| a.node.place()) {
             return origins
-                .get(&canonical_place_slot(coro_layout, &p))
+                .get(&canonical_place_slot(coro_layout, body, &p))
                 .or_else(|| origins.get(&(p.local, None, None)))
                 .cloned();
         }
@@ -4430,25 +5253,35 @@ fn is_atomic_ty<'tcx>(
 
 fn resolve_sync_callable_func_id<'tcx>(
     tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
     op: &Operand<'tcx>,
     func_id_by_def: &FxHashMap<DefId, u32>,
 ) -> Option<u32> {
-    let def_id = match op {
-        Operand::Move(place) | Operand::Copy(place) => {
-            let ty = place.ty(body, tcx).ty;
-            match ty.kind() {
-                TyKind::Closure(d, _) | TyKind::FnDef(d, _) => Some(*d),
-                _ => None,
+    let raw_ty = match op {
+        Operand::Move(place) | Operand::Copy(place) => place.ty(body, tcx).ty,
+        Operand::Constant(c) => {
+            if let Const::Unevaluated(u, _) = c.const_
+                && let Some(&fid) = func_id_by_def.get(&u.def)
+            {
+                return Some(fid);
             }
+            c.ty()
         }
-        Operand::Constant(c) => match c.const_ {
-            Const::Unevaluated(u, _) => Some(u.def),
-            _ => match c.ty().kind() {
-                TyKind::Closure(d, _) | TyKind::FnDef(d, _) => Some(*d),
-                _ => None,
-            },
-        },
+        _ => return None,
+    };
+    let inst_ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, raw_ty);
+    let def_id = match *inst_ty.kind() {
+        TyKind::Closure(d, _) => Some(d),
+        TyKind::FnDef(d, substs) => crate::util::safe_resolve_instance(
+            tcx,
+            typing_env,
+            d,
+            substs.skip_binder(),
+        )
+        .map(|i| i.def_id())
+        .or(Some(d)),
         _ => None,
     }?;
     func_id_by_def.get(&def_id).copied()
@@ -4456,26 +5289,36 @@ fn resolve_sync_callable_func_id<'tcx>(
 
 fn resolve_operand_func_id<'tcx>(
     tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
     op: &Operand<'tcx>,
     func_id_by_def: &FxHashMap<DefId, u32>,
 ) -> Option<u32> {
-    let def_id = match op {
-        Operand::Move(place) | Operand::Copy(place) => {
-            let ty = place.ty(body, tcx).ty;
-            match ty.kind() {
-                TyKind::Closure(d, _) | TyKind::FnDef(d, _) | TyKind::Coroutine(d, _) => Some(*d),
-                TyKind::CoroutineClosure(d, _) => Some(tcx.coroutine_for_closure(*d)),
-                _ => None,
+    let raw_ty = match op {
+        Operand::Move(place) | Operand::Copy(place) => place.ty(body, tcx).ty,
+        Operand::Constant(c) => {
+            if let Const::Unevaluated(u, _) = c.const_
+                && let Some(&fid) = func_id_by_def.get(&u.def)
+            {
+                return Some(fid);
             }
+            c.ty()
         }
-        Operand::Constant(c) => match c.const_ {
-            Const::Unevaluated(u, _) => Some(u.def),
-            _ => match c.ty().kind() {
-                TyKind::Closure(d, _) | TyKind::FnDef(d, _) | TyKind::Coroutine(d, _) => Some(*d),
-                _ => None,
-            },
-        },
+        _ => return None,
+    };
+    let inst_ty = crate::util::safe_instantiate_mir_ty(tcx, instance, typing_env, raw_ty);
+    let def_id = match *inst_ty.kind() {
+        TyKind::Closure(d, _) | TyKind::Coroutine(d, _) => Some(d),
+        TyKind::CoroutineClosure(d, _) => Some(tcx.coroutine_for_closure(d)),
+        TyKind::FnDef(d, substs) => crate::util::safe_resolve_instance(
+            tcx,
+            typing_env,
+            d,
+            substs.skip_binder(),
+        )
+        .map(|i| i.def_id())
+        .or(Some(d)),
         _ => None,
     }?;
     func_id_by_def.get(&def_id).copied()
@@ -4524,7 +5367,54 @@ fn track_vec_joinhandles<'tcx>(
     }
 }
 
+fn atomic_ord_from_variant_name(name: &str) -> Option<AtomicOrd> {
+    match name {
+        "Relaxed" => Some(AtomicOrd::Relaxed),
+        "Release" => Some(AtomicOrd::Release),
+        "Acquire" => Some(AtomicOrd::Acquire),
+        "AcqRel" => Some(AtomicOrd::AcqRel),
+        "SeqCst" => Some(AtomicOrd::SeqCst),
+        _ => None,
+    }
+}
+
+/// Map a `core::sync::atomic::Ordering` discriminant integer (`0..=4`) to [`AtomicOrd`].
+fn atomic_ord_from_discriminant(bits: u128) -> AtomicOrd {
+    match bits {
+        0 => AtomicOrd::Relaxed,
+        1 => AtomicOrd::Release,
+        2 => AtomicOrd::Acquire,
+        3 => AtomicOrd::AcqRel,
+        _ => AtomicOrd::SeqCst,
+    }
+}
+
+fn decode_ordering_const<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c: &rustc_middle::mir::ConstOperand<'tcx>,
+) -> Option<AtomicOrd> {
+    // `core::sync::atomic::Ordering` is a 1-byte enum, so decode via
+    // `try_to_scalar_int()` + `to_bits(s.size())` (never `to_u32()`, which
+    // fails on 1-byte scalars). Match via ADT discriminants first for full
+    // layout independence, falling back to canonical discriminant numbering.
+    let s = c.const_.try_to_scalar_int()?;
+    let bits = s.to_bits(s.size());
+    if let Some(adt_def) = c.ty().ty_adt_def()
+        && adt_def.is_enum()
+    {
+        for (vidx, discr) in adt_def.discriminants(tcx) {
+            if discr.val == bits
+                && let Some(ord) = atomic_ord_from_variant_name(adt_def.variant(vidx).name.as_str())
+            {
+                return Some(ord);
+            }
+        }
+    }
+    Some(atomic_ord_from_discriminant(bits))
+}
+
 fn extract_atomic_ordering<'tcx>(
+    tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     arg: Option<&rustc_span::Spanned<Operand<'tcx>>>,
 ) -> AtomicOrd {
@@ -4532,26 +5422,31 @@ fn extract_atomic_ordering<'tcx>(
         return AtomicOrd::SeqCst;
     };
     match &arg.node {
-        Operand::Constant(c) => {
-            if let Some(val) = c.const_.try_to_scalar() {
-                if let Some(v) = val.to_u32().discard_err() {
-                    return match v {
-                        0 => AtomicOrd::Relaxed,
-                        1 => AtomicOrd::Release,
-                        2 => AtomicOrd::Acquire,
-                        3 => AtomicOrd::AcqRel,
-                        _ => AtomicOrd::SeqCst,
-                    };
-                }
-            }
-            AtomicOrd::SeqCst
-        }
+        Operand::Constant(c) => decode_ordering_const(tcx, c).unwrap_or(AtomicOrd::SeqCst),
         Operand::Move(p) | Operand::Copy(p) => {
             for bb in body.basic_blocks.iter() {
                 for stmt in &bb.statements {
                     if let StatementKind::Assign(assign) = &stmt.kind {
                         let (lhs, rhs) = &**assign;
-                        if lhs.local == p.local {
+                        if lhs.local == p.local && lhs.projection.is_empty() {
+                            match rhs {
+                                Rvalue::Use(Operand::Constant(c), _) => {
+                                    if let Some(ord) = decode_ordering_const(tcx, c) {
+                                        return ord;
+                                    }
+                                }
+                                Rvalue::Aggregate(kind, _) => {
+                                    if let AggregateKind::Adt(adt_did, vidx, _, _, _) = &**kind {
+                                        let adt_def = tcx.adt_def(*adt_did);
+                                        if let Some(ord) = atomic_ord_from_variant_name(
+                                            adt_def.variant(*vidx).name.as_str(),
+                                        ) {
+                                            return ord;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                             let s = format!("{rhs:?}");
                             if s.ends_with("Relaxed") {
                                 return AtomicOrd::Relaxed;
@@ -4853,8 +5748,23 @@ fn extract_select_branches_from_poll_fn<'tcx>(
                         barrier_key,
                         parties,
                     });
-                } else if is_select {
-                    branches.push(CirSelectBranch::ExternalReady);
+                } else if let Some(duration_ns) =
+                    branch_durs.and_then(|d| d.get(idx).copied().flatten())
+                {
+                    branches.push(CirSelectBranch::Timer {
+                        duration_ns: Some(duration_ns),
+                    });
+                } else {
+                    let coro_path = tcx.def_path_str(cid);
+                    if coro_path.contains("tokio::time::")
+                        && (coro_path.contains("Interval")
+                            || coro_path.contains("tick")
+                            || coro_path.contains("sleep"))
+                    {
+                        branches.push(CirSelectBranch::Timer { duration_ns: None });
+                    } else if is_select {
+                        branches.push(CirSelectBranch::ExternalReady);
+                    }
                 }
             }
             TyKind::CoroutineClosure(cid, _) => {
@@ -4987,5 +5897,174 @@ fn extract_duration_call_ns<'tcx>(
         Some(val.saturating_mul(1_000_000_000).saturating_add(nanos))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_cfg_back_edge_filters_predicate_guard_in_lockstep_with_targets() {
+        let mut blk = CirBlock {
+            id: 2,
+            is_cleanup: false,
+            ops: Vec::new(),
+            term: CirTerminator::Switch {
+                targets: vec![1, 3, 4],
+                is_coroutine_entry_dispatch: false,
+                predicate_guard: Some((0, vec![Some(0), Some(1), None])),
+            },
+            anchor: SourceAnchorId::NONE,
+        };
+        strip_cfg_back_edge(&mut blk, 1);
+        match &blk.term {
+            CirTerminator::Switch {
+                targets,
+                predicate_guard,
+                ..
+            } => {
+                assert_eq!(targets, &vec![3, 4]);
+                assert_eq!(predicate_guard, &Some((0, vec![Some(1), None])));
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+
+        // Removing the only guarded arm clears `predicate_guard` to `None`.
+        strip_cfg_back_edge(&mut blk, 3);
+        match &blk.term {
+            CirTerminator::Switch {
+                targets,
+                predicate_guard,
+                ..
+            } => {
+                assert_eq!(targets, &vec![4]);
+                assert_eq!(predicate_guard, &None);
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+
+        // Removing the final target turns the block into `Terminal("cycle_cut")`.
+        strip_cfg_back_edge(&mut blk, 4);
+        assert!(matches!(blk.term, CirTerminator::Terminal { .. }));
+    }
+
+    #[test]
+    fn atomic_ord_discriminant_decodes_all_one_byte_variants() {
+        assert_eq!(atomic_ord_from_discriminant(0), AtomicOrd::Relaxed);
+        assert_eq!(atomic_ord_from_discriminant(1), AtomicOrd::Release);
+        assert_eq!(atomic_ord_from_discriminant(2), AtomicOrd::Acquire);
+        assert_eq!(atomic_ord_from_discriminant(3), AtomicOrd::AcqRel);
+        assert_eq!(atomic_ord_from_discriminant(4), AtomicOrd::SeqCst);
+    }
+
+    #[test]
+    fn canonical_drop_close_clone_helpers_reject_user_helper_names() {
+        assert!(is_canonical_drop_call("core::mem::drop"));
+        assert!(is_canonical_drop_call("std::mem::drop"));
+        assert!(is_canonical_drop_call("core::ops::drop::Drop::drop"));
+        assert!(!is_canonical_drop_call("my_crate::drop_guard"));
+        assert!(!is_canonical_drop_call("my_crate::drop"));
+
+        assert!(is_channel_primitive_path("tokio::sync::mpsc::bounded::Receiver::close"));
+        assert!(!is_channel_primitive_path("my_crate::close_channel"));
+        assert!(!is_channel_primitive_path("my_crate::close"));
+
+        assert!(is_std_or_primitive_clone_path("core::clone::Clone::clone"));
+        assert!(is_std_or_primitive_clone_path("tokio::sync::mpsc::bounded::Sender::clone"));
+        assert!(!is_std_or_primitive_clone_path("my_crate::clone_sender"));
+        assert!(!is_std_or_primitive_clone_path("my_crate::clone"));
+    }
+
+    #[test]
+    fn materialize_assign_lock_acquires_splits_non_goto_blocks_and_replaces_goto_in_place() {
+        let db = DiagnosticDb::new();
+        let ty_sym = db.intern("*mut u32");
+        let pre_op = CirStmtOp::SharedMemAccess {
+            alias: AliasKey::new(0, 10),
+            is_write: false,
+            ty_name: ty_sym,
+            bb: 0,
+            anchor: SourceAnchorId::NONE,
+        };
+        let post_op = CirStmtOp::SharedMemAccess {
+            alias: AliasKey::new(0, 11),
+            is_write: true,
+            ty_name: ty_sym,
+            bb: 0,
+            anchor: SourceAnchorId::NONE,
+        };
+        let mut blocks = vec![
+            // bb0: has a pre-acquire op, a post-acquire op, and a non-Goto terminator (Drop) -> must split!
+            CirBlock {
+                id: 0,
+                is_cleanup: false,
+                ops: vec![pre_op, post_op],
+                term: CirTerminator::LockRelease {
+                    guard_key: AliasKey::new(0, 2),
+                    kind: LockKind::StdMutex,
+                    target: Some(1),
+                    is_cleanup: false,
+                    anchor: SourceAnchorId::NONE,
+                },
+                anchor: SourceAnchorId::NONE,
+            },
+            // bb1: pure Goto block with no post-acquire ops -> replaced in place!
+            CirBlock {
+                id: 1,
+                is_cleanup: false,
+                ops: Vec::new(),
+                term: CirTerminator::Goto { target: 2 },
+                anchor: SourceAnchorId::NONE,
+            },
+            CirBlock {
+                id: 2,
+                is_cleanup: false,
+                ops: Vec::new(),
+                term: CirTerminator::Return {
+                    is_poll_pending: false,
+                    suspend_resume_bb: None,
+                    anchor: SourceAnchorId::NONE,
+                },
+                anchor: SourceAnchorId::NONE,
+            },
+        ];
+
+        let pending = vec![
+            PendingAssignLockAcquire {
+                bb_id: 0,
+                shared_ops_before: 1,
+                kind: LockKind::StdMutex,
+                guard_key: AliasKey::new(0, 2),
+                receiver_key: AliasKey::new(0, 1),
+                anchor: SourceAnchorId::NONE,
+            },
+            PendingAssignLockAcquire {
+                bb_id: 1,
+                shared_ops_before: 0,
+                kind: LockKind::StdMutex,
+                guard_key: AliasKey::new(0, 4),
+                receiver_key: AliasKey::new(0, 3),
+                anchor: SourceAnchorId::NONE,
+            },
+        ];
+        materialize_assign_lock_acquires(&mut blocks, pending, &FxHashMap::default());
+
+        assert_eq!(blocks.len(), 4, "bb0 splits into bb0 + synth bb3; bb1 replaced in place");
+        assert_eq!(blocks[0].ops.len(), 1, "pre-acquire op stays in bb0");
+        assert!(matches!(
+            blocks[0].term,
+            CirTerminator::LockAcquire { target: Some(3), .. }
+        ));
+        assert_eq!(blocks[3].id, 3);
+        assert_eq!(blocks[3].ops.len(), 1, "post-acquire op moves into synth bb3 inside lock");
+        assert!(matches!(
+            blocks[3].term,
+            CirTerminator::LockRelease { target: Some(1), .. }
+        ));
+        assert!(matches!(
+            blocks[1].term,
+            CirTerminator::LockAcquire { target: Some(2), .. }
+        ));
     }
 }

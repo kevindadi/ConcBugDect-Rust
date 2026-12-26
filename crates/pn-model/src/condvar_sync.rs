@@ -1,7 +1,26 @@
+//! Modeling plugin for condition variables (`Condvar`), reusable multi-phase `Barrier`s,
+//! and one-time initialization primitives (`Once` / `OnceLock` / `LazyLock`).
+//!
+//! # Key Modeling Rules
+//! - **`Condvar`**: `notify_one` is ephemeral (`waiters_p >= 1` moves 1 token `waiters_p ->
+//!   signal_p`; `waiters_p == 0` drops the signal via `Inhibitor(1)`), while `notify_all` uses
+//!   `NetArcKind::BroadcastTo(woke_all_p)`. `wait` atomically releases and reacquires the
+//!   associated sync mutex/rwlock.
+//! - **`Barrier(N)`**: Reusable dual `BarrierPhase` places (`arrived`, `released`) guarded by
+//!   `Inhibitor` arcs so phase `k+1` waits for phase `k` releases to drain. Explicit party counts
+//!   from `PrimitiveLocalTag::Barrier { parties: Some(n) }` take strict precedence over fallback
+//!   counts on `BarrierWait` terminators (preventing `Barrier::new(1)` from being inflated to 2).
+//!   Cancellable `BarrierWait` sites wire per-candidate `ParkedWaiter` tokens keyed by `(func, bb, res)`.
+//! - **`Once` / `OnceLock`**: `idle(1, 1)` + `done(0, 1)` with a `Read(1)` fast path; re-entrant
+//!   calls during `init_func` block because both `idle` and `done` are `0`. If `init_func` unwinds,
+//!   `idle` is restored so subsequent callers do not spuriously deadlock (exact for `OnceLock` /
+//!   `call_once_force` retry; see inline comment for `Once` poison nuance).
+
 use pn_ir::{
     AliasKey, CirProgram, CirTerminator, DiagnosticDb, NetArcKind, NetBuilder, PlaceId,
     PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
@@ -22,11 +41,48 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
         opts: &LowerOptions,
     ) {
         let mut condvars = Vec::new();
-        let mut barriers = Vec::new();
+        // (barrier_key, explicit_local_parties, fallback_wait_parties, var_name, anchor)
+        let mut barriers: Vec<(
+            AliasKey,
+            Option<u16>,
+            Option<u16>,
+            Option<pn_ir::Spur>,
+            pn_ir::SourceAnchorId,
+        )> = Vec::new();
         let mut onces = Vec::new();
-        let mut seen_cv = rustc_hash::FxHashSet::default();
-        let mut seen_bar = rustc_hash::FxHashSet::default();
-        let mut seen_once = rustc_hash::FxHashSet::default();
+        let mut seen_cv = FxHashSet::default();
+        let mut seen_bar_idx: FxHashMap<AliasKey, usize> = FxHashMap::default();
+        let mut seen_once = FxHashSet::default();
+
+        let record_barrier = |barriers: &mut Vec<(
+            AliasKey,
+            Option<u16>,
+            Option<u16>,
+            Option<pn_ir::Spur>,
+            pn_ir::SourceAnchorId,
+        )>,
+                              seen_bar_idx: &mut FxHashMap<AliasKey, usize>,
+                              bk: AliasKey,
+                              explicit_p: Option<u16>,
+                              fallback_p: Option<u16>,
+                              var_name: Option<pn_ir::Spur>,
+                              anchor: pn_ir::SourceAnchorId| {
+            if let Some(&idx) = seen_bar_idx.get(&bk) {
+                if let Some(ep) = explicit_p {
+                    barriers[idx].1 = Some(barriers[idx].1.map_or(ep, |prev| prev.max(ep)));
+                }
+                if let Some(fp) = fallback_p {
+                    barriers[idx].2 = Some(barriers[idx].2.map_or(fp, |prev| prev.max(fp)));
+                }
+                if barriers[idx].3.is_none() {
+                    barriers[idx].3 = var_name;
+                }
+            } else {
+                let idx = barriers.len();
+                seen_bar_idx.insert(bk, idx);
+                barriers.push((bk, explicit_p, fallback_p, var_name, anchor));
+            }
+        };
 
         for func in &prog.funcs {
             for local in &func.locals {
@@ -39,9 +95,15 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     }
                     Some(PrimitiveLocalTag::Barrier { parties }) => {
                         let bk = AliasKey::new(func.id, local.idx);
-                        if seen_bar.insert(bk) {
-                            barriers.push((bk, *parties, local.var_name, local.anchor));
-                        }
+                        record_barrier(
+                            &mut barriers,
+                            &mut seen_bar_idx,
+                            bk,
+                            *parties,
+                            None,
+                            local.var_name,
+                            local.anchor,
+                        );
                     }
                     Some(PrimitiveLocalTag::OnceCell) => {
                         let ok = AliasKey::new(func.id, local.idx);
@@ -78,13 +140,19 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                         anchor,
                         ..
                     } => {
-                        if seen_bar.insert(*barrier_key) {
-                            let var_name = func
-                                .locals
-                                .get(barrier_key.local as usize)
-                                .and_then(|l| l.var_name);
-                            barriers.push((*barrier_key, Some(*parties), var_name, *anchor));
-                        }
+                        let var_name = func
+                            .locals
+                            .get(barrier_key.local as usize)
+                            .and_then(|l| l.var_name);
+                        record_barrier(
+                            &mut barriers,
+                            &mut seen_bar_idx,
+                            *barrier_key,
+                            None,
+                            Some(*parties),
+                            var_name,
+                            *anchor,
+                        );
                     }
                     CirTerminator::OnceCall {
                         once_key, anchor, ..
@@ -105,13 +173,20 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                                 barrier_key,
                                 parties,
                             } = br
-                                && seen_bar.insert(*barrier_key)
                             {
                                 let var_name = func
                                     .locals
                                     .get(barrier_key.local as usize)
                                     .and_then(|l| l.var_name);
-                                barriers.push((*barrier_key, Some(*parties), var_name, *anchor));
+                                record_barrier(
+                                    &mut barriers,
+                                    &mut seen_bar_idx,
+                                    *barrier_key,
+                                    None,
+                                    Some(*parties),
+                                    var_name,
+                                    *anchor,
+                                );
                             }
                         }
                     }
@@ -180,8 +255,8 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                             .insert(ck, (res_id, waiters_p, signal_p, woke_all_p));
                     }
                 }
-                res.condvar_lookup.insert_resource(
-                    &resolved.alloc_ids,
+                res.condvar_lookup.insert_resolved_resource(
+                    resolved,
                     &member_cks,
                     (res_id, waiters_p, signal_p, woke_all_p),
                     &prog.pts,
@@ -201,12 +276,22 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                 });
             }
             for (bi, resolved) in plan.resources.iter().enumerate() {
-                let (_, _, first_sym, first_anchor) = barriers[resolved.members[0]];
+                let (_, _, _, first_sym, first_anchor) = barriers[resolved.members[0]];
+                // Prefer explicit `PrimitiveLocalTag::Barrier { parties: Some(n) }` counts over
+                // fallback `BarrierWait::parties` values so e.g. `Barrier::new(1)` in `main` is
+                // never overridden to `2` by a worker's fallback `BarrierWait { parties: 2 }`.
                 let parties = resolved
                     .members
                     .iter()
                     .filter_map(|&idx| barriers[idx].1)
                     .max()
+                    .or_else(|| {
+                        resolved
+                            .members
+                            .iter()
+                            .filter_map(|&idx| barriers[idx].2)
+                            .max()
+                    })
                     .unwrap_or(2)
                     .max(1);
                 let name = format!("Barrier_{bi}");
@@ -254,8 +339,8 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                             .insert(bk, (res_id, arrived_p, released_p, parties));
                     }
                 }
-                res.barrier_lookup.insert_resource(
-                    &resolved.alloc_ids,
+                res.barrier_lookup.insert_resolved_resource(
+                    resolved,
                     &member_bks,
                     (res_id, arrived_p, released_p, parties),
                     &prog.pts,
@@ -307,8 +392,8 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                         res.once_to_resource.insert(ok, (res_id, idle_p, done_p));
                     }
                 }
-                res.once_lookup.insert_resource(
-                    &resolved.alloc_ids,
+                res.once_lookup.insert_resolved_resource(
+                    resolved,
                     &member_oks,
                     (res_id, idle_p, done_p),
                     &prog.pts,
@@ -586,7 +671,9 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     ctx.net
                         .add_arc(arrived_p, arr_t, NetArcKind::Inhibitor(res_parties));
                     ctx.net.add_output(arr_t, arrived_p, 1);
-                    if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                    if let Some(pw) =
+                        ctx.res.parked_waiter_places.get(&(ctx.func.id, bb, res_id))
+                    {
                         ctx.net.add_output(arr_t, pw.place, 1);
                         ctx.net.add_input(pw.place, pass_t, 1);
                     }
@@ -668,8 +755,14 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                                 SemanticAction::UnwindPanic { unit: ctx.unit },
                                 *anchor,
                             );
+                            // Restore `idle_p` on initializer unwind so subsequent callers do not
+                            // deadlock waiting forever on `done_p` while `idle_p == 0`. This matches
+                            // `OnceLock::get_or_init` / `Once::call_once_force` retry semantics
+                            // (note: `std::sync::Once::call_once` poisons instead of retrying, which
+                            // also never deadlocks; CIR currently merges both under `OnceCell`).
                             ctx.net.add_input(wait_p, ut, 1);
                             ctx.net.add_input(c_unwind_end, ut, 1);
+                            ctx.net.add_output(ut, idle_p, 1);
                             ctx.net.add_output(ut, udst, 1);
                         }
                     } else {

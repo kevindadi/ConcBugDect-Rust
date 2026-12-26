@@ -1,5 +1,21 @@
-//! High-performance Petri-net execution, property-preserving reduction, static POR,
-//! and CSR state-graph construction.
+//! High-performance Petri-net execution, property-preserving structural reduction,
+//! static partial-order reduction (POR), and CSR state-graph construction.
+//!
+//! # Crate Architecture
+//! `pn-engine` is pure Rust (zero `rustc_private` dependencies) and implements the state-space
+//! backend between `pn-model` ([`pn_ir::CompiledNet`]) and `pn-check` / `pn-report`:
+//! - [`marking`]: Hybrid bit-packed 1-safe + bounded `u16` marking storage ([`NetLayout`],
+//!   [`CompactMarking`]).
+//! - [`reduce`]: Three-stage [`PropertyPreservingReducer`] preserving deadlocks, CTL*/LTL,
+//!   BSCC livelock, capacity overflows, and `CirTraceTag` provenance.
+//! - [`por`]: Static Stubborn/Ample-Set dependency, conflict, and C2 visibility tables
+//!   ([`StaticPor`], [`PorMode`]).
+//! - [`mod@explore`]: Bitmask-compiled transition firing ([`CompiledEngineNet`]), sequential
+//!   BFS/DFS exploration (with POR cycle proviso, `Safety` sleep sets, and `fail_fast_deadlock`),
+//!   and lock-free multi-threaded work-stealing exploration.
+//! - [`csr_graph`]: Flat Compressed Sparse Row [`CsrStateGraph`] with exact BFS shortest-path
+//!   trees ([`CsrStateGraph::shortest_trace_to`]) and iterative Tarjan SCC/BSCC condensation
+//!   ([`CsrStateGraph::compute_sccs`]).
 
 pub mod csr_graph;
 pub mod explore;
@@ -353,5 +369,279 @@ mod tests {
         assert_eq!(scc.nontrivial_bsccs.len(), 1);
         assert!(scc.has_home_state);
         assert!(!scc.is_reversible);
+    }
+
+    #[test]
+    fn parallel_state_limit_has_no_dropped_edges_or_spurious_truncation() {
+        // Build a 3-thread x 3-step concurrent cube (4^3 = 64 states) to provoke heavy
+        // concurrent try_insert & state_limit contention across 4 worker threads.
+        let mut nb = NetBuilder::new();
+        for u in 0..3u32 {
+            let uid = pn_ir::ExecUnitId(u);
+            let mut prev = nb.add_place(
+                format!("u{u}_0"),
+                PlaceRoleKind::Control(uid),
+                1,
+                Some(1),
+                SourceAnchorId::NONE,
+            );
+            for step in 1..=3u32 {
+                let next = if step == 3 {
+                    nb.add_place(
+                        format!("u{u}_end"),
+                        PlaceRoleKind::FuncEnd(uid),
+                        0,
+                        Some(1),
+                        SourceAnchorId::NONE,
+                    )
+                } else {
+                    nb.add_place(
+                        format!("u{u}_{step}"),
+                        PlaceRoleKind::Control(uid),
+                        0,
+                        Some(1),
+                        SourceAnchorId::NONE,
+                    )
+                };
+                let t = nb.add_transition(
+                    format!("u{u}_t{step}"),
+                    Some(uid),
+                    SemanticAction::NoopControl,
+                    SourceAnchorId::NONE,
+                );
+                nb.add_input(prev, t, 1);
+                nb.add_output(t, next, 1);
+                prev = next;
+            }
+        }
+        let net = nb.build();
+        let seq = explore(
+            &net,
+            &ExploreConfig {
+                state_limit: None,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        let total_states = seq.state_count();
+        let total_edges = seq.edge_count();
+        assert_eq!(total_states, 64);
+
+        // Exact-fit state_limit == total_states: must NEVER spuriously truncate or drop edges.
+        for _ in 0..20 {
+            let par = explore(
+                &net,
+                &ExploreConfig {
+                    state_limit: Some(total_states),
+                    threads: 4,
+                    ..ExploreConfig::default()
+                },
+                &[],
+            );
+            assert_eq!(par.state_count(), total_states);
+            assert_eq!(par.edge_count(), total_edges);
+            assert!(!par.truncated, "exact-fit parallel state_limit must not spuriously truncate");
+            assert!(par.truncated_states.is_empty());
+        }
+
+        // Tight limit == total_states / 2: must reach exact limit, mark truncated, and NEVER drop
+        // any edge whose target marking is in the discovered state set.
+        let half = total_states / 2;
+        let engine = CompiledEngineNet::compile(&net, &[]);
+        for _ in 0..20 {
+            let par = explore(
+                &net,
+                &ExploreConfig {
+                    state_limit: Some(half),
+                    threads: 4,
+                    ..ExploreConfig::default()
+                },
+                &[],
+            );
+            assert_eq!(par.state_count(), half);
+            assert!(par.truncated);
+            assert!(!par.truncated_states.is_empty());
+
+            let mut marking_to_id = std::collections::HashMap::with_capacity(par.state_count());
+            for (idx, m) in par.states.iter().enumerate() {
+                marking_to_id.insert(m.clone(), idx as u32);
+            }
+            for (src_idx, m) in par.states.iter().enumerate() {
+                let out_set: std::collections::HashSet<(u32, pn_ir::TransId)> =
+                    par.out_edges(src_idx as u32).collect();
+                for tr in engine.enabled_all(m) {
+                    let next_m = engine.fire_enabled(m, tr);
+                    if let Some(&dst_idx) = marking_to_id.get(&next_m) {
+                        assert!(
+                            out_set.contains(&(dst_idx, tr)),
+                            "parallel explorer dropped edge ({src_idx}, {dst_idx}, {tr:?}) to an existing state"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn onesafe_heavy_output_weight_ge_2_always_records_capacity_overflow() {
+        let mut nb = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let r0 = pn_ir::ResourceId(0);
+        let p0 = nb.add_place("c0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("c1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pend = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_one = nb.add_place("one_safe_res".into(), PlaceRoleKind::ResourcePool(r0), 0, Some(1), SourceAnchorId::NONE);
+
+        // Outputs weight 2 onto an EMPTY 1-safe place (pre_tokens = 0, added = 2, cap = 1).
+        let t_empty_heavy = nb.add_transition("heavy_on_empty".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t_empty_heavy, 1);
+        nb.add_output(t_empty_heavy, p1, 1);
+        nb.add_output(t_empty_heavy, p_one, 2);
+
+        // Outputs weight 3 onto an ALREADY-MARKED 1-safe place (pre_tokens = 1, added = 3, cap = 1).
+        let t_marked_heavy = nb.add_transition("heavy_on_marked".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p1, t_marked_heavy, 1);
+        nb.add_output(t_marked_heavy, pend, 1);
+        nb.add_output(t_marked_heavy, p_one, 3);
+
+        let net = nb.build();
+        let g = explore(&net, &ExploreConfig::default(), &[]);
+        assert!(
+            g.capacity_overflows.iter().any(|ev| {
+                ev.place == p_one
+                    && ev.trans == t_empty_heavy
+                    && ev.pre_tokens == 0
+                    && ev.added == 2
+                    && ev.capacity == 1
+            }),
+            "expected exact overflow (pre=0, added=2, cap=1) on empty 1-safe place, got {:?}",
+            g.capacity_overflows
+        );
+        assert!(
+            g.capacity_overflows.iter().any(|ev| {
+                ev.place == p_one
+                    && ev.trans == t_marked_heavy
+                    && ev.pre_tokens == 1
+                    && ev.added == 3
+                    && ev.capacity == 1
+            }),
+            "expected exact overflow (pre=1, added=3, cap=1) on marked 1-safe place, got {:?}",
+            g.capacity_overflows
+        );
+    }
+
+    #[test]
+    fn fail_fast_deadlock_marks_truncated_and_records_unexpanded_frontier() {
+        let mut nb = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let p0 = nb.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_dl = nb.add_place("p_dl".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_live1 = nb.add_place("p_live1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_live2 = nb.add_place("p_live2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end = nb.add_place("p_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        // Listed first so BFS queues `p_dl` before `p_live1` and pops `p_dl` while `p_live1` is still queued.
+        let t_dl = nb.add_transition("to_dl".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t_dl, 1);
+        nb.add_output(t_dl, p_dl, 1);
+
+        let t_l1 = nb.add_transition("to_l1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t_l1, 1);
+        nb.add_output(t_l1, p_live1, 1);
+
+        let t_l2 = nb.add_transition("to_l2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p_live1, t_l2, 1);
+        nb.add_output(t_l2, p_live2, 1);
+
+        let t_end = nb.add_transition("to_end".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+        nb.add_input(p_live2, t_end, 1);
+        nb.add_output(t_end, p_end, 1);
+
+        let net = nb.build();
+        let g = explore(
+            &net,
+            &ExploreConfig {
+                fail_fast_deadlock: true,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(g.deadlock_states.len(), 1);
+        assert!(g.truncated, "fail_fast_deadlock breaking with queued states must mark truncated=true");
+        assert!(
+            !g.truncated_states.is_empty(),
+            "fail_fast_deadlock must record unexpanded queued states in truncated_states"
+        );
+        for &ts in &g.truncated_states {
+            assert!(!g.is_blocked(ts));
+            assert_eq!(g.states[ts as usize].tokens(&g.layout, p_live1), 1);
+        }
+
+        // When no queued states remain at the deadlock break, the graph is complete (`truncated == false`).
+        let mut nb_only = NetBuilder::new();
+        let q0 = nb_only.add_place("q0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let q_dl = nb_only.add_place("q_dl".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_only = nb_only.add_transition("t_only".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb_only.add_input(q0, t_only, 1);
+        nb_only.add_output(t_only, q_dl, 1);
+        let net_only = nb_only.build();
+        let g_only = explore(
+            &net_only,
+            &ExploreConfig {
+                fail_fast_deadlock: true,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(g_only.deadlock_states.len(), 1);
+        assert!(!g_only.truncated);
+        assert!(g_only.truncated_states.is_empty());
+    }
+
+    #[test]
+    fn shortest_trace_to_returns_true_bfs_shortest_path_under_dfs_and_parallel() {
+        let mut nb = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let p0 = nb.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_goal = nb.add_place("p_goal".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        // 1-step shortcut listed FIRST, then a 5-step long path listed SECOND so DFS (`pop_back`)
+        // explores the 5-step chain first and discovers `p_goal` at DFS depth 5.
+        let t_short = nb.add_transition("t_short".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t_short, 1);
+        nb.add_output(t_short, p_goal, 1);
+
+        let mut prev = p0;
+        for i in 0..5u32 {
+            let next = if i == 4 {
+                p_goal
+            } else {
+                nb.add_place(format!("long_{i}"), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE)
+            };
+            let t = nb.add_transition(format!("t_long_{i}"), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            nb.add_input(prev, t, 1);
+            nb.add_output(t, next, 1);
+            prev = next;
+        }
+
+        let net = nb.build();
+        for cfg in [
+            ExploreConfig { strategy: SearchStrategy::Bfs, ..ExploreConfig::default() },
+            ExploreConfig { strategy: SearchStrategy::Dfs, ..ExploreConfig::default() },
+            ExploreConfig { threads: 4, ..ExploreConfig::default() },
+        ] {
+            let g = explore(&net, &cfg, &[]);
+            assert_eq!(g.deadlock_states.len(), 1);
+            let dl = g.deadlock_states[0];
+            let trace = g.shortest_trace_to(dl);
+            assert_eq!(
+                trace.len(),
+                1,
+                "shortest_trace_to must return true 1-step BFS shortest path under {cfg:?}, got {trace:?}"
+            );
+            assert_eq!(trace[0].0, g.initial);
+            assert_eq!(trace[0].1, t_short);
+            assert_eq!(trace[0].2, dl);
+        }
     }
 }

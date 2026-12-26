@@ -1,3 +1,26 @@
+//! Whole-program monomorphized call graph construction and indirect/virtual
+//! callee fixed-point expansion.
+//!
+//! # Responsibilities
+//! - Performs BFS over monomorphized `Instance<'tcx>` bodies gated by
+//!   [`CrateExpansionPolicy`], recording direct calls, nested closure/coroutine
+//!   defs, thread/task spawn & join control edges ([`ThreadControlKind`]), and
+//!   policy-allowed custom `Drop` destructors (both implicit `TerminatorKind::Drop`
+//!   and explicit `core::mem::drop`/`std::mem::drop` calls).
+//! - Integrates with whole-program PTA to discover indirect `FnPtr` / `Fn*` and
+//!   virtual trait-object callees across bounded expansion rounds.
+//!
+//! # Key Invariants
+//! - `analyzed_instances` persists across `analyze()` invocations (including PTA
+//!   refinement rounds) and edge [`CallSiteLocation`] lists are deduplicated,
+//!   ensuring each monomorphized body is visited at most once without duplicate edges.
+//! - Generic wrapper bodies instantiate operand/place types via
+//!   `safe_instantiate_mir_ty` before resolving spawned closures, futures, or
+//!   awaited `JoinHandle`s.
+//! - [`classify_thread_control`] matches against raw `def_path_str`,
+//!   generic-stripped `def_path_str`, and `format_name(def_id)` so generic paths
+//!   such as `std::thread::JoinHandle::<T>::join` classify consistently everywhere.
+
 use petgraph::Direction::Incoming;
 use petgraph::algo;
 use petgraph::dot::{Config, Dot};
@@ -35,7 +58,7 @@ pub enum ThreadControlKind {
     AsyncJoin,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CallSiteLocation {
     Direct(Location),
     ClosureDef(Local),
@@ -98,6 +121,10 @@ pub struct CallGraph<'tcx> {
     pub spawn_calls: FxHashMap<DefId, FxHashMap<AliasId, FxHashSet<DefId>>>,
     pub indirect_call_targets: FxHashMap<(DefId, BasicBlock), Vec<DefId>>,
     instance_index: FxHashMap<Instance<'tcx>, InstanceId>,
+    /// Monomorphized instances whose MIR bodies have already been visited by
+    /// `analyze()`, persisted across PTA indirect/virtual expansion rounds so
+    /// bodies are never re-analyzed and edges never accumulate duplicate sites.
+    analyzed_instances: FxHashSet<Instance<'tcx>>,
 }
 
 impl<'tcx> CallGraph<'tcx> {
@@ -107,6 +134,7 @@ impl<'tcx> CallGraph<'tcx> {
             spawn_calls: FxHashMap::default(),
             indirect_call_targets: FxHashMap::default(),
             instance_index: FxHashMap::default(),
+            analyzed_instances: FxHashSet::default(),
         }
     }
 
@@ -215,16 +243,13 @@ impl<'tcx> CallGraph<'tcx> {
                 let expand = matches!(target_inst.def, ty::InstanceKind::Item(_))
                     && !target_inst.args.has_non_region_param()
                     && expansion_policy.should_expand_def(tcx, tdef, key_api_regex);
-                let was_with_body = self
-                    .instance_index
-                    .get(&target_inst)
-                    .is_some_and(|&idx| matches!(self.graph[idx], CallGraphNode::WithBody(_)));
+                let already_analyzed = self.analyzed_instances.contains(&target_inst);
                 let target_idx = self.insert_instance(if expand {
                     CallGraphNode::WithBody(target_inst)
                 } else {
                     CallGraphNode::WithoutBody(target_inst)
                 });
-                if expand && !was_with_body {
+                if expand && !already_analyzed {
                     new_instances.push(target_inst);
                 }
                 if let Some(edge_idx) = self.graph.find_edge(caller_idx, target_idx) {
@@ -312,12 +337,11 @@ impl<'tcx> CallGraph<'tcx> {
         key_api_regex: &KeyApiRegex,
         expansion_policy: &CrateExpansionPolicy,
     ) {
-        let mut scheduled = FxHashSet::default();
         let mut pending = instances
             .into_iter()
             .filter_map(|inst| {
                 let idx = self.insert_instance(CallGraphNode::WithBody(inst));
-                scheduled.insert(inst).then_some((idx, inst))
+                self.analyzed_instances.insert(inst).then_some((idx, inst))
             })
             .collect::<VecDeque<_>>();
 
@@ -346,7 +370,7 @@ impl<'tcx> CallGraph<'tcx> {
                     CallGraphNode::WithoutBody(callee)
                 });
 
-                if expand_callee && scheduled.insert(callee) {
+                if expand_callee && self.analyzed_instances.insert(callee) {
                     pending.push_back((callee_idx, callee));
                 }
 
@@ -366,7 +390,10 @@ impl<'tcx> CallGraph<'tcx> {
                         .insert(callee.def_id());
                 }
                 if let Some(edge_idx) = self.graph.find_edge(caller_idx, callee_idx) {
-                    self.graph.edge_weight_mut(edge_idx).unwrap().push(location);
+                    let sites = self.graph.edge_weight_mut(edge_idx).unwrap();
+                    if !sites.contains(&location) {
+                        sites.push(location);
+                    }
                 } else {
                     self.graph.add_edge(caller_idx, callee_idx, vec![location]);
                 }
@@ -473,13 +500,19 @@ impl<'a, 'tcx> CallSiteCollector<'a, 'tcx> {
         operand: &Operand<'tcx>,
         substs: GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
-        let closure_ty = match operand {
+        let raw_ty = match operand {
             Operand::Move(place) | Operand::Copy(place) => place.ty(self.body, self.tcx).ty,
             Operand::Constant(constant) => constant.ty(),
-            Operand::RuntimeChecks(_) => {
-                todo!("Handle RuntimeChecks operand in call graph analysis");
-            }
+            Operand::RuntimeChecks(_) => return None,
         };
+        // Instantiate generic parameters in polymorphic spawn/join wrapper bodies
+        // (e.g. `fn spawn_task<F: FnOnce()>(f: F)`) before matching closure/coroutine kinds.
+        let closure_ty = crate::util::safe_instantiate_mir_ty(
+            self.tcx,
+            self.caller,
+            self.typing_env,
+            raw_ty,
+        );
 
         match *closure_ty.kind() {
             ty::Closure(def_id, c_substs) => self.resolve_instance(def_id, c_substs),
@@ -740,15 +773,24 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
             if let ty::FnDef(def_id, substs) = *func_ty.kind() {
                 let substs = substs.skip_binder();
                 let fn_path = self.tcx.def_path_str(def_id);
+                let fn_fmt = crate::util::format_name(def_id);
                 let awaited_ty = args
                     .first()
                     .and_then(|arg| arg.node.place())
-                    .map(|place| format!("{:?}", place.ty(self.body, self.tcx).ty))
+                    .map(|place| {
+                        let inst_ty = crate::util::safe_instantiate_mir_ty(
+                            self.tcx,
+                            self.caller,
+                            self.typing_env,
+                            place.ty(self.body, self.tcx).ty,
+                        );
+                        format!("{inst_ty:?}")
+                    })
                     .unwrap_or_default();
                 let control_kind = classify_thread_control(
                     self.tcx,
                     def_id,
-                    &fn_path,
+                    &fn_fmt,
                     self.key_api_regex,
                 )
                 .or_else(|| classify_async_join_by_ty(&fn_path, &awaited_ty));
@@ -788,6 +830,35 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                                 ));
                             }
                             return;
+                        }
+                    }
+                }
+
+                // Explicit `std::mem::drop(x)` / `core::mem::drop(x)` lowers to a
+                // `Call` rather than `TerminatorKind::Drop`, so discover any policy-allowed
+                // custom `Drop::drop` impls reachable through its argument type here too.
+                if (fn_path == "core::mem::drop" || fn_path == "std::mem::drop")
+                    && let Some(arg0) = args.first()
+                {
+                    let drop_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        arg0.node.ty(self.body, self.tcx),
+                    );
+                    for (dtor_did, dtor_substs) in collect_custom_drop_defs_matching(
+                        self.tcx,
+                        self.typing_env,
+                        drop_ty,
+                        0,
+                        &|did| {
+                            self.expansion_policy
+                                .should_expand_def(self.tcx, did, self.key_api_regex)
+                        },
+                    ) {
+                        if let Some(callee) = self.resolve_instance(dtor_did, dtor_substs) {
+                            self.callsites
+                                .push((callee, CallSiteLocation::Direct(location)));
                         }
                     }
                 }
@@ -837,6 +908,30 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
 
 use crate::util::has_pn_attribute;
 
+/// Strip balanced `<...>` generic argument lists (and preceding `::` turbofish)
+/// from a Rust path string so regexes matching `Type::method` work uniformly on
+/// `tcx.def_path_str` outputs like `std::thread::JoinHandle::<T>::join`.
+pub(crate) fn strip_generic_args(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut depth = 0usize;
+    for ch in path.chars() {
+        match ch {
+            '<' => {
+                if depth == 0 && out.ends_with("::") {
+                    out.truncate(out.len() - 2);
+                }
+                depth += 1;
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn classify_thread_control(
     tcx: TyCtxt<'_>,
     def_id: DefId,
@@ -860,34 +955,60 @@ pub fn classify_thread_control(
         return Some(ThreadControlKind::RayonJoin);
     }
 
-    if RAYON_JOIN_PATTERNS
-        .iter()
-        .any(|pattern| fn_path.contains(pattern))
-    {
+    // Match against the caller-supplied path, generic-stripped path, and
+    // `format_name(def_id)` so callers passing either `tcx.def_path_str` or
+    // `format_name` classify generic methods identically.
+    let stripped = strip_generic_args(fn_path);
+    let fmt_name = crate::util::format_name(def_id);
+    let candidates = [fn_path, stripped.as_str(), fmt_name.as_str()];
+
+    if candidates.iter().any(|c| {
+        RAYON_JOIN_PATTERNS
+            .iter()
+            .any(|pattern| c.contains(pattern))
+    }) {
         return Some(ThreadControlKind::RayonJoin);
     }
 
-    if key_api_regex.scope_spawn.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.scope_spawn.is_match(c))
+    {
         return Some(ThreadControlKind::ScopeSpawn);
     }
 
-    if key_api_regex.scope_join.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.scope_join.is_match(c))
+    {
         return Some(ThreadControlKind::ScopeJoin);
     }
 
-    if key_api_regex.async_spawn.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.async_spawn.is_match(c))
+    {
         return Some(ThreadControlKind::AsyncSpawn);
     }
 
-    if key_api_regex.async_join.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.async_join.is_match(c))
+    {
         return Some(ThreadControlKind::AsyncJoin);
     }
 
-    if key_api_regex.thread_spawn.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.thread_spawn.is_match(c))
+    {
         return Some(ThreadControlKind::Spawn);
     }
 
-    if key_api_regex.thread_join.is_match(fn_path) {
+    if candidates
+        .iter()
+        .any(|c| key_api_regex.thread_join.is_match(c))
+    {
         return Some(ThreadControlKind::Join);
     }
 
@@ -910,3 +1031,45 @@ pub fn classify_async_join_by_ty(fn_path: &str, awaited_ty: &str) -> Option<Thre
 }
 
 const RAYON_JOIN_PATTERNS: &[&str] = &["rayon_core::join", "rayon::join"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PnConfig;
+
+    #[test]
+    fn strip_generic_args_enables_thread_control_regex_matching() {
+        let regex = KeyApiRegex::new(&PnConfig::default());
+        assert_eq!(
+            strip_generic_args("std::thread::JoinHandle::<i32>::join"),
+            "std::thread::JoinHandle::join"
+        );
+        assert!(regex.thread_join.is_match(&strip_generic_args(
+            "std::thread::JoinHandle::<()>::join"
+        )));
+        assert!(regex.scope_spawn.is_match(&strip_generic_args(
+            "std::thread::scoped::Scope::<'scope, 'env>::spawn"
+        )));
+        assert!(regex.async_join.is_match(&strip_generic_args(
+            "tokio::task::JoinHandle::<Result<(), ()>>::poll"
+        )));
+    }
+
+    #[test]
+    fn classify_async_join_by_ty_only_matches_poll_on_joinhandle() {
+        assert_eq!(
+            classify_async_join_by_ty(
+                "core::future::future::Future::poll",
+                "core::pin::Pin<&mut tokio::task::join::JoinHandle<()>>"
+            ),
+            Some(ThreadControlKind::AsyncJoin)
+        );
+        assert_eq!(
+            classify_async_join_by_ty(
+                "core::future::into_future::IntoFuture::into_future",
+                "tokio::task::join::JoinHandle<()>"
+            ),
+            None
+        );
+    }
+}

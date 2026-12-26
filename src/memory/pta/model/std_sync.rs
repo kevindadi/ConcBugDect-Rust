@@ -1,15 +1,48 @@
-//! Explicit standard-library and sync-primitive call models so PTA remains
-//! accurate and fast when `CrateExpansionPolicy::allows_def_for_cir` blocks
-//! interprocedural MIR expansion into `core`/`std`/`alloc`/third-party sync crates.
+//! Standard-library and synchronization-primitive call-semantics models.
 //!
-//! Zero-deref transparent wrappers (`TransparentWrapperCopyModel`) emit `Copy` only,
-//! single-deref pointer/box/pin wrappers (`PointerRefDerefModel`) emit `Load` only,
-//! and lock/guard/RefCell/OnceLock/LazyLock accessors (`SyncLockAndDerefModel`) emit
-//! `Copy + Load`, avoiding spurious transitive `Load` chains in the solver.
+//! # Architecture & Indirection Invariants
+//!
+//! Because `CrateExpansionPolicy::allows_def_for_cir` keeps standard-library
+//! (`core`/`alloc`/`std`) and third-party sync crate MIR unexpanded, these
+//! models define the pointer-flow semantics of synchronization containers,
+//! interior-mutability cells, channels, join handles, collections, and
+//! iterators:
+//!
+//! - **Uniform 2-hop container invariant**: `Mutex`, `RwLock`, `RefCell`,
+//!   `Cell`, `UnsafeCell`, `OnceLock`, `OnceCell`, `LazyLock`, and `LazyCell`
+//!   all place the container variable at hop 1 (`pts(V_cell) = { H_cell }`)
+//!   and the stored inner value `T` inside `H_cell` (`pts(H_cell)` /
+//!   `H_cell.field`). `builder.rs` maintains this exact same 2-hop invariant
+//!   for CTFE `static`/`const` containers via deterministic synthetic inner
+//!   globals (`Global(key) -> Global(key | INNER_TAG)`), so every cell model
+//!   uniformly peels `&self` via `deref_arg0` (`Load(arg0) -> { H_cell }`).
+//! - **Outermost `Self`-type anchoring**: All `Deref`/`DerefMut`/`IntoIterator`
+//!   trait matchers inspect the peeled *outermost* type head (`outer_type_head`
+//!   / `CallSig::first_subst_outer_adt_path`) so wrappers such as
+//!   `MutexGuard<Vec<T>>`, `Box<Vec<T>>`, `Pin<&mut Vec<T>>`, or
+//!   `UserWrapper<Vec<T>>` are never hijacked by nested type arguments.
+//! - **Separated indirection tiers**:
+//!   - [`TransparentWrapperCopyModel`]: zero-deref wrappers (`Copy` only).
+//!   - [`PointerRefDerefModel`]: single-deref pointer/box/pin/vec/cell/watch-ref
+//!     accessors (`Load` only).
+//!   - [`SyncGuardMapModel`]: guard/ref projection combinators (`::map`,
+//!     `::try_map`, `::filter_map`) propagating callback returns with field
+//!     precision.
+//!   - [`SyncLockAndDerefModel`]: lock acquisitions and lock/lazy guard derefs
+//!     (`Copy + Load`).
+//! - **Isolated swap scratchpads**: [`CellSwapModel`] and [`RefCellSwapModel`]
+//!   use dedicated fresh per-call `swap_temps` (`[heap_b, val_a, val_b]`) rather
+//!   than `nodes.dest` (`_0: ()`) so unrelated `swap()` calls never cross-contaminate.
+//! - **Declarative aggregate field propagation**: Value-storing, value-loading,
+//!   and swapping models declare [`AggregateSpec`] so composite values `T`
+//!   preserve every field prefix through containers, cells, channels, and join handles.
 
 use smallvec::SmallVec;
 
-use super::{CallModel, CallNodes, CallSig};
+use super::{
+    AggregateLoadDst, AggregateSlot, AggregateSpec, AggregateStoreSrc, CallModel, CallNodes,
+    CallSig,
+};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 use crate::memory::pta::loc::LocId;
 
@@ -150,20 +183,59 @@ fn is_known_deref_trait_path(path: &str) -> bool {
     )
 }
 
+/// Strip all leading `&` / `&'a` / `&mut` reference prefixes from a formatted type string.
 fn strip_ref_prefix(ty: &str) -> &str {
     let mut s = ty.trim_start();
-    if let Some(rest) = s.strip_prefix('&') {
-        s = rest.trim_start();
-        if let Some(after_tick) = s.strip_prefix('\'')
-            && let Some((_, rest2)) = after_tick.split_once(char::is_whitespace)
-        {
-            s = rest2.trim_start();
-        }
-        if let Some(after_mut) = s.strip_prefix("mut ") {
-            s = after_mut.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if let Some(after_tick) = s.strip_prefix('\'')
+                && let Some((_, rest2)) = after_tick.split_once(char::is_whitespace)
+            {
+                s = rest2.trim_start();
+            }
+            if let Some(after_mut) = s.strip_prefix("mut ") {
+                s = after_mut.trim_start();
+            }
+        } else {
+            break;
         }
     }
     s
+}
+
+/// Extract the outermost concrete type path from a formatted Rust type string
+/// by peeling outer reference prefixes and discarding any `<...>` generic
+/// argument list. Prevents substring matches against inner generic arguments
+/// (e.g. `MutexGuard<'_, Vec<T>>` yields `"std::sync::MutexGuard"`, never `Vec`).
+#[inline]
+fn outer_type_head(ty: &str) -> &str {
+    let s = strip_ref_prefix(ty);
+    s.split('<').next().unwrap_or(s).trim()
+}
+
+#[inline]
+fn is_manually_drop_self_ty(self_ty: &str) -> bool {
+    matches!(
+        outer_type_head(self_ty),
+        "core::mem::manually_drop::ManuallyDrop"
+            | "std::mem::ManuallyDrop"
+            | "core::mem::ManuallyDrop"
+    )
+}
+
+#[inline]
+fn is_pointer_ref_deref_self_ty(self_ty: &str) -> bool {
+    matches!(
+        outer_type_head(self_ty),
+        "core::pin::Pin"
+            | "std::pin::Pin"
+            | "alloc::boxed::Box"
+            | "std::boxed::Box"
+            | "alloc::vec::Vec"
+            | "std::vec::Vec"
+            | "tokio::sync::watch::Ref"
+    )
 }
 
 fn is_collection_into_iter_self_ty(self_ty: &str) -> bool {
@@ -247,12 +319,6 @@ fn is_transparent_wrapper_copy_path(path: &str, first_subst_ty: Option<&str>) ->
         if is_non_null_path(path) && matches!(method, "new" | "new_unchecked" | "as_ptr") {
             return true;
         }
-        if is_unsafe_cell(path) && matches!(method, "get" | "get_mut" | "into_inner") {
-            return true;
-        }
-        if is_plain_cell(path) && matches!(method, "as_ptr" | "get_mut") {
-            return true;
-        }
         if is_manually_drop_path(path)
             && matches!(method, "new" | "deref" | "deref_mut" | "into_inner")
         {
@@ -263,7 +329,7 @@ fn is_transparent_wrapper_copy_path(path: &str, first_subst_ty: Option<&str>) ->
         return true;
     }
     if is_known_deref_trait_path(path)
-        && first_subst_ty.is_some_and(|t| t.contains("ManuallyDrop<") || t.contains("vec::Vec<"))
+        && first_subst_ty.is_some_and(is_manually_drop_self_ty)
     {
         return true;
     }
@@ -310,33 +376,82 @@ fn is_pointer_ref_deref_path(path: &str, first_subst_ty: Option<&str>) -> bool {
         if is_pin_path(path) && matches!(method, "as_ref" | "as_mut") {
             return true;
         }
+        // `UnsafeCell` and `Cell` are 2-hop containers (`pts(V_cell) = { H_cell }`,
+        // `pts(H_cell) = inner value`):
+        // - `get`/`get_mut`/`as_ptr` take `&self`/`&mut self` (`pts(arg0) = { V_cell }`)
+        //   and return `*mut T`/`&mut T` (`pts(dest) = { H_cell }`), which is 1 `Load`.
+        // - `into_inner` takes `self` by value (`pts(arg0) = { H_cell }`) and returns
+        //   `T` by value (`pts(dest) = pts(H_cell)`), which is also 1 `Load` (plus
+        //   aggregate field loading when `T` is composite).
+        if is_unsafe_cell(path) && matches!(method, "get" | "get_mut" | "into_inner") {
+            return true;
+        }
+        if is_plain_cell(path) && matches!(method, "as_ptr" | "get_mut" | "into_inner") {
+            return true;
+        }
+        if path.starts_with("tokio::sync::watch::Ref::") && method == "deref" {
+            return true;
+        }
     }
     if is_box_path(path) && matches!(method, "deref" | "deref_mut") {
         return true;
     }
+    if is_vec_path(path) && matches!(method, "deref" | "deref_mut") {
+        return true;
+    }
     if is_known_deref_trait_path(path)
-        && first_subst_ty.is_some_and(|t| t.contains("pin::Pin<") || t.contains("boxed::Box<"))
+        && first_subst_ty.is_some_and(is_pointer_ref_deref_self_ty)
     {
         return true;
     }
     false
 }
 
+fn is_sync_guard_map_path(path: &str) -> bool {
+    if !is_sync_crate_prefix(path) {
+        return false;
+    }
+    let method = method_of(path);
+    if !matches!(method, "map" | "try_map" | "filter_map") {
+        return false;
+    }
+    path.contains("MutexGuard")
+        || path.contains("RwLockReadGuard")
+        || path.contains("RwLockWriteGuard")
+        || path.contains("MappedMutexGuard")
+        || path.contains("MappedRwLockReadGuard")
+        || path.contains("MappedRwLockWriteGuard")
+        || ((path.starts_with("core::cell::Ref") || path.starts_with("std::cell::Ref"))
+            && !is_ref_cell(path))
+}
+
 fn is_sync_lock_deref_self_ty(self_ty: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "MutexGuard",
-        "RwLockReadGuard",
-        "RwLockWriteGuard",
-        "MappedMutexGuard",
-        "MappedRwLockReadGuard",
-        "MappedRwLockWriteGuard",
-        "cell::Ref<",
-        "cell::RefMut<",
-        "LazyLock<",
-        "LazyCell<",
-        "once_cell::",
-    ];
-    MARKERS.iter().any(|m| self_ty.contains(m))
+    let head = outer_type_head(self_ty);
+    if !(is_sync_crate_prefix(head) || head.starts_with("once_cell::")) {
+        return false;
+    }
+    let name = method_of(head);
+    match name {
+        "MutexGuard"
+        | "RwLockReadGuard"
+        | "RwLockWriteGuard"
+        | "MappedMutexGuard"
+        | "MappedRwLockReadGuard"
+        | "MappedRwLockWriteGuard"
+        | "OwnedMutexGuard"
+        | "OwnedRwLockReadGuard"
+        | "OwnedRwLockWriteGuard"
+        | "OwnedMappedMutexGuard"
+        | "OwnedMappedRwLockReadGuard"
+        | "OwnedMappedRwLockWriteGuard"
+        | "LazyLock"
+        | "LazyCell"
+        | "Lazy" => true,
+        "Ref" | "RefMut" => {
+            head.starts_with("core::cell::") || head.starts_with("std::cell::")
+        }
+        _ => false,
+    }
 }
 
 fn is_sync_lock_or_deref_path(path: &str, first_subst_ty: Option<&str>) -> bool {
@@ -348,7 +463,7 @@ fn is_sync_lock_or_deref_path(path: &str, first_subst_ty: Option<&str>) -> bool 
             || path.contains("MappedMutexGuard")
             || path.contains("MappedRwLockReadGuard")
             || path.contains("MappedRwLockWriteGuard"))
-            && matches!(method, "deref" | "deref_mut" | "map")
+            && matches!(method, "deref" | "deref_mut")
         {
             return true;
         }
@@ -390,18 +505,15 @@ fn is_sync_lock_or_deref_path(path: &str, first_subst_ty: Option<&str>) -> bool 
         }
         if (path.starts_with("core::cell::Ref") || path.starts_with("std::cell::Ref"))
             && !is_ref_cell(path)
-            && matches!(method, "deref" | "deref_mut" | "map")
+            && matches!(method, "deref" | "deref_mut")
         {
-            return true;
-        }
-        if is_plain_cell(path) && method == "into_inner" {
             return true;
         }
         if (path.contains("OnceLock")
             || path.contains("LazyLock")
             || path.contains("LazyCell")
             || path.contains("once_cell::"))
-            && matches!(method, "deref" | "get")
+            && matches!(method, "deref" | "get" | "force")
         {
             return true;
         }
@@ -575,6 +687,13 @@ impl CallModel for SpawnHandleModel {
     fn needs_dest_fields(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::Dest, AggregateStoreSrc::ClosureRet)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `std::thread::{JoinHandle, ScopedJoinHandle}::join(self) -> thread::Result<T>`:
@@ -608,6 +727,13 @@ impl CallModel for JoinHandleJoinModel {
     fn needs_dest_fields(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::Arg0, AggregateLoadDst::DestField0)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 fn is_channel_crate_prefix(path: &str) -> bool {
@@ -619,8 +745,64 @@ fn is_channel_crate_prefix(path: &str) -> bool {
         || path.starts_with("crossbeam_channel::")
 }
 
+/// `tokio::sync::watch::channel(init)`: allocates a shared channel heap `H_chan`,
+/// binds both `dest.0` (`Sender`) and `dest.1` (`Receiver`) to `H_chan`, and
+/// stores the initial value `args[0]` into `H_chan[*]` via `fresh_heap_elem_addr`
+/// (plus composite fields via `AggregateSpec`).
+pub struct WatchChannelCreateModel;
+
+impl CallModel for WatchChannelCreateModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 1
+            && sig.path.starts_with("tokio::sync::watch::")
+            && method_of(sig.path) == "channel"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+        if let Some(f0) = nodes.dest_field0 {
+            out.add(Constraint::AddressOf {
+                dst: f0,
+                obj: nodes.fresh_heap,
+            });
+        }
+        if let Some(f1) = nodes.dest_field1 {
+            out.add(Constraint::AddressOf {
+                dst: f1,
+                obj: nodes.fresh_heap,
+            });
+        }
+        if let (Some(elem_addr), Some(Some(init_val))) =
+            (nodes.fresh_heap_elem_addr, nodes.args.first().copied())
+        {
+            out.add(Constraint::Store {
+                dst: elem_addr,
+                src: init_val,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
+    fn needs_fresh_heap_elem_addr(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::FreshHeapElem, AggregateStoreSrc::Arg(0))),
+            ..AggregateSpec::default()
+        }
+    }
+}
+
 /// Channel constructors (`mpsc::channel`, `sync_channel`, `unbounded_channel`,
-/// `oneshot::channel`, `broadcast::channel`, `watch::channel`, `crossbeam_channel::{bounded, unbounded}`):
+/// `oneshot::channel`, `broadcast::channel`, `crossbeam_channel::{bounded, unbounded}`):
 /// allocate one shared channel heap `H_chan` and bind both tuple elements `dest.0`
 /// (`Sender`) and `dest.1` (`Receiver`) to `H_chan`, keeping distinct channels disjoint.
 pub struct ChannelCreateModel;
@@ -628,6 +810,7 @@ pub struct ChannelCreateModel;
 impl CallModel for ChannelCreateModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
         is_channel_crate_prefix(sig.path)
+            && !sig.path.starts_with("tokio::sync::watch::")
             && matches!(
                 method_of(sig.path),
                 "channel" | "sync_channel" | "unbounded_channel" | "bounded" | "unbounded"
@@ -649,15 +832,6 @@ impl CallModel for ChannelCreateModel {
             out.add(Constraint::AddressOf {
                 dst: f1,
                 obj: nodes.fresh_heap,
-            });
-        }
-        // `watch::channel(init)` passes the initial value in `args[0]`.
-        if let Some(elem_addr) = nodes.container_elem_addr
-            && let Some(Some(init_val)) = nodes.args.first().copied()
-        {
-            out.add(Constraint::Store {
-                dst: elem_addr,
-                src: init_val,
             });
         }
     }
@@ -698,11 +872,47 @@ impl CallModel for ChannelSendModel {
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::ContainerElem, AggregateStoreSrc::Arg(1))),
+            ..AggregateSpec::default()
+        }
+    }
+}
+
+/// `tokio::sync::watch::Receiver::{borrow, borrow_and_update}(&self) -> watch::Ref<'_, T>`:
+/// returns a guard pointing to `H_chan[*]` so `<watch::Ref<T> as Deref>::deref`
+/// (`PointerRefDerefModel`) yields `&T` with exact indirection for pointers,
+/// `Arc::clone`, and composite struct field access.
+pub struct WatchRecvBorrowModel;
+
+impl CallModel for WatchRecvBorrowModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && sig.path.starts_with("tokio::sync::watch::")
+            && sig.path.contains("Receiver::")
+            && matches!(method_of(sig.path), "borrow" | "borrow_and_update")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(elem_addr) = nodes.container_elem_addr {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: elem_addr,
+            });
+        }
+    }
+
+    fn needs_container_elem_addr(&self) -> bool {
+        true
+    }
 }
 
 /// Synchronous channel receive methods (`std::sync::mpsc::Receiver::{recv, try_recv, recv_timeout}`,
-/// `crossbeam_channel::Receiver::{recv, try_recv, recv_timeout}`, `tokio::sync::*::{try_recv, blocking_recv}`,
-/// `watch::Receiver::{borrow, borrow_and_update}`): load from `H_chan[*]` into `dest` and `dest.0`.
+/// `crossbeam_channel::Receiver::{recv, try_recv, recv_timeout}`,
+/// `tokio::sync::*::{try_recv, blocking_recv}`): load by-value items from `H_chan[*]`
+/// into `dest` and `dest.0` (`Result::Ok` / `Option::Some`).
 pub struct ChannelRecvSyncModel;
 
 impl CallModel for ChannelRecvSyncModel {
@@ -713,10 +923,7 @@ impl CallModel for ChannelRecvSyncModel {
         }
         let method = method_of(sig.path);
         if sig.path.starts_with("tokio::sync::") {
-            matches!(
-                method,
-                "try_recv" | "blocking_recv" | "borrow" | "borrow_and_update"
-            )
+            matches!(method, "try_recv" | "blocking_recv")
         } else {
             matches!(method, "recv" | "try_recv" | "recv_timeout" | "recv_deadline")
         }
@@ -746,6 +953,13 @@ impl CallModel for ChannelRecvSyncModel {
 
     fn needs_container_elem_addr(&self) -> bool {
         true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::ContainerElem, AggregateLoadDst::DestField0)),
+            ..AggregateSpec::default()
+        }
     }
 }
 
@@ -828,6 +1042,13 @@ impl CallModel for OnceLockSetModel {
 
     fn needs_deref_arg0(&self) -> bool {
         true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::Arg(1))),
+            ..AggregateSpec::default()
+        }
     }
 }
 
@@ -913,6 +1134,13 @@ impl CallModel for OnceLockGetOrInitModel {
     fn needs_deref_arg0(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::ClosureRet)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `LazyLock::new(f)` / `LazyCell::new(f)` / `once_cell::sync::Lazy::new(f)`:
@@ -934,6 +1162,13 @@ impl CallModel for LazyNewModel {
                 dst: nodes.dest,
                 src: clo_ret,
             });
+        }
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::Dest, AggregateStoreSrc::ClosureRet)),
+            ..AggregateSpec::default()
         }
     }
 }
@@ -974,6 +1209,14 @@ impl CallModel for RefCellReplaceModel {
     fn needs_deref_arg0(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::ClosureRetOrArg(1))),
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::Dest)),
+            swap_cells: false,
+        }
+    }
 }
 
 /// `RefCell::take(&self) -> T`: loads the inner value from the `RefCell`'s heap (`deref_arg0`).
@@ -996,10 +1239,19 @@ impl CallModel for RefCellTakeModel {
     fn needs_deref_arg0(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::Dest)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `RefCell::swap(&self, other: &RefCell<T>)`: swaps the inner values stored in
-/// both `RefCell` heaps via `&self` interior mutability.
+/// both `RefCell` heaps via `&self` interior mutability using dedicated per-call
+/// scratchpad temporaries (`swap_temps`) so unrelated `swap()` calls never
+/// cross-contaminate through a shared `()` destination local.
 pub struct RefCellSwapModel;
 
 impl CallModel for RefCellSwapModel {
@@ -1008,42 +1260,48 @@ impl CallModel for RefCellSwapModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        let (Some(heap_a), Some(Some(other_ref))) = (nodes.deref_arg0, nodes.args.get(1).copied())
-        else {
+        let (Some(heap_a), Some(Some(other_ref)), Some([heap_b, val_a, val_b])) = (
+            nodes.deref_arg0,
+            nodes.args.get(1).copied(),
+            nodes.swap_temps,
+        ) else {
             return;
         };
-        // `dest` holds `heap_b = *other_ref`; `dest_field0` holds `*heap_a`;
-        // `dest_field1` holds `*heap_b`.
         out.add(Constraint::Load {
-            dst: nodes.dest,
+            dst: heap_b,
             src: other_ref,
         });
-        if let (Some(val_a), Some(val_b)) = (nodes.dest_field0, nodes.dest_field1) {
-            out.add(Constraint::Load {
-                dst: val_a,
-                src: heap_a,
-            });
-            out.add(Constraint::Load {
-                dst: val_b,
-                src: nodes.dest,
-            });
-            out.add(Constraint::Store {
-                dst: heap_a,
-                src: val_b,
-            });
-            out.add(Constraint::Store {
-                dst: nodes.dest,
-                src: val_a,
-            });
-        }
-    }
-
-    fn needs_dest_fields(&self) -> bool {
-        true
+        out.add(Constraint::Load {
+            dst: val_a,
+            src: heap_a,
+        });
+        out.add(Constraint::Load {
+            dst: val_b,
+            src: heap_b,
+        });
+        out.add(Constraint::Store {
+            dst: heap_a,
+            src: val_b,
+        });
+        out.add(Constraint::Store {
+            dst: heap_b,
+            src: val_a,
+        });
     }
 
     fn needs_deref_arg0(&self) -> bool {
         true
+    }
+
+    fn needs_swap_temps(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            swap_cells: true,
+            ..AggregateSpec::default()
+        }
     }
 }
 
@@ -1085,12 +1343,18 @@ impl CallModel for SyncContainerNewModel {
             });
         }
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::Dest, AggregateStoreSrc::Arg(0))),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// Zero-deref transparent/address-preserving wrappers (`Pin` constructors/unwraps,
-/// `NonNull::{new, new_unchecked, as_ptr}`, `UnsafeCell::{get, get_mut, into_inner}`,
-/// `Cell::{as_ptr, get_mut}`, `ManuallyDrop`, `Box::leak`, `slice::{iter, iter_mut}`,
-/// stdlib `IntoIterator::into_iter`). Emits `Copy` only (no `Load`).
+/// `NonNull::{new, new_unchecked, as_ptr}`, `ManuallyDrop`, `Box::leak`,
+/// stdlib iterator-identity `IntoIterator::into_iter`). Emits `Copy` only (no `Load`).
 pub struct TransparentWrapperCopyModel;
 
 impl CallModel for TransparentWrapperCopyModel {
@@ -1098,7 +1362,10 @@ impl CallModel for TransparentWrapperCopyModel {
         if sig.n_args < 1 {
             return false;
         }
-        is_transparent_wrapper_copy_path(sig.path, sig.first_subst_arg())
+        let self_ty = sig
+            .first_subst_outer_adt_path()
+            .or_else(|| sig.first_subst_arg());
+        is_transparent_wrapper_copy_path(sig.path, self_ty)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1111,9 +1378,12 @@ impl CallModel for TransparentWrapperCopyModel {
     }
 }
 
-/// Single-deref pointer/wrapper references (`NonNull::{as_ref, as_mut}`,
-/// `Pin::{as_ref, as_mut}` / `Deref`, `Box::{deref, deref_mut}` / `Deref`).
-/// Emits `Load` only (no `Copy`).
+/// Single-deref pointer/wrapper references and 2-hop cell accessors:
+/// `NonNull::{as_ref, as_mut}`, `Pin::{as_ref, as_mut}` / `Deref`,
+/// `Box::{deref, deref_mut}` / `Deref`, `Vec::{deref, deref_mut}` / `Deref`,
+/// `tokio::sync::watch::Ref::deref`, `UnsafeCell::{get, get_mut, into_inner}`,
+/// and `Cell::{as_ptr, get_mut, into_inner}`. Emits `Load` only (no `Copy`),
+/// plus aggregate field loading for by-value `into_inner` calls.
 pub struct PointerRefDerefModel;
 
 impl CallModel for PointerRefDerefModel {
@@ -1121,7 +1391,10 @@ impl CallModel for PointerRefDerefModel {
         if sig.n_args < 1 {
             return false;
         }
-        is_pointer_ref_deref_path(sig.path, sig.first_subst_arg())
+        let self_ty = sig
+            .first_subst_outer_adt_path()
+            .or_else(|| sig.first_subst_arg());
+        is_pointer_ref_deref_path(sig.path, self_ty)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1132,10 +1405,77 @@ impl CallModel for PointerRefDerefModel {
             });
         }
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        // `AggregateLoadDst::Dest` automatically skips reference/raw-pointer/`Pin`
+        // return types, so this activates strictly for by-value `Cell::into_inner`
+        // and `UnsafeCell::into_inner` returning a composite `T`.
+        AggregateSpec {
+            load: Some((AggregateSlot::Arg0, AggregateLoadDst::Dest)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
-/// Lock acquisitions, guard derefs/maps, `RefCell`/`Ref`/`RefMut`, `Cell::into_inner`,
-/// and `OnceLock`/`LazyLock`/`LazyCell`/`once_cell` deref/get.
+/// Guard/ref projection combinators (`MutexGuard::map`, `RwLock*Guard::map`,
+/// `Mapped*Guard::map`, `Ref::map`, `RefMut::map`, `try_map`, `filter_map`):
+/// forward the callback's projected reference (`closure_arg_ret` /
+/// `closure_arg_ret_f0`) into `dest` and `dest.0`, falling back to `Copy + Load`
+/// of `arg0` only when the callback is opaque (`closure_arg_ret` is `None`).
+pub struct SyncGuardMapModel;
+
+impl CallModel for SyncGuardMapModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_sync_guard_map_path(sig.path)
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: clo_ret,
+            });
+            if let Some(clo_f0) = nodes.closure_arg_ret_f0 {
+                out.add(Constraint::Copy {
+                    dst: nodes.dest,
+                    src: clo_f0,
+                });
+            }
+            if let Some(f0) = nodes.dest_field0 {
+                out.add(Constraint::Copy {
+                    dst: f0,
+                    src: clo_ret,
+                });
+                if let Some(clo_f0) = nodes.closure_arg_ret_f0 {
+                    out.add(Constraint::Copy {
+                        dst: f0,
+                        src: clo_f0,
+                    });
+                }
+            }
+        } else if let Some(Some(arg0)) = nodes.args.first().copied() {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: arg0,
+            });
+            out.add(Constraint::Load {
+                dst: nodes.dest,
+                src: arg0,
+            });
+            if let Some(f0) = nodes.dest_field0 {
+                out.add(Constraint::Copy { dst: f0, src: arg0 });
+                out.add(Constraint::Load { dst: f0, src: arg0 });
+            }
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+}
+
+/// Lock acquisitions, guard derefs, `RefCell`/`Ref`/`RefMut` borrows/derefs,
+/// and `OnceLock`/`LazyLock`/`LazyCell`/`once_cell` deref/get/force.
 /// Emits `Copy + Load` from `arg0` to `dest`.
 pub struct SyncLockAndDerefModel;
 
@@ -1144,7 +1484,10 @@ impl CallModel for SyncLockAndDerefModel {
         if sig.n_args < 1 {
             return false;
         }
-        is_sync_lock_or_deref_path(sig.path, sig.first_subst_arg())
+        let self_ty = sig
+            .first_subst_outer_adt_path()
+            .or_else(|| sig.first_subst_arg());
+        is_sync_lock_or_deref_path(sig.path, self_ty)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -1184,7 +1527,9 @@ impl CallModel for CondvarWaitModel {
     }
 }
 
-/// `Cell::set(&self, val)`.
+/// `Cell::set(&self, val)`: peels `&self` via `deref_arg0` (`H_cell`) and stores
+/// `val` into `H_cell`, matching the 2-hop invariant established by
+/// `SyncContainerNewModel` and static/const container seeding.
 pub struct CellSetModel;
 
 impl CallModel for CellSetModel {
@@ -1193,18 +1538,30 @@ impl CallModel for CellSetModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        if let (Some(Some(cell)), Some(Some(val))) =
-            (nodes.args.first().copied(), nodes.args.get(1).copied())
+        if let (Some(cell_heap), Some(Some(val))) =
+            (nodes.deref_arg0, nodes.args.get(1).copied())
         {
             out.add(Constraint::Store {
-                dst: cell,
+                dst: cell_heap,
                 src: val,
             });
         }
     }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::Arg(1))),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
-/// `Cell::replace(&self, val) -> T`.
+/// `Cell::replace(&self, val) -> T`: loads the previous inner value from
+/// `deref_arg0` (`H_cell`) into `dest` and writes `val` into `H_cell`.
 pub struct CellReplaceModel;
 
 impl CallModel for CellReplaceModel {
@@ -1213,22 +1570,34 @@ impl CallModel for CellReplaceModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        if let Some(Some(cell)) = nodes.args.first().copied() {
+        if let Some(cell_heap) = nodes.deref_arg0 {
             out.add(Constraint::Load {
                 dst: nodes.dest,
-                src: cell,
+                src: cell_heap,
             });
             if let Some(Some(val)) = nodes.args.get(1).copied() {
                 out.add(Constraint::Store {
-                    dst: cell,
+                    dst: cell_heap,
                     src: val,
                 });
             }
         }
     }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::Arg(1))),
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::Dest)),
+            swap_cells: false,
+        }
+    }
 }
 
-/// `Cell::{get, take}(&self) -> T`.
+/// `Cell::{get, take}(&self) -> T`: loads the inner value from `deref_arg0` (`H_cell`).
 pub struct CellGetTakeModel;
 
 impl CallModel for CellGetTakeModel {
@@ -1239,16 +1608,29 @@ impl CallModel for CellGetTakeModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        if let Some(Some(cell)) = nodes.args.first().copied() {
+        if let Some(cell_heap) = nodes.deref_arg0 {
             out.add(Constraint::Load {
                 dst: nodes.dest,
-                src: cell,
+                src: cell_heap,
             });
+        }
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::Dest)),
+            ..AggregateSpec::default()
         }
     }
 }
 
-/// `Cell::swap(&self, other: &Cell<T>)`.
+/// `Cell::swap(&self, other: &Cell<T>)`: swaps the inner values stored in both
+/// 2-hop `Cell` heaps via dedicated per-call scratchpads (`swap_temps`) so
+/// unrelated `swap()` calls sharing `_0: ()` never cross-contaminate.
 pub struct CellSwapModel;
 
 impl CallModel for CellSwapModel {
@@ -1257,25 +1639,47 @@ impl CallModel for CellSwapModel {
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
-        if let (Some(Some(a)), Some(Some(b))) =
-            (nodes.args.first().copied(), nodes.args.get(1).copied())
-        {
-            out.add(Constraint::Load {
-                dst: nodes.dest,
-                src: a,
-            });
-            out.add(Constraint::Load {
-                dst: nodes.dest,
-                src: b,
-            });
-            out.add(Constraint::Store {
-                dst: a,
-                src: nodes.dest,
-            });
-            out.add(Constraint::Store {
-                dst: b,
-                src: nodes.dest,
-            });
+        let (Some(heap_a), Some(Some(other_ref)), Some([heap_b, val_a, val_b])) = (
+            nodes.deref_arg0,
+            nodes.args.get(1).copied(),
+            nodes.swap_temps,
+        ) else {
+            return;
+        };
+        out.add(Constraint::Load {
+            dst: heap_b,
+            src: other_ref,
+        });
+        out.add(Constraint::Load {
+            dst: val_a,
+            src: heap_a,
+        });
+        out.add(Constraint::Load {
+            dst: val_b,
+            src: heap_b,
+        });
+        out.add(Constraint::Store {
+            dst: heap_a,
+            src: val_b,
+        });
+        out.add(Constraint::Store {
+            dst: heap_b,
+            src: val_a,
+        });
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+
+    fn needs_swap_temps(&self) -> bool {
+        true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            swap_cells: true,
+            ..AggregateSpec::default()
         }
     }
 }
@@ -1365,6 +1769,13 @@ impl CallModel for VecPushModel {
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::ContainerElem, AggregateStoreSrc::LastArg)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `HashMap::insert` and `BTreeMap::insert` (`(&mut self, key, val) -> Option<V>`):
@@ -1408,6 +1819,14 @@ impl CallModel for MapInsertModel {
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::ContainerElem, AggregateStoreSrc::Arg(2))),
+            load: Some((AggregateSlot::ContainerElem, AggregateLoadDst::DestField0)),
+            swap_cells: false,
+        }
+    }
 }
 
 /// `HashMap::try_insert` (`(&mut self, key, val) -> Result<&mut V, OccupiedError>`):
@@ -1449,6 +1868,13 @@ impl CallModel for MapTryInsertModel {
 
     fn needs_container_elem_addr(&self) -> bool {
         true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::ContainerElem, AggregateStoreSrc::Arg(2))),
+            ..AggregateSpec::default()
+        }
     }
 }
 
@@ -1527,6 +1953,13 @@ impl CallModel for MapRemoveModel {
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::ContainerElem, AggregateLoadDst::DestField0)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `HashMap::entry` and `BTreeMap::entry` (`(&mut self, key) -> Entry<'_, K, V>`):
@@ -1594,6 +2027,13 @@ impl CallModel for MapEntryOrInsertModel {
             src: entry,
         });
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::Arg0, AggregateStoreSrc::Arg(1))),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `Entry::{or_insert_with, or_insert_with_key}(self, f) -> &mut V`:
@@ -1623,6 +2063,13 @@ impl CallModel for MapEntryOrInsertWithModel {
             dst: nodes.dest,
             src: entry,
         });
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::Arg0, AggregateStoreSrc::ClosureRet)),
+            ..AggregateSpec::default()
+        }
     }
 }
 
@@ -1668,6 +2115,14 @@ impl CallModel for OccupiedEntryRefModel {
             });
         }
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        // Activates strictly for by-value `remove(self) -> V` (`get`/`get_mut` return `&V`).
+        AggregateSpec {
+            load: Some((AggregateSlot::Arg0, AggregateLoadDst::Dest)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// `OccupiedEntry::insert(&mut self, val) -> V`:
@@ -1701,6 +2156,14 @@ impl CallModel for OccupiedEntryInsertModel {
 
     fn needs_deref_arg0(&self) -> bool {
         true
+    }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            store: Some((AggregateSlot::DerefArg0, AggregateStoreSrc::Arg(1))),
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::Dest)),
+            swap_cells: false,
+        }
     }
 }
 
@@ -1769,6 +2232,13 @@ impl CallModel for VecPopModel {
     fn needs_container_elem_addr(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::ContainerElem, AggregateLoadDst::DestField0)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 /// Stdlib `Iterator::next(&mut self)` (including `hashbrown`) and
@@ -1812,6 +2282,13 @@ impl CallModel for StdIteratorNextModel {
     fn needs_deref_arg0(&self) -> bool {
         true
     }
+
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec {
+            load: Some((AggregateSlot::DerefArg0, AggregateLoadDst::IterNextPayload)),
+            ..AggregateSpec::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1826,11 +2303,20 @@ mod tests {
     fn transparent_wrapper_emits_copy_only_and_pointer_ref_emits_load_only() {
         assert!(is_transparent_wrapper_copy_path("core::pin::Pin::new_unchecked", None));
         assert!(is_transparent_wrapper_copy_path("core::ptr::non_null::NonNull::as_ptr", None));
-        assert!(is_transparent_wrapper_copy_path("core::cell::UnsafeCell::get", None));
-        assert!(is_transparent_wrapper_copy_path("core::cell::Cell::as_ptr", None));
         assert!(is_transparent_wrapper_copy_path(
             "core::ops::deref::Deref::deref",
             Some("core::mem::ManuallyDrop<i32>")
+        ));
+        // `UnsafeCell::{get, get_mut, into_inner}`, `Cell::{as_ptr, get_mut, into_inner}`,
+        // and `<Vec<T> as Deref>::deref` must hit `PointerRefDerefModel` (`Load`), NOT `Copy`.
+        assert!(!is_transparent_wrapper_copy_path("core::cell::UnsafeCell::get", None));
+        assert!(!is_transparent_wrapper_copy_path("core::cell::UnsafeCell::get_mut", None));
+        assert!(!is_transparent_wrapper_copy_path("core::cell::UnsafeCell::into_inner", None));
+        assert!(!is_transparent_wrapper_copy_path("core::cell::Cell::as_ptr", None));
+        assert!(!is_transparent_wrapper_copy_path("core::cell::Cell::get_mut", None));
+        assert!(!is_transparent_wrapper_copy_path(
+            "core::ops::deref::Deref::deref",
+            Some("alloc::vec::Vec<i32>")
         ));
         assert!(is_container_iter_create_path("std::slice::iter", None));
         assert!(is_container_iter_create_path(
@@ -1850,7 +2336,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32)],
@@ -1866,6 +2354,13 @@ mod tests {
 
         assert!(is_pointer_ref_deref_path("core::ptr::non_null::NonNull::as_ref", None));
         assert!(is_pointer_ref_deref_path("core::pin::Pin::as_mut", None));
+        assert!(is_pointer_ref_deref_path("core::cell::UnsafeCell::get", None));
+        assert!(is_pointer_ref_deref_path("core::cell::UnsafeCell::get_mut", None));
+        assert!(is_pointer_ref_deref_path("core::cell::UnsafeCell::into_inner", None));
+        assert!(is_pointer_ref_deref_path("core::cell::Cell::as_ptr", None));
+        assert!(is_pointer_ref_deref_path("core::cell::Cell::get_mut", None));
+        assert!(is_pointer_ref_deref_path("core::cell::Cell::into_inner", None));
+        assert!(is_pointer_ref_deref_path("alloc::vec::Vec::deref", None));
         assert!(is_pointer_ref_deref_path(
             "core::ops::deref::Deref::deref",
             Some("core::pin::Pin<&mut i32>")
@@ -1873,6 +2368,14 @@ mod tests {
         assert!(is_pointer_ref_deref_path(
             "core::ops::deref::Deref::deref",
             Some("alloc::boxed::Box<i32>")
+        ));
+        assert!(is_pointer_ref_deref_path(
+            "core::ops::deref::Deref::deref",
+            Some("alloc::vec::Vec<i32>")
+        ));
+        assert!(is_pointer_ref_deref_path(
+            "core::ops::deref::Deref::deref",
+            Some("tokio::sync::watch::Ref<'_, i32>")
         ));
 
         let mut load_cs = ConstraintSet::default();
@@ -1883,7 +2386,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32)],
@@ -1928,7 +2433,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(inner)],
@@ -1945,7 +2452,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(outer)],
@@ -1977,7 +2486,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32), Some(2u32)],
@@ -1995,41 +2506,176 @@ mod tests {
 
     #[test]
     fn cell_models_propagate_values_through_cell_heap() {
+        use crate::memory::pta::loc::AllocSite;
+
         assert!(is_plain_cell("core::cell::Cell::set"));
         assert!(is_plain_cell("std::cell::Cell::swap"));
         assert!(!is_plain_cell("core::cell::RefCell::replace"));
         assert!(!is_plain_cell("core::cell::UnsafeCell::get"));
         assert!(!is_plain_cell("core::cell::OnceCell::get"));
         assert!(!is_plain_cell("core::cell::LazyCell::get"));
+        assert!(CellSetModel.needs_deref_arg0());
+        assert!(CellReplaceModel.needs_deref_arg0());
+        assert!(CellGetTakeModel.needs_deref_arg0());
+        assert!(CellSwapModel.needs_deref_arg0());
+        assert!(CellSwapModel.needs_swap_temps());
+        assert!(RefCellSwapModel.needs_swap_temps());
 
+        // End-to-end 2-hop flow starting from `SyncContainerNewModel` (`Cell::new`):
+        // cell_a = Cell::new(init_a); cell_b = Cell::new(init_b);
+        // cell_a.set(val_a); cell_a.swap(&cell_b);
+        // out_b = cell_b.get(); raw_ptr = cell_b.as_ptr(); out_via_raw = *raw_ptr;
+        // Also verify a SECOND unrelated swap sharing the SAME `_0: ()` dest does NOT leak!
         let mut arena = LocArena::default();
         let empty = arena.empty_path();
         let ctx = Context::empty();
-        let cell_a = arena.var_ctx(ctx.clone(), 0, 0, empty);
-        let cell_a_obj = arena.var_ctx(ctx.clone(), 0, 1, empty);
-        let cell_b = arena.var_ctx(ctx.clone(), 0, 2, empty);
-        let cell_b_obj = arena.var_ctx(ctx.clone(), 0, 3, empty);
-        let val = arena.var_ctx(ctx.clone(), 0, 4, empty);
-        let target = arena.var_ctx(ctx.clone(), 0, 5, empty);
-        let swap_tmp = arena.var_ctx(ctx.clone(), 0, 6, empty);
-        let out_b = arena.var_ctx(ctx, 0, 7, empty);
+        let cell_a_slot = arena.var_ctx(ctx.clone(), 0, 0, empty);
+        let cell_a_heap = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let cell_a_ref = arena.var_ctx(ctx.clone(), 0, 1, empty);
+        let deref_a = arena.var_ctx(ctx.clone(), 0, 2, empty);
+
+        let cell_b_slot = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let cell_b_heap = arena.heap(AllocSite { func: 0, bb: 1, idx: 1 }, empty);
+        let cell_b_ref = arena.var_ctx(ctx.clone(), 0, 4, empty);
+        let deref_b = arena.var_ctx(ctx.clone(), 0, 5, empty);
+
+        let init_a = arena.var_ctx(ctx.clone(), 0, 6, empty);
+        let target_init_a = arena.heap(AllocSite { func: 0, bb: 2, idx: 1 }, empty);
+        let val_a = arena.var_ctx(ctx.clone(), 0, 7, empty);
+        let target_val_a = arena.heap(AllocSite { func: 0, bb: 3, idx: 1 }, empty);
+
+        let shared_unit_dest = arena.var_ctx(ctx.clone(), 0, 8, empty);
+        let swap1_t = [
+            arena.var_ctx(ctx.clone(), 0, 9, empty),
+            arena.var_ctx(ctx.clone(), 0, 10, empty),
+            arena.var_ctx(ctx.clone(), 0, 11, empty),
+        ];
+        let out_b = arena.var_ctx(ctx.clone(), 0, 12, empty);
+        let raw_b = arena.var_ctx(ctx.clone(), 0, 13, empty);
+        let out_via_raw = arena.var_ctx(ctx.clone(), 0, 14, empty);
+
+        // Unrelated pair of cells swapped using the SAME `shared_unit_dest`:
+        let cell_c_slot = arena.var_ctx(ctx.clone(), 0, 15, empty);
+        let cell_c_heap = arena.heap(AllocSite { func: 0, bb: 4, idx: 1 }, empty);
+        let cell_c_ref = arena.var_ctx(ctx.clone(), 0, 16, empty);
+        let deref_c = arena.var_ctx(ctx.clone(), 0, 17, empty);
+        let cell_d_slot = arena.var_ctx(ctx.clone(), 0, 18, empty);
+        let cell_d_heap = arena.heap(AllocSite { func: 0, bb: 5, idx: 1 }, empty);
+        let cell_d_ref = arena.var_ctx(ctx.clone(), 0, 19, empty);
+        let deref_d = arena.var_ctx(ctx.clone(), 0, 20, empty);
+        let val_c = arena.var_ctx(ctx.clone(), 0, 21, empty);
+        let target_c = arena.heap(AllocSite { func: 0, bb: 6, idx: 1 }, empty);
+        let swap2_t = [
+            arena.var_ctx(ctx.clone(), 0, 22, empty),
+            arena.var_ctx(ctx.clone(), 0, 23, empty),
+            arena.var_ctx(ctx.clone(), 0, 24, empty),
+        ];
+        let out_d = arena.var_ctx(ctx, 0, 25, empty);
 
         let mut cs = ConstraintSet::default();
-        cs.add(Constraint::AddressOf { dst: cell_a, obj: cell_a_obj });
-        cs.add(Constraint::AddressOf { dst: cell_b, obj: cell_b_obj });
-        cs.add(Constraint::AddressOf { dst: val, obj: target });
+        cs.add(Constraint::AddressOf { dst: init_a, obj: target_init_a });
+        cs.add(Constraint::AddressOf { dst: val_a, obj: target_val_a });
+        cs.add(Constraint::AddressOf { dst: val_c, obj: target_c });
 
-        CellSetModel.emit(
+        SyncContainerNewModel.emit(
             &CallNodes {
-                dest: 99,
+                dest: cell_a_slot,
                 dest_field0: None,
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
-                args: smallvec![Some(cell_a), Some(val)],
+                args: smallvec![Some(init_a)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: cell_a_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        SyncContainerNewModel.emit(
+            &CallNodes {
+                dest: cell_b_slot,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![None],
+                mut_ref_args: smallvec![false],
+                fresh_heap: cell_b_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        SyncContainerNewModel.emit(
+            &CallNodes {
+                dest: cell_c_slot,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(val_c)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: cell_c_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        SyncContainerNewModel.emit(
+            &CallNodes {
+                dest: cell_d_slot,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![None],
+                mut_ref_args: smallvec![false],
+                fresh_heap: cell_d_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+
+        cs.add(Constraint::AddressOf { dst: cell_a_ref, obj: cell_a_slot });
+        cs.add(Constraint::AddressOf { dst: cell_b_ref, obj: cell_b_slot });
+        cs.add(Constraint::AddressOf { dst: cell_c_ref, obj: cell_c_slot });
+        cs.add(Constraint::AddressOf { dst: cell_d_ref, obj: cell_d_slot });
+        cs.add(Constraint::Load { dst: deref_a, src: cell_a_ref });
+        cs.add(Constraint::Load { dst: deref_b, src: cell_b_ref });
+        cs.add(Constraint::Load { dst: deref_c, src: cell_c_ref });
+        cs.add(Constraint::Load { dst: deref_d, src: cell_d_ref });
+
+        CellSetModel.emit(
+            &CallNodes {
+                dest: shared_unit_dest,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_a),
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(cell_a_ref), Some(val_a)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 98,
                 fresh_ptr: None,
@@ -2038,17 +2684,39 @@ mod tests {
         );
         CellSwapModel.emit(
             &CallNodes {
-                dest: swap_tmp,
+                dest: shared_unit_dest,
                 dest_field0: None,
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
-                deref_arg0: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_a),
+                swap_temps: Some(swap1_t),
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
-                args: smallvec![Some(cell_a), Some(cell_b)],
+                args: smallvec![Some(cell_a_ref), Some(cell_b_ref)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 97,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        // Second unrelated swap using the EXACT SAME `shared_unit_dest`:
+        CellSwapModel.emit(
+            &CallNodes {
+                dest: shared_unit_dest,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_c),
+                swap_temps: Some(swap2_t),
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(cell_c_ref), Some(cell_d_ref)],
+                mut_ref_args: smallvec![false, false],
+                fresh_heap: 96,
                 fresh_ptr: None,
             },
             &mut cs,
@@ -2060,19 +2728,73 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
-                deref_arg0: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_b),
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
-                args: smallvec![Some(cell_b)],
+                args: smallvec![Some(cell_b_ref)],
                 mut_ref_args: smallvec![false],
-                fresh_heap: 96,
+                fresh_heap: 95,
                 fresh_ptr: None,
             },
             &mut cs,
         );
+        CellGetTakeModel.emit(
+            &CallNodes {
+                dest: out_d,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_d),
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(cell_d_ref)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 94,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        // `Cell::as_ptr` (`PointerRefDerefModel`) -> `*raw_b`:
+        PointerRefDerefModel.emit(
+            &CallNodes {
+                dest: raw_b,
+                dest_field0: None,
+                dest_field0_1: None,
+                dest_field1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(cell_b_ref)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 93,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        cs.add(Constraint::Load { dst: out_via_raw, src: raw_b });
 
         let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(res.points_to(out_b).contains(target));
+        // Values from both `Cell::new(init_a)` and `cell_a.set(val_a)` flow into `cell_b`:
+        assert!(res.points_to(out_b).contains(target_init_a));
+        assert!(res.points_to(out_b).contains(target_val_a));
+        // `*cell_b.as_ptr()` sees the exact same inner values at exact 2-hop indirection:
+        assert!(res.points_to(raw_b).contains(cell_b_heap));
+        assert!(res.points_to(out_via_raw).contains(target_init_a));
+        assert!(res.points_to(out_via_raw).contains(target_val_a));
+        // Unrelated `cell_c.swap(&cell_d)` stays 100% isolated despite sharing `shared_unit_dest`:
+        assert!(res.points_to(out_d).contains(target_c));
+        assert!(!res.points_to(out_d).contains(target_val_a));
+        assert!(!res.points_to(out_b).contains(target_c));
+        // Neither cell variable itself leaks its inner values onto `V_cell`:
+        assert!(!res.points_to(cell_a_slot).contains(target_val_a));
 
         let mut repl_cs = ConstraintSet::default();
         CellReplaceModel.emit(
@@ -2082,7 +2804,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
-                deref_arg0: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(11),
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32), Some(2u32)],
@@ -2092,25 +2816,272 @@ mod tests {
             },
             &mut repl_cs,
         );
-        assert!(repl_cs.iter().any(|c| *c == Constraint::Load { dst: 0, src: 1 }));
-        assert!(repl_cs.iter().any(|c| *c == Constraint::Store { dst: 1, src: 2 }));
+        assert!(repl_cs.iter().any(|c| *c == Constraint::Load { dst: 0, src: 11 }));
+        assert!(repl_cs.iter().any(|c| *c == Constraint::Store { dst: 11, src: 2 }));
     }
 
     #[test]
-    fn deref_trait_self_ty_matcher_covers_guards_and_wrappers() {
+    fn deref_trait_self_ty_matcher_anchors_outermost_type_and_rejects_nested_hijacks() {
         assert!(is_known_deref_trait_path("core::ops::deref::Deref::deref"));
         assert!(is_known_deref_trait_path("std::ops::DerefMut::deref_mut"));
         assert!(!is_known_deref_trait_path("my_crate::Foo::deref"));
 
+        let deref = "core::ops::deref::Deref::deref";
+        // Outermost guard/lazy types route to `SyncLockAndDerefModel`, NOT `Vec`/`Box`/`ManuallyDrop`.
         assert!(is_sync_lock_deref_self_ty("std::sync::MutexGuard<'_, i32>"));
+        assert!(is_sync_lock_deref_self_ty(
+            "std::sync::MutexGuard<'_, alloc::vec::Vec<i32>>"
+        ));
+        assert!(!is_transparent_wrapper_copy_path(
+            deref,
+            Some("std::sync::MutexGuard<'_, alloc::vec::Vec<i32>>")
+        ));
+        assert!(!is_pointer_ref_deref_path(
+            deref,
+            Some("std::sync::MutexGuard<'_, alloc::vec::Vec<i32>>")
+        ));
         assert!(is_sync_lock_deref_self_ty("tokio::sync::mutex::MappedMutexGuard<'_, i32>"));
         assert!(is_sync_lock_deref_self_ty("core::cell::Ref<'_, i32>"));
         assert!(is_sync_lock_deref_self_ty("core::cell::RefMut<'_, i32>"));
         assert!(is_sync_lock_deref_self_ty("std::sync::LazyLock<i32>"));
-        assert!(!is_sync_lock_deref_self_ty("core::pin::Pin<&mut i32>"));
-        assert!(!is_sync_lock_deref_self_ty("alloc::boxed::Box<i32>"));
-        assert!(!is_sync_lock_deref_self_ty("core::mem::ManuallyDrop<i32>"));
-        assert!(!is_sync_lock_deref_self_ty("my_crate::CustomWrapper<i32>"));
+        assert!(!is_sync_lock_deref_self_ty("tokio::sync::watch::Ref<'_, i32>"));
+
+        // Outermost `Box`/`Pin`/`Vec` route to `PointerRefDerefModel`, even when wrapping guards/vecs.
+        assert!(is_pointer_ref_deref_path(
+            deref,
+            Some("alloc::boxed::Box<alloc::vec::Vec<i32>>")
+        ));
+        assert!(is_pointer_ref_deref_path(
+            deref,
+            Some("core::pin::Pin<&mut alloc::vec::Vec<i32>>")
+        ));
+        assert!(!is_sync_lock_deref_self_ty(
+            "alloc::boxed::Box<std::sync::MutexGuard<'_, i32>>"
+        ));
+        assert!(!is_sync_lock_deref_self_ty(
+            "core::mem::ManuallyDrop<std::sync::MutexGuard<'_, i32>>"
+        ));
+
+        // Arbitrary user wrappers containing stdlib types MUST NOT be hijacked by any model.
+        for user_ty in [
+            "my_crate::Wrapper<alloc::vec::Vec<i32>>",
+            "my_crate::Wrapper<alloc::boxed::Box<i32>>",
+            "my_crate::Wrapper<core::pin::Pin<&mut i32>>",
+            "my_crate::Wrapper<core::mem::ManuallyDrop<i32>>",
+            "my_crate::Wrapper<std::sync::MutexGuard<'_, i32>>",
+            "my_crate::CustomWrapper<i32>",
+        ] {
+            assert!(!is_transparent_wrapper_copy_path(deref, Some(user_ty)), "{user_ty}");
+            assert!(!is_pointer_ref_deref_path(deref, Some(user_ty)), "{user_ty}");
+            assert!(!is_sync_lock_deref_self_ty(user_ty), "{user_ty}");
+        }
+    }
+
+    #[test]
+    fn static_seeded_global_two_hop_works_for_once_lock_and_refcell() {
+        use crate::memory::pta::loc::{AllocSite, ProjElem};
+
+        // Simulate `static GLOBAL: OnceLock<Arc<T>> = OnceLock::new()` seeded by
+        // `builder::seed_static_container_slots`: `Global(key) -> Global(key | INNER_TAG)`.
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let ctx = Context::empty();
+
+        let g_outer = arena.global(42, empty);
+        let g_inner = arena.global(42 | (1u64 << 56), empty);
+        let g_ref = arena.var_ctx(ctx.clone(), 0, 0, empty);
+        let deref_g = arena.var_ctx(ctx.clone(), 0, 1, empty);
+        let arc_val = arena.var_ctx(ctx.clone(), 0, 2, empty);
+        let arc_heap = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let opt_get = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let opt_get_f0 = arena.var_ctx(ctx.clone(), 0, 3, f0);
+        let loaded_arc = arena.var_ctx(ctx, 0, 4, empty);
+
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf { dst: g_outer, obj: g_inner });
+        cs.add(Constraint::AddressOf { dst: g_ref, obj: g_outer });
+        cs.add(Constraint::Load { dst: deref_g, src: g_ref });
+        cs.add(Constraint::AddressOf { dst: arc_val, obj: arc_heap });
+
+        OnceLockSetModel.emit(
+            &CallNodes {
+                dest: 99,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_g),
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(g_ref), Some(arc_val)],
+                mut_ref_args: smallvec![false, false],
+                fresh_heap: 98,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        OnceLockGetModel.emit(
+            &CallNodes {
+                dest: opt_get,
+                dest_field0: Some(opt_get_f0),
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: Some(deref_g),
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(g_ref)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 97,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        // `opt_get.unwrap().clone()` (`CloneModel` -> `Load(loaded_arc, opt_get_f0)`):
+        cs.add(Constraint::Load { dst: loaded_arc, src: opt_get_f0 });
+
+        let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
+        assert!(res.points_to(opt_get_f0).contains(g_inner));
+        assert!(res.points_to(loaded_arc).contains(arc_heap));
+        assert!(!res.points_to(arc_heap).contains(arc_heap));
+    }
+
+    #[test]
+    fn watch_channel_init_flows_to_borrow_and_deref() {
+        use crate::memory::pta::loc::{AllocSite, ProjElem};
+
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let f1 = arena.extend_path(empty, ProjElem::Field(1));
+        let idx = arena.extend_path(empty, ProjElem::Index);
+        let ctx = Context::empty();
+
+        let init_val = arena.var_ctx(ctx.clone(), 0, 0, empty);
+        let init_heap = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let chan_pair = arena.var_ctx(ctx.clone(), 0, 1, empty);
+        let tx = arena.var_ctx(ctx.clone(), 0, 1, f0);
+        let rx = arena.var_ctx(ctx.clone(), 0, 1, f1);
+        let chan_heap = arena.heap(AllocSite { func: 0, bb: 1, idx: 1 }, empty);
+        let heap_ptr = arena.var_ctx(ctx.clone(), 0, 2, empty);
+        let fresh_elem = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let rx_ref = arena.var_ctx(ctx.clone(), 0, 4, empty);
+        let rx_load = arena.var_ctx(ctx.clone(), 0, 5, empty);
+        let rx_elem = arena.var_ctx(ctx.clone(), 0, 6, empty);
+        let watch_ref = arena.var_ctx(ctx.clone(), 0, 7, empty);
+        let watch_ref_addr = arena.var_ctx(ctx.clone(), 0, 8, empty);
+        let deref_ref = arena.var_ctx(ctx.clone(), 0, 9, empty);
+        let loaded_val = arena.var_ctx(ctx, 0, 10, empty);
+
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf { dst: init_val, obj: init_heap });
+        cs.add(Constraint::AddressOf { dst: heap_ptr, obj: chan_heap });
+        cs.add(Constraint::Offset { dst: fresh_elem, src: heap_ptr, suffix: idx });
+
+        WatchChannelCreateModel.emit(
+            &CallNodes {
+                dest: chan_pair,
+                dest_field0: Some(tx),
+                dest_field1: Some(rx),
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: Some(fresh_elem),
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(init_val)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: chan_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        cs.add(Constraint::AddressOf { dst: rx_ref, obj: rx });
+        cs.add(Constraint::Load { dst: rx_load, src: rx_ref });
+        cs.add(Constraint::Offset { dst: rx_elem, src: rx_load, suffix: idx });
+        cs.add(Constraint::Offset { dst: rx_elem, src: rx_ref, suffix: idx });
+        WatchRecvBorrowModel.emit(
+            &CallNodes {
+                dest: watch_ref,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: Some(rx_elem),
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(rx_ref)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 99,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        cs.add(Constraint::AddressOf { dst: watch_ref_addr, obj: watch_ref });
+        PointerRefDerefModel.emit(
+            &CallNodes {
+                dest: deref_ref,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(watch_ref_addr)],
+                mut_ref_args: smallvec![false],
+                fresh_heap: 98,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        cs.add(Constraint::Load { dst: loaded_val, src: deref_ref });
+
+        let res = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
+        assert!(res.points_to(loaded_val).contains(init_heap));
+        assert!(WatchChannelCreateModel.needs_fresh_heap_elem_addr());
+    }
+
+    #[test]
+    fn sync_guard_map_prefers_callback_return_for_field_precision() {
+        assert!(is_sync_guard_map_path("std::sync::MutexGuard::map"));
+        assert!(is_sync_guard_map_path("core::cell::Ref::map"));
+        assert!(is_sync_guard_map_path("core::cell::RefMut::filter_map"));
+        assert!(!is_sync_guard_map_path("core::cell::RefCell::borrow"));
+
+        let mut cs = ConstraintSet::default();
+        SyncGuardMapModel.emit(
+            &CallNodes {
+                dest: 0,
+                dest_field0: Some(10),
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: Some(5),
+                closure_arg_ret_f0: Some(6),
+                args: smallvec![Some(1), Some(2)],
+                mut_ref_args: smallvec![false, false],
+                fresh_heap: 9,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: 0, src: 5 }));
+        assert!(cs.iter().any(|c| *c == Constraint::Copy { dst: 10, src: 6 }));
+        assert!(!cs.iter().any(|c| matches!(c, Constraint::Copy { src: 1, .. })));
     }
 
     #[test]
@@ -2163,7 +3134,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(vec_ref), Some(elem)],
@@ -2180,7 +3153,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(vec_ref)],
@@ -2199,7 +3174,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: Some(deref_iter),
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(iter_ref)],
@@ -2232,7 +3209,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![None],
@@ -2304,7 +3283,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![],
@@ -2329,7 +3310,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None, Some(arc_orig)],
@@ -2346,7 +3329,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
@@ -2363,7 +3348,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(opt_get_f0)],
@@ -2381,7 +3368,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
@@ -2398,7 +3387,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(entry_handle), Some(entry_arc)],
@@ -2415,7 +3406,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
@@ -2447,7 +3440,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(moved_elem_addr),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(moved_map_ref)],
@@ -2466,7 +3461,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: Some(vals_deref),
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(vals_iter_ref)],
@@ -2514,7 +3511,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(outer_elem),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref), None, Some(arc_orig)],
@@ -2531,7 +3530,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(outer_elem),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref), None],
@@ -2548,7 +3549,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(inner_opt_f0)],
@@ -2565,7 +3568,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: Some(outer_elem),
+                fresh_heap_elem_addr: None,
                 deref_arg0: None,
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref)],
@@ -2584,7 +3589,9 @@ mod tests {
                 dest_field0_1: None,
                 dest_field1: None,
                 container_elem_addr: None,
+                fresh_heap_elem_addr: None,
                 deref_arg0: Some(g_vals_deref),
+                swap_temps: None,
                 closure_arg_ret: None,
                 closure_arg_ret_f0: None,
                 args: smallvec![Some(g_vals_iter_ref)],

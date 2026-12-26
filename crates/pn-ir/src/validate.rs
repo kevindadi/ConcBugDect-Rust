@@ -1,3 +1,14 @@
+//! Structural contract validators for [`CirProgram`] and [`CompiledNet`].
+//!
+//! This module enforces the well-formedness contracts across the Stage 1 -> Stage 2
+//! (`CIR001`–`CIR006`) and Stage 2 -> Stage 3 (`NET001`–`NET008`) pipeline boundaries:
+//! - [`validate_cir`] checks unique function/block/predicate IDs, presence of entry `bb0`,
+//!   closed CFG target and callee references, and valid predicate variant bounds.
+//! - [`validate_net`] checks canonical dense place/transition numbering, valid root places,
+//!   positive arc weights within place capacities, absence of unguarded source transitions,
+//!   1-safe MIR control-place topology, and referential integrity of all [`ExecUnitId`] and
+//!   [`ResourceId`] metadata against [`DiagnosticDb`].
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -5,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cir::{CirProgram, CirSelectBranch, CirStmtOp, CirTerminator};
 use crate::db::DiagnosticDb;
-use crate::net::{CompiledNet, NetArcKind, PlaceRoleKind};
+use crate::net::{CompiledNet, NetArcKind, PlaceRoleKind, SemanticAction};
 
 /// Structural contract violation detected on a [`CirProgram`] or [`CompiledNet`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,10 +45,11 @@ impl fmt::Display for ValidationIssue {
 /// Checks:
 /// - `CIR001`: `entry_func` (when `Some`) exists in `prog.funcs`.
 /// - `CIR002`: Function IDs are unique.
-/// - `CIR003`: Basic-block IDs within each function are unique.
+/// - `CIR003`: Basic-block IDs within each function are unique, and every non-empty function defines entry block `bb0`.
 /// - `CIR004`: Every CFG target block ID referenced by a `CirTerminator` exists in the enclosing function.
 /// - `CIR005`: Every callee/child `func_id` referenced by a `CirTerminator` exists in `prog.funcs`.
-/// - `CIR006`: Every `PredicateAssign` and `Switch::predicate_guard` references a declared predicate with in-bounds variant indices.
+/// - `CIR006`: Predicate declarations have unique IDs, `num_variants > 0`, and in-bounds `initial_variant`,
+///   and every `PredicateAssign` and `Switch::predicate_guard` references a declared predicate with in-bounds variant indices.
 pub fn validate_cir(prog: &CirProgram) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     let mut func_ids: HashSet<u32> = HashSet::with_capacity(prog.funcs.len());
@@ -70,12 +82,38 @@ pub fn validate_cir(prog: &CirProgram) -> Vec<ValidationIssue> {
                 ));
             }
         }
+        if !f.blocks.is_empty() && !block_ids.contains(&0) {
+            issues.push(ValidationIssue::new(
+                "CIR003",
+                format!("func {} has non-empty blocks but is missing entry block bb0", f.id),
+            ));
+        }
 
-        let pred_variants: HashMap<u32, u8> = f
-            .predicates
-            .iter()
-            .map(|p| (p.id, p.num_variants))
-            .collect();
+        let mut pred_variants: HashMap<u32, u8> = HashMap::with_capacity(f.predicates.len());
+        for p in &f.predicates {
+            if pred_variants.insert(p.id, p.num_variants).is_some() {
+                issues.push(ValidationIssue::new(
+                    "CIR006",
+                    format!("func {} has duplicate predicate id {}", f.id, p.id),
+                ));
+            }
+            if p.num_variants == 0 {
+                issues.push(ValidationIssue::new(
+                    "CIR006",
+                    format!("func {} predicate {} has num_variants == 0", f.id, p.id),
+                ));
+            } else if let Some(init_v) = p.initial_variant
+                && init_v >= p.num_variants
+            {
+                issues.push(ValidationIssue::new(
+                    "CIR006",
+                    format!(
+                        "func {} predicate {} initial_variant {} >= num_variants {}",
+                        f.id, p.id, init_v, p.num_variants
+                    ),
+                ));
+            }
+        }
 
         for blk in &f.blocks {
             for (op_idx, op) in blk.ops.iter().enumerate() {
@@ -317,7 +355,6 @@ pub fn validate_net(net: &CompiledNet, db: Option<&DiagnosticDb>) -> Vec<Validat
 
         if let Some(db) = db {
             if let Some(u) = p.role.exec_unit()
-                && !db.exec_units().is_empty()
                 && db.exec_unit(u).is_none()
             {
                 issues.push(ValidationIssue::new(
@@ -329,7 +366,6 @@ pub fn validate_net(net: &CompiledNet, db: Option<&DiagnosticDb>) -> Vec<Validat
                 ));
             }
             if let Some(r) = p.role.resource_id()
-                && !db.resources().is_empty()
                 && db.resource(r).is_none()
             {
                 issues.push(ValidationIssue::new(
@@ -353,18 +389,65 @@ pub fn validate_net(net: &CompiledNet, db: Option<&DiagnosticDb>) -> Vec<Validat
                 ),
             ));
         }
-        if let Some(db) = db
-            && let Some(u) = t.unit
-            && !db.exec_units().is_empty()
-            && db.exec_unit(u).is_none()
-        {
-            issues.push(ValidationIssue::new(
-                "NET007",
-                format!(
-                    "transition '{}' references unknown ExecUnitId({})",
-                    t.name, u.0
-                ),
-            ));
+        if let Some(db) = db {
+            // Validate both `TransMeta::unit` and all unit/resource IDs embedded in `t.action`.
+            let mut ref_units = HashSet::new();
+            let mut ref_res = HashSet::new();
+            if let Some(u) = t.unit {
+                ref_units.insert(u);
+            }
+            if let Some(u) = t.action.unit() {
+                ref_units.insert(u);
+            }
+            if let Some(r) = t.action.resource() {
+                ref_res.insert(r);
+            }
+            match &t.action {
+                SemanticAction::Spawn { child, .. } => {
+                    ref_units.insert(*child);
+                }
+                SemanticAction::Join {
+                    target: Some(target_u),
+                    ..
+                } => {
+                    ref_units.insert(*target_u);
+                }
+                SemanticAction::SelectWinCancel {
+                    cancelled_units, ..
+                } => {
+                    ref_units.extend(cancelled_units.iter().copied());
+                }
+                SemanticAction::SharedMem(events) => {
+                    ref_res.extend(events.iter().map(|ev| ev.res));
+                }
+                _ => {}
+            }
+            let mut sorted_units: Vec<_> = ref_units.into_iter().collect();
+            sorted_units.sort_unstable();
+            for u in sorted_units {
+                if db.exec_unit(u).is_none() {
+                    issues.push(ValidationIssue::new(
+                        "NET007",
+                        format!(
+                            "transition '{}' references unknown ExecUnitId({})",
+                            t.name, u.0
+                        ),
+                    ));
+                }
+            }
+            let mut sorted_res: Vec<_> = ref_res.into_iter().collect();
+            sorted_res.sort_unstable();
+            for r in sorted_res {
+                if db.resource(r).is_none() {
+                    issues.push(ValidationIssue::new(
+                        "NET007",
+                        format!(
+                            "transition '{}' references unknown ResourceId({})",
+                            t.name, r.0
+                        ),
+                    ));
+                }
+            }
         }
     }
 
@@ -581,5 +664,172 @@ mod tests {
         assert!(codes.contains(&"NET006"), "missing NET006: {issues:?}");
         assert!(codes.contains(&"NET007"), "missing NET007: {issues:?}");
         assert!(codes.contains(&"NET008"), "missing NET008: {issues:?}");
+    }
+
+    #[test]
+    fn validate_cir_catches_bad_predicate_decls_and_missing_bb0() {
+        let db = DiagnosticDb::new();
+        let f_sym = db.intern("bad_fn");
+        let prog = CirProgram {
+            crate_name: "bad_pred".into(),
+            entry_func: Some(0),
+            pts: PointsToIndex::default(),
+            embedded_specs: Vec::new(),
+            funcs: vec![CirFunc {
+                id: 0,
+                def_path: f_sym,
+                is_coroutine: false,
+                is_entry: true,
+                is_concurrent_root: true,
+                locals: Vec::new(),
+                projected_guards: Vec::new(),
+                coroutine_drops: Vec::new(),
+                predicates: vec![
+                    CirPredicateDecl {
+                        id: 0,
+                        num_variants: 0,
+                        initial_variant: None,
+                        lazy: false,
+                    },
+                    CirPredicateDecl {
+                        id: 1,
+                        num_variants: 2,
+                        initial_variant: Some(2),
+                        lazy: false,
+                    },
+                    CirPredicateDecl {
+                        id: 1,
+                        num_variants: 2,
+                        initial_variant: Some(0),
+                        lazy: false,
+                    },
+                ],
+                blocks: vec![CirBlock {
+                    id: 1,
+                    is_cleanup: false,
+                    ops: Vec::new(),
+                    term: CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor: SourceAnchorId::NONE,
+                    },
+                    anchor: SourceAnchorId::NONE,
+                }],
+            }],
+        };
+
+        let issues = validate_cir(&prog);
+        assert!(
+            issues.iter().any(|i| i.code == "CIR003" && i.message.contains("missing entry block bb0")),
+            "expected missing bb0 CIR003: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.code == "CIR006" && i.message.contains("num_variants == 0")),
+            "expected num_variants==0 CIR006: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.code == "CIR006" && i.message.contains("initial_variant")),
+            "expected out-of-range initial_variant CIR006: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.code == "CIR006" && i.message.contains("duplicate predicate id")),
+            "expected duplicate predicate id CIR006: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn validate_net_enforces_net007_on_empty_db_and_action_ids() {
+        use crate::db::ResourceId;
+        use crate::net::SharedAccessEvent;
+
+        // 1. Empty DiagnosticDb must NOT bypass NET007 for referenced ExecUnitId / ResourceId.
+        let empty_db = DiagnosticDb::new();
+        let mut nb_empty = NetBuilder::new();
+        let p0 = nb_empty.add_place(
+            "start".into(),
+            PlaceRoleKind::FuncStart(ExecUnitId(0)),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let pr = nb_empty.add_place(
+            "r".into(),
+            PlaceRoleKind::ResourcePool(ResourceId(0)),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let t0 = nb_empty.add_transition(
+            "t".into(),
+            Some(ExecUnitId(0)),
+            SemanticAction::AcquireEnter {
+                unit: ExecUnitId(0),
+                res: ResourceId(0),
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        nb_empty.add_input(p0, t0, 1);
+        nb_empty.add_input(pr, t0, 1);
+        let net_empty = nb_empty.build();
+        let issues_empty = validate_net(&net_empty, Some(&empty_db));
+        assert!(
+            issues_empty.iter().any(|i| i.code == "NET007" && i.message.contains("ExecUnitId(0)")),
+            "expected NET007 on unknown ExecUnitId with empty db: {issues_empty:?}"
+        );
+        assert!(
+            issues_empty.iter().any(|i| i.code == "NET007" && i.message.contains("ResourceId(0)")),
+            "expected NET007 on unknown ResourceId with empty db: {issues_empty:?}"
+        );
+
+        // 2. Unknown unit/resource IDs embedded solely inside `TransMeta::action` are caught.
+        let mut db = DiagnosticDb::new();
+        let f_main = db.intern("main");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            f_main,
+            SourceAnchorId::NONE,
+        );
+        let mut nb = NetBuilder::new();
+        let ps = nb.add_place(
+            "start".into(),
+            PlaceRoleKind::FuncStart(u0),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let t_cancel = nb.add_transition(
+            "cancel".into(),
+            Some(u0),
+            SemanticAction::SelectWinCancel {
+                unit: u0,
+                cancelled_units: vec![ExecUnitId(77)],
+            },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(ps, t_cancel, 1);
+        let t_shm = nb.add_transition(
+            "shm".into(),
+            Some(u0),
+            SemanticAction::SharedMem(vec![SharedAccessEvent {
+                res: ResourceId(88),
+                is_write: true,
+                bb: 0,
+                anchor: SourceAnchorId::NONE,
+            }]),
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(ps, t_shm, 1);
+        let net = nb.build();
+        let issues = validate_net(&net, Some(&db));
+        assert!(
+            issues.iter().any(|i| i.code == "NET007" && i.message.contains("ExecUnitId(77)")),
+            "expected NET007 on unknown cancelled unit in SelectWinCancel: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.code == "NET007" && i.message.contains("ResourceId(88)")),
+            "expected NET007 on unknown resource in SharedMem action: {issues:?}"
+        );
     }
 }

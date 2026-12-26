@@ -1,10 +1,32 @@
-//! Library / language call-semantics models.
+//! Library and language call-semantics models for the Andersen pointer analysis.
 //!
-//! Each [`CallModel`] matches a callee (by `DefId` / generic args / arity) and
-//! emits inclusion constraints for the call. This is the extension point for
-//! teaching the analysis about new APIs: implement [`CallModel`] and register
-//! it — the solver never changes. Constraint emission (`emit`) is rustc-free
-//! and unit tested per model.
+//! # Architecture & Responsibilities
+//!
+//! Because `CrateExpansionPolicy::allows_def_for_cir` intentionally keeps
+//! standard-library (`core`, `alloc`, `std`) and third-party sync crate MIR
+//! unexpanded, each [`CallModel`] plugin teaches the constraint builder the
+//! pointer-flow semantics of a library API by emitting inclusion constraints
+//! over [`CallNodes`]. The solver itself is completely agnostic to library
+//! semantics.
+//!
+//! # Key Invariants
+//!
+//! - **Outermost `Self`-type matching**: [`CallSig::first_subst_outer_adt_path`]
+//!   and [`CallSig::first_subst_ty`] inspect the *outermost* peeled `Self` type
+//!   so wrapper types (e.g., `MutexGuard<Vec<T>>`, `Box<Vec<T>>`,
+//!   `UserWrapper<Vec<T>>`) are never hijacked by substring matches against
+//!   nested generic arguments.
+//! - **Declarative aggregate field propagation**: Models that store, load, or
+//!   swap values of composite type `T` declare an [`AggregateSpec`] so
+//!   `builder.rs` emits prefix-inclusive `Offset` + `Store`/`Load` constraints
+//!   uniformly across containers, cells, channels, and join handles without
+//!   hardcoding model names in the MIR builder.
+//! - **Per-call scratchpad isolation**: Models such as `Cell::swap` and
+//!   `RefCell::swap` request fresh temporaries via
+//!   [`CallModel::needs_swap_temps`] rather than reusing `nodes.dest` (`_0: ()`),
+//!   preventing unrelated `()`-returning calls from cross-contaminating.
+//! - **Testability**: Constraint emission ([`CallModel::emit`]) is pure and
+//!   rustc-free so every model can be unit-tested directly against `Solver`.
 
 extern crate rustc_hir;
 extern crate rustc_middle;
@@ -12,7 +34,7 @@ extern crate rustc_middle;
 use std::cell::OnceCell;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, TyCtxt};
+use rustc_middle::ty::{GenericArgs, Ty, TyCtxt, TyKind};
 use smallvec::SmallVec;
 
 use super::constraint::ConstraintSet;
@@ -25,8 +47,8 @@ pub mod std_sync;
 pub mod unknown;
 
 /// Pre-computed call-site signature passed to [`CallModel::matches`] so the
-/// registry formats `def_path` and `substs[0]` at most once per unique call
-/// signature instead of once per registered model.
+/// registry formats `def_path`, `substs[0]`, and `substs[0]`'s outermost ADT
+/// path at most once per unique call signature instead of once per model.
 pub struct CallSig<'a, 'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub def_id: DefId,
@@ -34,6 +56,7 @@ pub struct CallSig<'a, 'tcx> {
     pub substs: GenericArgs<'tcx>,
     pub n_args: usize,
     first_subst_arg_cache: OnceCell<Option<String>>,
+    first_subst_adt_cache: OnceCell<Option<String>>,
 }
 
 impl<'a, 'tcx> CallSig<'a, 'tcx> {
@@ -51,7 +74,32 @@ impl<'a, 'tcx> CallSig<'a, 'tcx> {
             substs,
             n_args,
             first_subst_arg_cache: OnceCell::new(),
+            first_subst_adt_cache: OnceCell::new(),
         }
+    }
+
+    /// Returns the first generic argument as a `Ty`, if present.
+    #[inline]
+    pub fn first_subst_ty(&self) -> Option<Ty<'tcx>> {
+        self.substs.iter().next().and_then(|a| a.as_type())
+    }
+
+    /// Lazily computed `DefId` path of the *outermost* ADT of `substs[0]`
+    /// (after peeling outer `&`/`&mut` references), with no generic arguments.
+    ///
+    /// Returns `None` for non-ADT `Self` types (slices, arrays, raw pointers,
+    /// primitives, type parameters).
+    pub fn first_subst_outer_adt_path(&self) -> Option<&str> {
+        self.first_subst_adt_cache
+            .get_or_init(|| {
+                let ty = self.first_subst_ty()?.peel_refs();
+                if let TyKind::Adt(adt, _) = ty.kind() {
+                    Some(self.tcx.def_path_str(adt.did()))
+                } else {
+                    None
+                }
+            })
+            .as_deref()
     }
 
     /// Lazily formatted `Debug` representation of the first generic argument
@@ -61,6 +109,64 @@ impl<'a, 'tcx> CallSig<'a, 'tcx> {
             .get_or_init(|| self.substs.iter().next().map(|a| format!("{:?}", a)))
             .as_deref()
     }
+}
+
+/// Abstract pointer slot holding a composite value `T` for declarative
+/// aggregate field propagation in `builder.rs`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AggregateSlot {
+    /// Call destination (`nodes.dest`), pointing to `nodes.fresh_heap`.
+    Dest,
+    /// First call argument (`nodes.args[0]`).
+    Arg0,
+    /// 1-level deref of `args[0]` (`nodes.deref_arg0`, e.g. cell/entry heap).
+    DerefArg0,
+    /// Container indexed element slot (`nodes.container_elem_addr`, `H_container[*]`).
+    ContainerElem,
+    /// Indexed element slot of `nodes.fresh_heap` (`nodes.fresh_heap_elem_addr`,
+    /// e.g. `tokio::sync::watch::channel(init)`).
+    FreshHeapElem,
+}
+
+/// Source of a composite value written into an [`AggregateSlot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AggregateStoreSrc {
+    /// Call argument at fixed positional index `args[idx]`.
+    Arg(usize),
+    /// Last positional call argument (`Vec::push` uses `1`, `Vec::insert` uses `2`).
+    LastArg,
+    /// Return value of a callback queued at this call site (`closure_arg_ret`,
+    /// or `closure_arg_ret_f0` for coroutines / `get_or_try_init`).
+    ClosureRet,
+    /// Callback return value when present (`RefCell::replace_with`), otherwise
+    /// positional argument `args[idx]` (`RefCell::replace`).
+    ClosureRetOrArg(usize),
+}
+
+/// Destination receiving a composite value loaded from an [`AggregateSlot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AggregateLoadDst {
+    /// Direct by-value return at `nodes.dest: T` (skips references, raw pointers,
+    /// and `Pin` wrappers automatically).
+    Dest,
+    /// Payload `T` inside an `Option<T>` or `Result<T, E>` return at `nodes.dest_field0`.
+    DestField0,
+    /// Payload `Item` of stdlib `Iterator::next(&mut self) -> Option<Item>`
+    /// (`dest.0` for element iterators, `dest.0.1` for by-value map `(K, V)`
+    /// `IntoIter`, no-op for reference-yielding iterators).
+    IterNextPayload,
+}
+
+/// Declarative aggregate field-propagation specification returned by
+/// [`CallModel::aggregate_spec`].
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AggregateSpec {
+    /// Propagate composite value fields from `src` into `*slot`.
+    pub store: Option<(AggregateSlot, AggregateStoreSrc)>,
+    /// Propagate composite value fields from `*slot` into `dst`.
+    pub load: Option<(AggregateSlot, AggregateLoadDst)>,
+    /// Swap composite value fields between `*deref_arg0` and `*swap_temps[0]`.
+    pub swap_cells: bool,
 }
 
 /// Resolved location ids at a call site. `args[i]` is `None` for non-place
@@ -77,22 +183,33 @@ pub struct CallNodes {
     /// returned by map iterators).
     pub dest_field0_1: Option<LocId>,
     /// Optional indexed element address node (`Offset(Load(arg0), [Index]) ∪
-    /// Offset(arg0, [Index])`) isolating container element storage (`H_container[*]`)
+    /// Offset(arg0, [Index])`, plus `Offset(AddressOf(arg0), [Index])` for
+    /// by-value arrays) isolating container element storage (`H_container[*]`)
     /// from the container object itself and any enclosing lock/wrapper (`Arc<Mutex<Map>>`).
     pub container_elem_addr: Option<LocId>,
+    /// Optional indexed element address node off `fresh_heap`
+    /// (`Offset(AddressOf(fresh_heap), [Index])`) for constructors such as
+    /// `tokio::sync::watch::channel(init)` that seed `H_chan[*]` directly.
+    pub fresh_heap_elem_addr: Option<LocId>,
     /// Optional 1-level dereference of `args[0]` (`Load { dst: tmp, src: arg0 }`)
-    /// for models taking `&mut iter` or `&mut OccupiedEntry` whose pointee holds
-    /// the container element address `H_container[*]`.
+    /// for models taking `&mut iter`, `&mut OccupiedEntry`, `&Cell`, `&RefCell`,
+    /// or `&OnceLock` whose pointee holds the inner heap / element address.
     pub deref_arg0: Option<LocId>,
-    /// Optional return-value `LocId` of a closure/coroutine argument queued at this
-    /// call site (e.g. `Entry::or_insert_with`, `OnceLock::get_or_init`, `thread::spawn`).
+    /// Optional dedicated fresh per-call scratchpad trio `[heap_b, val_a, val_b]`
+    /// allocated via `PlaceWalk::fresh()` so unrelated `swap()` calls sharing
+    /// the same `()` destination local never cross-contaminate.
+    pub swap_temps: Option<[LocId; 3]>,
+    /// Optional return-value `LocId` of a closure/coroutine/FnDef callback queued
+    /// at this call site (e.g. `Entry::or_insert_with`, `OnceLock::get_or_init`,
+    /// `thread::spawn`, `MutexGuard::map`).
     pub closure_arg_ret: Option<LocId>,
     /// Optional `.0` payload slot of `closure_arg_ret` (e.g. `Poll::Ready(T)` for
-    /// a coroutine passed to `tokio::spawn`, or `Option::Some(T)` for `fetch_update`).
+    /// a coroutine passed to `tokio::spawn`, `Result::Ok(T)` for `get_or_try_init`,
+    /// or `Option::Some(T)` for `AtomicPtr::fetch_update`).
     pub closure_arg_ret_f0: Option<LocId>,
     pub args: SmallVec<[Option<LocId>; 4]>,
     pub mut_ref_args: SmallVec<[bool; 4]>,
-    /// A fresh allocation object available to conservative models.
+    /// A fresh allocation object available to constructors and conservative models.
     pub fresh_heap: LocId,
     /// Optional dedicated pointer-variable node initialized solely to point at
     /// `fresh_heap` so `UnknownModel` can emit `Store { dst: *mut_dst, src: fp }`
@@ -126,9 +243,28 @@ pub trait CallModel: Send + Sync {
         false
     }
 
+    /// Whether this model initializes `fresh_heap[*]` at construction time and
+    /// needs `CallNodes::fresh_heap_elem_addr` materialized.
+    fn needs_fresh_heap_elem_addr(&self) -> bool {
+        false
+    }
+
     /// Whether this model needs a 1-level deref of `args[0]` (`CallNodes::deref_arg0`).
     fn needs_deref_arg0(&self) -> bool {
         false
+    }
+
+    /// Whether this model needs dedicated fresh per-call scratchpads
+    /// (`CallNodes::swap_temps`: `[heap_b, val_a, val_b]`).
+    fn needs_swap_temps(&self) -> bool {
+        false
+    }
+
+    /// Declarative specification of any composite-type (`struct`/`enum`/`tuple`/
+    /// array) field-wise store/load/swap propagation required beyond the base
+    /// constraints emitted by [`Self::emit`].
+    fn aggregate_spec(&self) -> AggregateSpec {
+        AggregateSpec::default()
     }
 }
 
@@ -165,8 +301,10 @@ impl ModelRegistry {
                 Box::new(std_sync::SliceIntoVecModel),
                 Box::new(std_sync::SpawnHandleModel),
                 Box::new(std_sync::JoinHandleJoinModel),
+                Box::new(std_sync::WatchChannelCreateModel),
                 Box::new(std_sync::ChannelCreateModel),
                 Box::new(std_sync::ChannelSendModel),
+                Box::new(std_sync::WatchRecvBorrowModel),
                 Box::new(std_sync::ChannelRecvSyncModel),
                 Box::new(std_sync::ChannelRecvAsyncModel),
                 Box::new(std_sync::OnceLockNewModel),
@@ -176,6 +314,7 @@ impl ModelRegistry {
                 Box::new(std_sync::LazyNewModel),
                 Box::new(std_sync::TransparentWrapperCopyModel),
                 Box::new(std_sync::PointerRefDerefModel),
+                Box::new(std_sync::SyncGuardMapModel),
                 Box::new(std_sync::SyncLockAndDerefModel),
                 Box::new(std_sync::CondvarWaitModel),
                 Box::new(std_sync::CellSetModel),
@@ -259,9 +398,24 @@ impl ModelRegistry {
         self.models[idx].needs_container_elem_addr()
     }
 
+    /// Whether the specialized model at `idx` needs `fresh_heap_elem_addr` materialized.
+    pub fn needs_fresh_heap_elem_addr(&self, idx: usize) -> bool {
+        self.models[idx].needs_fresh_heap_elem_addr()
+    }
+
     /// Whether the specialized model at `idx` needs `deref_arg0` materialized.
     pub fn needs_deref_arg0(&self, idx: usize) -> bool {
         self.models[idx].needs_deref_arg0()
+    }
+
+    /// Whether the specialized model at `idx` needs dedicated swap scratchpads.
+    pub fn needs_swap_temps(&self, idx: usize) -> bool {
+        self.models[idx].needs_swap_temps()
+    }
+
+    /// Declarative aggregate field-propagation specification for the model at `idx`.
+    pub fn aggregate_spec(&self, idx: usize) -> AggregateSpec {
+        self.models[idx].aggregate_spec()
     }
 
     /// Apply the first matching specialized model. Returns `true` if a model

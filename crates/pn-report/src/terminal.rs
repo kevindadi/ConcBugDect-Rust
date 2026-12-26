@@ -1,14 +1,29 @@
+//! Plain-text and ANSI-colored terminal report renderer powered by `ariadne`.
+//!
+//! # Responsibilities & Soundness Guarantees
+//! - Formats individual [`CheckFinding`] diagnostics with multi-span source snippets via
+//!   `ariadne`, falling back cleanly to a plain-text header/summary/hint block whenever
+//!   direct/trace spans are unavailable **or** `ariadne` encounters a write/cache error (so
+//!   findings are never silently dropped).
+//! - Renders Wait-For dependency graphs and Foata-refined swimlane timelines.
+//! - Routes mode-specific text documents (`deadlock_report.txt`, `starvation_report.txt`,
+//!   `soundness_report.txt`, `boundedness_report.txt`, `spec_report.txt`, etc.) via exact
+//!   [`FindingKind`] matching in [`matches_report_filter`] so findings like `PN007`
+//!   (`Livelock`) land accurately in `soundness_report.txt` rather than being dropped or
+//!   misrouted by coarse category strings.
+
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 
 use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
-use pn_check::{CheckFinding, CheckReport, Severity, VerificationBasis};
+use pn_check::{CheckFinding, CheckReport, FindingKind, Severity, VerificationBasis};
 use pn_ir::{CompiledNet, DiagnosticDb, FileId, SourceAnchorId};
 use rustc_hash::FxHashMap;
 
 use crate::model::{RefinedTrace, ReportEmitConfig};
 
+/// In-memory `ariadne::Cache` backed by `DiagnosticDb` snapshots with lazy disk fallback.
 struct FileCacheMap(FxHashMap<String, Source<String>>);
 
 impl ariadne::Cache<String> for FileCacheMap {
@@ -93,6 +108,65 @@ fn anchor_to_span(
     Some((path, range))
 }
 
+/// Exact `FindingKind`-based predicate for mode-specific report routing.
+///
+/// Mirrors the `CheckMode` detector partitions in `pn-check`:
+/// - `"deadlock"`: `PN001`–`PN005` (`GlobalDeadlock`, `CycleDeadlock`, `PartialDeadlock`, `DoubleLock`, `LostWakeup`).
+/// - `"starvation"`: `PN006` (`Starvation`).
+/// - `"liveness"`: `PN005`–`PN007` (`LostWakeup`, `Starvation`, `Livelock`) for callers explicitly filtering by the liveness category.
+/// - `"soundness"`: `PN007`–`PN009` (`Livelock`, `ResourceLeak`, `OrphanedTask`).
+/// - `"datarace"`: `PN010` (`DataRace`).
+/// - `"boundedness"`: `PN011`–`PN012` (`CapacityOverflow`, `DeadSyncTransition`).
+/// - `"atomic"`: `PN020` (`AtomicityViolation`).
+/// - `"order"`: `PN030`–`PN031` (`OrderViolation`, `OverRelease`).
+/// - `"async"`: `PN040`–`PN044` (`SyncLockAcrossAwait`, `ChannelClosedSendOrDeadlock`, `CancelSafetyViolation`, `BlockingInAsync`, `ChannelShutdownHang`).
+/// - `"spec"`: `PN050` (`SpecViolation`).
+pub fn matches_report_filter(kind: &FindingKind, filter: &str) -> bool {
+    match filter {
+        "deadlock" => matches!(
+            kind,
+            FindingKind::GlobalDeadlock
+                | FindingKind::CycleDeadlock
+                | FindingKind::PartialDeadlock { .. }
+                | FindingKind::DoubleLock { .. }
+                | FindingKind::LostWakeup { .. }
+        ),
+        "starvation" => matches!(kind, FindingKind::Starvation { .. }),
+        "liveness" => matches!(
+            kind,
+            FindingKind::LostWakeup { .. }
+                | FindingKind::Starvation { .. }
+                | FindingKind::Livelock { .. }
+        ),
+        "soundness" => matches!(
+            kind,
+            FindingKind::Livelock { .. }
+                | FindingKind::ResourceLeak { .. }
+                | FindingKind::OrphanedTask { .. }
+        ),
+        "datarace" => matches!(kind, FindingKind::DataRace { .. }),
+        "boundedness" => matches!(
+            kind,
+            FindingKind::CapacityOverflow { .. } | FindingKind::DeadSyncTransition { .. }
+        ),
+        "atomic" => matches!(kind, FindingKind::AtomicityViolation { .. }),
+        "order" => matches!(
+            kind,
+            FindingKind::OrderViolation { .. } | FindingKind::OverRelease { .. }
+        ),
+        "async" => matches!(
+            kind,
+            FindingKind::SyncLockAcrossAwait { .. }
+                | FindingKind::ChannelClosedSendOrDeadlock { .. }
+                | FindingKind::CancelSafetyViolation { .. }
+                | FindingKind::BlockingInAsync { .. }
+                | FindingKind::ChannelShutdownHang { .. }
+        ),
+        "spec" => matches!(kind, FindingKind::SpecViolation { .. }),
+        other => kind.category() == other,
+    }
+}
+
 /// Renders one finding into a polished terminal string (`color=true` for ANSI stdout, `false` for `.txt`).
 pub fn render_finding_text(
     _net: &CompiledNet,
@@ -117,11 +191,14 @@ pub fn render_finding_text(
             resolved_spans.push((path, range, sl.label.clone(), sl.primary));
         }
     }
-    // Fallback to key refined trace step spans if finding had no direct spans
+    // Fallback to the first up-to-3 valid refined trace step spans if finding had no direct spans.
     if resolved_spans.is_empty()
         && let Some(tr) = refined
     {
-        for st in tr.steps.iter().take(3) {
+        for st in &tr.steps {
+            if resolved_spans.len() >= 3 {
+                break;
+            }
             if let Some((path, range)) = anchor_to_span(db, &mut raw_texts, &mut cache, st.anchor) {
                 resolved_spans.push((
                     path,
@@ -133,6 +210,7 @@ pub fn render_finding_text(
         }
     }
 
+    let mut ariadne_ok = false;
     if let Some((first_path, first_range, _, _)) = resolved_spans.first() {
         let rk = match finding.severity {
             Severity::Error => ReportKind::Error,
@@ -167,10 +245,13 @@ pub fn render_finding_text(
         let mut buf = Vec::new();
         if builder.finish().write(&mut cache, &mut buf).is_ok()
             && let Ok(rendered) = String::from_utf8(buf)
+            && !rendered.is_empty()
         {
             out.push_str(&rendered);
+            ariadne_ok = true;
         }
-    } else {
+    }
+    if !ariadne_ok {
         let _ = writeln!(
             out,
             "{sev_label}[{kind_tag}] (#{idx_one_based}): {}",
@@ -268,7 +349,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 /// Formats a complete plain or colored text report document (preserving legacy top header lines
-/// when `legacy_mode_label` is provided).
+/// when `legacy_mode_name` is provided).
 pub fn render_report_document(
     net: &CompiledNet,
     db: &DiagnosticDb,
@@ -284,13 +365,10 @@ pub fn render_report_document(
         .iter()
         .enumerate()
         .filter(|(_, f)| match filter_category {
-            Some("deadlock") => {
-                matches!(f.kind.category(), "deadlock" | "liveness")
-            }
-            Some(cat) => f.kind.category() == cat,
+            Some(filter) => matches_report_filter(&f.kind, filter),
             None => true,
         })
-        .map(|(i, f)| (i + 1, f, refined_traces[i].as_ref()))
+        .map(|(i, f)| (i + 1, f, refined_traces.get(i).and_then(|o| o.as_ref())))
         .collect();
 
     let mut out = String::new();
@@ -343,6 +421,7 @@ pub fn render_report_document(
     out
 }
 
+/// Prints a formatted report string to stdout with optional ANSI color preservation.
 pub fn print_to_stdout(text: &str, use_color: bool) {
     if use_color {
         let mut stdout = anstream::stdout().lock();
@@ -350,5 +429,107 @@ pub fn print_to_stdout(text: &str, use_color: bool) {
     } else {
         let mut plain = anstream::AutoStream::never(std::io::stdout().lock());
         let _ = plain.write_all(text.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pn_check::CheckStats;
+    use pn_ir::{ExecUnitId, NetBuilder, ResourceId};
+
+    fn dummy_finding(kind: FindingKind, title: &str) -> CheckFinding {
+        CheckFinding {
+            kind,
+            severity: Severity::Error,
+            title: title.to_string(),
+            summary: format!("summary for {title}"),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn report_filter_routes_livelock_lost_wakeup_starvation_and_soundness_accurately() {
+        let livelock = FindingKind::Livelock {
+            active_units: vec![ExecUnitId(0)],
+            bscc_size: 2,
+        };
+        let lost_wakeup = FindingKind::LostWakeup {
+            unit: ExecUnitId(0),
+            res: ResourceId(0),
+        };
+        let starvation = FindingKind::Starvation {
+            unit: ExecUnitId(0),
+            res: ResourceId(0),
+        };
+        let resource_leak = FindingKind::ResourceLeak {
+            res: ResourceId(0),
+            expected_tokens: 1,
+            actual_tokens: 0,
+        };
+        let capacity = FindingKind::CapacityOverflow {
+            place_name: "ch".into(),
+            res: Some(ResourceId(0)),
+            capacity: 4,
+            kind: "unbounded_backlog".into(),
+        };
+
+        // PN007 Livelock belongs in soundness, NOT deadlock or starvation.
+        assert!(matches_report_filter(&livelock, "soundness"));
+        assert!(!matches_report_filter(&livelock, "deadlock"));
+        assert!(!matches_report_filter(&livelock, "starvation"));
+
+        // PN005 LostWakeup belongs in deadlock, NOT starvation or soundness.
+        assert!(matches_report_filter(&lost_wakeup, "deadlock"));
+        assert!(!matches_report_filter(&lost_wakeup, "starvation"));
+        assert!(!matches_report_filter(&lost_wakeup, "soundness"));
+
+        // PN006 Starvation belongs in starvation, NOT deadlock or soundness.
+        assert!(matches_report_filter(&starvation, "starvation"));
+        assert!(!matches_report_filter(&starvation, "deadlock"));
+        assert!(!matches_report_filter(&starvation, "soundness"));
+
+        // PN008 ResourceLeak -> soundness; PN011 CapacityOverflow -> boundedness.
+        assert!(matches_report_filter(&resource_leak, "soundness"));
+        assert!(matches_report_filter(&capacity, "boundedness"));
+    }
+
+    #[test]
+    fn render_report_document_handles_short_refined_traces_slice_without_panicking() {
+        let net = NetBuilder::new().build();
+        let db = DiagnosticDb::new();
+        let report = CheckReport {
+            findings: vec![
+                dummy_finding(FindingKind::GlobalDeadlock, "dl-1"),
+                dummy_finding(
+                    FindingKind::Livelock {
+                        active_units: vec![ExecUnitId(0)],
+                        bscc_size: 2,
+                    },
+                    "ll-2",
+                ),
+            ],
+            p_semiflows: Vec::new(),
+            stats: CheckStats::default(),
+        };
+        // Intentionally pass an empty refined_traces slice shorter than report.findings.
+        let doc = render_report_document(
+            &net,
+            &db,
+            &report,
+            &[],
+            &ReportEmitConfig::default(),
+            Some("soundness"),
+            "Soundness",
+            false,
+        );
+        assert!(doc.contains("Result: BUG FOUND"));
+        assert!(doc.contains("Bug count: 1"));
+        assert!(doc.contains("PN007"));
+        assert!(doc.contains("ll-2"));
+        assert!(!doc.contains("dl-1"));
     }
 }

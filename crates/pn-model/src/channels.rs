@@ -1,3 +1,19 @@
+//! Modeling plugin for message-passing channels (`std::sync::mpsc`, `tokio::sync::mpsc`,
+//! and `tokio::sync::oneshot`).
+//!
+//! # Key Invariants
+//! - **Type-paired unification boundary**: Channel endpoints are grouped by `pair_key`
+//!   (`(channel_family, elem_ty)`) independently of PTA `AllocId` unification.
+//! - **Order-independent kind specificity**: Within each `pair_key`, the most specific
+//!   [`ChannelKind`] across all endpoints is selected (`TokioOneshot` > zero-capacity
+//!   rendezvous `StdSyncChannel { bound: 0 }` > bounded `StdSyncChannel`/`TokioMpsc` >
+//!   unbounded `StdMpsc`/`TokioMpsc { bound: None }`) so a `Receiver<T>` in a helper
+//!   appearing earlier in `prog.funcs` never overrides a `SyncSender<T>`'s bound.
+//! - **Backpressure, rendezvous, close, and EOF**: Bounded channels use `items_ready` +
+//!   `slots_free`; zero-capacity channels perform an explicit `items_ready`/`rendezvous_ack`
+//!   handshake; receiver drops set idempotent `closed_flag` (unblocking waiting senders);
+//!   and receiver EOF guards on dual `Inhibitor(1)` over `items_ready` and `live_senders`.
+
 use pn_ir::{
     AliasKey, ChannelEndpoint, ChannelKind, CirProgram, CirTerminator, DiagnosticDb, NetArcKind,
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
@@ -7,6 +23,19 @@ use rustc_hash::FxHashMap;
 use crate::plugin::{ChannelPlaces, LowerOptions, LoweringCtx, PrimitiveModel, ResourceTable};
 
 pub struct ChannelModel;
+
+/// Priority key selecting the most specific [`ChannelKind`] among endpoints sharing a `pair_key`:
+/// `TokioOneshot` > zero-cap rendezvous `StdSyncChannel { bound: 0 }` > bounded `StdSyncChannel` /
+/// `TokioMpsc { bound: Some(b) }` > unbounded `StdMpsc` / `TokioMpsc { bound: None }`.
+fn channel_kind_priority(kind: ChannelKind) -> (u8, u16) {
+    match kind {
+        ChannelKind::TokioOneshot => (4, 0),
+        ChannelKind::StdSyncChannel { bound: 0 } => (3, 0),
+        ChannelKind::StdSyncChannel { bound } => (2, bound),
+        ChannelKind::TokioMpsc { bound: Some(b) } => (2, b),
+        ChannelKind::StdMpsc | ChannelKind::TokioMpsc { bound: None } => (1, 0),
+    }
+}
 
 impl PrimitiveModel for ChannelModel {
     fn name(&self) -> &'static str {
@@ -43,7 +72,10 @@ impl PrimitiveModel for ChannelModel {
             }
         }
 
-        for (idx, (pair_key, endpoints)) in by_pair.into_iter().enumerate() {
+        let mut pairs: Vec<_> = by_pair.into_iter().collect();
+        pairs.sort_by_key(|(pair_key, _)| *pair_key);
+
+        for (idx, (pair_key, endpoints)) in pairs.into_iter().enumerate() {
             let has_sender = endpoints
                 .iter()
                 .any(|e| e.2 == ChannelEndpoint::Sender);
@@ -53,10 +85,14 @@ impl PrimitiveModel for ChannelModel {
             if !has_sender && !has_receiver {
                 continue;
             }
-            let first_kind = endpoints[0].1;
+            let selected_kind = endpoints
+                .iter()
+                .map(|e| e.1)
+                .max_by_key(|&k| channel_kind_priority(k))
+                .unwrap_or(endpoints[0].1);
             let first_sym = endpoints.iter().find_map(|e| e.3);
             let first_anchor = endpoints[0].4;
-            let (res_kind, bound_opt, is_rendezvous, cap) = match first_kind {
+            let (res_kind, bound_opt, is_rendezvous, cap) = match selected_kind {
                 ChannelKind::StdSyncChannel { bound: 0 } => {
                     (ResourceKind::ChannelBounded { cap: 0 }, None, true, 16)
                 }

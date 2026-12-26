@@ -1,3 +1,23 @@
+//! Coroutine state-machine layout resolution for `async fn` / `async {}` MIR bodies.
+//!
+//! # Responsibilities
+//! - Resolves MIR projections into compiler-generated coroutine state enums
+//!   (`(*(_1.0) as variant#N).k`) to canonical [`CoroutineSavedLocal`] slots encoded
+//!   with [`COROUTINE_SAVED_FIELD_TAG`] (`0x8000_0000`) so saved locals never collide
+//!   with closure/coroutine environment upvar indices (`0, 1, 2, ...`).
+//! - Inspects both `tcx.coroutine_layout` and `body.coroutine_drop()` to enumerate
+//!   which saved locals are dropped when a coroutine is cancelled at each suspend point.
+//!
+//! # Key Invariants
+//! - [`CoroutineLayoutResolver::resolve_place`] walks `place.iter_projections()` and
+//!   requires `TyKind::Coroutine(self.def_id, _)` on the projected base type so
+//!   ordinary dereferenced enum downcasts (e.g. `((*res_ref) as Ok).0`) are never
+//!   misclassified as coroutine saved locals.
+//! - [`CoroutineLayoutResolver::resolve_place`] matches only exact saved-local / upvar
+//!   slots (no trailing inner projections), while
+//!   [`CoroutineLayoutResolver::resolve_enclosing_saved_local`] resolves the enclosing
+//!   saved slot when inner projections follow (e.g. `(((*(_1.0) as variant#3).0) as Ready).0`).
+
 extern crate rustc_abi;
 extern crate rustc_middle;
 extern crate rustc_span;
@@ -130,21 +150,37 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
         })
     }
 
-    pub fn resolve_place(&self, place: &Place<'tcx>) -> Option<CoroutinePlaceSlot<'tcx>> {
-        let mut current_variant: Option<VariantIdx> = None;
-        let mut seen_deref = false;
-        let mut upvar_candidate: Option<u32> = None;
-
-        for elem in place.projection.iter() {
-            match elem {
-                ProjectionElem::Deref => {
-                    seen_deref = true;
-                }
-                ProjectionElem::Downcast(_, v) => {
-                    current_variant = Some(v);
-                }
-                ProjectionElem::Field(f, _) => {
-                    if seen_deref && let Some(variant_idx) = current_variant {
+    /// Resolve a MIR `Place` to an exact `SavedLocal` or `Upvar` slot of this coroutine.
+    ///
+    /// Walks `place.iter_projections()` and verifies `TyKind::Coroutine(self.def_id, _)`
+    /// on the base type before mapping `(variant_index, field)` through `self.layout`,
+    /// ensuring ordinary enum downcasts behind references (`((*r) as Ok).0`) are never
+    /// misclassified as coroutine saved locals. Only matches when the coroutine field
+    /// is the final projection element so deeper sub-projections retain their own type.
+    pub fn resolve_place(
+        &self,
+        body: &Body<'tcx>,
+        place: &Place<'tcx>,
+    ) -> Option<CoroutinePlaceSlot<'tcx>> {
+        let proj_len = place.projection.len();
+        for (idx, (base, elem)) in place.iter_projections().enumerate() {
+            if let ProjectionElem::Field(f, _) = elem {
+                let base_place_ty = base.ty(body, self.tcx);
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.instance,
+                    self.typing_env,
+                    base_place_ty.ty,
+                );
+                if let TyKind::Coroutine(cid, _) = *base_ty.kind()
+                    && cid == self.def_id
+                {
+                    // Deeper projections after the coroutine slot (e.g. `((slot) as Ok).0`
+                    // or `(slot).sub_field`) do not represent the saved local itself.
+                    if idx + 1 != proj_len {
+                        return None;
+                    }
+                    if let Some(variant_idx) = base_place_ty.variant_index {
                         let fields = self.layout.variant_fields.get(variant_idx)?;
                         let &saved_local = fields.get(f)?;
                         let saved_ty = self.layout.field_tys.get(saved_local)?;
@@ -163,27 +199,52 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                             span: saved_ty.source_info.span,
                         });
                     }
-                    if seen_deref && place.local.as_usize() == 1 && upvar_candidate.is_none() {
-                        upvar_candidate = Some(f.as_u32());
+                    if let Some(&uty) = self.upvar_tys.get(f.as_usize()) {
+                        return Some(CoroutinePlaceSlot::Upvar {
+                            upvar_idx: f.as_u32(),
+                            ty: uty,
+                        });
                     }
+                    return None;
                 }
-                _ => {}
-            }
-        }
-
-        if let Some(upvar_idx) = upvar_candidate {
-            if let Some(&uty) = self.upvar_tys.get(upvar_idx as usize) {
-                return Some(CoroutinePlaceSlot::Upvar {
-                    upvar_idx,
-                    ty: uty,
-                });
             }
         }
         None
     }
 
-    pub fn canonical_field(&self, place: &Place<'tcx>) -> Option<u32> {
-        match self.resolve_place(place) {
+    /// Resolve the enclosing [`CoroutineSavedLocal`] for `place`, even when further
+    /// inner projections follow (such as unpacking `(((*(_1.0) as variant#3).0) as Ready).0`
+    /// or `(((*(_1.0) as variant#3).0) as Ok).0`).
+    pub fn resolve_enclosing_saved_local(
+        &self,
+        body: &Body<'tcx>,
+        place: &Place<'tcx>,
+    ) -> Option<CoroutineSavedLocal> {
+        for (base, elem) in place.iter_projections() {
+            if let ProjectionElem::Field(f, _) = elem {
+                let base_place_ty = base.ty(body, self.tcx);
+                let Some(variant_idx) = base_place_ty.variant_index else {
+                    continue;
+                };
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.instance,
+                    self.typing_env,
+                    base_place_ty.ty,
+                );
+                if let TyKind::Coroutine(cid, _) = *base_ty.kind()
+                    && cid == self.def_id
+                {
+                    let fields = self.layout.variant_fields.get(variant_idx)?;
+                    return fields.get(f).copied();
+                }
+            }
+        }
+        None
+    }
+
+    pub fn canonical_field(&self, body: &Body<'tcx>, place: &Place<'tcx>) -> Option<u32> {
+        match self.resolve_place(body, place) {
             Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) => {
                 Some(encode_saved_local(saved_local))
             }
@@ -288,8 +349,8 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                         }
                         match &bdata.terminator.kind {
                             TerminatorKind::Drop { place, .. } => {
-                                if let Some(CoroutinePlaceSlot::SavedLocal { saved_local, .. }) =
-                                    self.resolve_place(place)
+                                if let Some(saved_local) =
+                                    self.resolve_enclosing_saved_local(drop_body, place)
                                 {
                                     if !entry.contains(&saved_local) {
                                         entry.push(saved_local);
@@ -297,15 +358,26 @@ impl<'tcx> CoroutineLayoutResolver<'tcx> {
                                 }
                             }
                             TerminatorKind::Call { func, args, .. } => {
-                                if let Some((callee_def, _)) = func.const_fn_def()
-                                    && self.tcx.def_path_str(callee_def).contains("::drop")
-                                    && let Some(place) = args.first().and_then(|a| a.node.place())
-                                    && let Some(CoroutinePlaceSlot::SavedLocal {
-                                        saved_local, ..
-                                    }) = self.resolve_place(&place)
-                                {
-                                    if !entry.contains(&saved_local) {
-                                        entry.push(saved_local);
+                                if let Some((callee_def, _)) = func.const_fn_def() {
+                                    let callee_path = self.tcx.def_path_str(callee_def);
+                                    let is_drop_call = matches!(
+                                        callee_path.as_str(),
+                                        "core::mem::drop"
+                                            | "std::mem::drop"
+                                            | "core::ptr::drop_in_place"
+                                            | "std::ptr::drop_in_place"
+                                            | "core::ops::drop::Drop::drop"
+                                            | "std::ops::Drop::drop"
+                                    );
+                                    if is_drop_call
+                                        && let Some(place) =
+                                            args.first().and_then(|a| a.node.place())
+                                        && let Some(saved_local) =
+                                            self.resolve_enclosing_saved_local(drop_body, &place)
+                                    {
+                                        if !entry.contains(&saved_local) {
+                                            entry.push(saved_local);
+                                        }
                                     }
                                 }
                             }

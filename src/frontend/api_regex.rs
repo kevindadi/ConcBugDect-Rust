@@ -1,3 +1,18 @@
+//! Config-driven regular-expression classifiers for concurrency MIR paths and ADT types.
+//!
+//! # Responsibilities
+//! - Compiles every pattern list in [`PnConfig`] / [`ApiPatternsConfig`] (`pn.toml`)
+//!   into [`KeyApiRegex`] once per crate analysis.
+//! - Classifies channel constructors ([`ChannelCtorKind`]), channel endpoints
+//!   ([`ChannelEndpointFamily`]), synchronous primitives (`Condvar`, `Barrier`,
+//!   `Once`/`OnceLock`, atomics, panic boundaries), and 2-hop async `Future`
+//!   constructors (`FutureAcquireKind`).
+//!
+//! # Key Invariants
+//! - [`KeyApiRegex::classify_tokio_future_create`] strictly excludes synchronous
+//!   `UnboundedSender::send` so `mir_to_cir.rs` emits `ChannelSend` once in Step 7
+//!   rather than deferring to a non-existent `Future::poll`.
+
 use pn_ir::{ChannelEndpoint, FutureAcquireKind};
 use regex::Regex;
 
@@ -243,7 +258,7 @@ impl KeyApiRegex {
         if self.tokio_barrier_wait.is_match(callee_path) {
             return Some((FutureAcquireKind::TokioBarrierWait, 0));
         }
-        if self.tokio_mpsc_send.is_match(callee_path) {
+        if self.tokio_mpsc_send.is_match(callee_path) && !callee_path.contains("UnboundedSender") {
             return Some((FutureAcquireKind::TokioMpscSend, 0));
         }
         if self.tokio_mpsc_recv.is_match(callee_path) {

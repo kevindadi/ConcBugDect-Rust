@@ -1,6 +1,20 @@
-//! `AtomicPtr::{new, store, load, swap, compare_exchange, compare_exchange_weak,
-//! fetch_update, into_inner, get_mut}` models: propagate stored pointers soundly
-//! through interior-mutability `&self` atomic cells.
+//! `AtomicPtr<T>` (and nightly generic `Atomic<*mut T>` / `Atomic<*const T>`)
+//! call-semantics models.
+//!
+//! # Indirection Invariant (1-Hop Cell Semantics)
+//!
+//! `AtomicPtr<T>` is modeled as a **1-hop** cell storing the raw pointer value
+//! directly in the variable/global slot of the `AtomicPtr` itself:
+//! - `AtomicPtr::new(ptr)`: `Copy { dst: V_ap, src: ptr }` (`pts(V_ap) = pts(ptr)`).
+//! - `AtomicPtr::store(&self, val, _)`: `Store { dst: &ap, src: val }` writes
+//!   into `*(&ap) = V_ap` (never emitting `Copy { dst: &ap, src: val }`, which
+//!   would put `pts(val)` into `pts(&ap)` and self-corrupt `*val`).
+//! - `AtomicPtr::load(&self, _)`: `Load { dst: dest, src: &ap }` reads
+//!   `pts(V_ap)` (never emitting `Copy { dst: dest, src: &ap }`, which would
+//!   leak `V_ap` itself into the loaded pointer).
+//! - `AtomicPtr::{swap, compare_exchange*, fetch_update}` follow the same pure
+//!   `Store`/`Load` discipline, and `static AP: AtomicPtr<T>` works identically
+//!   because `pts(&AP) = { Global(AP) }`.
 
 use super::{CallModel, CallNodes, CallSig};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
@@ -16,11 +30,30 @@ fn is_atomic_ptr_method(path: &str, method_suffix: &str) -> bool {
         && path.ends_with(method_suffix)
 }
 
+/// Match `AtomicPtr<T>::<method>` as well as nightly generic
+/// `core::sync::atomic::Atomic::<*mut T>::<method>` / `Atomic::<*const T>::<method>`
+/// (where `tcx.def_path_str` yields `core::sync::atomic::Atomic::<method>` and
+/// the raw pointer type lives in `sig.substs[0]`).
+#[inline]
+fn is_atomic_ptr_sig<'tcx>(sig: &CallSig<'_, 'tcx>, method_suffix: &str) -> bool {
+    if is_atomic_ptr_method(sig.path, method_suffix) {
+        return true;
+    }
+    if (sig.path.starts_with("std::sync::atomic::Atomic::")
+        || sig.path.starts_with("core::sync::atomic::Atomic::"))
+        && sig.path.ends_with(method_suffix)
+        && let Some(ty) = sig.first_subst_ty()
+    {
+        return matches!(ty.kind(), rustc_middle::ty::TyKind::RawPtr(..));
+    }
+    false
+}
+
 pub struct AtomicPtrNewModel;
 
 impl CallModel for AtomicPtrNewModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 1 && is_atomic_ptr_method(sig.path, "::new")
+        sig.n_args == 1 && is_atomic_ptr_sig(sig, "::new")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -37,17 +70,13 @@ pub struct AtomicPtrStoreModel;
 
 impl CallModel for AtomicPtrStoreModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 3 && is_atomic_ptr_method(sig.path, "::store")
+        sig.n_args == 3 && is_atomic_ptr_sig(sig, "::store")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
         let atomic = nodes.args.first().copied().flatten();
         let value = nodes.args.get(1).copied().flatten();
         if let (Some(atomic), Some(value)) = (atomic, value) {
-            out.add(Constraint::Copy {
-                dst: atomic,
-                src: value,
-            });
             out.add(Constraint::Store {
                 dst: atomic,
                 src: value,
@@ -60,8 +89,8 @@ pub struct AtomicPtrLoadModel;
 
 impl CallModel for AtomicPtrLoadModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        (sig.n_args == 2 && is_atomic_ptr_method(sig.path, "::load"))
-            || (sig.n_args == 3 && is_atomic_ptr_method(sig.path, "::swap"))
+        (sig.n_args == 2 && is_atomic_ptr_sig(sig, "::load"))
+            || (sig.n_args == 3 && is_atomic_ptr_sig(sig, "::swap"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -71,18 +100,10 @@ impl CallModel for AtomicPtrLoadModel {
                 dst: nodes.dest,
                 src: atomic,
             });
-            out.add(Constraint::Copy {
-                dst: nodes.dest,
-                src: atomic,
-            });
         }
         if nodes.args.len() == 3
             && let (Some(atomic), Some(value)) = (atomic, nodes.args.get(1).copied().flatten())
         {
-            out.add(Constraint::Copy {
-                dst: atomic,
-                src: value,
-            });
             out.add(Constraint::Store {
                 dst: atomic,
                 src: value,
@@ -99,8 +120,8 @@ pub struct AtomicPtrCasModel;
 impl CallModel for AtomicPtrCasModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
         sig.n_args == 5
-            && (is_atomic_ptr_method(sig.path, "::compare_exchange")
-                || is_atomic_ptr_method(sig.path, "::compare_exchange_weak"))
+            && (is_atomic_ptr_sig(sig, "::compare_exchange")
+                || is_atomic_ptr_sig(sig, "::compare_exchange_weak"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -137,7 +158,7 @@ pub struct AtomicPtrFetchUpdateModel;
 
 impl CallModel for AtomicPtrFetchUpdateModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 4 && is_atomic_ptr_method(sig.path, "::fetch_update")
+        sig.n_args == 4 && is_atomic_ptr_sig(sig, "::fetch_update")
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -179,9 +200,9 @@ pub struct AtomicPtrAccessModel;
 impl CallModel for AtomicPtrAccessModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
         sig.n_args == 1
-            && (is_atomic_ptr_method(sig.path, "::into_inner")
-                || is_atomic_ptr_method(sig.path, "::get_mut")
-                || is_atomic_ptr_method(sig.path, "::as_ptr"))
+            && (is_atomic_ptr_sig(sig, "::into_inner")
+                || is_atomic_ptr_sig(sig, "::get_mut")
+                || is_atomic_ptr_sig(sig, "::as_ptr"))
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -204,7 +225,7 @@ mod tests {
     use smallvec::smallvec;
 
     #[test]
-    fn atomic_store_copies_and_stores_value_into_atomic() {
+    fn atomic_store_emits_pure_store_without_self_corrupting_copy() {
         let model = AtomicPtrStoreModel;
         let nodes = CallNodes {
             dest: 0,
@@ -212,7 +233,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(3u32), Some(4u32), None],
@@ -222,27 +245,28 @@ mod tests {
         };
         let mut cs = ConstraintSet::default();
         model.emit(&nodes, &mut cs);
-        assert_eq!(cs.len(), 2);
-        assert!(cs
-            .iter()
-            .any(|c| *c == Constraint::Copy { dst: 3, src: 4 }));
+        assert_eq!(cs.len(), 1);
         assert!(cs
             .iter()
             .any(|c| *c == Constraint::Store { dst: 3, src: 4 }));
+        assert!(!cs.iter().any(|c| matches!(c, Constraint::Copy { .. })));
     }
 
     #[test]
-    fn atomic_store_then_load_propagates_pointee() {
+    fn atomic_store_and_load_propagate_without_corrupting_pointees_or_leaking_cell() {
         let mut arena = LocArena::default();
         let empty = arena.empty_path();
         let ctx = Context::empty();
         let dest = arena.var_ctx(ctx.clone(), 0, 0, empty);
         let atomic_ref = arena.var_ctx(ctx.clone(), 0, 1, empty);
         let atomic_cell = arena.var_ctx(ctx.clone(), 0, 2, empty);
-        let stored_ptr = arena.var_ctx(ctx.clone(), 0, 3, empty);
-        let target_obj = arena.var_ctx(ctx.clone(), 0, 4, empty);
-        let loaded_ptr = arena.var_ctx(ctx.clone(), 0, 5, empty);
-        let fresh_heap = arena.var_ctx(ctx, 0, 6, empty);
+        let stored_ptr1 = arena.var_ctx(ctx.clone(), 0, 3, empty);
+        let target1 = arena.var_ctx(ctx.clone(), 0, 4, empty);
+        let stored_ptr2 = arena.var_ctx(ctx.clone(), 0, 5, empty);
+        let target2 = arena.var_ctx(ctx.clone(), 0, 6, empty);
+        let loaded_ptr = arena.var_ctx(ctx.clone(), 0, 7, empty);
+        let swapped_ptr = arena.var_ctx(ctx.clone(), 0, 8, empty);
+        let fresh_heap = arena.var_ctx(ctx, 0, 9, empty);
 
         let mut cs = ConstraintSet::default();
         cs.add(Constraint::AddressOf {
@@ -250,44 +274,83 @@ mod tests {
             obj: atomic_cell,
         });
         cs.add(Constraint::AddressOf {
-            dst: stored_ptr,
-            obj: target_obj,
+            dst: stored_ptr1,
+            obj: target1,
+        });
+        cs.add(Constraint::AddressOf {
+            dst: stored_ptr2,
+            obj: target2,
         });
 
-        let store_nodes = CallNodes {
-            dest,
-            dest_field0: None,
-            dest_field1: None,
-            dest_field0_1: None,
-            container_elem_addr: None,
-            deref_arg0: None,
-            closure_arg_ret: None,
-            closure_arg_ret_f0: None,
-            args: smallvec![Some(atomic_ref), Some(stored_ptr), None],
-            mut_ref_args: smallvec![false, true, false],
-            fresh_heap,
-            fresh_ptr: None,
-        };
-        AtomicPtrStoreModel.emit(&store_nodes, &mut cs);
-
-        let load_nodes = CallNodes {
-            dest: loaded_ptr,
-            dest_field0: None,
-            dest_field1: None,
-            dest_field0_1: None,
-            container_elem_addr: None,
-            deref_arg0: None,
-            closure_arg_ret: None,
-            closure_arg_ret_f0: None,
-            args: smallvec![Some(atomic_ref), None],
-            mut_ref_args: smallvec![false, false],
-            fresh_heap,
-            fresh_ptr: None,
-        };
-        AtomicPtrLoadModel.emit(&load_nodes, &mut cs);
+        AtomicPtrStoreModel.emit(
+            &CallNodes {
+                dest,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(atomic_ref), Some(stored_ptr1), None],
+                mut_ref_args: smallvec![false, true, false],
+                fresh_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        AtomicPtrLoadModel.emit(
+            &CallNodes {
+                dest: swapped_ptr,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(atomic_ref), Some(stored_ptr2), None],
+                mut_ref_args: smallvec![false, true, false],
+                fresh_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
+        AtomicPtrLoadModel.emit(
+            &CallNodes {
+                dest: loaded_ptr,
+                dest_field0: None,
+                dest_field1: None,
+                dest_field0_1: None,
+                container_elem_addr: None,
+                fresh_heap_elem_addr: None,
+                deref_arg0: None,
+                swap_temps: None,
+                closure_arg_ret: None,
+                closure_arg_ret_f0: None,
+                args: smallvec![Some(atomic_ref), None],
+                mut_ref_args: smallvec![false, false],
+                fresh_heap,
+                fresh_ptr: None,
+            },
+            &mut cs,
+        );
 
         let pts = Solver::new(arena.loc_count()).solve(&cs, &mut arena);
-        assert!(pts.points_to(loaded_ptr).contains(target_obj));
+        assert!(pts.points_to(loaded_ptr).contains(target1));
+        assert!(pts.points_to(loaded_ptr).contains(target2));
+        assert!(pts.points_to(swapped_ptr).contains(target1));
+        // Must NOT leak `atomic_cell` into loaded pointers or self-corrupt targets.
+        assert!(!pts.points_to(loaded_ptr).contains(atomic_cell));
+        assert!(!pts.points_to(swapped_ptr).contains(atomic_cell));
+        assert!(!pts.points_to(target1).contains(target1));
+        assert!(!pts.points_to(target1).contains(target2));
+        assert!(!pts.points_to(target2).contains(target1));
+        assert!(!pts.points_to(target2).contains(target2));
     }
 
     #[test]
@@ -319,7 +382,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(atomic_ref), None, Some(new_ptr), None, None],
@@ -335,7 +400,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(atomic_ref), None],

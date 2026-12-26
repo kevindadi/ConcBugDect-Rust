@@ -1,3 +1,20 @@
+//! Multi-format diagnostic reporting and counterexample trace refinement backend (`pn-report`).
+//!
+//! # Pipeline & Artifacts
+//! Given a verified [`pn_ir::CompiledNet`], [`pn_ir::DiagnosticDb`], [`pn_engine::CsrStateGraph`],
+//! [`pn_engine::StaticPor`], and [`pn_check::CheckReport`], [`emit_all_outputs`]:
+//! 1. Refines every counterexample witness via [`refine_finding_trace`] (Foata independent
+//!    commutation, visibility-aware `NoopControl` elision, and multi-holder Wait-For graph
+//!    derivation).
+//! 2. Emits unified and mode-specific plain-text reports (`report.txt`, `deadlock_report.txt`,
+//!    `datarace_report.txt`, `atomicity_report.txt`, `async_report.txt`, `starvation_report.txt`,
+//!    `order_report.txt`, `soundness_report.txt`, `boundedness_report.txt`, `spec_report.txt`)
+//!    plus optional ANSI stdout via [`terminal`].
+//! 3. Writes per-incident Graphviz counterexample Petri-net slices (`incident_<k>_slice.dot`)
+//!    via [`slice_dot`].
+//! 4. Renders a 100% offline self-contained interactive HTML report (`report.html`) via [`html`].
+//! 5. Emits SARIF 2.1.0 (`report.sarif`) via [`sarif`] and structured JSON (`report.json`).
+
 pub mod html;
 pub mod model;
 pub mod refiner;
@@ -8,7 +25,7 @@ pub mod terminal;
 use std::fs;
 use std::io;
 
-use pn_check::CheckReport;
+use pn_check::{CheckReport, FindingKind};
 use pn_engine::{CsrStateGraph, StaticPor};
 use pn_ir::{CompiledNet, DiagnosticDb};
 
@@ -34,16 +51,28 @@ pub fn emit_all_outputs(
     fs::create_dir_all(&cfg.output_dir)?;
 
     if cfg.formats.contains(&ReportFormat::Text) {
-        // Legacy-compatible mode-specific plain text files + unified report.txt
+        // Legacy-compatible mode-specific plain text files + unified report.txt.
+        // Tokenize `modes_label` cleanly so mode matching never suffers substring collisions.
         let modes_lower = cfg.modes_label.to_ascii_lowercase();
-        let emit_pair = |file: &str, cat: Option<&str>, mode_hdr: &str| -> io::Result<()> {
+        let mode_tokens: Vec<&str> = modes_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        let has_all = mode_tokens.iter().any(|&t| t == "all");
+        let has_explicit_mode = |prefix: &str| -> bool {
+            mode_tokens
+                .iter()
+                .any(|&t| t == prefix || t.starts_with(prefix))
+        };
+
+        let emit_pair = |file: &str, filter: Option<&str>, mode_hdr: &str| -> io::Result<()> {
             let txt = terminal::render_report_document(
                 net,
                 db,
                 report,
                 &refined_traces,
                 cfg,
-                cat,
+                filter,
                 mode_hdr,
                 false,
             );
@@ -51,31 +80,44 @@ pub fn emit_all_outputs(
         };
 
         emit_pair("report.txt", None, &cfg.modes_label)?;
-        if modes_lower.contains("deadlock") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("deadlock") {
             emit_pair("deadlock_report.txt", Some("deadlock"), "Deadlock")?;
         }
-        if modes_lower.contains("datarace") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("datarace") {
             emit_pair("datarace_report.txt", Some("datarace"), "DataRace")?;
         }
-        if modes_lower.contains("atomic") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("atomic") {
             emit_pair("atomicity_report.txt", Some("atomic"), "AtomicityViolation")?;
         }
-        if modes_lower.contains("async") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("async") {
             emit_pair("async_report.txt", Some("async"), "AsyncHazard")?;
         }
-        if modes_lower.contains("starvation") || modes_lower.contains("all") {
-            emit_pair("starvation_report.txt", Some("liveness"), "Starvation")?;
+        if has_all || has_explicit_mode("starvation") {
+            emit_pair("starvation_report.txt", Some("starvation"), "Starvation")?;
         }
-        if modes_lower.contains("order") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("order") {
             emit_pair("order_report.txt", Some("order"), "OrderViolation")?;
         }
-        if modes_lower.contains("soundness") || modes_lower.contains("all") {
+        if has_all || has_explicit_mode("soundness") {
             emit_pair("soundness_report.txt", Some("soundness"), "Soundness")?;
         }
-        if modes_lower.contains("boundedness") {
+        // `CheckMode::All` excludes `CheckMode::Boundedness` in `pn-check`; emit `boundedness_report.txt`
+        // whenever boundedness mode was requested or boundedness findings were produced.
+        let has_boundedness_findings = report.findings.iter().any(|f| {
+            matches!(
+                f.kind,
+                FindingKind::CapacityOverflow { .. } | FindingKind::DeadSyncTransition { .. }
+            )
+        });
+        if has_explicit_mode("boundedness") || has_boundedness_findings {
             emit_pair("boundedness_report.txt", Some("boundedness"), "Boundedness")?;
         }
-        if modes_lower.contains("check") {
+        let has_spec_output = report
+            .findings
+            .iter()
+            .any(|f| matches!(f.kind, FindingKind::SpecViolation { .. }))
+            || !report.stats.spec_vacuous_warnings.is_empty();
+        if has_all || has_explicit_mode("check") || has_spec_output {
             emit_pair("spec_report.txt", Some("spec"), "CustomSpec")?;
         }
 

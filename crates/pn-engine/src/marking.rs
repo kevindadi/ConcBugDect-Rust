@@ -1,10 +1,29 @@
+//! Hybrid bit-packed + bounded `u16` Petri-net marking representation.
+//!
+//! # Representation & Partitioning Invariant
+//! [`NetLayout::from_net`] partitions every place of a [`CompiledNet`] into two disjoint
+//! storage classes:
+//! - **1-safe places** (`capacity == Some(1) && initial <= 1`): stored as a single bit inside
+//!   [`CompactMarking::bits`] (`SmallVec<[u64; 4]>`), allowing up to 256 1-safe control/lock
+//!   places to reside inline on the stack with zero heap allocations and single-instruction
+//!   word-level enabling/firing checks.
+//! - **Multi-token places** (unbounded or `capacity != Some(1)`): stored as dense `u16`
+//!   counters in [`CompactMarking::counts`] (`SmallVec<[u16; 4]>`).
+//!
+//! Capacity clamping and overflow detection (`Output(w)` with `w >= 2` on 1-safe places,
+//! `BroadcastTo`, and `Multi` outputs) are enforced during transition firing in
+//! [`crate::explore::CompiledEngineNet::fire_enabled_checked`].
+
 use pn_ir::{CompiledNet, PlaceId};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+/// Storage location of a single [`PlaceId`] inside a [`CompactMarking`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutPos {
+    /// Bit-packed 1-safe place addressed by `bit_idx` (`word = bit_idx >> 6`, `bit = bit_idx & 63`).
     OneSafe { bit_idx: usize },
+    /// Bounded or unbounded multi-token counter addressed by `slot_idx` in [`CompactMarking::counts`].
     Multi { slot_idx: usize },
 }
 
@@ -21,6 +40,10 @@ pub struct NetLayout {
 }
 
 impl NetLayout {
+    /// Builds the compact place-storage layout for `net`.
+    ///
+    /// A place is assigned to [`LayoutPos::OneSafe`] iff `capacity == Some(1) && initial <= 1`;
+    /// all other places are assigned to [`LayoutPos::Multi`].
     pub fn from_net(net: &CompiledNet) -> Self {
         let mut pos_of = Vec::with_capacity(net.places.len());
         let mut one_safe_places = Vec::new();
@@ -55,7 +78,9 @@ impl NetLayout {
 }
 
 /// Hybrid bit-packed + bounded `u16` Petri-net marking.
-/// 256 one-safe places fit in 32 bytes inline on the stack with zero heap allocations.
+///
+/// Up to 256 one-safe places and 4 multi-token places fit inline on the stack with zero
+/// heap allocations, making hashing and equality in the reachability table cache-friendly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CompactMarking {
     pub bits: SmallVec<[u64; 4]>,
@@ -63,6 +88,7 @@ pub struct CompactMarking {
 }
 
 impl CompactMarking {
+    /// Returns the all-zero marking matching `layout`.
     pub fn zero(layout: &NetLayout) -> Self {
         Self {
             bits: smallvec::smallvec![0u64; layout.num_words],
@@ -70,6 +96,7 @@ impl CompactMarking {
         }
     }
 
+    /// Constructs the initial marking `M_0` from `net.places`.
     pub fn initial(net: &CompiledNet, layout: &NetLayout) -> Self {
         let mut m = Self::zero(layout);
         for p in &net.places {
@@ -80,6 +107,7 @@ impl CompactMarking {
         m
     }
 
+    /// Reads the current token count `M[p]`.
     #[inline]
     pub fn tokens(&self, layout: &NetLayout, p: PlaceId) -> u16 {
         match layout.pos_of[p.index()] {
@@ -92,6 +120,7 @@ impl CompactMarking {
         }
     }
 
+    /// Writes `M[p] = val` (clamped to `{0, 1}` for 1-safe places).
     #[inline]
     pub fn set_tokens(&mut self, layout: &NetLayout, p: PlaceId, val: u16) {
         match layout.pos_of[p.index()] {
@@ -110,6 +139,7 @@ impl CompactMarking {
         }
     }
 
+    /// Unpacks every place's token count into `out` indexed by `PlaceId::index()`.
     pub fn unpack_into(&self, layout: &NetLayout, out: &mut [u16]) {
         debug_assert_eq!(out.len(), layout.num_places);
         for (bit_idx, &pid) in layout.one_safe_places.iter().enumerate() {
@@ -122,6 +152,7 @@ impl CompactMarking {
         }
     }
 
+    /// Allocates and returns a dense `Vec<u16>` of token counts indexed by `PlaceId::index()`.
     pub fn to_vec(&self, layout: &NetLayout) -> Vec<u16> {
         let mut v = vec![0u16; layout.num_places];
         self.unpack_into(layout, &mut v);

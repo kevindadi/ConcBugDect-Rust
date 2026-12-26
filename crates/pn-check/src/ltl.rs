@@ -1,6 +1,26 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+//! State-Event Linear Temporal Logic (SE-LTL) model checker with weak/strong fairness.
+//!
+//! # Algorithm Overview
+//! 1. **Past-time fast path**: Fairness-free `G(past_only)` specifications delegate directly
+//!    to [`crate::ptltl::check_globally_past`], which shares the exact `(pre_state, outgoing_trans)`
+//!    and non-truncated sink-stuttering step semantics of the GBA product.
+//! 2. **GPWV Generalized Büchi Automaton (GBA)**: General future-time LTL formulas are
+//!    negated, converted to Negation Normal Form (NNF), and compiled via the
+//!    Gerth–Peled–Vardi–Wolper tableau into an edge-labeled GBA with one acceptance bit per
+//!    `U` subformula plus one bit per Justice (`GF(p)`) constraint (up to 64 total bits;
+//!    exceeding 64 acceptance bits or 64 Compassion constraints returns `Err`).
+//! 3. **Edge-level Compassion SCC Pruning**: In the synchronous product `(state, gba_node)`,
+//!    each product edge carries `(acc_mask, trig_mask, resp_mask, active)`. Whenever an SCC
+//!    satisfies all `required_acc_mask` bits yet triggers a Compassion bit without any
+//!    internal responding edge, ONLY the specific triggering internal edges `(u -> v)` are
+//!    deactivated (`edge.active = false`), preserving vertex `u` and any non-triggering
+//!    outgoing edges that may still form a fair sub-cycle.
+//! 4. **Fair Accepting Lasso Reconstruction**: [`reconstruct_lasso`] constructs an actual
+//!    closed cycle over active internal SCC edges that traverses at least one edge for every
+//!    required acceptance bit in `req_acc` and every triggered Compassion response.
 
-use fixedbitset::FixedBitSet;
+use std::collections::{BTreeSet, VecDeque};
+
 use pn_ir::TransId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -15,12 +35,48 @@ pub struct LtlCheckResult {
     pub counterexample: Option<WitnessTrace>,
 }
 
+/// Directed edge in the synchronous `(model_state, gba_node)` product graph.
+#[derive(Debug, Clone, Copy)]
+struct ProdEdge {
+    to: usize,
+    trans: Option<TransId>,
+    acc_mask: u64,
+    trig_mask: u64,
+    resp_mask: u64,
+    /// Cleared only by edge-level Compassion pruning when `(trig_mask & missing_resp) != 0`
+    /// inside an SCC lacking a response edge; never drops the source vertex itself.
+    active: bool,
+}
+
 /// Checks a State-Event LTL formula with optional weak/strong fairness constraints.
 pub fn check_ltl(
     ctx: &EvalContext<'_>,
     formula: &LtlFormula,
     fairness: &[FairnessConstraint],
 ) -> Result<LtlCheckResult, String> {
+    // Reject temporal or past operators inside FAIR(...) constraints up front so they are
+    // never silently treated as unconditionally `true` during step evaluation.
+    for fc in fairness {
+        match fc {
+            FairnessConstraint::Justice(f) => {
+                if contains_temporal_or_past_op(f) {
+                    return Err(
+                        "LTL fairness constraints FAIR(...) must be propositional state/edge expressions without temporal or past operators"
+                            .to_string(),
+                    );
+                }
+            }
+            FairnessConstraint::Compassion { trigger, response } => {
+                if contains_temporal_or_past_op(trigger) || contains_temporal_or_past_op(response) {
+                    return Err(
+                        "LTL fairness constraints FAIR(...) must be propositional state/edge expressions without temporal or past operators"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     if ctx.num_states == 0 {
         return Ok(LtlCheckResult {
             holds: true,
@@ -52,10 +108,7 @@ pub fn check_ltl(
     let nnf = to_nnf(&neg);
     let gba = build_gba(&nnf)?;
 
-    // Collect fairness monitors on product edges:
-    // Justice: must visit edge satisfying `ltl` (state+edge atom) infinitely often on cycle.
-    //Wait: if fairness uses general temporal logic, restrict fairness atoms to propositional/edge
-    //expressions (which covers 100% of `J(enabled(u) -> fired(u))`, `J(!waiting(...))`, `C(enabled, fired)`).
+    // Collect propositional state+edge fairness monitors on product edges.
     let mut justice_preds: Vec<Nnf> = Vec::new();
     let mut compassion_preds: Vec<(Nnf, Nnf)> = Vec::new();
     for fc in fairness {
@@ -67,6 +120,19 @@ pub fn check_ltl(
                 compassion_preds.push((to_nnf(trigger), to_nnf(response)));
             }
         }
+    }
+
+    let total_acc_bits = gba.num_until_sets + justice_preds.len();
+    if total_acc_bits > 64 {
+        return Err(format!(
+            "LTL verification requires {total_acc_bits} Büchi/justice acceptance sets, exceeding the 64-bit mask limit"
+        ));
+    }
+    if compassion_preds.len() > 64 {
+        return Err(format!(
+            "LTL verification has {} compassion constraints, exceeding the 64-bit mask limit",
+            compassion_preds.len()
+        ));
     }
 
     // Synchronous product graph nodes: `(model_state: u32, gba_node: u16)`.
@@ -84,9 +150,9 @@ pub fn check_ltl(
 
     // Build reachable product subgraph edges with acceptance masks.
     // An edge in product corresponds to a transition `(s, tid, d)` (or stutter `(s, None, s)`
-    // when `out_degree(s) == 0`) paired with a GBA transition `(q -> q')` whose literals hold on `(s, tid)`.
-    let mut adj: FxHashMap<usize, Vec<(usize, Option<TransId>, u64, u64, u64)>> =
-        FxHashMap::default();
+    // when `out_degree(s) == 0` and not truncated) paired with a GBA transition `(q -> q')`
+    // whose literals hold on `(s, tid)`.
+    let mut adj: FxHashMap<usize, Vec<ProdEdge>> = FxHashMap::default();
     let mut parent: FxHashMap<usize, (usize, Option<TransId>)> = FxHashMap::default();
     let mut initials = Vec::new();
     let mut bfs = VecDeque::new();
@@ -122,7 +188,7 @@ pub fn check_ltl(
                     let mut acc_mask = edge.acc_mask;
                     let mut next_bit = gba.num_until_sets;
                     for jp in &justice_preds {
-                        if next_bit < 64 && eval_nnf_step(ctx, jp, s, opt_tid) {
+                        if eval_nnf_step(ctx, jp, s, opt_tid) {
                             acc_mask |= 1u64 << next_bit;
                         }
                         next_bit += 1;
@@ -131,17 +197,22 @@ pub fn check_ltl(
                     let mut trig_mask = 0u64;
                     let mut resp_mask = 0u64;
                     for (ci, (tp, rp)) in compassion_preds.iter().enumerate() {
-                        if ci < 64 {
-                            if eval_nnf_step(ctx, tp, s, opt_tid) {
-                                trig_mask |= 1u64 << ci;
-                            }
-                            if eval_nnf_step(ctx, rp, s, opt_tid) {
-                                resp_mask |= 1u64 << ci;
-                            }
+                        if eval_nnf_step(ctx, tp, s, opt_tid) {
+                            trig_mask |= 1u64 << ci;
+                        }
+                        if eval_nnf_step(ctx, rp, s, opt_tid) {
+                            resp_mask |= 1u64 << ci;
                         }
                     }
 
-                    out_list.push((next_pid, opt_tid, acc_mask, trig_mask, resp_mask));
+                    out_list.push(ProdEdge {
+                        to: next_pid,
+                        trans: opt_tid,
+                        acc_mask,
+                        trig_mask,
+                        resp_mask,
+                        active: true,
+                    });
                     if visited.insert(next_pid) {
                         parent.insert(next_pid, (pid, opt_tid));
                         bfs.push_back(next_pid);
@@ -152,15 +223,15 @@ pub fn check_ltl(
         adj.insert(pid, out_list);
     }
 
-    let total_acc_bits = (gba.num_until_sets + justice_preds.len()).min(63);
     let required_acc_mask = if total_acc_bits == 0 {
         0
     } else {
-        (1u64 << total_acc_bits) - 1
+        u64::MAX >> (64 - total_acc_bits)
     };
 
-    // Find a fair accepting SCC in the reachable product graph (pruning Compassion failures if needed).
-    let mut active_nodes: FxHashSet<usize> = visited.iter().copied().collect();
+    // Find a fair accepting SCC in the reachable product graph, pruning only the specific
+    // internal edges `(u -> v)` that trigger an unresponded Compassion constraint.
+    let active_nodes: FxHashSet<usize> = visited.iter().copied().collect();
     let accepting_scc = loop {
         let sccs = tarjan_product(&active_nodes, &adj);
         let mut found: Option<Vec<usize>> = None;
@@ -175,12 +246,12 @@ pub fn check_ltl(
 
             for &u in &scc {
                 if let Some(edges) = adj.get(&u) {
-                    for &(v, _, am, tm, rm) in edges {
-                        if scc_set.contains(&v) {
+                    for e in edges {
+                        if e.active && scc_set.contains(&e.to) {
                             has_edge = true;
-                            acc_union |= am;
-                            trig_union |= tm;
-                            resp_union |= rm;
+                            acc_union |= e.acc_mask;
+                            trig_union |= e.trig_mask;
+                            resp_union |= e.resp_mask;
                         }
                     }
                 }
@@ -191,17 +262,22 @@ pub fn check_ltl(
             if (acc_union & required_acc_mask) != required_acc_mask {
                 continue;
             }
-            // Check Compassion: any triggered index not responded must remove nodes whose internal edge triggered it.
+            // Edge-level Compassion pruning: deactivate ONLY the specific internal edges
+            // `(u -> v)` where `(e.trig_mask & missing_resp) != 0` so non-triggering edges
+            // leaving `u` remain available for fair sub-cycles.
             let missing_resp = trig_union & !resp_union;
             if missing_resp != 0 {
                 for &u in &scc {
-                    if let Some(edges) = adj.get(&u)
-                        && edges
-                            .iter()
-                            .any(|&(v, _, _, tm, _)| scc_set.contains(&v) && (tm & missing_resp) != 0)
-                    {
-                        active_nodes.remove(&u);
-                        pruned_compassion = true;
+                    if let Some(edges) = adj.get_mut(&u) {
+                        for e in edges.iter_mut() {
+                            if e.active
+                                && scc_set.contains(&e.to)
+                                && (e.trig_mask & missing_resp) != 0
+                            {
+                                e.active = false;
+                                pruned_compassion = true;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -225,12 +301,32 @@ pub fn check_ltl(
         });
     };
 
-    // Reconstruct lasso counterexample: stem from initial to `scc[0]`, then cycle inside `scc`.
+    // Reconstruct a genuine fair accepting lasso covering all required acceptance bits.
     let cex = reconstruct_lasso(&scc, &initials, &parent, &adj, gba_count, required_acc_mask);
     Ok(LtlCheckResult {
         holds: false,
         counterexample: Some(cex),
     })
+}
+
+fn contains_temporal_or_past_op(f: &LtlFormula) -> bool {
+    match f {
+        LtlFormula::Atom(_) => false,
+        LtlFormula::Not(x) => contains_temporal_or_past_op(x),
+        LtlFormula::And(a, b) | LtlFormula::Or(a, b) | LtlFormula::Implies(a, b) => {
+            contains_temporal_or_past_op(a) || contains_temporal_or_past_op(b)
+        }
+        LtlFormula::X(_)
+        | LtlFormula::F(_)
+        | LtlFormula::G(_)
+        | LtlFormula::U(_, _)
+        | LtlFormula::R(_, _)
+        | LtlFormula::W(_, _)
+        | LtlFormula::Y(_)
+        | LtlFormula::O(_)
+        | LtlFormula::H(_)
+        | LtlFormula::S(_, _) => true,
+    }
 }
 
 fn is_past_only(f: &LtlFormula) -> bool {
@@ -644,7 +740,7 @@ fn eval_nnf_step(ctx: &EvalContext<'_>, nnf: &Nnf, state: u32, trans: Option<Tra
 
 fn tarjan_product(
     active: &FxHashSet<usize>,
-    adj: &FxHashMap<usize, Vec<(usize, Option<TransId>, u64, u64, u64)>>,
+    adj: &FxHashMap<usize, Vec<ProdEdge>>,
 ) -> Vec<Vec<usize>> {
     let mut index_map: FxHashMap<usize, u32> = FxHashMap::default();
     let mut low_map: FxHashMap<usize, u32> = FxHashMap::default();
@@ -676,8 +772,8 @@ fn tarjan_product(
             .get(&start)
             .map(|es| {
                 es.iter()
-                    .map(|&(d, _, _, _, _)| d)
-                    .filter(|d| active.contains(d))
+                    .filter(|e| e.active && active.contains(&e.to))
+                    .map(|e| e.to)
                     .collect()
             })
             .unwrap_or_default();
@@ -701,8 +797,8 @@ fn tarjan_product(
                         .get(&w)
                         .map(|es| {
                             es.iter()
-                                .map(|&(d, _, _, _, _)| d)
-                                .filter(|d| active.contains(d))
+                                .filter(|e| e.active && active.contains(&e.to))
+                                .map(|e| e.to)
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -745,13 +841,108 @@ fn tarjan_product(
     sccs
 }
 
+/// Shortest path of active internal SCC edges from `start` ending with an edge whose
+/// `acc_mask` (if `!match_resp`) or `resp_mask` (if `match_resp`) intersects `target_mask`.
+fn shortest_edge_path_to_bit(
+    start: usize,
+    target_mask: u64,
+    match_resp: bool,
+    scc_set: &FxHashSet<usize>,
+    adj: &FxHashMap<usize, Vec<ProdEdge>>,
+) -> Option<(Vec<(usize, ProdEdge)>, usize)> {
+    let mut q = VecDeque::new();
+    let mut seen = FxHashSet::default();
+    let mut bfs_parent: FxHashMap<usize, (usize, ProdEdge)> = FxHashMap::default();
+    seen.insert(start);
+    q.push_back(start);
+
+    while let Some(u) = q.pop_front() {
+        let Some(edges) = adj.get(&u) else {
+            continue;
+        };
+        for &e in edges {
+            if !e.active || !scc_set.contains(&e.to) {
+                continue;
+            }
+            let mask = if match_resp { e.resp_mask } else { e.acc_mask };
+            if (mask & target_mask) != 0 {
+                let mut path = vec![(u, e)];
+                let mut cur = u;
+                while cur != start {
+                    let &(p, pe) = bfs_parent.get(&cur)?;
+                    path.push((p, pe));
+                    cur = p;
+                }
+                path.reverse();
+                return Some((path, e.to));
+            }
+            if seen.insert(e.to) {
+                bfs_parent.insert(e.to, (u, e));
+                q.push_back(e.to);
+            }
+        }
+    }
+    None
+}
+
+/// Shortest path of active internal SCC edges from `start` to `goal`
+/// (strictly non-empty when `require_nonempty` is true).
+fn shortest_path_in_scc(
+    start: usize,
+    goal: usize,
+    require_nonempty: bool,
+    scc_set: &FxHashSet<usize>,
+    adj: &FxHashMap<usize, Vec<ProdEdge>>,
+) -> Option<Vec<(usize, ProdEdge)>> {
+    if !require_nonempty && start == goal {
+        return Some(Vec::new());
+    }
+    let mut q = VecDeque::new();
+    let mut seen = FxHashSet::default();
+    let mut bfs_parent: FxHashMap<usize, (usize, ProdEdge)> = FxHashMap::default();
+    if !require_nonempty {
+        seen.insert(start);
+    }
+    q.push_back(start);
+
+    while let Some(u) = q.pop_front() {
+        let Some(edges) = adj.get(&u) else {
+            continue;
+        };
+        for &e in edges {
+            if !e.active || !scc_set.contains(&e.to) {
+                continue;
+            }
+            if e.to == goal {
+                let mut path = vec![(u, e)];
+                let mut cur = u;
+                while cur != start {
+                    let &(p, pe) = bfs_parent.get(&cur)?;
+                    path.push((p, pe));
+                    cur = p;
+                }
+                path.reverse();
+                return Some(path);
+            }
+            if seen.insert(e.to) {
+                bfs_parent.insert(e.to, (u, e));
+                q.push_back(e.to);
+            }
+        }
+    }
+    None
+}
+
+/// Reconstructs a fair accepting lasso trace: shortest BFS stem from `initials` into `scc`,
+/// followed by a closed cycle of active internal SCC edges that covers every bit in `req_acc`
+/// and responds to every Compassion trigger encountered along the cycle.
 fn reconstruct_lasso(
     scc: &[usize],
     initials: &[usize],
     parent: &FxHashMap<usize, (usize, Option<TransId>)>,
-    adj: &FxHashMap<usize, Vec<(usize, Option<TransId>, u64, u64, u64)>>,
+    adj: &FxHashMap<usize, Vec<ProdEdge>>,
     gba_count: usize,
-    _req_acc: u64,
+    req_acc: u64,
 ) -> WitnessTrace {
     let scc_set: FxHashSet<usize> = scc.iter().copied().collect();
     // Pick the shallowest node in `scc` reachable from `initials`.
@@ -788,83 +979,86 @@ fn reconstruct_lasso(
     }
 
     let stem_len = best_stem.len();
-    let mut cycle_steps = Vec::new();
-    // BFS inside `scc_set` from `entry` back to `entry` to find shortest cycle edge sequence.
-    let mut q = VecDeque::new();
-    let mut cyc_parent: FxHashMap<usize, (usize, Option<TransId>)> = FxHashMap::default();
-    let mut seen = FxHashSet::default();
-    if let Some(edges) = adj.get(&entry) {
-        for &(v, tid, _, _, _) in edges {
-            if !scc_set.contains(&v) {
-                continue;
+    let mut covered_acc = 0u64;
+    let mut seen_trig = 0u64;
+    let mut seen_resp = 0u64;
+    let mut cycle_edges: Vec<(usize, ProdEdge)> = Vec::new();
+    let mut cur = entry;
+
+    // Phase 1: visit active internal edges covering every required acceptance bit in `req_acc`.
+    while (covered_acc & req_acc) != req_acc {
+        let missing = req_acc & !covered_acc;
+        let Some((seg, next_cur)) =
+            shortest_edge_path_to_bit(cur, missing, false, &scc_set, adj)
+        else {
+            break;
+        };
+        for &(from, e) in &seg {
+            covered_acc |= e.acc_mask;
+            seen_trig |= e.trig_mask;
+            seen_resp |= e.resp_mask;
+            cycle_edges.push((from, e));
+        }
+        cur = next_cur;
+    }
+
+    // If `req_acc == 0` (no Büchi/Justice bits required), take the shortest non-empty active cycle.
+    if cycle_edges.is_empty()
+        && let Some(seg) = shortest_path_in_scc(entry, entry, true, &scc_set, adj)
+    {
+        for &(from, e) in &seg {
+            seen_trig |= e.trig_mask;
+            seen_resp |= e.resp_mask;
+            cycle_edges.push((from, e));
+        }
+        cur = entry;
+    }
+
+    // Phase 2: satisfy every triggered Compassion constraint along the cycle and close back to `entry`.
+    loop {
+        let mut progress = false;
+        while (seen_trig & !seen_resp) != 0 {
+            let missing_resp = seen_trig & !seen_resp;
+            let Some((seg, next_cur)) =
+                shortest_edge_path_to_bit(cur, missing_resp, true, &scc_set, adj)
+            else {
+                break;
+            };
+            progress = true;
+            for &(from, e) in &seg {
+                seen_trig |= e.trig_mask;
+                seen_resp |= e.resp_mask;
+                cycle_edges.push((from, e));
             }
-            if v == entry {
-                if let Some(t) = tid {
-                    cycle_steps.push(TraceStep {
-                        from_state: (entry / gba_count) as u32,
-                        trans: t,
-                        to_state: (entry / gba_count) as u32,
-                    });
+            cur = next_cur;
+        }
+
+        if cur != entry {
+            if let Some(seg) = shortest_path_in_scc(cur, entry, false, &scc_set, adj) {
+                for &(from, e) in &seg {
+                    seen_trig |= e.trig_mask;
+                    seen_resp |= e.resp_mask;
+                    cycle_edges.push((from, e));
                 }
-                best_stem.extend(cycle_steps);
-                return WitnessTrace::lasso(
-                    best_stem,
-                    stem_len,
-                    (entry / gba_count) as u32,
-                    "LTL counterexample lasso",
-                );
             }
-            if seen.insert(v) {
-                cyc_parent.insert(v, (entry, tid));
-                q.push_back(v);
-            }
+            cur = entry;
+        }
+
+        if (seen_trig & !seen_resp) == 0 || !progress {
+            break;
         }
     }
 
-    'bfs: while let Some(u) = q.pop_front() {
-        if let Some(edges) = adj.get(&u) {
-            for &(v, tid, _, _, _) in edges {
-                if !scc_set.contains(&v) {
-                    continue;
-                }
-                if v == entry {
-                    let mut back = Vec::new();
-                    if let Some(t) = tid {
-                        back.push(TraceStep {
-                            from_state: (u / gba_count) as u32,
-                            trans: t,
-                            to_state: (entry / gba_count) as u32,
-                        });
-                    }
-                    let mut cur = u;
-                    while let Some(&(p, ptid)) = cyc_parent.get(&cur) {
-                        if let Some(t) = ptid {
-                            back.push(TraceStep {
-                                from_state: (p / gba_count) as u32,
-                                trans: t,
-                                to_state: (cur / gba_count) as u32,
-                            });
-                        }
-                        if p == entry {
-                            break;
-                        }
-                        cur = p;
-                    }
-                    back.reverse();
-                    cycle_steps = back;
-                    break 'bfs;
-                }
-                if seen.insert(v) {
-                    cyc_parent.insert(v, (u, tid));
-                    q.push_back(v);
-                }
-            }
+    for (from, e) in cycle_edges {
+        if let Some(t) = e.trans {
+            best_stem.push(TraceStep {
+                from_state: (from / gba_count) as u32,
+                trans: t,
+                to_state: (e.to / gba_count) as u32,
+            });
         }
     }
 
-    best_stem.extend(cycle_steps);
-    let _ = BTreeMap::<usize, usize>::new();
-    let _ = FixedBitSet::new();
     WitnessTrace::lasso(
         best_stem,
         stem_len,
@@ -982,5 +1176,169 @@ mod tests {
         )));
         let res = check_ltl(&ctx, &prop, &[]).unwrap();
         assert!(res.holds, "G(pb || (pa U X(pb))) must hold on S0->S1->S1");
+    }
+
+    #[test]
+    fn compassion_prunes_only_triggering_edges_preserving_fair_sibling_cycle() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("t0");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "t0".into(), s0, SourceAnchorId::NONE);
+
+        // Single state with two self-loops `t_a` and `t_b` (and dead transition `t_never`).
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_dead = b.add_place("p_dead".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_a = b.add_transition("t_a".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_b = b.add_transition("t_b".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_never = b.add_transition("t_never".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t_a, 1);
+        b.add_output(t_a, p0, 1);
+        b.add_input(p0, t_b, 1);
+        b.add_output(t_b, p0, 1);
+        b.add_input(p_dead, t_never, 1);
+        b.add_output(t_never, p0, 1);
+        let net = b.build();
+
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        // Compassion `C(fired(t_a), fired(t_never))` rules out repeating `t_a`,
+        // but repeating `t_b` forever NEVER triggers `t_a` and is therefore FAIR!
+        // Thus `G(!fired(t_b))` MUST FAIL with a lasso cycling on `t_b` (never `t_a`).
+        let prop = LtlFormula::G(Box::new(LtlFormula::Not(Box::new(LtlFormula::Atom(
+            AtomPred::Fired(TransFilter::TransId(t_b.0)),
+        )))));
+        let fairness = [FairnessConstraint::Compassion {
+            trigger: LtlFormula::Atom(AtomPred::Fired(TransFilter::TransId(t_a.0))),
+            response: LtlFormula::Atom(AtomPred::Fired(TransFilter::TransId(t_never.0))),
+        }];
+
+        let res = check_ltl(&ctx, &prop, &fairness).unwrap();
+        assert!(
+            !res.holds,
+            "edge-level Compassion pruning must preserve the fair `t_b` self-loop on the same vertex"
+        );
+        let cex = res.counterexample.expect("expected lasso counterexample");
+        let crate::ast::TraceKind::Lasso { stem_len } = cex.kind else {
+            panic!("expected lasso trace, got {:?}", cex.kind);
+        };
+        let loop_steps = &cex.steps[stem_len..];
+        assert!(!loop_steps.is_empty());
+        assert!(
+            loop_steps.iter().all(|st| st.trans == t_b),
+            "fair lasso cycle must use only active edge t_b, got {loop_steps:?}"
+        );
+    }
+
+    #[test]
+    fn reconstruct_lasso_covers_all_required_acceptance_bits() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("t0");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "t0".into(), s0, SourceAnchorId::NONE);
+
+        // s0 has a short non-accepting self-loop `t_noop`, PLUS a 2-step cycle `s0 --t_a--> s1 --t_b--> s0`.
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_noop = b.add_transition("t_noop".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_a = b.add_transition("t_a".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_b = b.add_transition("t_b".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t_noop, 1);
+        b.add_output(t_noop, p0, 1);
+        b.add_input(p0, t_a, 1);
+        b.add_output(t_a, p1, 1);
+        b.add_input(p1, t_b, 1);
+        b.add_output(t_b, p0, 1);
+        let net = b.build();
+
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        // Require BOTH `GF(fired(t_a))` and `GF(fired(t_b))` on any fair counterexample to `F(false)`.
+        let prop = LtlFormula::F(Box::new(LtlFormula::Atom(AtomPred::False)));
+        let fairness = [
+            FairnessConstraint::Justice(LtlFormula::Atom(AtomPred::Fired(TransFilter::TransId(
+                t_a.0,
+            )))),
+            FairnessConstraint::Justice(LtlFormula::Atom(AtomPred::Fired(TransFilter::TransId(
+                t_b.0,
+            )))),
+        ];
+        let res = check_ltl(&ctx, &prop, &fairness).unwrap();
+        assert!(!res.holds);
+        let cex = res.counterexample.expect("expected fair lasso");
+        let crate::ast::TraceKind::Lasso { stem_len } = cex.kind else {
+            panic!("expected lasso trace");
+        };
+        let loop_steps = &cex.steps[stem_len..];
+        assert!(
+            loop_steps.iter().any(|st| st.trans == t_a)
+                && loop_steps.iter().any(|st| st.trans == t_b),
+            "reconstructed lasso cycle must cover EVERY acceptance bit (both t_a and t_b), not take short non-accepting t_noop: {loop_steps:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_temporal_fairness_and_handles_64_bit_acceptance_boundary() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("t0");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "t0".into(), s0, SourceAnchorId::NONE);
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let t0 = b.add_transition("t0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t0, 1);
+        b.add_output(t0, p0, 1);
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let prop = LtlFormula::Atom(AtomPred::False);
+
+        // 1. Reject temporal and past operators inside FAIR(...).
+        assert!(check_ltl(
+            &ctx,
+            &prop,
+            &[FairnessConstraint::Justice(LtlFormula::F(Box::new(
+                LtlFormula::Atom(AtomPred::True),
+            )))],
+        )
+        .is_err());
+        assert!(check_ltl(
+            &ctx,
+            &prop,
+            &[FairnessConstraint::Compassion {
+                trigger: LtlFormula::O(Box::new(LtlFormula::Atom(AtomPred::True))),
+                response: LtlFormula::Atom(AtomPred::True),
+            }],
+        )
+        .is_err());
+
+        // 2. Exactly 64 justice bits (0 U-sets in `!false == true`): bit 63 is `false`,
+        //    so NO fair path exists and `prop` (`false`) holds vacuously.
+        //    Previously `.min(63)` silently dropped bit 63 and reported a spurious counterexample!
+        let mut fair64: Vec<FairnessConstraint> = (0..63)
+            .map(|_| FairnessConstraint::Justice(LtlFormula::Atom(AtomPred::True)))
+            .collect();
+        fair64.push(FairnessConstraint::Justice(LtlFormula::Atom(
+            AtomPred::False,
+        )));
+        let res64 = check_ltl(&ctx, &prop, &fair64).unwrap();
+        assert!(
+            res64.holds,
+            "64th acceptance bit (bit 63) must NOT be silently dropped"
+        );
+
+        // 3. >64 acceptance bits or >64 compassion bits must return Err rather than silently dropping.
+        let mut fair65 = fair64;
+        fair65.push(FairnessConstraint::Justice(LtlFormula::Atom(AtomPred::True)));
+        assert!(check_ltl(&ctx, &prop, &fair65).is_err());
+
+        let comp65: Vec<FairnessConstraint> = (0..65)
+            .map(|_| FairnessConstraint::Compassion {
+                trigger: LtlFormula::Atom(AtomPred::False),
+                response: LtlFormula::Atom(AtomPred::True),
+            })
+            .collect();
+        assert!(check_ltl(&ctx, &prop, &comp65).is_err());
     }
 }

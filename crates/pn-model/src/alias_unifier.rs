@@ -1,3 +1,18 @@
+//! Non-transitive PTA `AllocId` resource unification and inverted alias lookup.
+//!
+//! This module resolves sets of concurrency-primitive [`AliasKey`]s into canonical abstract
+//! resources ([`AllocResourcePlan`]) without transitive Union-Find collapse across may-alias
+//! bridge keys:
+//! 1. Collects raw object keys from [`PointsToIndex::points_to`] and
+//!    [`PointsToIndex::type_param_groups`], linking overlapping projections non-transitively.
+//! 2. Snapshots PTA-resolved objects before same-`(func_id, local)` inheritance so sibling
+//!    field projections never cascade through a broader whole-object key, then constructs
+//!    non-transitive `Fallback` links for remaining unknown-provenance keys (including
+//!    broader overlapping inherited keys).
+//! 3. Reduces the `(candidates <-> ObjectKey)` bipartite graph to its Sperner antichain of
+//!    inclusion-maximal owner sets while preserving `is_summary` groups against non-summary
+//!    supersets and retaining subsumed `AllocId`s for [`InvertedAliasLookup`].
+
 use ena::unify::{InPlaceUnificationTable, UnifyKey};
 use pn_ir::{AliasKey, AliasPath, PointsToIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,14 +48,32 @@ enum ObjectKey {
 /// transitive Union-Find collapse across may-alias bridge keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedResource {
-    /// Underlying PTA `AllocId`s (from `PointsToIndex::points_to`) represented by
+    /// Underlying canonical PTA `AllocId`s (from `PointsToIndex::points_to`) represented by
     /// this resource. Empty for pure type-param or unknown-provenance fallbacks.
     pub alloc_ids: Vec<u32>,
+    /// Additional PTA `AllocId`s belonging to strictly-subsumed owner-set groups covered by
+    /// this maximal resource (e.g., function-local wrapper `Var` allocations). Retained so
+    /// [`InvertedAliasLookup`] queries matching only a subsumed `AllocId` still resolve cleanly.
+    pub subsumed_alloc_ids: Vec<u32>,
     /// Candidate indices (in `0..candidates.len()`) whose points-to set maps to
     /// this resource, in ascending order.
     pub members: Vec<usize>,
     /// True iff any canonical `alloc_id` in `alloc_ids` is marked in `pts.summary_allocs`.
     pub is_summary: bool,
+}
+
+impl ResolvedResource {
+    /// Returns all `AllocId`s (canonical plus strictly subsumed) that should resolve to this
+    /// resource in [`InvertedAliasLookup`].
+    pub fn lookup_alloc_ids(&self) -> Vec<u32> {
+        let mut out = self.alloc_ids.clone();
+        for &id in &self.subsumed_alloc_ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
 }
 
 /// Non-transitive resource allocation plan over a set of candidate `AliasKey`s.
@@ -136,23 +169,28 @@ pub fn resolve_alloc_resources(
     // 2. Propagate resolved objects across overlapping same-(func_id, local) keys
     //    when one candidate lacks PTA entries, and group remaining unknown-provenance keys
     //    non-transitively (exact-path Union-Find + broader-to-narrower Fallback links).
+    //
+    //    CRITICAL: Snapshot `raw_objs` BEFORE inheritance so an inherited object written to
+    //    a broader key (e.g., `[]` inheriting from `[Field(1)]`) never cascades in-place to
+    //    a disjoint sibling key (`[Field(0)]`).
     let mut by_local: FxHashMap<(u32, u32), SmallVec<[usize; 4]>> = FxHashMap::default();
     for (idx, ak) in candidates.iter().enumerate() {
         by_local.entry((ak.func_id, ak.local)).or_default().push(idx);
     }
 
+    let pta_objs = raw_objs.clone();
     for group in by_local.values() {
         for &i in group {
-            if !raw_objs[i].is_empty() {
+            if !pta_objs[i].is_empty() {
                 continue;
             }
             let mut inherited: SmallVec<[ObjectKey; 4]> = SmallVec::new();
             for &j in group {
-                if i == j || raw_objs[j].is_empty() {
+                if i == j || pta_objs[j].is_empty() {
                     continue;
                 }
                 if candidates[i].proj.may_overlap(&candidates[j].proj) {
-                    for &obj in &raw_objs[j] {
+                    for &obj in &pta_objs[j] {
                         if !inherited.contains(&obj) {
                             inherited.push(obj);
                         }
@@ -265,6 +303,32 @@ pub fn resolve_alloc_resources(
                 }
             }
         }
+
+        // Also link broader same-(func_id, local) keys that exited `unknown_indices`
+        // (e.g., whole-object `[]` that inherited a resolved alloc from `[Field(1)]`) to
+        // narrower sibling unknown keys (`[Field(0)]` -> `Fallback`), so the broader key
+        // aliases both siblings without collapsing `[Field(0)]` and `[Field(1)]`.
+        for (p2, &c2) in unknown_indices.iter().enumerate() {
+            let b = &candidates[c2];
+            let target = ObjectKey::Fallback(unk_cids[p2]);
+            let Some(group) = by_local.get(&(b.func_id, b.local)) else {
+                continue;
+            };
+            for &c1 in group {
+                if unk_pos.contains_key(&c1) {
+                    continue;
+                }
+                let a = &candidates[c1];
+                if a.proj == b.proj || !a.proj.may_overlap(&b.proj) {
+                    continue;
+                }
+                if a.proj.is_more_general_than(&b.proj) || !b.proj.is_more_general_than(&a.proj) {
+                    if !raw_objs[c1].contains(&target) {
+                        raw_objs[c1].push(target);
+                    }
+                }
+            }
+        }
     }
 
     // 3. Canonical non-transitive bipartite reduction on (candidates <-> ObjectKeys).
@@ -354,14 +418,43 @@ pub fn resolve_alloc_resources(
         true
     };
 
+    // Preserve any summary group (`g.is_summary == true`) unless a strict superset is
+    // *also* a summary group: silently pruning a summary allocation underneath a singleton
+    // non-summary superset would lose its summary status and capacity semantics.
     let mut is_maximal = vec![true; groups.len()];
     for (gi, g) in groups.iter().enumerate() {
         let first_m = g.members[0];
-        if groups_containing[first_m]
-            .iter()
-            .any(|&other| other != gi && is_strict_subset(&g.members, &groups[other].members))
-        {
+        if groups_containing[first_m].iter().any(|&other| {
+            other != gi
+                && is_strict_subset(&g.members, &groups[other].members)
+                && (!g.is_summary || groups[other].is_summary)
+        }) {
             is_maximal[gi] = false;
+        }
+    }
+
+    // Retain `alloc_ids` of strictly-subsumed groups on their covering maximal supersets
+    // so non-candidate `InvertedAliasLookup` queries hitting a subsumed `AllocId` still
+    // resolve cleanly without mutating each maximal resource's canonical `alloc_ids`.
+    let mut subsumed_for_group: Vec<Vec<u32>> = vec![Vec::new(); groups.len()];
+    for (gi, g) in groups.iter().enumerate() {
+        if is_maximal[gi] || g.alloc_ids.is_empty() {
+            continue;
+        }
+        let first_m = g.members[0];
+        for &other in &groups_containing[first_m] {
+            if other != gi
+                && is_maximal[other]
+                && is_strict_subset(&g.members, &groups[other].members)
+                && (!g.is_summary || groups[other].is_summary)
+            {
+                let slot = &mut subsumed_for_group[other];
+                for &aid in &g.alloc_ids {
+                    if !groups[other].alloc_ids.contains(&aid) && !slot.contains(&aid) {
+                        slot.push(aid);
+                    }
+                }
+            }
         }
     }
 
@@ -377,6 +470,7 @@ pub fn resolve_alloc_resources(
         }
         resources.push(ResolvedResource {
             alloc_ids: g.alloc_ids,
+            subsumed_alloc_ids: std::mem::take(&mut subsumed_for_group[gi]),
             members: g.members,
             is_summary: g.is_summary,
         });
@@ -444,6 +538,19 @@ impl<V: Clone + PartialEq> InvertedAliasLookup<V> {
                 }
             }
         }
+    }
+
+    /// Register a [`ResolvedResource`], indexing both its canonical `alloc_ids` and any
+    /// strictly-subsumed `subsumed_alloc_ids` so non-candidate queries still resolve cleanly.
+    pub fn insert_resolved_resource(
+        &mut self,
+        resolved: &ResolvedResource,
+        member_keys: &[AliasKey],
+        val: V,
+        pts: &PointsToIndex,
+    ) {
+        let lookup_allocs = resolved.lookup_alloc_ids();
+        self.insert_resource(&lookup_allocs, member_keys, val, pts);
     }
 
     /// Register a single non-PTA-unified key (used by type-paired `ChannelModel`).

@@ -6,16 +6,33 @@
 //! 2. `Inhibitor(w)`: `M[p] < w`.
 //! Output place capacities do **not** block enabling (weak / saturating capacity semantics).
 //!
-//! When enabled, `fire_enabled_checked` updates `M -> M'` in three strictly ordered phases:
+//! When enabled, [`CompiledEngineNet::fire_enabled_checked`] updates `M -> M'` in three
+//! strictly ordered phases:
 //! 1. **Consume inputs**: subtract `Input(w)` from 1-safe bitwords and multi-token slots.
 //! 2. **Apply non-linear arcs** on the post-input, pre-output marking:
 //!    - `Reset`: set `M[p] = 0`.
 //!    - `BroadcastTo(dst)`: atomically move `k = M[src]` into `dst` (clamped at `cap(dst)`).
-//! 3. **Produce outputs**: add `Output(w)` clamped to `cap(p)`. Whenever `pre + added > cap(p)`,
-//!    a [`CapacityOverflowEvent`] is recorded into `CsrStateGraph::capacity_overflows`.
+//! 3. **Produce outputs**: add `Output(w)` clamped to `cap(p)`. Whenever `pre + added > cap(p)`
+//!    — including both `weight == 1` contact on already-marked 1-safe places and `weight >= 2`
+//!    outputs onto empty or marked 1-safe places (`onesafe_heavy_out`) — a
+//!    [`CapacityOverflowEvent`] with the exact `(pre_tokens, added, capacity)` is recorded
+//!    into `CsrStateGraph::capacity_overflows`.
+//!
+//! # Exploration Modes & Soundness Invariants
+//! - **Sequential (`explore_sequential`)**: Supports BFS/DFS, watcher-driven incremental
+//!   enabling updates, `PorMode` ample-set selection with `C3` cycle proviso, `Safety` sleep
+//!   sets, and `fail_fast_deadlock`. When `fail_fast_deadlock` breaks while unexpanded states
+//!   remain in `queue`, it sets `truncated = true` and drains all remaining queued states into
+//!   `truncated_states` so partial graphs never falsely claim completeness.
+//! - **Parallel (`explore_parallel`)**: Lock-free reachability via `papaya::HashMap` and
+//!   `crossbeam_deque` work stealing (using `Steal::from_iter` so workers probe all peers
+//!   rather than stopping at the first empty deque). Bounded `state_limit` enforcement uses a
+//!   single packed `AtomicU64` `(reserved, in_flight)` protocol so workers wait for brief
+//!   in-flight `try_insert` windows before declaring truncation, guaranteeing zero dropped
+//!   edges to discovered states and zero spurious truncation below `state_limit`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crossbeam_deque::{Injector, Steal, Worker};
@@ -29,6 +46,7 @@ use crate::csr_graph::{CapacityOverflowEvent, CsrStateGraph};
 use crate::marking::{CompactMarking, LayoutPos, NetLayout};
 use crate::por::{PorMode, StaticPor};
 
+/// Frontier traversal order for sequential state-space exploration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchStrategy {
     #[default]
@@ -36,6 +54,7 @@ pub enum SearchStrategy {
     Dfs,
 }
 
+/// Configuration knobs controlling state-space exploration, POR, parallelism, and limits.
 #[derive(Debug, Clone)]
 pub struct ExploreConfig {
     pub strategy: SearchStrategy,
@@ -60,6 +79,7 @@ impl Default for ExploreConfig {
 }
 
 impl ExploreConfig {
+    /// Resolves [`PorMode::Auto`] using `self.use_por`, or returns the explicit [`PorMode`].
     #[inline]
     pub fn effective_por_mode(&self) -> PorMode {
         match self.por_mode {
@@ -89,12 +109,17 @@ struct BroadcastOp {
     dst_cap: Option<u16>,
 }
 
+/// Precompiled per-transition bitmasks, multi-token arc operations, and watcher list.
 #[derive(Debug, Clone)]
 struct FastTrans {
     pre_words: SmallVec<[u64; 4]>,
     inhib_words: SmallVec<[u64; 4]>,
     clr_words: SmallVec<[u64; 4]>,
+    /// Bitmask of 1-safe outputs with aggregated weight `== 1` (overflows iff `pre == 1`).
     set_words: SmallVec<[u64; 4]>,
+    /// 1-safe outputs with aggregated weight `>= 2` (`(bit_idx, total_weight)`).
+    /// Always overflows `capacity == 1` even when `pre == 0`, recording exact `added = total_weight`.
+    onesafe_heavy_out: SmallVec<[(usize, u16); 2]>,
     multi_in: SmallVec<[MultiArcOp; 2]>,
     multi_out: SmallVec<[MultiArcOp; 2]>,
     multi_read: SmallVec<[MultiArcOp; 2]>,
@@ -114,6 +139,8 @@ pub struct CompiledEngineNet {
 }
 
 impl CompiledEngineNet {
+    /// Compiles `net` into bit-packed transition descriptors, watcher adjacency lists, and
+    /// [`StaticPor`] tables.
     pub fn compile(net: &CompiledNet, extra_visible: &[TransId]) -> Self {
         let layout = NetLayout::from_net(net);
         let w = layout.num_words;
@@ -127,6 +154,7 @@ impl CompiledEngineNet {
                 inhib_words: smallvec::smallvec![0u64; w],
                 clr_words: smallvec::smallvec![0u64; w],
                 set_words: smallvec::smallvec![0u64; w],
+                onesafe_heavy_out: SmallVec::new(),
                 onesafe_read_words: smallvec::smallvec![0u64; w],
                 multi_in: SmallVec::new(),
                 multi_out: SmallVec::new(),
@@ -137,7 +165,9 @@ impl CompiledEngineNet {
                 watchers: SmallVec::new(),
             };
 
-            let mut out_1safe_places = SmallVec::<[usize; 4]>::new();
+            // Aggregate output weights per 1-safe bit_idx so both single `Output(w >= 2)`
+            // arcs and unmerged parallel `Output(1)` arcs accurately track `added = total_w`.
+            let mut onesafe_out_weights = SmallVec::<[(usize, u16); 4]>::new();
 
             for arc in net.arcs_of_trans(t.id) {
                 let p = arc.place;
@@ -154,14 +184,14 @@ impl CompiledEngineNet {
                                 ft.pre_words[wi] |= bi;
                                 ft.clr_words[wi] |= bi;
                             }
-                            LayoutPos::OneSafe { bit_idx } => {
+                            LayoutPos::OneSafe { .. } if weight == 0 => {}
+                            LayoutPos::OneSafe { .. } => {
                                 // Weight > 1 on a 1-safe place is never enabled.
                                 ft.multi_in.push(MultiArcOp {
                                     slot: usize::MAX,
                                     weight,
                                     cap: Some(1),
                                 });
-                                let _ = bit_idx;
                             }
                             LayoutPos::Multi { slot_idx } => {
                                 ft.multi_in.push(MultiArcOp {
@@ -176,10 +206,13 @@ impl CompiledEngineNet {
                         touched_places[t.id.index()].push(p);
                         match pos {
                             LayoutPos::OneSafe { bit_idx } if weight >= 1 => {
-                                let wi = bit_idx >> 6;
-                                let bi = 1u64 << (bit_idx & 63);
-                                ft.set_words[wi] |= bi;
-                                out_1safe_places.push(bit_idx);
+                                if let Some(entry) =
+                                    onesafe_out_weights.iter_mut().find(|(b, _)| *b == bit_idx)
+                                {
+                                    entry.1 = entry.1.saturating_add(weight);
+                                } else {
+                                    onesafe_out_weights.push((bit_idx, weight));
+                                }
                             }
                             LayoutPos::OneSafe { .. } => {}
                             LayoutPos::Multi { slot_idx } => {
@@ -197,6 +230,7 @@ impl CompiledEngineNet {
                             let bi = 1u64 << (bit_idx & 63);
                             ft.onesafe_read_words[wi] |= bi;
                         }
+                        LayoutPos::OneSafe { .. } if weight == 0 => {}
                         LayoutPos::OneSafe { .. } => {
                             ft.multi_read.push(MultiArcOp {
                                 slot: usize::MAX,
@@ -218,7 +252,17 @@ impl CompiledEngineNet {
                             let bi = 1u64 << (bit_idx & 63);
                             ft.inhib_words[wi] |= bi;
                         }
-                        LayoutPos::OneSafe { .. } => {}
+                        LayoutPos::OneSafe { .. } if weight == 0 => {
+                            // `M[p] < 0` is unsatisfiable.
+                            ft.multi_inhib.push(MultiArcOp {
+                                slot: usize::MAX,
+                                weight: 0,
+                                cap: Some(1),
+                            });
+                        }
+                        LayoutPos::OneSafe { .. } => {
+                            // On a 1-safe place (`M[p] <= 1`), `M[p] < w` holds for all `w >= 2`.
+                        }
                         LayoutPos::Multi { slot_idx } => {
                             ft.multi_inhib.push(MultiArcOp {
                                 slot: slot_idx,
@@ -244,8 +288,19 @@ impl CompiledEngineNet {
                 }
             }
 
-            // If an arc is both Input and Output on the same 1-safe place, clr_words clears then set_words sets.
-            let _ = out_1safe_places;
+            // Route 1-safe outputs: weight == 1 uses the fast word bitmask `set_words`,
+            // while weight >= 2 goes to `onesafe_heavy_out` so Phase 3 always records exact
+            // `(pre_tokens, added = total_w, capacity = 1)` overflow events.
+            for (bit_idx, total_w) in onesafe_out_weights {
+                if total_w == 1 {
+                    let wi = bit_idx >> 6;
+                    let bi = 1u64 << (bit_idx & 63);
+                    ft.set_words[wi] |= bi;
+                } else {
+                    ft.onesafe_heavy_out.push((bit_idx, total_w));
+                }
+            }
+
             transitions.push(ft);
         }
 
@@ -267,6 +322,7 @@ impl CompiledEngineNet {
         }
     }
 
+    /// Returns `true` iff transition `tid` is enabled at marking `m`.
     #[inline]
     pub fn is_enabled(&self, m: &CompactMarking, tid: TransId) -> bool {
         let ft = &self.transitions[tid.index()];
@@ -293,13 +349,14 @@ impl CompiledEngineNet {
             }
         }
         for op in &ft.multi_inhib {
-            if m.counts[op.slot] >= op.weight {
+            if op.slot == usize::MAX || m.counts[op.slot] >= op.weight {
                 return false;
             }
         }
         true
     }
 
+    /// Scans all transitions and returns those enabled at marking `m`.
     pub fn enabled_all(&self, m: &CompactMarking) -> Vec<TransId> {
         let mut out = Vec::new();
         for idx in 0..self.transitions.len() {
@@ -311,8 +368,8 @@ impl CompiledEngineNet {
         out
     }
 
-    /// Incrementally update `enabled_bs` after firing `fired` from a marking whose
-    /// enabled bitset was `prev_bs` into `next_marking`.
+    /// Incrementally updates `enabled_bs` after firing `fired` from a marking whose
+    /// enabled bitset was `prev_bs` into `next_marking`, re-evaluating only `watchers[fired]`.
     pub fn update_enabled_bitset(
         &self,
         prev_bs: &FixedBitSet,
@@ -326,6 +383,7 @@ impl CompiledEngineNet {
         bs
     }
 
+    /// Fires enabled transition `tid` from `m` without recording overflow diagnostics.
     #[inline]
     pub fn fire_enabled(&self, m: &CompactMarking, tid: TransId) -> CompactMarking {
         self.fire_enabled_checked(m, 0, tid, None)
@@ -379,7 +437,7 @@ impl CompiledEngineNet {
                 next.set_tokens(&self.layout, b.dst, next_val);
             }
         }
-        // 3. Produce outputs (clamped to place capacity, recording contact/overflow if requested).
+        // 3a. Produce 1-safe outputs with weight == 1 (overflows iff pre_tokens == 1).
         for i in 0..self.layout.num_words {
             let overlap = next.bits[i] & ft.set_words[i];
             if overlap != 0
@@ -402,6 +460,24 @@ impl CompiledEngineNet {
             }
             next.bits[i] |= ft.set_words[i];
         }
+        // 3b. Produce 1-safe outputs with total weight >= 2 (always overflows capacity == 1).
+        for &(bit_idx, weight) in &ft.onesafe_heavy_out {
+            let wi = bit_idx >> 6;
+            let bi = 1u64 << (bit_idx & 63);
+            let pre = u16::from((next.bits[wi] & bi) != 0);
+            if let Some(sink) = overflow_sink.as_deref_mut() {
+                sink.push(CapacityOverflowEvent {
+                    state: src_state,
+                    trans: tid,
+                    place: self.layout.one_safe_places[bit_idx],
+                    pre_tokens: pre,
+                    added: weight,
+                    capacity: 1,
+                });
+            }
+            next.bits[wi] |= bi;
+        }
+        // 3c. Produce multi-token outputs (clamped to place capacity if finite).
         for op in &ft.multi_out {
             let pre = next.counts[op.slot];
             let sum = pre.saturating_add(op.weight);
@@ -428,6 +504,10 @@ impl CompiledEngineNet {
     }
 }
 
+/// Explores the reachable state space of `net` under `config` and builds a [`CsrStateGraph`].
+///
+/// Dispatches to the lock-free parallel explorer when `threads > 1`, POR is `Off`, and
+/// `fail_fast_deadlock` is disabled; otherwise uses the sequential engine.
 pub fn explore(
     net: &CompiledNet,
     config: &ExploreConfig,
@@ -456,7 +536,6 @@ fn explore_sequential(
 
     let mut states: Vec<CompactMarking> = Vec::new();
     let mut edges: Vec<(u32, u32, TransId)> = Vec::new();
-    let mut bfs_parent: Vec<Option<(u32, TransId)>> = Vec::new();
     let mut blocked_states: Vec<u32> = Vec::new();
     let mut truncated_states: Vec<u32> = Vec::new();
     let mut capacity_overflows: Vec<CapacityOverflowEvent> = Vec::new();
@@ -474,7 +553,6 @@ fn explore_sequential(
 
     seen.insert(initial.clone(), 0);
     states.push(initial);
-    bfs_parent.push(None);
 
     let mut queue: VecDeque<(u32, FixedBitSet)> = VecDeque::from([(0u32, init_bs)]);
     let mut sleep_sets: HashMap<u32, HashSet<TransId>, FixedState> =
@@ -497,6 +575,14 @@ fn explore_sequential(
             if config.fail_fast_deadlock {
                 states[src_idx as usize].unpack_into(&engine.layout, &mut unpack_buf);
                 if net.is_deadlock_marking(&unpack_buf) {
+                    // Any states still queued have not been expanded; mark them as truncated
+                    // frontiers so downstream checkers do not treat the partial graph as complete.
+                    if !queue.is_empty() {
+                        truncated = true;
+                        for (pending_idx, _) in queue.drain(..) {
+                            truncated_states.push(pending_idx);
+                        }
+                    }
                     break;
                 }
             }
@@ -531,7 +617,6 @@ fn explore_sequential(
                     let next_bs = engine.update_enabled_bitset(&enabled_bs, tid, &next_m);
                     seen.insert(next_m.clone(), id);
                     states.push(next_m);
-                    bfs_parent.push(Some((src_idx, tid)));
                     queue.push_back((id, next_bs));
                     id
                 };
@@ -621,7 +706,6 @@ fn explore_sequential(
                     let id = states.len() as u32;
                     seen.insert(next_m.clone(), id);
                     states.push(next_m);
-                    bfs_parent.push(Some((src_idx, tid)));
                     if use_sleep_sets {
                         sleep_sets.insert(id, next_sleep);
                     }
@@ -643,7 +727,7 @@ fn explore_sequential(
         engine.layout,
         states,
         edges,
-        bfs_parent,
+        Vec::new(),
         blocked_states,
         truncated_states,
         capacity_overflows,
@@ -653,11 +737,25 @@ fn explore_sequential(
 }
 
 /// Lock-free parallel reachability using `papaya::HashMap` + `crossbeam_deque` work stealing.
+///
+/// When `config.state_limit` is finite, a single packed `AtomicU64` (`state_budget`) tracks
+/// `(reserved: u32, in_flight: u32)` in its low/high halves:
+/// - Reserving a slot atomically increments both `reserved` and `in_flight` while
+///   `reserved < limit`.
+/// - Completing `try_insert` decrements `in_flight` (on `Ok`, committing the slot) or both
+///   `in_flight` and `reserved` (on `Err`, returning the duplicate slot).
+/// - If a worker sees `reserved >= limit`, it re-checks `seen` and waits while `in_flight > 0`;
+///   once `in_flight == 0`, the Acquire load happens-after every committed `try_insert` and the
+///   state set in `seen` is frozen, guaranteeing zero dropped edges to discovered states and
+///   zero spurious truncation below `state_limit`.
 fn explore_parallel(
     net: &CompiledNet,
     config: &ExploreConfig,
     extra_visible: &[TransId],
 ) -> CsrStateGraph {
+    const INFLIGHT_ONE: u64 = 1u64 << 32;
+    const RESERVED_MASK: u64 = 0xFFFF_FFFF;
+
     let start = Instant::now();
     let engine = CompiledEngineNet::compile(net, extra_visible);
     let initial = CompactMarking::initial(net, &engine.layout);
@@ -665,10 +763,13 @@ fn explore_parallel(
     let seen: papaya::HashMap<CompactMarking, u32, FixedState> =
         papaya::HashMap::with_hasher(FixedState::default());
     let next_id = AtomicU32::new(1);
-    let inserted_count = AtomicUsize::new(1);
+    let state_budget = AtomicU64::new(1); // reserved = 1 (initial state), in_flight = 0
     let active_tasks = AtomicU32::new(1);
     let truncated = AtomicBool::new(false);
-    let limit = config.state_limit.unwrap_or(usize::MAX);
+    let has_limit = config.state_limit.is_some();
+    let limit_u32 = config
+        .state_limit
+        .map_or(u32::MAX, |l| l.min(u32::MAX as usize) as u32);
 
     {
         let guard = seen.pin();
@@ -686,7 +787,6 @@ fn explore_parallel(
     struct ThreadOut {
         local_states: Vec<(u32, CompactMarking)>,
         local_edges: Vec<(u32, u32, TransId)>,
-        local_parents: Vec<(u32, (u32, TransId))>,
         local_blocked: Vec<u32>,
         local_truncated: Vec<u32>,
         local_overflows: Vec<CapacityOverflowEvent>,
@@ -700,7 +800,7 @@ fn explore_parallel(
             let seen = &seen;
             let engine = &engine;
             let next_id = &next_id;
-            let inserted_count = &inserted_count;
+            let state_budget = &state_budget;
             let active_tasks = &active_tasks;
             let truncated = &truncated;
 
@@ -708,7 +808,6 @@ fn explore_parallel(
                 let mut out = ThreadOut {
                     local_states: Vec::new(),
                     local_edges: Vec::new(),
-                    local_parents: Vec::new(),
                     local_blocked: Vec::new(),
                     local_truncated: Vec::new(),
                     local_overflows: Vec::new(),
@@ -717,16 +816,18 @@ fn explore_parallel(
                     HashSet::with_hasher(FixedState::default());
                 let mut step_ov: Vec<CapacityOverflowEvent> = Vec::new();
                 loop {
+                    // Pop from local deque, else steal from global injector or ALL peer stealers
+                    // (`Steal::from_iter` via `.collect::<Steal<_>>()` short-circuits on Success
+                    // and probes every remaining peer when an earlier peer returns Empty).
                     let task = worker.pop().or_else(|| {
                         std::iter::repeat_with(|| {
                             injector.steal_batch_and_pop(&worker).or_else(|| {
-                                stealers
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| *i != tid_idx)
-                                    .map(|(_, s)| s.steal())
-                                    .find(|res| !res.is_retry())
-                                    .unwrap_or(Steal::Retry)
+                                (1..num_threads)
+                                    .map(|offset| {
+                                        stealers[(tid_idx + offset) % num_threads]
+                                            .steal_batch_and_pop(&worker)
+                                    })
+                                    .collect::<Steal<_>>()
                             })
                         })
                         .find(|r| !r.is_retry())
@@ -763,41 +864,86 @@ fn explore_parallel(
                                 out.local_edges.push((src_idx, dst_idx, tr));
                                 continue;
                             }
+
+                            if !has_limit {
+                                let candidate_id = next_id.fetch_add(1, Ordering::AcqRel);
+                                match guard.try_insert(next_m.clone(), candidate_id) {
+                                    Ok(_) => {
+                                        out.local_states.push((candidate_id, next_m.clone()));
+                                        out.local_edges.push((src_idx, candidate_id, tr));
+                                        active_tasks.fetch_add(1, Ordering::AcqRel);
+                                        worker.push((candidate_id, next_m));
+                                    }
+                                    Err(err) => {
+                                        out.local_edges.push((src_idx, *err.current, tr));
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let mut spins = 0u32;
+                            let mut resolved = false;
                             let mut reserved = false;
                             loop {
-                                let cur = inserted_count.load(Ordering::Acquire);
-                                if cur >= limit {
+                                let cur = state_budget.load(Ordering::Acquire);
+                                let cur_reserved = (cur & RESERVED_MASK) as u32;
+                                let cur_inflight = (cur >> 32) as u32;
+                                if cur_reserved < limit_u32 {
+                                    let next_val = cur + 1 + INFLIGHT_ONE;
+                                    if state_budget
+                                        .compare_exchange_weak(
+                                            cur,
+                                            next_val,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        reserved = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                // Re-check `seen` after the Acquire load: when `cur_inflight == 0`,
+                                // every committed `try_insert` happens-before this lookup and the
+                                // state set in `seen` is permanently frozen.
+                                if let Some(&dst_idx) = guard.get(&next_m) {
+                                    out.local_edges.push((src_idx, dst_idx, tr));
+                                    resolved = true;
                                     break;
                                 }
-                                if inserted_count
-                                    .compare_exchange_weak(
-                                        cur,
-                                        cur + 1,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    reserved = true;
-                                    break;
+                                if cur_inflight > 0 {
+                                    spins = spins.wrapping_add(1);
+                                    if spins < 32 {
+                                        std::hint::spin_loop();
+                                    } else {
+                                        std::thread::yield_now();
+                                    }
+                                    continue;
                                 }
+                                break;
+                            }
+
+                            if resolved {
+                                continue;
                             }
                             if !reserved {
                                 truncated.store(true, Ordering::Relaxed);
                                 out.local_truncated.push(src_idx);
                                 continue;
                             }
+
                             let candidate_id = next_id.fetch_add(1, Ordering::AcqRel);
                             match guard.try_insert(next_m.clone(), candidate_id) {
                                 Ok(_) => {
+                                    state_budget.fetch_sub(INFLIGHT_ONE, Ordering::AcqRel);
                                     out.local_states.push((candidate_id, next_m.clone()));
-                                    out.local_parents.push((candidate_id, (src_idx, tr)));
                                     out.local_edges.push((src_idx, candidate_id, tr));
                                     active_tasks.fetch_add(1, Ordering::AcqRel);
                                     worker.push((candidate_id, next_m));
                                 }
                                 Err(err) => {
-                                    inserted_count.fetch_sub(1, Ordering::AcqRel);
+                                    state_budget.fetch_sub(INFLIGHT_ONE | 1, Ordering::AcqRel);
                                     out.local_edges.push((src_idx, *err.current, tr));
                                 }
                             }
@@ -811,18 +957,17 @@ fn explore_parallel(
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    // Assemble dense state IDs (note: contended try_insert races may leave unused candidate_id holes,
+    // Assemble dense state IDs (contended `try_insert` races may leave unused candidate_id holes,
     // so remap sparse IDs to dense [0..states.len())).
-    let mut sparse_pairs: Vec<(u32, CompactMarking)> = vec![(0, CompactMarking::initial(net, &engine.layout))];
+    let mut sparse_pairs: Vec<(u32, CompactMarking)> =
+        vec![(0, CompactMarking::initial(net, &engine.layout))];
     let mut raw_edges = Vec::new();
-    let mut sparse_parents = Vec::new();
     let mut raw_blocked = Vec::new();
     let mut raw_truncated = Vec::new();
     let mut raw_overflows = Vec::new();
     for t_out in thread_outs {
         sparse_pairs.extend(t_out.local_states);
         raw_edges.extend(t_out.local_edges);
-        sparse_parents.extend(t_out.local_parents);
         raw_blocked.extend(t_out.local_blocked);
         raw_truncated.extend(t_out.local_truncated);
         raw_overflows.extend(t_out.local_overflows);
@@ -845,15 +990,6 @@ fn explore_parallel(
             (ds != u32::MAX && dd != u32::MAX).then_some((ds, dd, t))
         })
         .collect();
-
-    let mut bfs_parent = vec![None; states.len()];
-    for (child, (par, t)) in sparse_parents {
-        if let (Some(&dc), Some(&dp)) = (remap.get(child as usize), remap.get(par as usize)) {
-            if dc != u32::MAX && dp != u32::MAX {
-                bfs_parent[dc as usize] = Some((dp, t));
-            }
-        }
-    }
 
     let blocked_states = raw_blocked
         .into_iter()
@@ -881,7 +1017,7 @@ fn explore_parallel(
         engine.layout,
         states,
         edges,
-        bfs_parent,
+        Vec::new(),
         blocked_states,
         truncated_states,
         capacity_overflows,

@@ -1,3 +1,22 @@
+//! Parametric trace-automaton detectors for atomicity and message-passing hazards (`PN020`).
+//!
+//! # Detected Patterns (SC-Interleaving Trace DFAs)
+//! - **AV1 (`Read -> Intruder Write -> Write`)**: Check-then-act / lost-update pattern.
+//! - **AV2 (`Write -> Intruder Write -> Read`)**: Stale read after own write.
+//! - **AV3 (`Read -> Intruder Write -> Read`)**: Non-repeatable read.
+//! - **AsyncAwaitAV**: Victim atomic access interrupted across `.await` / timer suspension
+//!   by an intruder atomic write.
+//! - **WeakMP**: Message-passing ordering hazard on SC traces where a producer writes `data`
+//!   and sets `flag` and a consumer observes `flag` and reads `data` without a Release-Acquire
+//!   or happens-before synchronization pair (Mutex, RwLock, Channel, Notify, Barrier, Spawn/Join).
+//!
+//! # Soundness & Precision Notes
+//! - `SemanticAction::AtomicRmw` is classified as [`EvKind::Rmw`], satisfying both Read and
+//!   Write access roles (`is_read()` and `is_write()`).
+//! - In read-initiated patterns (`AV1`, `AV3`), if the victim completes its own `Store`/`Rmw`
+//!   at stage 1 before any intruder writes, stage 1 resets back to stage 0 so completed atomic
+//!   pairs never falsely pair with a later unrelated operation.
+
 use std::collections::VecDeque;
 
 use pn_ir::{ExecUnitId, ResourceId, SemanticAction, SourceAnchorId, TransId};
@@ -63,6 +82,36 @@ pub struct AtomicityWitness {
 enum EvKind {
     Load,
     Store,
+    /// Atomic read-modify-write (`fetch_add`, `swap`, `compare_exchange`): acts as both Read and Write.
+    Rmw,
+}
+
+impl EvKind {
+    #[inline]
+    fn is_read(self) -> bool {
+        matches!(self, Self::Load | Self::Rmw)
+    }
+
+    #[inline]
+    fn is_write(self) -> bool {
+        matches!(self, Self::Store | Self::Rmw)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessReq {
+    Read,
+    Write,
+}
+
+impl AccessReq {
+    #[inline]
+    fn matches(self, kind: EvKind) -> bool {
+        match self {
+            Self::Read => kind.is_read(),
+            Self::Write => kind.is_write(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,11 +129,15 @@ fn extract_atomic_event(net: &pn_ir::CompiledNet, tid: TransId) -> Option<TransE
             res,
             kind: EvKind::Load,
         }),
-        SemanticAction::AtomicStore { unit, res, .. }
-        | SemanticAction::AtomicRmw { unit, res, .. } => Some(TransEvent {
+        SemanticAction::AtomicStore { unit, res, .. } => Some(TransEvent {
             unit,
             res,
             kind: EvKind::Store,
+        }),
+        SemanticAction::AtomicRmw { unit, res, .. } => Some(TransEvent {
+            unit,
+            res,
+            kind: EvKind::Rmw,
         }),
         _ => None,
     }
@@ -180,9 +233,9 @@ fn run_dfa_for_pattern(
     num_states: usize,
 ) -> Option<AtomicityWitness> {
     let (want1, want3) = match pattern {
-        AtomicityPattern::Av1LoadStoreStore => (EvKind::Load, EvKind::Store),
-        AtomicityPattern::Av2StoreStoreLoad => (EvKind::Store, EvKind::Load),
-        AtomicityPattern::Av3LoadStoreLoad => (EvKind::Load, EvKind::Load),
+        AtomicityPattern::Av1LoadStoreStore => (AccessReq::Read, AccessReq::Write),
+        AtomicityPattern::Av2StoreStoreLoad => (AccessReq::Write, AccessReq::Read),
+        AtomicityPattern::Av3LoadStoreLoad => (AccessReq::Read, AccessReq::Read),
         AtomicityPattern::AsyncAwaitInterruption
         | AtomicityPattern::WeakMemoryMessagePassing => unreachable!(),
     };
@@ -208,13 +261,19 @@ fn run_dfa_for_pattern(
                 && ev.res == res
             {
                 match stage {
-                    0 if ev.unit == victim && ev.kind == want1 => {
+                    0 if ev.unit == victim && want1.matches(ev.kind) => {
                         next_stage = 1;
                     }
-                    1 if ev.unit != victim && ev.kind == EvKind::Store => {
+                    1 if ev.unit != victim && ev.kind.is_write() => {
                         next_stage = 2;
                     }
-                    2 if ev.unit == victim && ev.kind == want3 => {
+                    // If the victim completes its own Store/Rmw before any intruder runs,
+                    // reset stage 1 back to stage 0 for read-initiated patterns (AV1/AV3)
+                    // so completed operations never falsely pair with a later access.
+                    1 if ev.unit == victim && ev.kind.is_write() && want1 == AccessReq::Read => {
+                        next_stage = 0;
+                    }
+                    2 if ev.unit == victim && want3.matches(ev.kind) => {
                         // Accepting transition to stage 3! Reconstruct full trace.
                         let mut steps = reconstruct_steps(pid, &parent, &via_trans, 3);
                         steps.push(TraceStep {
@@ -317,7 +376,7 @@ fn run_async_await_av_dfa(
                     if let Some(ev) = events[tid.index()]
                         && ev.res == res
                         && ev.unit != victim
-                        && ev.kind == EvKind::Store
+                        && ev.kind.is_write()
                     {
                         next_stage = 3;
                     }
@@ -346,7 +405,7 @@ fn run_async_await_av_dfa(
                                 } else if saw_suspend
                                     && op2.is_none()
                                     && ev.unit != victim
-                                    && ev.kind == EvKind::Store
+                                    && ev.kind.is_write()
                                 {
                                     op2 = Some(st.trans);
                                 }
@@ -423,22 +482,32 @@ fn extract_matched_ops(
     events: &[Option<TransEvent>],
     res: ResourceId,
     victim: ExecUnitId,
-    want1: EvKind,
+    want1: AccessReq,
 ) -> (Option<TransId>, Option<TransId>) {
+    let mut stage = 0u8;
     let mut op1 = None;
     let mut op2 = None;
     for st in steps {
         if let Some(ev) = events[st.trans.index()]
             && ev.res == res
         {
-            if op1.is_none() && ev.unit == victim && ev.kind == want1 {
-                op1 = Some(st.trans);
-            } else if op1.is_some()
-                && op2.is_none()
-                && ev.unit != victim
-                && ev.kind == EvKind::Store
-            {
-                op2 = Some(st.trans);
+            match stage {
+                0 if ev.unit == victim && want1.matches(ev.kind) => {
+                    op1 = Some(st.trans);
+                    stage = 1;
+                }
+                1 if ev.unit != victim && ev.kind.is_write() => {
+                    op2 = Some(st.trans);
+                    stage = 2;
+                }
+                1 if ev.unit == victim && ev.kind.is_write() && want1 == AccessReq::Read => {
+                    op1 = None;
+                    stage = 0;
+                }
+                1 if ev.unit == victim && ev.kind.is_write() && want1 == AccessReq::Write => {
+                    op1 = Some(st.trans);
+                }
+                _ => {}
             }
         }
     }
@@ -1440,5 +1509,91 @@ mod tests {
         );
         assert_eq!(av2.op2_trans, t_intruder);
         assert_eq!(av2.op3_trans, t_final_load);
+    }
+
+    #[test]
+    fn atomic_rmw_acts_as_both_read_and_write_and_stage1_resets_on_victim_completion() {
+        let mut db = DiagnosticDb::new();
+        let s0 = db.intern("victim");
+        let s1 = db.intern("intruder");
+        let u0 = db.add_exec_unit(pn_ir::ExecUnitKind::MainThread, "victim".into(), s0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(pn_ir::ExecUnitKind::OsThread, "intruder".into(), s1, SourceAnchorId::NONE);
+        let res = db.add_resource("X".into(), None, ResourceKind::AtomicCell { default_ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE, 0, 0);
+
+        // 1. Victim Store -> Intruder Rmw -> Victim Rmw must detect AV2 (Rmw acts as Read for op3 & Write for op2)!
+        let mut b1 = NetBuilder::new();
+        let p0 = b1.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b1.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = b1.add_place("p2".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let q0 = b1.add_place("q0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let q1 = b1.add_place("q1".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t_v_store = b1.add_transition("v_store".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b1.add_input(p0, t_v_store, 1);
+        b1.add_output(t_v_store, p1, 1);
+
+        let t_v_rmw = b1.add_transition("v_rmw".into(), Some(u0), SemanticAction::AtomicRmw { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b1.add_input(p1, t_v_rmw, 1);
+        b1.add_output(t_v_rmw, p2, 1);
+
+        let t_i_rmw = b1.add_transition("i_rmw".into(), Some(u1), SemanticAction::AtomicRmw { unit: u1, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b1.add_input(q0, t_i_rmw, 1);
+        b1.add_output(t_i_rmw, q1, 1);
+
+        let net1 = b1.build();
+        let g1 = explore(&net1, &ExploreConfig::default(), &[]);
+        let ctx1 = EvalContext::new(&net1, &db, &g1);
+        let found1 = find_atomicity_violations(&ctx1);
+        assert!(
+            found1.iter().any(|w| {
+                w.pattern == AtomicityPattern::Av2StoreStoreLoad
+                    && w.op1_trans == t_v_store
+                    && w.op2_trans == t_i_rmw
+                    && w.op3_trans == t_v_rmw
+            }),
+            "AtomicRmw must serve as Read (op3) and Write (op2) in AV2: {found1:?}"
+        );
+
+        // 2. Victim completes Load -> Store BEFORE intruder is released, then intruder stores,
+        //    then victim does a standalone Store (no second Load): stage 1 reset must prevent false AV1!
+        let mut b2 = NetBuilder::new();
+        let v0 = b2.add_place("v0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let v1 = b2.add_place("v1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let v2 = b2.add_place("v2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let v_end = b2.add_place("v_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let i0 = b2.add_place("i0".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let i_done = b2.add_place("i_done".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let i_end = b2.add_place("i_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t_load = b2.add_transition("v_load".into(), Some(u0), SemanticAction::AtomicLoad { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b2.add_input(v0, t_load, 1);
+        b2.add_output(t_load, v1, 1);
+
+        // Victim finishes its Store1 and only THEN enables intruder!
+        let t_store1 = b2.add_transition("v_store1".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b2.add_input(v1, t_store1, 1);
+        b2.add_output(t_store1, v2, 1);
+        b2.add_output(t_store1, i0, 1);
+
+        let t_int = b2.add_transition("i_store".into(), Some(u1), SemanticAction::AtomicStore { unit: u1, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b2.add_input(i0, t_int, 1);
+        b2.add_output(t_int, i_done, 1);
+        b2.add_output(t_int, i_end, 1);
+
+        let t_store2 = b2.add_transition("v_store2".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        b2.add_input(v2, t_store2, 1);
+        b2.add_input(i_done, t_store2, 1);
+        b2.add_output(t_store2, v_end, 1);
+
+        let net2 = b2.build();
+        let g2 = explore(&net2, &ExploreConfig::default(), &[]);
+        let ctx2 = EvalContext::new(&net2, &db, &g2);
+        let found2 = find_atomicity_violations(&ctx2);
+        assert!(
+            !found2
+                .iter()
+                .any(|w| w.pattern == AtomicityPattern::Av1LoadStoreStore),
+            "stage 1 must reset when victim completes Store before intruder runs; false AV1: {found2:?}"
+        );
     }
 }

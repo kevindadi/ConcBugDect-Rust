@@ -135,7 +135,7 @@ fn assert_sarif_rule_basis(label: &str, report_dir: &Path, rule: &str, expected_
     }
 }
 
-fn rustc_sysroot_bin() -> PathBuf {
+fn rustc_sysroot_lib_dir() -> PathBuf {
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
@@ -146,15 +146,29 @@ fn rustc_sysroot_bin() -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    PathBuf::from(sysroot).join("bin")
+    let sub = if cfg!(windows) { "bin" } else { "lib" };
+    PathBuf::from(sysroot).join(sub)
 }
 
-fn augmented_path() -> std::ffi::OsString {
-    let bin = rustc_sysroot_bin();
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&existing));
-    std::env::join_paths(paths).expect("failed to join PATH entries")
+/// Returns the platform-appropriate dynamic library search environment variable and
+/// value with the active `rustc` sysroot library directory prepended (`PATH` on Windows,
+/// `DYLD_LIBRARY_PATH` on macOS, `LD_LIBRARY_PATH` on Linux/Unix).
+fn dynamic_lib_env() -> (&'static str, std::ffi::OsString) {
+    let lib_dir = rustc_sysroot_lib_dir();
+    let var = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let existing = std::env::var_os(var).unwrap_or_default();
+    let mut paths = vec![lib_dir];
+    if !existing.is_empty() {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(paths).expect("failed to join dynamic library path entries");
+    (var, joined)
 }
 
 fn to_forward_slashes(p: &Path) -> String {
@@ -176,7 +190,7 @@ fn run_bench_case(
     pn_bin: &Path,
     shared_target: &Path,
     out_root: &Path,
-    path_env: &std::ffi::OsStr,
+    lib_env: &(&str, std::ffi::OsString),
     rel_dir: &str,
     pkg_name: &str,
     label: &str,
@@ -194,7 +208,7 @@ fn run_bench_case(
         .args(["clean", "-p", pkg_name, "--manifest-path"])
         .arg(&manifest)
         .env("CARGO_TARGET_DIR", shared_target)
-        .env("PATH", path_env)
+        .env(lib_env.0, &lib_env.1)
         .output()
         .expect("failed to run `cargo clean`");
     if !clean_status.status.success() {
@@ -226,7 +240,7 @@ fn run_bench_case(
         .env("CARGO_TARGET_DIR", shared_target)
         .env("RUSTC_WRAPPER", pn_bin)
         .env("PN_FLAGS", &flags)
-        .env("PATH", path_env)
+        .env(lib_env.0, &lib_env.1)
         .output()
         .expect("failed to spawn `cargo build` under pn wrapper");
 
@@ -274,10 +288,13 @@ fn run_bench_case(
 fn end_to_end_regression_suite() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
-    let path_env = augmented_path();
+    let path_env = dynamic_lib_env();
 
     let shared_target = std::env::temp_dir().join("conc_bug_dect_regression_target");
-    let out_root = std::env::temp_dir().join("conc_bug_dect_regression_out");
+    let out_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_regression_out_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&out_root);
     std::fs::create_dir_all(&shared_target).expect("failed to create shared target dir");
     std::fs::create_dir_all(&out_root).expect("failed to create output root dir");
@@ -976,12 +993,54 @@ fn end_to_end_regression_suite() {
         "summary.json should include `p_invariants`"
     );
 
+    let spec_report_path = spec_intra.report_dir.join("spec_report.txt");
+    let spec_report_txt = std::fs::read_to_string(&spec_report_path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {}", spec_report_path.display(), e));
+    assert!(
+        spec_report_txt.contains("Result: BUG FOUND") && spec_report_txt.contains("PN050"),
+        "spec_report.txt must report PN050 violation:\n{spec_report_txt}"
+    );
+
     let slice_path = spec_intra.report_dir.join("incident_1_slice.dot");
     let slice_raw = std::fs::read_to_string(&slice_path)
         .unwrap_or_else(|e| panic!("failed to read `{}`: {}", slice_path.display(), e));
     assert!(
         slice_raw.contains("digraph"),
         "incident_1_slice.dot should be a DOT digraph"
+    );
+    assert!(
+        !slice_raw.contains("\\\\n[init="),
+        "incident_1_slice.dot must not double-escape \\n in initial-token place labels:\n{slice_raw}"
+    );
+
+    // CTL custom specification (whose finding carries trace steps rather than direct spans)
+    // must populate SARIF `locations` via trace-step anchor fallback.
+    let spec_ctl = run_bench_case(
+        &repo_root,
+        &pn_bin,
+        &shared_target,
+        &out_root,
+        &path_env,
+        "bench/deadlock/intra",
+        "intra",
+        "intra-ctl-spec",
+        "check",
+        "--spec 'CTL: AG(!deadlocked)'",
+    );
+    assert!(
+        spec_ctl.bug_count > 0,
+        "expected CTL spec violation on `intra` for `CTL: AG(!deadlocked)`, got 0"
+    );
+    let ctl_sarif_raw = std::fs::read_to_string(spec_ctl.report_dir.join("report.sarif"))
+        .expect("read CTL report.sarif");
+    let ctl_sarif: serde_json::Value =
+        serde_json::from_str(&ctl_sarif_raw).expect("valid CTL report.sarif");
+    let ctl_locs = ctl_sarif["runs"][0]["results"][0]["locations"]
+        .as_array()
+        .expect("CTL PN050 finding must populate SARIF locations via trace fallback");
+    assert!(
+        !ctl_locs.is_empty(),
+        "CTL PN050 SARIF locations must be non-empty"
     );
 
     let spec_ok = run_bench_case(
@@ -1093,10 +1152,16 @@ fn end_to_end_regression_suite() {
 #[test]
 fn entry_fn_required_negative_and_example_suite() {
     let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
-    let path_env = augmented_path();
+    let path_env = dynamic_lib_env();
     let shared_target = std::env::temp_dir().join("conc_bug_dect_entry_gate_target");
-    let src_root = std::env::temp_dir().join("conc_bug_dect_entry_gate_src");
-    let out_root = std::env::temp_dir().join("conc_bug_dect_entry_gate_out");
+    let src_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_entry_gate_src_{}",
+        std::process::id()
+    ));
+    let out_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_entry_gate_out_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
     std::fs::create_dir_all(&shared_target).expect("create shared target dir");
@@ -1186,6 +1251,12 @@ fn main() {
     .expect("write examples/demo_deadlock.rs");
 
     // 1. Standalone library crate (no `fn main()`) MUST be skipped cleanly with no report.
+    let _ = Command::new("cargo")
+        .args(["clean", "-p", "entry-gate-lib", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env(path_env.0, &path_env.1)
+        .output();
     let lib_out = out_root.join("lib-only");
     std::fs::create_dir_all(&lib_out).expect("create lib_out");
     let lib_flags = format!(
@@ -1198,7 +1269,7 @@ fn main() {
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("RUSTC_WRAPPER", &pn_bin)
         .env("PN_FLAGS", &lib_flags)
-        .env("PATH", &path_env)
+        .env(path_env.0, &path_env.1)
         .output()
         .expect("run cargo build --lib under pn");
     assert!(
@@ -1224,7 +1295,7 @@ fn main() {
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("RUSTC_WRAPPER", &pn_bin)
         .env("PN_FLAGS", &test_flags)
-        .env("PATH", &path_env)
+        .env(path_env.0, &path_env.1)
         .output()
         .expect("run cargo test --no-run under pn");
     assert!(
@@ -1243,7 +1314,7 @@ fn main() {
         .args(["clean", "-p", "entry-gate-lib", "--manifest-path"])
         .arg(&manifest)
         .env("CARGO_TARGET_DIR", &shared_target)
-        .env("PATH", &path_env)
+        .env(path_env.0, &path_env.1)
         .output();
     let ex_out = out_root.join("example-bin");
     std::fs::create_dir_all(&ex_out).expect("create ex_out");
@@ -1257,7 +1328,7 @@ fn main() {
         .env("CARGO_TARGET_DIR", &shared_target)
         .env("RUSTC_WRAPPER", &pn_bin)
         .env("PN_FLAGS", &ex_flags)
-        .env("PATH", &path_env)
+        .env(path_env.0, &path_env.1)
         .output()
         .expect("run cargo build --example demo_deadlock under pn");
     assert!(
@@ -1295,10 +1366,18 @@ fn write_temp_crate(root: &Path, name: &str, deps: &str, main_rs: &str) -> PathB
 #[test]
 fn precision_negative_regression_suite() {
     let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
-    let path_env = augmented_path();
-    let shared_target = std::env::temp_dir().join("conc_bug_dect_regression_target");
-    let src_root = std::env::temp_dir().join("conc_bug_dect_precision_src");
-    let out_root = std::env::temp_dir().join("conc_bug_dect_precision_out");
+    let path_env = dynamic_lib_env();
+    // Dedicated target dir isolated from `end_to_end_regression_suite` so parallel test
+    // execution never collides on Cargo locks or cached crate fingerprints.
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_precision_target");
+    let src_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_precision_src_{}",
+        std::process::id()
+    ));
+    let out_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_precision_out_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
     std::fs::create_dir_all(&shared_target).expect("create shared target dir");
@@ -1440,6 +1519,12 @@ fn main() {
     for (name, deps, mode, src) in cases {
         let crate_dir = write_temp_crate(&src_root, name, deps, src);
         let manifest = crate_dir.join("Cargo.toml");
+        let _ = Command::new("cargo")
+            .args(["clean", "-p", name, "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .env(path_env.0, &path_env.1)
+            .output();
         let report_dir = out_root.join(name);
         std::fs::create_dir_all(&report_dir).expect("create report dir");
         let pn_flags = format!(
@@ -1452,7 +1537,7 @@ fn main() {
             .env("CARGO_TARGET_DIR", &shared_target)
             .env("RUSTC_WRAPPER", &pn_bin)
             .env("PN_FLAGS", &pn_flags)
-            .env("PATH", &path_env)
+            .env(path_env.0, &path_env.1)
             .output()
             .unwrap_or_else(|e| panic!("failed to run cargo build for {name}: {e}"));
         assert!(
@@ -1500,17 +1585,23 @@ fn main() {
 #[test]
 fn correctness_and_basis_e2e_regression_suite() {
     let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
-    let path_env = augmented_path();
+    let path_env = dynamic_lib_env();
     let shared_target = std::env::temp_dir().join("conc_bug_dect_correctness_target");
-    let src_root = std::env::temp_dir().join("conc_bug_dect_correctness_src");
-    let out_root = std::env::temp_dir().join("conc_bug_dect_correctness_out");
+    let src_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_correctness_src_{}",
+        std::process::id()
+    ));
+    let out_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_correctness_out_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
     std::fs::create_dir_all(&shared_target).expect("create shared target dir");
     std::fs::create_dir_all(&src_root).expect("create temp src root");
     std::fs::create_dir_all(&out_root).expect("create temp out root");
 
-    let cases: [(&str, &str, &str); 4] = [
+    let cases: [(&str, &str, &str); 5] = [
         (
             "raw-ptr-mut-ref-datarace-bug",
             "datarace",
@@ -1633,11 +1724,34 @@ fn main() {
 }
 "#,
         ),
+        (
+            "spin-livelock-soundness-bug",
+            "soundness",
+            r#"use std::sync::atomic::{AtomicBool, Ordering};
+
+fn main() {
+    let flag = AtomicBool::new(false);
+    if std::env::args().len() > 99 {
+        return;
+    }
+    loop {
+        let _ = flag.load(Ordering::Relaxed);
+        flag.store(false, Ordering::Relaxed);
+    }
+}
+"#,
+        ),
     ];
 
     for (name, mode, src) in cases {
         let crate_dir = write_temp_crate(&src_root, name, "", src);
         let manifest = crate_dir.join("Cargo.toml");
+        let _ = Command::new("cargo")
+            .args(["clean", "-p", name, "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .env(path_env.0, &path_env.1)
+            .output();
         let report_dir = out_root.join(name);
         std::fs::create_dir_all(&report_dir).expect("create report dir");
         let pn_flags = format!(
@@ -1650,7 +1764,7 @@ fn main() {
             .env("CARGO_TARGET_DIR", &shared_target)
             .env("RUSTC_WRAPPER", &pn_bin)
             .env("PN_FLAGS", &pn_flags)
-            .env("PATH", &path_env)
+            .env(path_env.0, &path_env.1)
             .output()
             .unwrap_or_else(|e| panic!("failed to run cargo build for {name}: {e}"));
         assert!(
@@ -1705,6 +1819,15 @@ fn main() {
                 );
                 assert!(summary["metrics"]["static_lint_findings_count"].as_u64().unwrap_or(0) >= 1);
                 assert_eq!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(99), 0);
+            }
+            "spin-livelock-soundness-bug" => {
+                let soundness_txt = std::fs::read_to_string(report_dir.join("soundness_report.txt"))
+                    .unwrap_or_else(|e| panic!("missing soundness_report.txt for `{name}`: {e}"));
+                assert!(
+                    soundness_txt.contains("Result: BUG FOUND") && soundness_txt.contains("PN007"),
+                    "soundness_report.txt must contain PN007 Livelock (not silently drop it as OK):\n{soundness_txt}"
+                );
+                assert_sarif_rules(name, &report_dir, &["PN007"], &[], &["src/main.rs"]);
             }
             _ => unreachable!(),
         }

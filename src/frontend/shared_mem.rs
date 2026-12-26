@@ -1,6 +1,17 @@
 //! Extensible frontend plugin registry for recognizing unsynchronized shared-memory
 //! accesses (`unsafe` raw-pointer dereferences/calls and cross-thread interior mutability)
 //! lowered into `CirStmtOp::SharedMemAccess` for `PN010` DataRace detection.
+//!
+//! # Key Invariants
+//! - [`RawPtrDerefRecognizer`] preserves post-deref access-path suffixes (including
+//!   nested dereferences such as `(**pp).field`) via `place_to_post_deref_alias_path`.
+//! - [`InteriorMutCallRecognizer`] and [`RawPtrCallRecognizer`] preserve full MIR
+//!   `Place` projections on call arguments and destinations (`place_to_alias_path`)
+//!   via [`SharedMemRecognizer::recognize_call_places`], so field-projected receivers
+//!   like `Cell::swap(&self.a, &self.b)` or `core::ptr::write(self.p, v)` retain
+//!   exact field disambiguation in PTA.
+//! - Custom plugins implementing only [`SharedMemRecognizer::recognize_call_path`]
+//!   remain supported via the default delegation in `recognize_call_places`.
 
 extern crate rustc_data_structures;
 extern crate rustc_hir;
@@ -15,7 +26,9 @@ use rustc_middle::ty::{GenericArgs, Instance, TyCtxt, TypingEnv};
 use rustc_span::Spanned;
 
 use crate::frontend::crate_scope::CrateExpansionPolicy;
-use crate::frontend::mir_utils::{place_to_post_deref_alias_path, rvalue_read_places};
+use crate::frontend::mir_utils::{
+    place_to_alias_path, place_to_post_deref_alias_path, rvalue_read_places,
+};
 
 /// A single recognized unsynchronized shared-memory access emitted by a [`SharedMemRecognizer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +76,22 @@ pub trait SharedMemRecognizer<'tcx> {
     ) {
     }
 
+    /// Path/arity matching hook preserving full projected [`AliasPath`] suffixes
+    /// for each argument and call destination. Defaults to delegating to
+    /// [`Self::recognize_call_path`] so lightweight custom plugins need not
+    /// handle projections directly.
+    fn recognize_call_places(
+        &self,
+        callee_def_path: &str,
+        arg_places: &[Option<(Local, AliasPath)>],
+        dest_place: (Local, AliasPath),
+        out: &mut Vec<SharedMemEvent>,
+    ) {
+        let arg_locals: Vec<Option<Local>> =
+            arg_places.iter().map(|p| p.map(|(l, _)| l)).collect();
+        self.recognize_call_path(callee_def_path, &arg_locals, dest_place.0, out);
+    }
+
     /// Full `TyCtxt`-aware matching hook for generic/substitution rules (e.g. `Rc::clone`).
     #[allow(clippy::too_many_arguments)]
     fn recognize_call_tcx(
@@ -73,6 +102,7 @@ pub trait SharedMemRecognizer<'tcx> {
         _callee_substs: Option<GenericArgs<'tcx>>,
         _args: &[Spanned<Operand<'tcx>>],
         _destination: &Place<'tcx>,
+        _dest_proj: AliasPath,
         _out: &mut Vec<SharedMemEvent>,
     ) {
     }
@@ -150,9 +180,22 @@ impl<'tcx> SharedMemRecognizerRegistry<'tcx> {
         arg_locals: &[Option<Local>],
         dest_local: Local,
     ) -> Vec<SharedMemEvent> {
+        let arg_places: Vec<Option<(Local, AliasPath)>> = arg_locals
+            .iter()
+            .map(|opt| opt.map(|l| (l, AliasPath::EMPTY)))
+            .collect();
+        self.recognize_call_places(callee_def_path, &arg_places, (dest_local, AliasPath::EMPTY))
+    }
+
+    pub fn recognize_call_places(
+        &self,
+        callee_def_path: &str,
+        arg_places: &[Option<(Local, AliasPath)>],
+        dest_place: (Local, AliasPath),
+    ) -> Vec<SharedMemEvent> {
         let mut out = Vec::new();
         for rec in &self.recognizers {
-            rec.recognize_call_path(callee_def_path, arg_locals, dest_local, &mut out);
+            rec.recognize_call_places(callee_def_path, arg_places, dest_place, &mut out);
         }
         out
     }
@@ -161,13 +204,44 @@ impl<'tcx> SharedMemRecognizerRegistry<'tcx> {
     pub fn recognize_call(
         &self,
         tcx: TyCtxt<'tcx>,
+        instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        body: &Body<'tcx>,
         callee_def_id: DefId,
         callee_def_path: &str,
         callee_substs: Option<GenericArgs<'tcx>>,
         args: &[Spanned<Operand<'tcx>>],
         destination: &Place<'tcx>,
+        const_usize_locals: &FxHashMap<Local, u32>,
+        expansion_policy: &CrateExpansionPolicy,
     ) -> Vec<SharedMemEvent> {
-        let arg_locals: Vec<Option<Local>> = args.iter().map(|a| a.node.place().map(|p| p.local)).collect();
+        let arg_places: Vec<Option<(Local, AliasPath)>> = args
+            .iter()
+            .map(|a| {
+                a.node.place().map(|p| {
+                    let proj = place_to_alias_path(
+                        tcx,
+                        body,
+                        instance,
+                        typing_env,
+                        &p,
+                        const_usize_locals,
+                        expansion_policy,
+                    );
+                    (p.local, proj)
+                })
+            })
+            .collect();
+        let dest_proj = place_to_alias_path(
+            tcx,
+            body,
+            instance,
+            typing_env,
+            destination,
+            const_usize_locals,
+            expansion_policy,
+        );
+        let dest_place = (destination.local, dest_proj);
         let mut out = Vec::new();
         for rec in &self.recognizers {
             rec.recognize_call_tcx(
@@ -177,9 +251,10 @@ impl<'tcx> SharedMemRecognizerRegistry<'tcx> {
                 callee_substs,
                 args,
                 destination,
+                dest_proj,
                 &mut out,
             );
-            rec.recognize_call_path(callee_def_path, &arg_locals, destination.local, &mut out);
+            rec.recognize_call_places(callee_def_path, &arg_places, dest_place, &mut out);
         }
         out
     }
@@ -300,11 +375,11 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
         "interior_mut_call"
     }
 
-    fn recognize_call_path(
+    fn recognize_call_places(
         &self,
         callee_def_path: &str,
-        arg_locals: &[Option<Local>],
-        _dest_local: Local,
+        arg_places: &[Option<(Local, AliasPath)>],
+        _dest_place: (Local, AliasPath),
         out: &mut Vec<SharedMemEvent>,
     ) {
         let method = callee_def_path.rsplit("::").next().unwrap_or("");
@@ -317,21 +392,21 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 _ => None,
             };
             if let Some(w) = is_write {
-                if let Some(Some(arg0)) = arg_locals.first().copied() {
+                if let Some(Some((arg0, proj0))) = arg_places.first().copied() {
                     out.push(SharedMemEvent {
                         local: arg0,
-                        proj: AliasPath::EMPTY,
+                        proj: proj0,
                         is_write: w,
                         track_as_shared_local: true,
                         ty_name: None,
                     });
                 }
                 if method == "swap"
-                    && let Some(Some(arg1)) = arg_locals.get(1).copied()
+                    && let Some(Some((arg1, proj1))) = arg_places.get(1).copied()
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
-                        proj: AliasPath::EMPTY,
+                        proj: proj1,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -350,21 +425,21 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
                 _ => None,
             };
             if let Some(w) = is_write {
-                if let Some(Some(arg0)) = arg_locals.first().copied() {
+                if let Some(Some((arg0, proj0))) = arg_places.first().copied() {
                     out.push(SharedMemEvent {
                         local: arg0,
-                        proj: AliasPath::EMPTY,
+                        proj: proj0,
                         is_write: w,
                         track_as_shared_local: true,
                         ty_name: None,
                     });
                 }
                 if method == "swap"
-                    && let Some(Some(arg1)) = arg_locals.get(1).copied()
+                    && let Some(Some((arg1, proj1))) = arg_places.get(1).copied()
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
-                        proj: AliasPath::EMPTY,
+                        proj: proj1,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -382,6 +457,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
         callee_substs: Option<GenericArgs<'tcx>>,
         _args: &[Spanned<Operand<'tcx>>],
         destination: &Place<'tcx>,
+        dest_proj: AliasPath,
         out: &mut Vec<SharedMemEvent>,
     ) {
         if let Some(substs) = callee_substs
@@ -389,7 +465,7 @@ impl<'tcx> SharedMemRecognizer<'tcx> for InteriorMutCallRecognizer {
         {
             out.push(SharedMemEvent {
                 local: destination.local,
-                proj: AliasPath::EMPTY,
+                proj: dest_proj,
                 is_write: true,
                 track_as_shared_local: true,
                 ty_name: None,
@@ -406,11 +482,11 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrCallRecognizer {
         "raw_ptr_call"
     }
 
-    fn recognize_call_path(
+    fn recognize_call_places(
         &self,
         callee_def_path: &str,
-        arg_locals: &[Option<Local>],
-        _dest_local: Local,
+        arg_places: &[Option<(Local, AliasPath)>],
+        _dest_place: (Local, AliasPath),
         out: &mut Vec<SharedMemEvent>,
     ) {
         let method = callee_def_path.rsplit("::").next().unwrap_or("");
@@ -425,21 +501,21 @@ impl<'tcx> SharedMemRecognizer<'tcx> for RawPtrCallRecognizer {
                 _ => None,
             };
             if let Some(w) = is_write
-                && let Some(Some(arg0)) = arg_locals.first().copied()
+                && let Some(Some((arg0, proj0))) = arg_places.first().copied()
             {
                 out.push(SharedMemEvent {
                     local: arg0,
-                    proj: AliasPath::EMPTY,
+                    proj: proj0,
                     is_write: w,
                     track_as_shared_local: true,
                     ty_name: None,
                 });
                 if method == "swap"
-                    && let Some(Some(arg1)) = arg_locals.get(1).copied()
+                    && let Some(Some((arg1, proj1))) = arg_places.get(1).copied()
                 {
                     out.push(SharedMemEvent {
                         local: arg1,
-                        proj: AliasPath::EMPTY,
+                        proj: proj1,
                         is_write: true,
                         track_as_shared_local: true,
                         ty_name: None,
@@ -515,5 +591,35 @@ mod tests {
         assert!(custom_ev[0].is_write);
         assert!(custom_ev[0].track_as_shared_local);
         assert_eq!(custom_ev[0].ty_name.as_deref(), Some("*mut u8"));
+    }
+
+    #[test]
+    fn recognize_call_places_preserves_distinct_field_projections_on_same_base_local() {
+        let reg = SharedMemRecognizerRegistry::builtin();
+        let l_self = Local::from_u32(1);
+        let l_dest = Local::from_u32(0);
+        let p0 = AliasPath::single(pn_ir::AliasProj::Field(0));
+        let p1 = AliasPath::single(pn_ir::AliasProj::Field(1));
+
+        let swap_ev = reg.recognize_call_places(
+            "core::cell::Cell::<i32>::swap",
+            &[Some((l_self, p0)), Some((l_self, p1))],
+            (l_dest, AliasPath::EMPTY),
+        );
+        assert_eq!(swap_ev.len(), 2);
+        assert_eq!(swap_ev[0].local, l_self);
+        assert_eq!(swap_ev[0].proj, p0);
+        assert_eq!(swap_ev[1].local, l_self);
+        assert_eq!(swap_ev[1].proj, p1);
+
+        let ptr_ev = reg.recognize_call_places(
+            "core::ptr::write",
+            &[Some((l_self, p1)), None],
+            (l_dest, AliasPath::EMPTY),
+        );
+        assert_eq!(ptr_ev.len(), 1);
+        assert_eq!(ptr_ev[0].local, l_self);
+        assert_eq!(ptr_ev[0].proj, p1);
+        assert!(ptr_ev[0].is_write);
     }
 }

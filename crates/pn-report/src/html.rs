@@ -1,3 +1,19 @@
+//! Self-contained offline interactive HTML report generator (`report.html`).
+//!
+//! # Invariants & Security/Correctness Guarantees
+//! - **100% Offline Self-Contained**: `HTML_TEMPLATE` and rendered output MUST contain
+//!   zero external stylesheets, fonts, scripts, CDN assets, or HTTP/HTTPS URLs.
+//! - **HTML5 `<script>`-Safe JSON Serialization**: [`escape_json_for_script_tag`] escapes
+//!   `<` (`\u003c`), `>` (`\u003e`), U+2028 (`\u2028`), and U+2029 (`\u2029`) so embedded
+//!   Rust source files containing `<!--`, `-->`, `<script`, or `</script>` can never break
+//!   out of the inline `<script>` tag while remaining valid JSON and JavaScript.
+//! - **Honest Truncation & Warning Disclosure**: Surfaces prominent banners whenever state
+//!   exploration is truncated (`DATA.stats.truncated`), approximation/coverage warnings exist
+//!   (`DATA.warnings`), or custom specification notes were emitted (`DATA.specVacuousWarnings`),
+//!   and never claims an exhaustive "OK" proof when exploration was truncated.
+//! - **Atomic Source Focus Pairing**: `renderCodeSnippet` always pairs `(file, line)` from
+//!   the same trace step or primary span rather than mixing a step's file with another span's line.
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -9,6 +25,25 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 
 use crate::model::{RefinedTrace, ReportEmitConfig};
+
+/// Escapes serialized JSON for safe embedding inside an HTML `<script>` element.
+///
+/// Escapes `<` and `>` as JSON Unicode escapes (`\u003c`, `\u003e`) to defeat both
+/// `</script>` closing tags and HTML5 script-data double-escaped (`<!--` + `<script`) states,
+/// and escapes U+2028 / U+2029 line/paragraph separators for JavaScript string safety.
+fn escape_json_for_script_tag(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 /// Generates a completely self-contained single-file interactive `report.html`
 /// (zero external stylesheets, scripts, fonts, or CDN URLs).
@@ -151,17 +186,18 @@ pub fn render_html_report(
             "lpPruned": report.stats.lp_pruned_targets,
             "checkMs": (report.stats.elapsed.as_secs_f64() * 1000.0)
         },
+        "totalWarnings": db.warnings().len(),
         "warnings": db.warnings().iter().take(20).map(|w| json!({
             "kind": format!("{w:?}"),
             "message": format!("{w:?}")
         })).collect::<Vec<_>>(),
+        "specVacuousWarnings": report.stats.spec_vacuous_warnings,
         "files": files_payload,
         "incidents": incidents_json
     });
 
-    let safe_json = serde_json::to_string(&payload)
-        .unwrap_or_else(|_| "{}".to_string())
-        .replace("</", "<\\/");
+    let raw_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let safe_json = escape_json_for_script_tag(&raw_json);
 
     HTML_TEMPLATE.replace("__PN_REPORT_DATA__", &safe_json)
 }
@@ -265,6 +301,7 @@ fn build_net_slice_json(net: &CompiledNet, trace: Option<&RefinedTrace>) -> Valu
     })
 }
 
+/// Renders and writes the HTML report to `path`.
 pub fn write_html_file(
     net: &CompiledNet,
     db: &DiagnosticDb,
@@ -304,10 +341,17 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   .metric strong { color: var(--text); font-size: 15px; margin-right: 4px; }
   .badge { padding: 3px 9px; border-radius: 999px; font-weight: 600; font-size: 12px; }
   .badge-err { background: rgba(248,113,113,.15); color: var(--danger); border: 1px solid var(--danger); }
+  .badge-warn { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid var(--warn); }
   .badge-ok { background: rgba(74,222,128,.15); color: var(--ok); border: 1px solid var(--ok); }
   .basis-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; margin-left: 6px; vertical-align: middle; }
   .basis-formal { background: rgba(56,189,248,.14); color: var(--accent); border: 1px solid rgba(56,189,248,.45); }
   .basis-lint { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid rgba(251,191,36,.55); }
+  .banner-stack { display: flex; flex-direction: column; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+  .banner { border-radius: 8px; padding: 10px 14px; font-size: 13px; border: 1px solid var(--border); background: var(--panel); }
+  .banner-warn { border-color: var(--warn); background: rgba(251,191,36,.10); }
+  .banner-info { border-color: var(--accent); background: rgba(56,189,248,.10); }
+  .banner ul { margin: 6px 0 0 18px; padding: 0; }
+  .banner li { margin: 2px 0; font-family: var(--mono); font-size: 12px; }
   .layout { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 68px); }
   .sidebar { border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; background: var(--panel-2); }
   .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
@@ -338,6 +382,7 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   </div>
   <div class="metrics" id="metrics-bar"></div>
 </header>
+<section class="banner-stack" id="banners" style="display:none"></section>
 <div class="layout">
   <aside class="sidebar" id="sidebar"></aside>
   <main class="main" id="main"></main>
@@ -351,24 +396,69 @@ function esc(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
 
+function renderBanners() {
+  const el = document.getElementById("banners");
+  const st = DATA.stats || {};
+  const parts = [];
+  if (st.truncated) {
+    parts.push(
+      `<div class="banner banner-warn"><strong>Exploration Truncated:</strong> ` +
+      `State-space exploration stopped after ${st.states||0} states and ${st.edges||0} transitions. ` +
+      `Absence of findings does not prove the absence of bugs beyond the explored frontier.</div>`
+    );
+  }
+  const specNotes = DATA.specVacuousWarnings || [];
+  if (specNotes.length > 0) {
+    const items = specNotes.map(m => `<li>${esc(m)}</li>`).join("");
+    parts.push(
+      `<div class="banner banner-info"><strong>Specification Notes (${specNotes.length}):</strong><ul>${items}</ul></div>`
+    );
+  }
+  const warns = DATA.warnings || [];
+  if (warns.length > 0) {
+    const totalW = DATA.totalWarnings || warns.length;
+    const more = totalW > warns.length ? `<li>... and ${totalW - warns.length} more warning(s)</li>` : "";
+    const items = warns.map(w => `<li>${esc(w.message || w.kind || w)}</li>`).join("") + more;
+    parts.push(
+      `<div class="banner banner-warn"><details ${warns.length <= 5 ? "open" : ""}>` +
+      `<summary><strong>Approximation / Coverage Warnings (${totalW})</strong></summary>` +
+      `<ul>${items}</ul></details></div>`
+    );
+  }
+  if (parts.length > 0) {
+    el.style.display = "flex";
+    el.innerHTML = parts.join("");
+  } else {
+    el.style.display = "none";
+    el.innerHTML = "";
+  }
+}
+
 function init() {
   document.getElementById("crate-name").textContent = DATA.crateName;
   document.getElementById("modes").textContent = DATA.modes;
   document.getElementById("confidence").textContent = DATA.confidence;
   const st = DATA.stats || {};
-  const badgeClass = DATA.bugCount > 0 ? "badge-err" : "badge-ok";
-  const badgeTxt = DATA.bugCount > 0 ? DATA.bugCount + " Bug(s) Found" : "0 Bugs (OK)";
+  const badgeClass = DATA.bugCount > 0 ? "badge-err" : (st.truncated ? "badge-warn" : "badge-ok");
+  const badgeTxt = DATA.bugCount > 0
+    ? DATA.bugCount + " Bug(s) Found"
+    : (st.truncated ? "0 Bugs (Truncated)" : "0 Bugs (OK)");
+  const truncBadge = (DATA.bugCount > 0 && st.truncated)
+    ? `<span class="badge badge-warn">Truncated</span>`
+    : "";
   const basisSummary = DATA.bugCount > 0
     ? `<span class="metric"><strong>${DATA.formalFindingsCount||0}</strong>formal PN</span>` +
       `<span class="metric"><strong>${DATA.staticLintFindingsCount||0}</strong>static lint</span>`
     : "";
   document.getElementById("metrics-bar").innerHTML =
     `<span class="badge ${badgeClass}">${badgeTxt}</span>` +
+    truncBadge +
     basisSummary +
     `<span class="metric"><strong>${st.states||0}</strong>states</span>` +
     `<span class="metric"><strong>${st.edges||0}</strong>edges</span>` +
     `<span class="metric"><strong>${st.pInvariants||0}</strong>P-invariants</span>` +
     `<span class="metric"><strong>${(st.checkMs||0).toFixed(1)}ms</strong>check</span>`;
+  renderBanners();
   renderSidebar();
   renderMain();
   window.addEventListener("keydown", (e) => {
@@ -386,8 +476,13 @@ function stepBy(delta) {
 
 function renderSidebar() {
   const sb = document.getElementById("sidebar");
+  const st = DATA.stats || {};
   if (!DATA.incidents || DATA.incidents.length === 0) {
-    sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${DATA.stats.states||0} reachable states.</p></div>`;
+    if (st.truncated) {
+      sb.innerHTML = `<div class="card"><strong>No issues detected in explored prefix (Truncated).</strong><p style="font-size:13px;color:var(--warn)">State-space exploration was truncated after ${st.states||0} reachable states. Unexplored states may still contain concurrency bugs.</p></div>`;
+    } else {
+      sb.innerHTML = `<div class="card"><strong>No issues detected.</strong><p style="font-size:13px;color:var(--muted)">All checked safety &amp; liveness properties held across ${st.states||0} reachable states.</p></div>`;
+    }
     return;
   }
   sb.innerHTML = DATA.incidents.map((inc, i) => {
@@ -409,17 +504,30 @@ function selectIncident(i) {
 
 function renderCodeSnippet(inc) {
   const step = inc.steps && inc.steps[activeStep];
-  const targetFile = (step && step.file) || (inc.spans[0] && inc.spans[0].file);
-  const targetLine = (step && step.line > 0 ? step.line : (inc.spans[0] && inc.spans[0].startLine)) || 0;
+  const primarySpan = inc.spans && inc.spans[0];
+  let targetFile = null;
+  let targetLine = 0;
+  if (step && step.file && step.line > 0) {
+    targetFile = step.file;
+    targetLine = step.line;
+  } else if (primarySpan && primarySpan.file) {
+    targetFile = primarySpan.file;
+    targetLine = primarySpan.startLine || 0;
+  } else if (step && step.file) {
+    targetFile = step.file;
+    targetLine = 0;
+  }
   if (!targetFile || !DATA.files[targetFile]) {
     return `<pre class="code">Source preview unavailable for this span.</pre>`;
   }
   const lines = DATA.files[targetFile].split("\n");
-  const start = Math.max(1, targetLine - 8);
-  const end = Math.min(lines.length, targetLine + 8);
-  let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">${esc(targetFile)}:${targetLine}</div><pre class="code">`;
+  const focusLine = targetLine > 0 ? Math.min(lines.length, targetLine) : 1;
+  const start = Math.max(1, focusLine - 8);
+  const end = Math.min(lines.length, focusLine + 8);
+  const headerLoc = targetLine > 0 ? `${esc(targetFile)}:${targetLine}` : esc(targetFile);
+  let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">${headerLoc}</div><pre class="code">`;
   for (let ln = start; ln <= end; ln++) {
-    const cls = ln === targetLine ? "code-line hl" : "code-line";
+    const cls = (targetLine > 0 && ln === targetLine) ? "code-line hl" : "code-line";
     html += `<span class="${cls}">${String(ln).padStart(4," ")} | ${esc(lines[ln-1])}</span>`;
   }
   return html + "</pre>";
@@ -462,7 +570,12 @@ function renderMain() {
   const main = document.getElementById("main");
   const inc = (DATA.incidents || [])[selectedIdx];
   if (!inc) {
-    main.innerHTML = `<div class="card"><h3>Verification Summary</h3><p style="color:var(--muted)">No findings reported.</p></div>`;
+    const st = DATA.stats || {};
+    if (st.truncated) {
+      main.innerHTML = `<div class="card"><h3>Verification Summary (Truncated)</h3><p style="color:var(--warn)">No findings were reported within the explored ${st.states||0}-state prefix, but exploration hit its state limit and is not exhaustive.</p></div>`;
+    } else {
+      main.innerHTML = `<div class="card"><h3>Verification Summary</h3><p style="color:var(--muted)">No findings reported.</p></div>`;
+    }
     return;
   }
   const waitHtml = (inc.waitFor && inc.waitFor.length)
@@ -502,6 +615,7 @@ init();
 </html>
 "###;
 
+/// Writes the default `report.html` into `cfg.output_dir`.
 pub fn write_default_html_if_needed(
     net: &CompiledNet,
     db: &DiagnosticDb,
@@ -512,4 +626,67 @@ pub fn write_default_html_if_needed(
 ) -> io::Result<()> {
     let html = render_html_report(net, db, graph, report, refined_traces, cfg);
     fs::write(cfg.output_dir.join("report.html"), html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use pn_check::CheckStats;
+    use pn_engine::{ExploreConfig, explore};
+    use pn_ir::{ApproximationWarning, NetBuilder};
+
+    #[test]
+    fn html_escapes_script_breakout_sequences_and_includes_truncation_and_spec_notes() {
+        let mut db = DiagnosticDb::new();
+        // Raw source containing `<!--`, `<script>`, `</script>`, `-->`, and U+2028/U+2029.
+        let evil_src = "const S: &str = \"<!-- <script>alert(1)</script> -->\u{2028}\u{2029}\";\n";
+        db.register_file("src/evil.rs", Some(Arc::from(evil_src)));
+        db.push_warning(ApproximationWarning::OpaqueCalleeSkipped {
+            callee: "extern_fn".into(),
+        });
+
+        let net = NetBuilder::new().build();
+        let mut graph = explore(&net, &ExploreConfig::default(), &[]);
+        graph.truncated = true;
+
+        let report = CheckReport {
+            findings: Vec::new(),
+            p_semiflows: Vec::new(),
+            stats: CheckStats {
+                spec_vacuous_warnings: vec!["Spec `foo` had empty transition match".into()],
+                ..Default::default()
+            },
+        };
+
+        let html = render_html_report(&net, &db, &graph, &report, &[], &ReportEmitConfig::default());
+        assert!(!html.contains("http://") && !html.contains("https://"));
+
+        // Extract embedded JSON payload between `const DATA = ` and `;\nlet selectedIdx`.
+        let start = html.find("const DATA = ").expect("DATA binding") + "const DATA = ".len();
+        let end = html[start..].find(";\nlet selectedIdx").expect("DATA end") + start;
+        let embedded = &html[start..end];
+        assert!(!embedded.contains('<'), "raw `<` must be escaped in script JSON");
+        assert!(!embedded.contains('>'), "raw `>` must be escaped in script JSON");
+        assert!(!embedded.contains('\u{2028}'), "raw U+2028 must be escaped in script JSON");
+        assert!(!embedded.contains('\u{2029}'), "raw U+2029 must be escaped in script JSON");
+        assert!(embedded.contains("\\u003c"));
+        assert!(embedded.contains("\\u003e"));
+
+        // Must roundtrip as valid JSON back to the exact original source & warning strings.
+        let parsed: Value = serde_json::from_str(embedded).expect("escaped JSON must parse cleanly");
+        assert_eq!(parsed["files"]["src/evil.rs"], evil_src);
+        assert_eq!(parsed["stats"]["truncated"], true);
+        assert_eq!(
+            parsed["specVacuousWarnings"][0],
+            "Spec `foo` had empty transition match"
+        );
+        assert_eq!(parsed["totalWarnings"], 1);
+
+        // Template must render banners and handle truncated 0-bug reporting cleanly.
+        assert!(html.contains("Exploration Truncated:"));
+        assert!(html.contains("0 Bugs (Truncated)"));
+        assert!(html.contains("Specification Notes"));
+        assert!(html.contains("Approximation / Coverage Warnings"));
+    }
 }
