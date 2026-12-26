@@ -687,6 +687,52 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 });
                 let empty = self.arena.empty_path();
                 let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                let f0_0 = self.arena.extend_path(f0, ProjElem::Field(0));
+                let idx = self.arena.extend_path(empty, ProjElem::Index);
+
+                // `Load(arg0)` peels `Pin<&mut Fut>` -> `{ V_fut }` / `{ H_join }` / `{ H_chan[*] }`;
+                // a second `Load` reads the inner payload stored by `SpawnHandleModel`
+                // (`JoinHandle::await` -> `Poll::Ready(Ok(T))`) or `ChannelRecvAsyncModel`
+                // (`mpsc::Receiver::recv().await` -> `Poll::Ready(Some(T))`).
+                // `Offset(Load(arg0), [Index])` + `Load` reads `H_oneshot[*]` for
+                // `oneshot::Receiver::await` (`Poll::Ready(Ok(T))`).
+                let fut_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: fut_val,
+                    src: arg0,
+                });
+                let fut_inner = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: fut_inner,
+                    src: fut_val,
+                });
+                let chan_slot = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Offset {
+                    dst: chan_slot,
+                    src: fut_val,
+                    suffix: idx,
+                });
+                let chan_slot_inner = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Offset {
+                    dst: chan_slot_inner,
+                    src: fut_inner,
+                    suffix: idx,
+                });
+                let chan_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: chan_val,
+                    src: chan_slot,
+                });
+                self.constraints.add(Constraint::Load {
+                    dst: chan_val,
+                    src: chan_slot_inner,
+                });
+                let payload_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: payload_val,
+                    src: fut_inner,
+                });
+
                 if let Some(dest_f0) = self.arena.project(pc.dest, f0) {
                     self.constraints.add(Constraint::Copy {
                         dst: dest_f0,
@@ -695,6 +741,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     self.constraints.add(Constraint::Load {
                         dst: dest_f0,
                         src: arg0,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0,
+                        src: fut_inner,
                     });
                     if let Some(proj_addr) = pc.dest_proj_addr {
                         let addr_f0 = self.fresh_temp_loc();
@@ -706,6 +756,32 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         self.constraints.add(Constraint::Store {
                             dst: addr_f0,
                             src: dest_f0,
+                        });
+                    }
+                }
+                if let Some(dest_f0_0) = self.arena.project(pc.dest, f0_0) {
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: fut_inner,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: payload_val,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: chan_val,
+                    });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f0_0 = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f0_0,
+                            src: proj_addr,
+                            suffix: f0_0,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0_0,
+                            src: dest_f0_0,
                         });
                     }
                 }
@@ -724,10 +800,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let nodes = CallNodes {
             dest: pc.dest,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: pc.args,
             mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,

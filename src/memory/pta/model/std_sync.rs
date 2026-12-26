@@ -466,6 +466,581 @@ fn is_std_iter_next_path(path: &str, first_subst_ty: Option<&str>) -> bool {
     false
 }
 
+/// `alloc::boxed::box_new_uninit` / `box_new_zeroed` / `Box::new_uninit` (used by `vec![...]`).
+/// Points both `dest` and `dest.0` (`BoxRaw`) at `fresh_heap` so `BoxDerefTransmute`
+/// of `box.0` resolves directly to the backing array heap.
+pub struct BoxNewUninitModel;
+
+impl CallModel for BoxNewUninitModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        (sig.path.starts_with("alloc::boxed::") || sig.path.starts_with("std::boxed::"))
+            && matches!(
+                method_of(sig.path),
+                "box_new_uninit" | "box_new_zeroed" | "new_uninit" | "new_zeroed"
+            )
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+        if let Some(f0) = nodes.dest_field0 {
+            out.add(Constraint::AddressOf {
+                dst: f0,
+                obj: nodes.fresh_heap,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+}
+
+/// `alloc::boxed::box_assume_init_into_vec_unsafe` / `alloc::slice::into_vec`:
+/// preserves the backing heap allocated by `BoxNewUninitModel` / `Box::new` into the `Vec`.
+pub struct SliceIntoVecModel;
+
+impl CallModel for SliceIntoVecModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 1
+            && ((sig.path.starts_with("alloc::boxed::") || sig.path.starts_with("std::boxed::"))
+                && matches!(
+                    method_of(sig.path),
+                    "box_assume_init_into_vec_unsafe" | "into_vec"
+                )
+                || (sig.path.starts_with("alloc::slice::") || sig.path.starts_with("std::slice::"))
+                    && method_of(sig.path) == "into_vec")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(Some(arg0)) = nodes.args.first().copied() {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: arg0,
+            });
+        }
+    }
+}
+
+fn is_spawn_handle_path(path: &str) -> bool {
+    let method = method_of(path);
+    (path.starts_with("std::thread::") || path.starts_with("tokio::"))
+        && matches!(method, "spawn" | "spawn_local" | "spawn_blocking")
+}
+
+/// `std::thread::spawn`, `std::thread::Builder::spawn`, `std::thread::Scope::spawn`,
+/// `tokio::task::{spawn, spawn_local, spawn_blocking}`, and `tokio::runtime::*::spawn`:
+/// allocates a dedicated `JoinHandle` heap and stores the spawned closure/coroutine's
+/// return value (`closure_arg_ret` and `closure_arg_ret_f0` for `Poll::Ready(T)`) inside it.
+pub struct SpawnHandleModel;
+
+impl CallModel for SpawnHandleModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 1 && is_spawn_handle_path(sig.path)
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+        if let Some(f0) = nodes.dest_field0 {
+            out.add(Constraint::AddressOf {
+                dst: f0,
+                obj: nodes.fresh_heap,
+            });
+        }
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Store {
+                dst: nodes.dest,
+                src: clo_ret,
+            });
+        }
+        if let Some(clo_f0) = nodes.closure_arg_ret_f0 {
+            out.add(Constraint::Store {
+                dst: nodes.dest,
+                src: clo_f0,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+}
+
+/// `std::thread::{JoinHandle, ScopedJoinHandle}::join(self) -> thread::Result<T>`:
+/// loads the thread closure's return value stored in the `JoinHandle` heap into
+/// `dest` and `Result::Ok` payload `dest.0`.
+pub struct JoinHandleJoinModel;
+
+impl CallModel for JoinHandleJoinModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && sig.path.starts_with("std::thread::")
+            && (sig.path.contains("JoinHandle::") || sig.path.contains("ScopedJoinHandle::"))
+            && method_of(sig.path) == "join"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(Some(handle)) = nodes.args.first().copied() {
+            out.add(Constraint::Load {
+                dst: nodes.dest,
+                src: handle,
+            });
+            if let Some(f0) = nodes.dest_field0 {
+                out.add(Constraint::Load {
+                    dst: f0,
+                    src: handle,
+                });
+            }
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+}
+
+fn is_channel_crate_prefix(path: &str) -> bool {
+    path.starts_with("std::sync::mpsc::")
+        || path.starts_with("tokio::sync::mpsc::")
+        || path.starts_with("tokio::sync::oneshot::")
+        || path.starts_with("tokio::sync::broadcast::")
+        || path.starts_with("tokio::sync::watch::")
+        || path.starts_with("crossbeam_channel::")
+}
+
+/// Channel constructors (`mpsc::channel`, `sync_channel`, `unbounded_channel`,
+/// `oneshot::channel`, `broadcast::channel`, `watch::channel`, `crossbeam_channel::{bounded, unbounded}`):
+/// allocate one shared channel heap `H_chan` and bind both tuple elements `dest.0`
+/// (`Sender`) and `dest.1` (`Receiver`) to `H_chan`, keeping distinct channels disjoint.
+pub struct ChannelCreateModel;
+
+impl CallModel for ChannelCreateModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        is_channel_crate_prefix(sig.path)
+            && matches!(
+                method_of(sig.path),
+                "channel" | "sync_channel" | "unbounded_channel" | "bounded" | "unbounded"
+            )
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+        if let Some(f0) = nodes.dest_field0 {
+            out.add(Constraint::AddressOf {
+                dst: f0,
+                obj: nodes.fresh_heap,
+            });
+        }
+        if let Some(f1) = nodes.dest_field1 {
+            out.add(Constraint::AddressOf {
+                dst: f1,
+                obj: nodes.fresh_heap,
+            });
+        }
+        // `watch::channel(init)` passes the initial value in `args[0]`.
+        if let Some(elem_addr) = nodes.container_elem_addr
+            && let Some(Some(init_val)) = nodes.args.first().copied()
+        {
+            out.add(Constraint::Store {
+                dst: elem_addr,
+                src: init_val,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+}
+
+/// Channel send methods (`Sender::{send, try_send, blocking_send, send_replace}`,
+/// `SyncSender::{send, try_send}`, `UnboundedSender::send`): store sent values
+/// into the channel's indexed buffer slot `H_chan[*]`.
+pub struct ChannelSendModel;
+
+impl CallModel for ChannelSendModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args >= 2
+            && is_channel_crate_prefix(sig.path)
+            && sig.path.contains("Sender::")
+            && matches!(
+                method_of(sig.path),
+                "send" | "try_send" | "blocking_send" | "send_replace"
+            )
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        let slot = nodes
+            .container_elem_addr
+            .or_else(|| nodes.args.first().copied().flatten());
+        if let (Some(elem_addr), Some(Some(val))) = (slot, nodes.args.get(1).copied()) {
+            out.add(Constraint::Store {
+                dst: elem_addr,
+                src: val,
+            });
+        }
+    }
+
+    fn needs_container_elem_addr(&self) -> bool {
+        true
+    }
+}
+
+/// Synchronous channel receive methods (`std::sync::mpsc::Receiver::{recv, try_recv, recv_timeout}`,
+/// `crossbeam_channel::Receiver::{recv, try_recv, recv_timeout}`, `tokio::sync::*::{try_recv, blocking_recv}`,
+/// `watch::Receiver::{borrow, borrow_and_update}`): load from `H_chan[*]` into `dest` and `dest.0`.
+pub struct ChannelRecvSyncModel;
+
+impl CallModel for ChannelRecvSyncModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        if sig.n_args < 1 || !is_channel_crate_prefix(sig.path) || !sig.path.contains("Receiver::")
+        {
+            return false;
+        }
+        let method = method_of(sig.path);
+        if sig.path.starts_with("tokio::sync::") {
+            matches!(
+                method,
+                "try_recv" | "blocking_recv" | "borrow" | "borrow_and_update"
+            )
+        } else {
+            matches!(method, "recv" | "try_recv" | "recv_timeout" | "recv_deadline")
+        }
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        let slot = nodes
+            .container_elem_addr
+            .or_else(|| nodes.args.first().copied().flatten());
+        if let Some(elem_addr) = slot {
+            out.add(Constraint::Load {
+                dst: nodes.dest,
+                src: elem_addr,
+            });
+            if let Some(f0) = nodes.dest_field0 {
+                out.add(Constraint::Load {
+                    dst: f0,
+                    src: elem_addr,
+                });
+            }
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
+    fn needs_container_elem_addr(&self) -> bool {
+        true
+    }
+}
+
+/// Async channel receive future constructors (`tokio::sync::{mpsc, broadcast}::*::Receiver::recv`):
+/// return a future holding the channel's indexed element slot `H_chan[*]` so
+/// `Future::poll` loads sent items into `Poll::Ready(Option/Result(T))`.
+pub struct ChannelRecvAsyncModel;
+
+impl CallModel for ChannelRecvAsyncModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && (sig.path.starts_with("tokio::sync::mpsc::")
+                || sig.path.starts_with("tokio::sync::broadcast::"))
+            && sig.path.contains("Receiver::")
+            && method_of(sig.path) == "recv"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(elem_addr) = nodes.container_elem_addr {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: elem_addr,
+            });
+        }
+    }
+
+    fn needs_container_elem_addr(&self) -> bool {
+        true
+    }
+}
+
+fn is_once_cell_or_lock_path(path: &str) -> bool {
+    (is_sync_crate_prefix(path) || path.starts_with("once_cell::"))
+        && (path.contains("OnceLock::") || path.contains("OnceCell::"))
+}
+
+fn is_lazy_lock_or_cell_path(path: &str) -> bool {
+    (is_sync_crate_prefix(path) || path.starts_with("once_cell::"))
+        && (path.contains("LazyLock::")
+            || path.contains("LazyCell::")
+            || path.contains("once_cell::sync::Lazy::")
+            || path.contains("once_cell::unsync::Lazy::"))
+}
+
+/// `OnceLock::new` / `OnceCell::new` / `tokio::sync::OnceCell::{new, const_new}`:
+/// allocates a dedicated cell heap `H_once`.
+pub struct OnceLockNewModel;
+
+impl CallModel for OnceLockNewModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        is_once_cell_or_lock_path(sig.path) && matches!(method_of(sig.path), "new" | "const_new")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+    }
+}
+
+/// `OnceLock::set(&self, val)` / `OnceCell::set(&self, val)`.
+pub struct OnceLockSetModel;
+
+impl CallModel for OnceLockSetModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_once_cell_or_lock_path(sig.path) && method_of(sig.path) == "set"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let (Some(cell_heap), Some(Some(val))) =
+            (nodes.deref_arg0, nodes.args.get(1).copied())
+        {
+            out.add(Constraint::Store {
+                dst: cell_heap,
+                src: val,
+            });
+        }
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
+/// `OnceLock::get(&self) -> Option<&T>` / `OnceCell::get(&self) -> Option<&T>`:
+/// returns a reference pointing to `H_once` in both `dest` and `dest.0`.
+pub struct OnceLockGetModel;
+
+impl CallModel for OnceLockGetModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1
+            && is_once_cell_or_lock_path(sig.path)
+            && matches!(method_of(sig.path), "get" | "get_mut")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(cell_heap) = nodes.deref_arg0 {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: cell_heap,
+            });
+            if let Some(f0) = nodes.dest_field0 {
+                out.add(Constraint::Copy {
+                    dst: f0,
+                    src: cell_heap,
+                });
+            }
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
+/// `OnceLock::{get_or_init, get_or_try_init}(&self, f)` / `OnceCell::{get_or_init, get_or_try_init}`:
+/// stores the initializer closure/coroutine's return value into `H_once` and returns
+/// `&T` (`dest` and `dest.0`) pointing to `H_once`.
+pub struct OnceLockGetOrInitModel;
+
+impl CallModel for OnceLockGetOrInitModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_once_cell_or_lock_path(sig.path)
+            && matches!(method_of(sig.path), "get_or_init" | "get_or_try_init")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        let Some(cell_heap) = nodes.deref_arg0 else {
+            return;
+        };
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Store {
+                dst: cell_heap,
+                src: clo_ret,
+            });
+        }
+        if let Some(clo_f0) = nodes.closure_arg_ret_f0 {
+            out.add(Constraint::Store {
+                dst: cell_heap,
+                src: clo_f0,
+            });
+        }
+        out.add(Constraint::Copy {
+            dst: nodes.dest,
+            src: cell_heap,
+        });
+        if let Some(f0) = nodes.dest_field0 {
+            out.add(Constraint::Copy {
+                dst: f0,
+                src: cell_heap,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
+/// `LazyLock::new(f)` / `LazyCell::new(f)` / `once_cell::sync::Lazy::new(f)`:
+/// allocates a lazy cell heap and stores the initializer closure's return value inside it.
+pub struct LazyNewModel;
+
+impl CallModel for LazyNewModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1 && is_lazy_lock_or_cell_path(sig.path) && method_of(sig.path) == "new"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        out.add(Constraint::AddressOf {
+            dst: nodes.dest,
+            obj: nodes.fresh_heap,
+        });
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Store {
+                dst: nodes.dest,
+                src: clo_ret,
+            });
+        }
+    }
+}
+
+/// `RefCell::replace(&self, val) -> T` / `RefCell::replace_with(&self, f) -> T`:
+/// writes `val` (or `closure_arg_ret`) into the `RefCell`'s inner heap (`deref_arg0`)
+/// and loads the previous inner value into `dest`.
+pub struct RefCellReplaceModel;
+
+impl CallModel for RefCellReplaceModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2
+            && is_ref_cell(sig.path)
+            && matches!(method_of(sig.path), "replace" | "replace_with")
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        let Some(cell_heap) = nodes.deref_arg0 else {
+            return;
+        };
+        out.add(Constraint::Load {
+            dst: nodes.dest,
+            src: cell_heap,
+        });
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Store {
+                dst: cell_heap,
+                src: clo_ret,
+            });
+        } else if let Some(Some(val)) = nodes.args.get(1).copied() {
+            out.add(Constraint::Store {
+                dst: cell_heap,
+                src: val,
+            });
+        }
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
+/// `RefCell::take(&self) -> T`: loads the inner value from the `RefCell`'s heap (`deref_arg0`).
+pub struct RefCellTakeModel;
+
+impl CallModel for RefCellTakeModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 1 && is_ref_cell(sig.path) && method_of(sig.path) == "take"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        if let Some(cell_heap) = nodes.deref_arg0 {
+            out.add(Constraint::Load {
+                dst: nodes.dest,
+                src: cell_heap,
+            });
+        }
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
+/// `RefCell::swap(&self, other: &RefCell<T>)`: swaps the inner values stored in
+/// both `RefCell` heaps via `&self` interior mutability.
+pub struct RefCellSwapModel;
+
+impl CallModel for RefCellSwapModel {
+    fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
+        sig.n_args == 2 && is_ref_cell(sig.path) && method_of(sig.path) == "swap"
+    }
+
+    fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
+        let (Some(heap_a), Some(Some(other_ref))) = (nodes.deref_arg0, nodes.args.get(1).copied())
+        else {
+            return;
+        };
+        // `dest` holds `heap_b = *other_ref`; `dest_field0` holds `*heap_a`;
+        // `dest_field1` holds `*heap_b`.
+        out.add(Constraint::Load {
+            dst: nodes.dest,
+            src: other_ref,
+        });
+        if let (Some(val_a), Some(val_b)) = (nodes.dest_field0, nodes.dest_field1) {
+            out.add(Constraint::Load {
+                dst: val_a,
+                src: heap_a,
+            });
+            out.add(Constraint::Load {
+                dst: val_b,
+                src: nodes.dest,
+            });
+            out.add(Constraint::Store {
+                dst: heap_a,
+                src: val_b,
+            });
+            out.add(Constraint::Store {
+                dst: nodes.dest,
+                src: val_a,
+            });
+        }
+    }
+
+    fn needs_dest_fields(&self) -> bool {
+        true
+    }
+
+    fn needs_deref_arg0(&self) -> bool {
+        true
+    }
+}
+
 /// `Semaphore::{new, const_new}`, `Barrier::new`, `Condvar::new`, `Notify::{new, const_new}`:
 /// pure value constructors for synchronization primitives that hold no user pointer.
 /// Emitting no constraints leaves the destination local without a spurious heap pointee so
@@ -1267,9 +1842,11 @@ mod tests {
                 dest: 0,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 9,
@@ -1298,9 +1875,11 @@ mod tests {
                 dest: 0,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 9,
@@ -1341,9 +1920,11 @@ mod tests {
                 dest: outer,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(inner)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: outer_heap,
@@ -1356,9 +1937,11 @@ mod tests {
                 dest: guard,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(outer)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 99,
@@ -1386,9 +1969,11 @@ mod tests {
                 dest: 0,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32), Some(2u32)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 9,
@@ -1433,9 +2018,11 @@ mod tests {
                 dest: 99,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(cell_a), Some(val)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 98,
@@ -1448,9 +2035,11 @@ mod tests {
                 dest: swap_tmp,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(cell_a), Some(cell_b)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 97,
@@ -1463,9 +2052,11 @@ mod tests {
                 dest: out_b,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(cell_b)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 96,
@@ -1483,9 +2074,11 @@ mod tests {
                 dest: 0,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(1u32), Some(2u32)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 9,
@@ -1562,9 +2155,11 @@ mod tests {
                 dest: 99,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(vec_ref), Some(elem)],
                 mut_ref_args: smallvec![true, false],
                 fresh_heap: 98,
@@ -1577,9 +2172,11 @@ mod tests {
                 dest: iter,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(vec_ref)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 97,
@@ -1594,9 +2191,11 @@ mod tests {
                 dest: item,
                 dest_field0: Some(item_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: Some(deref_iter),
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(iter_ref)],
                 mut_ref_args: smallvec![true],
                 fresh_heap: 96,
@@ -1625,9 +2224,11 @@ mod tests {
                 dest: 0,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![None],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 1,
@@ -1695,9 +2296,11 @@ mod tests {
                 dest: map_slot,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![],
                 mut_ref_args: smallvec![],
                 fresh_heap: map_heap,
@@ -1718,9 +2321,11 @@ mod tests {
                 dest: 99,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None, Some(arc_orig)],
                 mut_ref_args: smallvec![true, false, false],
                 fresh_heap: 98,
@@ -1733,9 +2338,11 @@ mod tests {
                 dest: opt_get,
                 dest_field0: Some(opt_get_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 97,
@@ -1748,9 +2355,11 @@ mod tests {
                 dest: cloned_arc,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(opt_get_f0)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 96,
@@ -1764,9 +2373,11 @@ mod tests {
                 dest: entry_handle,
                 dest_field0: Some(entry_handle_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
                 mut_ref_args: smallvec![true, false],
                 fresh_heap: 95,
@@ -1779,9 +2390,11 @@ mod tests {
                 dest: entry_mut_ref,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(entry_handle), Some(entry_arc)],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 94,
@@ -1794,9 +2407,11 @@ mod tests {
                 dest: opt_remove,
                 dest_field0: Some(opt_remove_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(map_ref), None],
                 mut_ref_args: smallvec![true, false],
                 fresh_heap: 93,
@@ -1824,9 +2439,11 @@ mod tests {
                 dest: vals_iter,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(moved_elem_addr),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(moved_map_ref)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 92,
@@ -1841,9 +2458,11 @@ mod tests {
                 dest: 91,
                 dest_field0: Some(vals_next_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: Some(vals_deref),
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(vals_iter_ref)],
                 mut_ref_args: smallvec![true],
                 fresh_heap: 90,
@@ -1887,9 +2506,11 @@ mod tests {
                 dest: 89,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(outer_elem),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref), None, Some(arc_orig)],
                 mut_ref_args: smallvec![true, false, false],
                 fresh_heap: 88,
@@ -1902,9 +2523,11 @@ mod tests {
                 dest: 87,
                 dest_field0: Some(inner_opt_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(outer_elem),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref), None],
                 mut_ref_args: smallvec![false, false],
                 fresh_heap: 86,
@@ -1917,9 +2540,11 @@ mod tests {
                 dest: inner_deref,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(inner_opt_f0)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 85,
@@ -1932,9 +2557,11 @@ mod tests {
                 dest: g_vals_iter,
                 dest_field0: None,
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: Some(outer_elem),
                 deref_arg0: None,
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(guard_deref)],
                 mut_ref_args: smallvec![false],
                 fresh_heap: 84,
@@ -1949,9 +2576,11 @@ mod tests {
                 dest: 83,
                 dest_field0: Some(g_vals_item_f0),
                 dest_field0_1: None,
+                dest_field1: None,
                 container_elem_addr: None,
                 deref_arg0: Some(g_vals_deref),
                 closure_arg_ret: None,
+                closure_arg_ret_f0: None,
                 args: smallvec![Some(g_vals_iter_ref)],
                 mut_ref_args: smallvec![true],
                 fresh_heap: 82,

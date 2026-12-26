@@ -152,9 +152,18 @@ fn place_projections_to_alias_path<'tcx>(
                     typing_env,
                     base.ty(body, tcx).ty,
                 );
-                // Union fields share overlapping storage at the union's base slot
-                // (matching PTA's `place_proj_kinds`).
-                if !base_ty.ty_adt_def().is_some_and(|d| d.is_union()) {
+                // Union fields share overlapping storage at the union's base slot,
+                // and `ManuallyDrop<T>` is a transparent wrapper (matching PTA's `place_proj_kinds`).
+                let skip_field = base_ty.ty_adt_def().is_some_and(|d| {
+                    if d.is_union() {
+                        return true;
+                    }
+                    let p = tcx.def_path_str(d.did());
+                    p == "core::mem::manually_drop::ManuallyDrop"
+                        || p == "std::mem::ManuallyDrop"
+                        || p == "core::mem::ManuallyDrop"
+                });
+                if !skip_field {
                     path.push(AliasProj::Field(f.as_u32()));
                 }
             }

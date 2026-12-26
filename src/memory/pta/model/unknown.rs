@@ -27,6 +27,12 @@ impl CallModel for UnknownModel {
                 });
             }
         }
+        if let Some(clo_ret) = nodes.closure_arg_ret {
+            out.add(Constraint::Copy {
+                dst: nodes.dest,
+                src: clo_ret,
+            });
+        }
         let has_mut_ref = nodes
             .args
             .iter()
@@ -80,10 +86,12 @@ mod tests {
         let nodes = CallNodes {
             dest: 0,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: smallvec![Some(1u32), None, Some(2u32)],
             mut_ref_args: smallvec![false, false, false],
             fresh_heap: 9,
@@ -126,10 +134,12 @@ mod tests {
         let nodes = CallNodes {
             dest,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: smallvec![Some(out_ref), Some(src_ptr)],
             mut_ref_args: smallvec![true, false],
             fresh_heap,
@@ -166,10 +176,12 @@ mod tests {
         let nodes = CallNodes {
             dest,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: smallvec![Some(out_ref)],
             mut_ref_args: smallvec![true],
             fresh_heap,

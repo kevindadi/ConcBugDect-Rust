@@ -346,6 +346,14 @@ fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
 /// rather than MIR expansion. Respects `expansion_policy`: if a crate is
 /// explicitly expanded into MIR (`--expand-crates` / `-l`), its ADTs are NOT
 /// treated as opaque leaves.
+#[inline]
+fn is_manually_drop_adt(tcx: TyCtxt<'_>, def: AdtDef<'_>) -> bool {
+    let path = tcx.def_path_str(def.did());
+    path == "core::mem::manually_drop::ManuallyDrop"
+        || path == "std::mem::ManuallyDrop"
+        || path == "core::mem::ManuallyDrop"
+}
+
 fn is_opaque_stdlib_leaf_adt<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: AdtDef<'tcx>,
@@ -447,6 +455,17 @@ fn flatten<'tcx>(
         TyKind::Adt(def, args) if def.is_struct() => {
             if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
                 out.push(path);
+                return;
+            }
+            // `ManuallyDrop<T>` is `#[repr(transparent)]`; flatten `T` directly at
+            // `path` (matching `place_proj_kinds` and `TransparentWrapperCopyModel`).
+            if is_manually_drop_adt(tcx, *def) {
+                if let Some(f) = def.non_enum_variant().fields.iter().next() {
+                    let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                    flatten(tcx, env, fty, path, depth + 1, arena, expansion_policy, out);
+                } else {
+                    out.push(path);
+                }
                 return;
             }
             let variant = def.non_enum_variant();

@@ -937,8 +937,18 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         base.ty(self.body, self.tcx).ty,
                     );
                     // Union fields share overlapping storage at the union's base slot
-                    // (including `core::mem::MaybeUninit<T>`), so omit `Field(f)` on unions.
-                    if !base_ty.ty_adt_def().is_some_and(|d| d.is_union()) {
+                    // (including `core::mem::MaybeUninit<T>`), and `ManuallyDrop<T>` is
+                    // a transparent wrapper (`TransparentWrapperCopyModel`).
+                    let skip_field = base_ty.ty_adt_def().is_some_and(|d| {
+                        if d.is_union() {
+                            return true;
+                        }
+                        let p = self.tcx.def_path_str(d.did());
+                        p == "core::mem::manually_drop::ManuallyDrop"
+                            || p == "std::mem::ManuallyDrop"
+                            || p == "core::mem::ManuallyDrop"
+                    });
+                    if !skip_field {
                         out.push(ProjKind::Field(f.as_u32()));
                     }
                 }
@@ -1679,7 +1689,20 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             }
             return;
         }
-        let is_union = matches!(kind, AggregateKind::Adt(did, ..) if self.tcx.adt_def(*did).is_union());
+        let is_transparent_wrapper = matches!(
+            kind,
+            AggregateKind::Adt(did, ..) if {
+                let def = self.tcx.adt_def(*did);
+                if def.is_union() {
+                    true
+                } else {
+                    let p = self.cached_def_path(*did);
+                    p.as_ref() == "core::mem::manually_drop::ManuallyDrop"
+                        || p.as_ref() == "std::mem::ManuallyDrop"
+                        || p.as_ref() == "core::mem::ManuallyDrop"
+                }
+            }
+        );
         let is_array = matches!(kind, AggregateKind::Array(_));
         let const_arr_len = if is_array {
             const_indexable_array_len(self.tcx, self.typing_env, lhs_ty, self.expansion_policy)
@@ -1698,7 +1721,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 } else {
                     proj.push(ProjKind::Index);
                 }
-            } else if !is_union {
+            } else if !is_transparent_wrapper {
                 proj.push(ProjKind::Field(i.as_u32()));
             }
             self.store_value(&proj, dst_local, value);
@@ -2009,16 +2032,30 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             mut_ref_args.push(is_mut);
         }
 
-        // Closures passed by value already capture their real environment via
-        // `AggregateKind::Closure` + `self.closure_envs`. Queue the closure body
-        // with its own fresh return node and `clo_obj` as the environment parameter.
+        // Closures and coroutines passed by value already capture their real
+        // environment via `AggregateKind::{Closure, Coroutine, CoroutineClosure}`
+        // + `self.closure_envs`. Queue their body with a fresh return node (and
+        // its `.0` payload slot for `Poll::Ready(T)` / `Option::Some(T)`) so
+        // spawn/combinator models (`tokio::spawn`, `thread::spawn`, `OnceLock`,
+        // `Entry::or_insert_with`) receive the returned values cleanly.
         let mut closure_arg_ret: Option<LocId> = None;
+        let mut closure_arg_ret_f0: Option<LocId> = None;
         for (i, a) in args.iter().enumerate() {
             let Some(Some(clo_obj)) = arg_nodes.get(i).copied() else {
                 continue;
             };
-            let arg_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, a.node.ty(self.body, self.tcx));
-            if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
+            let arg_ty = crate::util::safe_instantiate_mir_ty(
+                self.tcx,
+                self.caller,
+                self.typing_env,
+                a.node.ty(self.body, self.tcx),
+            );
+            let callable_target = match *arg_ty.kind() {
+                ty::Closure(def, substs) | ty::Coroutine(def, substs) => Some((def, substs)),
+                ty::CoroutineClosure(def, substs) => Some((def, substs)),
+                _ => None,
+            };
+            if let Some((clo_def, clo_substs)) = callable_target {
                 self.call_counter += 1;
                 let empty = self.arena.empty_path();
                 let clo_ret_base = self.next_temp;
@@ -2028,6 +2065,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .var_ctx_id(self.ctx_id, self.func, clo_ret_base, empty);
                 if closure_arg_ret.is_none() {
                     closure_arg_ret = Some(clo_ret);
+                    let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                    closure_arg_ret_f0 = self.arena.project(clo_ret, f0);
                 }
                 let clo_fresh = self.arena.heap_ctx_id(
                     self.ctx_id,
@@ -2152,12 +2191,19 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
             let def_path = self.cached_def_path(def_id);
             let method = def_path.rsplit("::").next().unwrap_or("");
-            let is_mem_replace =
-                def_path.as_ref() == "core::mem::replace" || def_path.as_ref() == "std::mem::replace";
+            let is_mem_or_ptr_replace = matches!(
+                def_path.as_ref(),
+                "core::mem::replace"
+                    | "std::mem::replace"
+                    | "core::ptr::replace"
+                    | "std::ptr::replace"
+            );
+            let is_mem_take =
+                def_path.as_ref() == "core::mem::take" || def_path.as_ref() == "std::mem::take";
             let is_ptr_read_any = (def_path.starts_with("core::ptr::")
                 || def_path.starts_with("std::ptr::"))
                 && matches!(method, "read" | "read_volatile" | "read_unaligned");
-            if (is_mem_replace || is_ptr_read_any)
+            if (is_mem_or_ptr_replace || is_mem_take || is_ptr_read_any)
                 && let Some(Some(arg0)) = arg_nodes.first().copied()
             {
                 self.constraints.add(Constraint::Load {
@@ -2176,7 +2222,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 );
                 let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
                 let empty = self.arena.empty_path();
-                let arg1 = if is_mem_replace {
+                let arg1 = if is_mem_or_ptr_replace {
                     arg_nodes.get(1).copied().flatten()
                 } else {
                     None
@@ -2221,12 +2267,269 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 return;
             }
 
+            // `core::mem::swap` / `core::ptr::swap` / `core::ptr::swap_nonoverlapping`:
+            // swap `*arg0` and `*arg1` field-wise (base + every prefix of pointee `T`).
+            let is_mem_or_ptr_swap = matches!(
+                def_path.as_ref(),
+                "core::mem::swap"
+                    | "std::mem::swap"
+                    | "core::ptr::swap"
+                    | "std::ptr::swap"
+                    | "core::ptr::swap_nonoverlapping"
+                    | "std::ptr::swap_nonoverlapping"
+            );
+            if is_mem_or_ptr_swap
+                && let (Some(Some(arg0)), Some(Some(arg1))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                let v0 = self.walk().fresh();
+                let v1 = self.walk().fresh();
+                self.constraints.add(Constraint::Load { dst: v0, src: arg0 });
+                self.constraints.add(Constraint::Load { dst: v1, src: arg1 });
+                self.constraints.add(Constraint::Store { dst: arg0, src: v1 });
+                self.constraints.add(Constraint::Store { dst: arg1, src: v0 });
+                let raw_arg0_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[0].node.ty(self.body, self.tcx),
+                );
+                let pointee_ty = match raw_arg0_ty.kind() {
+                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => *inner,
+                    _ => raw_arg0_ty,
+                };
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    pointee_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        let (a0_f, a1_f, lv0, lv1) = {
+                            let mut w = self.walk();
+                            (w.fresh(), w.fresh(), w.fresh(), w.fresh())
+                        };
+                        self.constraints.add(Constraint::Offset {
+                            dst: a0_f,
+                            src: arg0,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Offset {
+                            dst: a1_f,
+                            src: arg1,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load { dst: lv0, src: a0_f });
+                        self.constraints.add(Constraint::Load { dst: lv1, src: a1_f });
+                        self.constraints.add(Constraint::Store { dst: a0_f, src: lv1 });
+                        self.constraints.add(Constraint::Store { dst: a1_f, src: lv0 });
+                    }
+                }
+                return;
+            }
+
+            // `core::ptr::{write, write_volatile, write_unaligned}(dst, src)`:
+            // store `src` and every field-path prefix of `src` into `*dst`.
+            let is_ptr_write_any = (def_path.starts_with("core::ptr::")
+                || def_path.starts_with("std::ptr::"))
+                && matches!(method, "write" | "write_volatile" | "write_unaligned");
+            if is_ptr_write_any
+                && let (Some(Some(dst_ptr)), Some(Some(src_val))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                self.constraints.add(Constraint::Store {
+                    dst: dst_ptr,
+                    src: src_val,
+                });
+                let val_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[1].node.ty(self.body, self.tcx),
+                );
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    val_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        if let Some(src_f) = self.arena.project(src_val, prefix) {
+                            let dst_f = self.walk().fresh();
+                            self.constraints.add(Constraint::Offset {
+                                dst: dst_f,
+                                src: dst_ptr,
+                                suffix: prefix,
+                            });
+                            self.constraints.add(Constraint::Store {
+                                dst: dst_f,
+                                src: src_f,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+
+            // `core::ptr::{copy, copy_nonoverlapping}(src, dst, count)`:
+            // copy `*src` (and every prefix of pointee `T`) into `*dst`.
+            let is_ptr_copy_any = (def_path.starts_with("core::ptr::")
+                || def_path.starts_with("std::ptr::"))
+                && matches!(method, "copy" | "copy_nonoverlapping");
+            if is_ptr_copy_any
+                && let (Some(Some(src_ptr)), Some(Some(dst_ptr))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                let v = self.walk().fresh();
+                self.constraints.add(Constraint::Load { dst: v, src: src_ptr });
+                self.constraints.add(Constraint::Store { dst: dst_ptr, src: v });
+                let raw_src_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[0].node.ty(self.body, self.tcx),
+                );
+                let pointee_ty = match raw_src_ty.kind() {
+                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => *inner,
+                    _ => raw_src_ty,
+                };
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    pointee_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        let (s_f, d_f, lv) = {
+                            let mut w = self.walk();
+                            (w.fresh(), w.fresh(), w.fresh())
+                        };
+                        self.constraints.add(Constraint::Offset {
+                            dst: s_f,
+                            src: src_ptr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Offset {
+                            dst: d_f,
+                            src: dst_ptr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load { dst: lv, src: s_f });
+                        self.constraints.add(Constraint::Store { dst: d_f, src: lv });
+                    }
+                }
+                return;
+            }
+
+            // `?` operator (`core::ops::try_trait::Try::branch(arg0) -> ControlFlow<B, C>`):
+            // propagate `Option::Some` / `Result::Ok` payload (`arg0.0` and fallback
+            // `arg0`) and all nested prefixes into `ControlFlow::Continue` (`dest.0`).
+            let is_try_branch = matches!(
+                def_path.as_ref(),
+                "core::ops::try_trait::Try::branch" | "std::ops::Try::branch"
+            ) || (def_path.contains("try_trait::") && method == "branch");
+            if is_try_branch
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                self.constraints.add(Constraint::Copy { dst: dest, src: arg0 });
+                let arg0_f0 = self.arena.project(arg0, field0);
+                let dest_f0 = self.arena.project(dest, field0);
+                if let Some(df0) = dest_f0 {
+                    self.constraints.add(Constraint::Copy { dst: df0, src: arg0 });
+                    if let Some(af0) = arg0_f0 {
+                        self.constraints.add(Constraint::Copy { dst: df0, src: af0 });
+                    }
+                    self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                }
+                let ret_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    destination.ty(self.body, self.tcx).ty,
+                );
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    ret_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        if let Some(dst_f) = self.arena.project(dest, prefix) {
+                            if let Some(src_f) = self.arena.project(arg0, prefix) {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: src_f,
+                                });
+                            }
+                            self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
+                        }
+                    }
+                }
+                return;
+            }
+
             let is_result_or_option = def_path.starts_with("core::result::Result")
                 || def_path.starts_with("std::result::Result")
                 || def_path.starts_with("core::option::Option")
                 || def_path.starts_with("std::option::Option");
             if is_result_or_option
-                && matches!(method, "unwrap" | "expect" | "ok")
+                && matches!(
+                    method,
+                    "unwrap"
+                        | "expect"
+                        | "ok"
+                        | "unwrap_unchecked"
+                        | "unwrap_or"
+                        | "unwrap_or_else"
+                        | "unwrap_or_default"
+                        | "unwrap_err"
+                        | "expect_err"
+                )
                 && let Some(Some(arg0)) = arg_nodes.first().copied()
             {
                 self.constraints.add(Constraint::Copy {
@@ -2241,6 +2544,16 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         dst: dest,
                         src: f0,
                     });
+                }
+                let alt_val = if method == "unwrap_or" {
+                    arg_nodes.get(1).copied().flatten()
+                } else if method == "unwrap_or_else" {
+                    closure_arg_ret
+                } else {
+                    None
+                };
+                if let Some(alt) = alt_val {
+                    self.constraints.add(Constraint::Copy { dst: dest, src: alt });
                 }
                 let ret_ty = destination.ty(self.body, self.tcx).ty;
                 let ret_ty = crate::util::safe_instantiate_mir_ty(
@@ -2281,9 +2594,101 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                     src: src_f0,
                                 });
                             }
+                            if let Some(alt) = alt_val
+                                && let Some(alt_f) = self.arena.project(alt, prefix)
+                            {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: alt_f,
+                                });
+                            }
                             self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
                         }
                     }
+                }
+                return;
+            }
+
+            // `Option::{as_ref, as_mut, as_deref, as_deref_mut, take, replace}` and
+            // `Result::{as_ref, as_mut, as_deref, as_deref_mut}`:
+            if is_result_or_option
+                && matches!(
+                    method,
+                    "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "take" | "replace"
+                )
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                let addr_f0 = self.walk().fresh();
+                self.constraints.add(Constraint::Offset {
+                    dst: addr_f0,
+                    src: arg0,
+                    suffix: field0,
+                });
+                let dest_f0 = self.arena.project(dest, field0);
+                if matches!(method, "as_ref" | "as_mut") {
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Copy {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                } else if matches!(method, "as_deref" | "as_deref_mut") {
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Load {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                } else {
+                    // `Option::{take, replace}(&mut self, ...) -> Option<T>`:
+                    self.constraints.add(Constraint::Load {
+                        dst: dest,
+                        src: arg0,
+                    });
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Load {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                    if method == "replace"
+                        && let Some(Some(val)) = arg_nodes.get(1).copied()
+                    {
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0,
+                            src: val,
+                        });
+                    }
+                }
+                return;
+            }
+
+            // `Option/Result::{map, and_then}`: forward closure return value into
+            // `dest` and `dest.0` (`Some`/`Ok` payload).
+            if is_result_or_option
+                && matches!(method, "map" | "and_then")
+                && let Some(clo_ret) = closure_arg_ret
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                self.constraints.add(Constraint::Copy {
+                    dst: dest,
+                    src: clo_ret,
+                });
+                if let Some(df0) = self.arena.project(dest, field0) {
+                    self.constraints.add(Constraint::Copy {
+                        dst: df0,
+                        src: clo_ret,
+                    });
+                    if let Some(cf0) = closure_arg_ret_f0 {
+                        self.constraints.add(Constraint::Copy { dst: df0, src: cf0 });
+                    }
+                    self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
                 }
                 return;
             }
@@ -2305,19 +2710,22 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     })
             };
             if let Some(idx) = model_idx {
-                let (dest_field0, dest_field0_1, f0_path, f0_1_path) =
+                let (dest_field0, dest_field1, dest_field0_1, f0_path, f1_path, f0_1_path) =
                     if registry.needs_dest_fields(idx) {
                         let empty = self.arena.empty_path();
                         let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                        let f1 = self.arena.extend_path(empty, ProjElem::Field(1));
                         let f0_1 = self.arena.extend_path(f0, ProjElem::Field(1));
                         (
                             self.arena.project(dest, f0),
+                            self.arena.project(dest, f1),
                             self.arena.project(dest, f0_1),
                             Some(f0),
+                            Some(f1),
                             Some(f0_1),
                         )
                     } else {
-                        (None, None, None, None)
+                        (None, None, None, None, None, None)
                     };
                 let container_elem_addr = if registry.needs_container_elem_addr(idx)
                     && let Some(Some(container_arg)) = arg_nodes.first().copied()
@@ -2358,10 +2766,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let nodes = CallNodes {
                     dest,
                     dest_field0,
+                    dest_field1,
                     dest_field0_1,
                     container_elem_addr,
                     deref_arg0,
                     closure_arg_ret,
+                    closure_arg_ret_f0,
                     args: arg_nodes,
                     mut_ref_args,
                     fresh_heap,
@@ -2379,6 +2789,18 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         self.constraints.add(Constraint::Store {
                             dst: addr_f0,
                             src: f0,
+                        });
+                    }
+                    if let (Some(f1), Some(f1_p)) = (nodes.dest_field1, f1_path) {
+                        let addr_f1 = self.walk().fresh();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f1,
+                            src: addr,
+                            suffix: f1_p,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f1,
+                            src: f1,
                         });
                     }
                     if let (Some(f0_1), Some(f0_1_p)) = (nodes.dest_field0_1, f0_1_path) {
