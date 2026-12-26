@@ -1,12 +1,114 @@
-use pn_check::{BlockedUnitSnapshot, CheckFinding, TraceKind, TraceStep};
+//! Counterexample trace refinement, Foata context-switch minimization, and Wait-For graph builder.
+//!
+//! # Refinement Pipeline
+//! Given a raw [`pn_check::WitnessTrace`] from the state-space or temporal model checker,
+//! [`refine_finding_trace`] produces a compact, human-readable [`RefinedTrace`] while
+//! strictly preserving counterexample validity:
+//! 1. **Property-Aware Foata Commutation** ([`commute_for_min_switches`]):
+//!    - For state-reachability and concurrency-hazard findings (deadlocks, data races,
+//!      soundness, boundedness, async hazards, over-release), greedily bubbles independent
+//!      transitions of the active `ExecUnitId` forward across independent transitions of
+//!      other units to minimize context switches, subject to:
+//!      (a) static independence (`por.are_independent(tk, tj)` — disjoint mutated places
+//!          and no conflicting `SharedMem`),
+//!      (b) no reordering of two atomic operations (`AtomicLoad`/`AtomicStore`/`AtomicRmw`)
+//!          targeting the same `ResourceId`, and
+//!      (c) exact graph replay verification on [`CsrStateGraph`] landing on the original
+//!          target state `steps[j].to_state`.
+//!    - For order- and temporal-sensitive findings (`AtomicityViolation`, `OrderViolation`,
+//!      `SpecViolation`), enforces the conservative `!(por.is_visible(tk) && por.is_visible(tj))`
+//!      guard so temporal step order (`X`/`U`/`AV1`–`AV3`/WeakMP) is never distorted.
+//!    - Stem and lasso cycle suffixes are commuted independently so lasso entry/exit states
+//!      remain invariant.
+//! 2. **Visibility-Aware `NoopControl` Elision**:
+//!    - Only elides `SemanticAction::NoopControl` transitions when `!por.is_visible(trans)`,
+//!      preserving transitions protected by `--spec` observables (`extra_visible`) or
+//!      observable place mutations (e.g., `FuncEnd`).
+//!    - For `TraceKind::Lasso`, if eliding non-visible `NoopControl` steps would erase the
+//!      entire loop suffix (e.g., a pure busy-wait spin livelock), retains the loop steps
+//!      so `lasso_loop_start` is never lost.
+//! 3. **Multi-Holder Wait-For Graph Derivation** ([`build_wait_for_edges`]):
+//!    - Tracks all distinct holders per `ResourceId` so shared `RwLock` read locks and
+//!      multi-permit `Semaphore`s emit edges to every blocking holder (while preserving
+//!      self-edges for `DoubleLock`).
+
+use pn_check::{BlockedUnitSnapshot, CheckFinding, FindingKind, TraceKind, TraceStep};
 use pn_engine::{CsrStateGraph, StaticPor};
-use pn_ir::{CompiledNet, DiagnosticDb, ExecUnitId, ResourceId, SemanticAction};
+use pn_ir::{CompiledNet, DiagnosticDb, ExecUnitId, ResourceId, SemanticAction, TransId};
 use rustc_hash::FxHashMap;
 
 use crate::model::{RefinedStep, RefinedTrace, WaitForEdge};
 
+/// Returns `true` when commuting two independent observable transitions of different execution
+/// units preserves counterexample validity for `kind`.
+///
+/// Order- and temporal-sensitive findings (`AtomicityViolation`, `OrderViolation`,
+/// `SpecViolation`) return `false` so observable event ordering is strictly preserved.
+fn allows_observable_commutation(kind: &FindingKind) -> bool {
+    match kind {
+        FindingKind::AtomicityViolation { .. }
+        | FindingKind::OrderViolation { .. }
+        | FindingKind::SpecViolation { .. } => false,
+        FindingKind::GlobalDeadlock
+        | FindingKind::CycleDeadlock
+        | FindingKind::PartialDeadlock { .. }
+        | FindingKind::DoubleLock { .. }
+        | FindingKind::LostWakeup { .. }
+        | FindingKind::Starvation { .. }
+        | FindingKind::Livelock { .. }
+        | FindingKind::ResourceLeak { .. }
+        | FindingKind::OrphanedTask { .. }
+        | FindingKind::DataRace { .. }
+        | FindingKind::CapacityOverflow { .. }
+        | FindingKind::DeadSyncTransition { .. }
+        | FindingKind::OverRelease { .. }
+        | FindingKind::SyncLockAcrossAwait { .. }
+        | FindingKind::ChannelClosedSendOrDeadlock { .. }
+        | FindingKind::CancelSafetyViolation { .. }
+        | FindingKind::BlockingInAsync { .. }
+        | FindingKind::ChannelShutdownHang { .. } => true,
+    }
+}
+
+/// Extracts the target `ResourceId` if `action` is an atomic memory operation.
+fn atomic_resource_of(action: &SemanticAction) -> Option<ResourceId> {
+    match action {
+        SemanticAction::AtomicLoad { res, .. }
+        | SemanticAction::AtomicStore { res, .. }
+        | SemanticAction::AtomicRmw { res, .. } => Some(*res),
+        _ => None,
+    }
+}
+
+/// Checks whether two transitions `tk` and `tj` may safely commute during trace presentation.
+fn can_commute_pair(
+    net: &CompiledNet,
+    por: &StaticPor,
+    tk: TransId,
+    tj: TransId,
+    allow_observable: bool,
+) -> bool {
+    if !por.are_independent(tk, tj) {
+        return false;
+    }
+    if !allow_observable {
+        return !(por.is_visible(tk) && por.is_visible(tj));
+    }
+    // Under SC interleaving, `StaticPor` does not connect atomic actions via a shared place,
+    // so guard explicitly against reordering two atomic operations on the same `ResourceId`.
+    if let (Some(rk), Some(rj)) = (
+        atomic_resource_of(&net.transitions[tk.index()].action),
+        atomic_resource_of(&net.transitions[tj.index()].action),
+    ) && rk == rj
+    {
+        return false;
+    }
+    true
+}
+
 /// Refines a raw model-checker `WitnessTrace` using Foata / adjacent-independent commutation
-/// to minimize context switches, elides `NoopControl` bookkeeping steps, and derives the Wait-For graph.
+/// to minimize context switches, elides non-visible `NoopControl` bookkeeping steps, and
+/// derives the Wait-For graph.
 pub fn refine_finding_trace(
     net: &CompiledNet,
     db: &DiagnosticDb,
@@ -23,22 +125,30 @@ pub fn refine_finding_trace(
         TraceKind::Lasso { stem_len } => stem_len.min(raw_steps.len()),
     };
 
+    let allow_observable = allows_observable_commutation(&finding.kind);
+
     // Commute independent adjacent steps within stem and loop independently so lasso structure stays valid.
     let mut stem = raw_steps[..stem_len].to_vec();
     let mut loop_tail = raw_steps[stem_len..].to_vec();
-    commute_for_min_switches(net, graph, por, &mut stem);
+    commute_for_min_switches(net, graph, por, &mut stem, allow_observable);
     if !loop_tail.is_empty() {
-        commute_for_min_switches(net, graph, por, &mut loop_tail);
+        commute_for_min_switches(net, graph, por, &mut loop_tail, allow_observable);
     }
+
+    // Retain any `NoopControl` transition marked visible in `por` (e.g., custom `--spec`
+    // transitions protected via `collect_spec_observables` or `FuncEnd`-entering steps).
+    let should_elide = |st: &TraceStep| -> bool {
+        matches!(
+            net.transitions[st.trans.index()].action,
+            SemanticAction::NoopControl
+        ) && !por.is_visible(st.trans)
+    };
 
     let mut elided_noop_count = 0usize;
     let mut observable_steps: Vec<(TraceStep, bool)> = Vec::new();
 
     for st in stem {
-        if matches!(
-            net.transitions[st.trans.index()].action,
-            SemanticAction::NoopControl
-        ) {
+        if should_elide(&st) {
             elided_noop_count += 1;
         } else {
             observable_steps.push((st, false));
@@ -49,14 +159,21 @@ pub fn refine_finding_trace(
         None
     } else {
         let start_idx = observable_steps.len();
+        let has_retained_loop_step = loop_tail.iter().any(|st| !should_elide(st));
         let mut first = true;
-        for st in loop_tail {
-            if matches!(
-                net.transitions[st.trans.index()].action,
-                SemanticAction::NoopControl
-            ) {
-                elided_noop_count += 1;
-            } else {
+        if has_retained_loop_step {
+            for st in loop_tail {
+                if should_elide(&st) {
+                    elided_noop_count += 1;
+                } else {
+                    observable_steps.push((st, first));
+                    first = false;
+                }
+            }
+        } else {
+            // Preserve pure-`NoopControl` lasso loops (e.g., busy-spin livelocks) so
+            // `lasso_loop_start` is not erased.
+            for st in loop_tail {
                 observable_steps.push((st, first));
                 first = false;
             }
@@ -123,13 +240,14 @@ pub fn refine_finding_trace(
 }
 
 /// Adjacent-independent Foata bubble commutation: greedily moves steps belonging to the current
-/// active `ExecUnitId` forward across independent transitions from other units, minimizing context switches
-/// without changing the final reachable marking, reordering visible events, or corrupting state IDs.
+/// active `ExecUnitId` forward across independent transitions from other units, minimizing context
+/// switches without changing the final reachable marking or corrupting state IDs.
 fn commute_for_min_switches(
     net: &CompiledNet,
     graph: &CsrStateGraph,
     por: &StaticPor,
     steps: &mut [TraceStep],
+    allow_observable: bool,
 ) {
     if steps.len() < 3 {
         return;
@@ -144,15 +262,14 @@ fn commute_for_min_switches(
         let cur_unit = unit_of(&steps[i]);
         if let Some(cu) = cur_unit {
             // Find the earliest `j > i` with the same unit that can bubble back to `i + 1`
-            // without crossing any dependent or mutually visible transition.
+            // without crossing any dependent, conflicting, or disallowed transition.
             if unit_of(&steps[i + 1]) != Some(cu) {
                 for j in (i + 2)..steps.len() {
                     if unit_of(&steps[j]) == Some(cu) {
                         let tj = steps[j].trans;
                         let can_bubble = (i + 1..j).all(|k| {
                             let tk = steps[k].trans;
-                            por.are_independent(tk, tj)
-                                && !(por.is_visible(tk) && por.is_visible(tj))
+                            can_commute_pair(net, por, tk, tj, allow_observable)
                         });
                         if can_bubble {
                             // Verify reordered path exists on `graph` and reaches the original `steps[j].to_state`.
@@ -196,6 +313,11 @@ fn commute_for_min_switches(
     }
 }
 
+/// Builds Wait-For dependency edges from blocked execution unit snapshots.
+///
+/// Emits one [`WaitForEdge`] per distinct holder currently holding `waiting_on`, supporting
+/// both exclusive locks (including self-edges for `DoubleLock`) and multi-holder shared
+/// resources (`RwLock` read locks, multi-permit `Semaphore`s).
 pub fn build_wait_for_edges(
     db: &DiagnosticDb,
     blocked: &[BlockedUnitSnapshot],
@@ -203,40 +325,58 @@ pub fn build_wait_for_edges(
     if blocked.is_empty() {
         return Vec::new();
     }
-    let mut holders: FxHashMap<ResourceId, ExecUnitId> = FxHashMap::default();
+    let mut holders: FxHashMap<ResourceId, Vec<ExecUnitId>> = FxHashMap::default();
     for b in blocked {
         for &h in &b.holding {
-            holders.entry(h).or_insert(b.unit);
+            let list = holders.entry(h).or_default();
+            if !list.contains(&b.unit) {
+                list.push(b.unit);
+            }
         }
     }
 
-    blocked
-        .iter()
-        .map(|b| {
-            let unit_name = db
-                .exec_unit(b.unit)
-                .map(|u| format!("T{} ({})", b.unit.0, u.name))
-                .unwrap_or_else(|| format!("T{}", b.unit.0));
-            let resource_name = b
-                .waiting_on
-                .and_then(|r| db.resource(r).map(|d| d.display_name.clone()))
-                .unwrap_or_else(|| "control".to_string());
-            let holder_unit = b.waiting_on.and_then(|r| holders.get(&r).copied());
-            let holder_name = holder_unit.map(|hu| {
-                db.exec_unit(hu)
-                    .map(|u| format!("T{} ({})", hu.0, u.name))
-                    .unwrap_or_else(|| format!("T{}", hu.0))
-            });
-            WaitForEdge {
+    let format_unit = |u: ExecUnitId| -> String {
+        db.exec_unit(u)
+            .map(|d| format!("T{} ({})", u.0, d.name))
+            .unwrap_or_else(|| format!("T{}", u.0))
+    };
+
+    let mut edges = Vec::with_capacity(blocked.len());
+    for b in blocked {
+        let unit_name = format_unit(b.unit);
+        let resource_name = b
+            .waiting_on
+            .and_then(|r| db.resource(r).map(|d| d.display_name.clone()))
+            .unwrap_or_else(|| "control".to_string());
+        let holder_list = b
+            .waiting_on
+            .and_then(|r| holders.get(&r))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if holder_list.is_empty() {
+            edges.push(WaitForEdge {
                 unit: b.unit,
                 unit_name,
                 waiting_on: b.waiting_on,
                 resource_name,
-                holder_unit,
-                holder_name,
+                holder_unit: None,
+                holder_name: None,
+            });
+        } else {
+            for &hu in holder_list {
+                edges.push(WaitForEdge {
+                    unit: b.unit,
+                    unit_name: unit_name.clone(),
+                    waiting_on: b.waiting_on,
+                    resource_name: resource_name.clone(),
+                    holder_unit: Some(hu),
+                    holder_name: Some(format_unit(hu)),
+                });
             }
-        })
-        .collect()
+        }
+    }
+    edges
 }
 
 fn res_name(db: &DiagnosticDb, res: ResourceId) -> String {
@@ -358,7 +498,10 @@ mod tests {
     use super::*;
     use pn_check::{CheckFinding, FindingKind, Severity, WitnessTrace};
     use pn_engine::{ExploreConfig, explore};
-    use pn_ir::{ExecUnitKind, NetBuilder, PlaceRoleKind, SharedAccessEvent, SourceAnchorId};
+    use pn_ir::{
+        AtomicOrd, ExecUnitKind, NetBuilder, PlaceRoleKind, ResourceKind, SharedAccessEvent,
+        SourceAnchorId,
+    };
 
     #[test]
     fn commute_preserves_state_chain_and_never_reorders_conflicting_shared_mem() {
@@ -370,7 +513,7 @@ mod tests {
         let r = db.add_resource(
             "cell".into(),
             None,
-            pn_ir::ResourceKind::SharedMemLoc { is_static_mut: false },
+            ResourceKind::SharedMemLoc { is_static_mut: false },
             SourceAnchorId::NONE,
             0,
             0,
@@ -399,20 +542,32 @@ mod tests {
         let s_1 = graph.out_edges(graph.initial).find(|&(_, t)| t == t0_1).unwrap().0;
         let s_2 = graph.out_edges(s_1).find(|&(_, t)| t == t1_1).unwrap().0;
         let s_3 = graph.out_edges(s_2).find(|&(_, t)| t == t0_2).unwrap().0;
-        let mut steps = vec![
+        let orig_steps = vec![
             TraceStep { from_state: graph.initial, trans: t0_1, to_state: s_1 },
             TraceStep { from_state: s_1, trans: t1_1, to_state: s_2 },
             TraceStep { from_state: s_2, trans: t0_2, to_state: s_3 },
         ];
-        commute_for_min_switches(&net, &graph, &por, &mut steps);
-        assert_eq!(steps[0].trans, t0_1);
-        assert_eq!(steps[1].trans, t0_2);
-        assert_eq!(steps[2].trans, t1_1);
-        for w in steps.windows(2) {
+
+        // With `allow_observable = true` (deadlock/reachability), independent FuncEnd transitions
+        // commute to minimize context switches while maintaining a valid state chain.
+        let mut steps_commuted = orig_steps.clone();
+        commute_for_min_switches(&net, &graph, &por, &mut steps_commuted, true);
+        assert_eq!(steps_commuted[0].trans, t0_1);
+        assert_eq!(steps_commuted[1].trans, t0_2);
+        assert_eq!(steps_commuted[2].trans, t1_1);
+        for w in steps_commuted.windows(2) {
             assert_eq!(w[0].to_state, w[1].from_state);
         }
 
-        // Now verify conflicting SharedMem transitions are NOT reordered.
+        // With `allow_observable = false` (SpecViolation/OrderViolation/AtomicityViolation),
+        // mutually visible FuncEnd transitions keep their original temporal order.
+        let mut steps_conservative = orig_steps;
+        commute_for_min_switches(&net, &graph, &por, &mut steps_conservative, false);
+        assert_eq!(steps_conservative[0].trans, t0_1);
+        assert_eq!(steps_conservative[1].trans, t1_1);
+        assert_eq!(steps_conservative[2].trans, t0_2);
+
+        // Now verify conflicting SharedMem transitions are NOT reordered even under GlobalDeadlock.
         let mut b2 = NetBuilder::new();
         let p0a = b2.add_place("p0a".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
         let p0b = b2.add_place("p0b".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
@@ -473,5 +628,240 @@ mod tests {
         assert_eq!(refined.steps[0].trans, tw0);
         assert_eq!(refined.steps[1].trans, tw1);
         assert_eq!(refined.steps[2].trans, tr0);
+    }
+
+    #[test]
+    fn refine_reduces_context_switches_on_independent_deadlock_but_preserves_atomic_and_spec_order() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("t0");
+        let f1 = db.intern("t1");
+        let u0 = db.add_exec_unit(ExecUnitKind::MainThread, "t0".into(), f0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "t1".into(), f1, SourceAnchorId::NONE);
+        let m1 = db.add_resource("m1".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let m2 = db.add_resource("m2".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let m3 = db.add_resource("m3".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let m4 = db.add_resource("m4".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        // Two threads acquiring disjoint locks: T0 locks m1 then m2; T1 locks m3 then m4.
+        let mut b = NetBuilder::new();
+        let p0a = b.add_place("p0a".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p0b = b.add_place("p0b".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p0c = b.add_place("p0c".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p1a = b.add_place("p1a".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p1b = b.add_place("p1b".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p1c = b.add_place("p1c".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let pm1 = b.add_place("m1".into(), PlaceRoleKind::ResourcePool(m1), 1, Some(1), SourceAnchorId::NONE);
+        let pm2 = b.add_place("m2".into(), PlaceRoleKind::ResourcePool(m2), 1, Some(1), SourceAnchorId::NONE);
+        let pm3 = b.add_place("m3".into(), PlaceRoleKind::ResourcePool(m3), 1, Some(1), SourceAnchorId::NONE);
+        let pm4 = b.add_place("m4".into(), PlaceRoleKind::ResourcePool(m4), 1, Some(1), SourceAnchorId::NONE);
+
+        let t0_1 = b.add_transition("t0_m1".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: m1, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p0a, t0_1, 1); b.add_input(pm1, t0_1, 1); b.add_output(t0_1, p0b, 1);
+        let t0_2 = b.add_transition("t0_m2".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: m2, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p0b, t0_2, 1); b.add_input(pm2, t0_2, 1); b.add_output(t0_2, p0c, 1);
+
+        let t1_1 = b.add_transition("t1_m3".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: m3, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p1a, t1_1, 1); b.add_input(pm3, t1_1, 1); b.add_output(t1_1, p1b, 1);
+        let t1_2 = b.add_transition("t1_m4".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: m4, is_write: true }, SourceAnchorId::NONE);
+        b.add_input(p1b, t1_2, 1); b.add_input(pm4, t1_2, 1); b.add_output(t1_2, p1c, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let por = StaticPor::build(&net, &[]);
+
+        // Raw trace has 3 context switches: T0 -> T1 -> T0 -> T1.
+        let s1 = graph.out_edges(graph.initial).find(|&(_, t)| t == t0_1).unwrap().0;
+        let s2 = graph.out_edges(s1).find(|&(_, t)| t == t1_1).unwrap().0;
+        let s3 = graph.out_edges(s2).find(|&(_, t)| t == t0_2).unwrap().0;
+        let s4 = graph.out_edges(s3).find(|&(_, t)| t == t1_2).unwrap().0;
+        let interleaved = vec![
+            TraceStep { from_state: graph.initial, trans: t0_1, to_state: s1 },
+            TraceStep { from_state: s1, trans: t1_1, to_state: s2 },
+            TraceStep { from_state: s2, trans: t0_2, to_state: s3 },
+            TraceStep { from_state: s3, trans: t1_2, to_state: s4 },
+        ];
+
+        let dl_finding = CheckFinding {
+            kind: FindingKind::GlobalDeadlock,
+            severity: Severity::Error,
+            title: "dl".into(),
+            summary: "dl".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(interleaved.clone(), s4, "dl")),
+        };
+        let refined_dl = refine_finding_trace(&net, &db, &graph, &por, &dl_finding).unwrap();
+        assert_eq!(refined_dl.context_switches, 1, "Foata commutation should reduce switches from 3 to 1");
+        assert_eq!(
+            refined_dl.steps.iter().map(|s| s.trans).collect::<Vec<_>>(),
+            vec![t0_1, t0_2, t1_1, t1_2]
+        );
+        for w in refined_dl.steps.windows(2) {
+            assert_eq!(w[0].to_state, w[1].from_state);
+        }
+
+        // SpecViolation MUST keep exact original observable order (3 switches).
+        let spec_finding = CheckFinding {
+            kind: FindingKind::SpecViolation { spec_name: "LTL: G(p)".into() },
+            severity: Severity::Error,
+            title: "spec".into(),
+            summary: "spec".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(interleaved, s4, "spec")),
+        };
+        let refined_spec = refine_finding_trace(&net, &db, &graph, &por, &spec_finding).unwrap();
+        assert_eq!(refined_spec.context_switches, 3);
+        assert_eq!(
+            refined_spec.steps.iter().map(|s| s.trans).collect::<Vec<_>>(),
+            vec![t0_1, t1_1, t0_2, t1_2]
+        );
+
+        // Same-resource atomic ops must NEVER commute even under GlobalDeadlock.
+        let atom = db.add_resource("flag".into(), None, ResourceKind::AtomicCell { default_ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE, 0, 0);
+        let mut ba = NetBuilder::new();
+        let pa0 = ba.add_place("pa0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let pa1 = ba.add_place("pa1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pa2 = ba.add_place("pa2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let pb0 = ba.add_place("pb0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let pb1 = ba.add_place("pb1".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let ta0 = ba.add_transition("ta0".into(), Some(u0), SemanticAction::AtomicStore { unit: u0, res: atom, ord: AtomicOrd::Release }, SourceAnchorId::NONE);
+        ba.add_input(pa0, ta0, 1); ba.add_output(ta0, pa1, 1);
+        let ta1 = ba.add_transition("ta1".into(), Some(u0), SemanticAction::AtomicRmw { unit: u0, res: atom, ord: AtomicOrd::SeqCst }, SourceAnchorId::NONE);
+        ba.add_input(pa1, ta1, 1); ba.add_output(ta1, pa2, 1);
+        let tb0 = ba.add_transition("tb0".into(), Some(u1), SemanticAction::AtomicLoad { unit: u1, res: atom, ord: AtomicOrd::Acquire }, SourceAnchorId::NONE);
+        ba.add_input(pb0, tb0, 1); ba.add_output(tb0, pb1, 1);
+
+        let net_a = ba.build();
+        let g_a = explore(&net_a, &ExploreConfig::default(), &[]);
+        let por_a = StaticPor::build(&net_a, &[]);
+        let a1 = g_a.out_edges(g_a.initial).find(|&(_, t)| t == ta0).unwrap().0;
+        let a2 = g_a.out_edges(a1).find(|&(_, t)| t == tb0).unwrap().0;
+        let a3 = g_a.out_edges(a2).find(|&(_, t)| t == ta1).unwrap().0;
+        let atom_finding = CheckFinding {
+            kind: FindingKind::GlobalDeadlock,
+            severity: Severity::Error,
+            title: "atom".into(),
+            summary: "atom".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::finite(
+                vec![
+                    TraceStep { from_state: g_a.initial, trans: ta0, to_state: a1 },
+                    TraceStep { from_state: a1, trans: tb0, to_state: a2 },
+                    TraceStep { from_state: a2, trans: ta1, to_state: a3 },
+                ],
+                a3,
+                "atom",
+            )),
+        };
+        let refined_a = refine_finding_trace(&net_a, &db, &g_a, &por_a, &atom_finding).unwrap();
+        assert_eq!(
+            refined_a.steps.iter().map(|s| s.trans).collect::<Vec<_>>(),
+            vec![ta0, tb0, ta1],
+            "same-resource atomic operations must not be reordered"
+        );
+    }
+
+    #[test]
+    fn refine_retains_visible_noop_control_and_preserves_pure_noop_lasso_loop() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("spin");
+        let u0 = db.add_exec_unit(ExecUnitKind::MainThread, "spin".into(), f0, SourceAnchorId::NONE);
+
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = b.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        // Stem transition marked extra_visible (simulating a custom `--spec` transition).
+        let t_spec_noop = b.add_transition("t_spec".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t_spec_noop, 1);
+        b.add_output(t_spec_noop, p1, 1);
+
+        // Pure non-visible NoopControl spin loop: p1 -> p2 -> p1.
+        let t_spin1 = b.add_transition("t_spin1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t_spin1, 1);
+        b.add_output(t_spin1, p2, 1);
+        let t_spin2 = b.add_transition("t_spin2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p2, t_spin2, 1);
+        b.add_output(t_spin2, p1, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let por = StaticPor::build(&net, &[t_spec_noop]);
+        let s1 = graph.out_edges(graph.initial).find(|&(_, t)| t == t_spec_noop).unwrap().0;
+        let s2 = graph.out_edges(s1).find(|&(_, t)| t == t_spin1).unwrap().0;
+        let s3 = graph.out_edges(s2).find(|&(_, t)| t == t_spin2).unwrap().0;
+        assert_eq!(s3, s1);
+
+        let finding = CheckFinding {
+            kind: FindingKind::Livelock { active_units: vec![u0], bscc_size: 2 },
+            severity: Severity::Error,
+            title: "livelock".into(),
+            summary: "spin".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: Some(WitnessTrace::lasso(
+                vec![
+                    TraceStep { from_state: graph.initial, trans: t_spec_noop, to_state: s1 },
+                    TraceStep { from_state: s1, trans: t_spin1, to_state: s2 },
+                    TraceStep { from_state: s2, trans: t_spin2, to_state: s3 },
+                ],
+                1,
+                s1,
+                "pure-noop livelock",
+            )),
+        };
+
+        let refined = refine_finding_trace(&net, &db, &graph, &por, &finding).unwrap();
+        assert_eq!(refined.steps.len(), 3, "visible stem NoopControl + pure-NoopControl lasso loop must all be retained");
+        assert_eq!(refined.steps[0].trans, t_spec_noop);
+        assert_eq!(refined.lasso_loop_start, Some(1));
+        assert!(refined.steps[1].is_loop_entry);
+        assert_eq!(refined.elided_noop_count, 0);
+    }
+
+    #[test]
+    fn build_wait_for_edges_emits_all_multi_holders_and_double_lock_self_edge() {
+        let mut db = DiagnosticDb::new();
+        let f0 = db.intern("r1");
+        let f1 = db.intern("r2");
+        let f2 = db.intern("writer");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "r1".into(), f0, SourceAnchorId::NONE);
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "r2".into(), f1, SourceAnchorId::NONE);
+        let u2 = db.add_exec_unit(ExecUnitKind::OsThread, "writer".into(), f2, SourceAnchorId::NONE);
+        let rw = db.add_resource("rw".into(), None, ResourceKind::SyncRwLock { max_readers: 10 }, SourceAnchorId::NONE, 10, 10);
+        let m = db.add_resource("m".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+
+        // Both u0 and u1 hold read locks on `rw` while u2 waits to write `rw`.
+        let edges = build_wait_for_edges(
+            &db,
+            &[
+                BlockedUnitSnapshot { unit: u0, waiting_on: Some(m), holding: vec![rw, rw], anchor: SourceAnchorId::NONE },
+                BlockedUnitSnapshot { unit: u1, waiting_on: Some(m), holding: vec![rw], anchor: SourceAnchorId::NONE },
+                BlockedUnitSnapshot { unit: u2, waiting_on: Some(rw), holding: vec![m], anchor: SourceAnchorId::NONE },
+            ],
+        );
+        let u2_holders: Vec<Option<ExecUnitId>> = edges
+            .iter()
+            .filter(|e| e.unit == u2)
+            .map(|e| e.holder_unit)
+            .collect();
+        assert_eq!(u2_holders, vec![Some(u0), Some(u1)], "waiter on shared RwLock must emit edges to every distinct holder");
+
+        // Self-edge for DoubleLock (u0 holds m and waits on m).
+        let dbl_edges = build_wait_for_edges(
+            &db,
+            &[BlockedUnitSnapshot { unit: u0, waiting_on: Some(m), holding: vec![m], anchor: SourceAnchorId::NONE }],
+        );
+        assert_eq!(dbl_edges.len(), 1);
+        assert_eq!(dbl_edges[0].unit, u0);
+        assert_eq!(dbl_edges[0].holder_unit, Some(u0));
     }
 }

@@ -414,3 +414,134 @@ fn static_lint_findings_disclose_basis_and_all_mode_emits_atomicity_report() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn emit_all_outputs_routes_livelock_starvation_boundedness_and_spec_reports_accurately() {
+    let (net, db, graph, por, mut report) = build_ab_ba_sample();
+    // Replace initial findings with a representative cross-mode set:
+    // PN005 (LostWakeup -> deadlock), PN006 (Starvation -> starvation),
+    // PN007 (Livelock -> soundness), PN011 (CapacityOverflow -> boundedness),
+    // PN050 (SpecViolation -> spec).
+    report.findings = vec![
+        CheckFinding {
+            kind: FindingKind::LostWakeup {
+                unit: pn_ir::ExecUnitId(0),
+                res: pn_ir::ResourceId(0),
+            },
+            severity: Severity::Error,
+            title: "Lost wakeup on cv".into(),
+            summary: "Notify missed waiter.".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        },
+        CheckFinding {
+            kind: FindingKind::Starvation {
+                unit: pn_ir::ExecUnitId(1),
+                res: pn_ir::ResourceId(0),
+            },
+            severity: Severity::Warning,
+            title: "Starvation on m1".into(),
+            summary: "T1 starved.".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        },
+        CheckFinding {
+            kind: FindingKind::Livelock {
+                active_units: vec![pn_ir::ExecUnitId(0)],
+                bscc_size: 2,
+            },
+            severity: Severity::Error,
+            title: "Spin livelock BSCC".into(),
+            summary: "Unit spins forever.".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        },
+        CheckFinding {
+            kind: FindingKind::CapacityOverflow {
+                place_name: "ch_buf".into(),
+                res: Some(pn_ir::ResourceId(0)),
+                capacity: 4,
+                kind: "unbounded_backlog".into(),
+            },
+            severity: Severity::Error,
+            title: "Channel backlog overflow".into(),
+            summary: "Unbounded token pump.".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        },
+        CheckFinding {
+            kind: FindingKind::SpecViolation {
+                spec_name: "INV: !deadlocked".into(),
+            },
+            severity: Severity::Error,
+            title: "Custom invariant violated".into(),
+            summary: "INV failed.".into(),
+            hint: String::new(),
+            spans: Vec::new(),
+            blocked_units: Vec::new(),
+            trace: None,
+        },
+    ];
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pn_report_routing_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cfg = ReportEmitConfig {
+        crate_name: "routing_demo".to_string(),
+        modes_label: "All".to_string(),
+        output_dir: tmp_dir.clone(),
+        formats: vec![ReportFormat::Text],
+        emit_stdout_color: false,
+        emit_slice_dots: false,
+    };
+
+    pn_report::emit_all_outputs(&net, &db, &graph, &por, &report, &cfg)
+        .expect("emit_all_outputs must succeed");
+
+    // 1. soundness_report.txt MUST include PN007 Livelock and report BUG FOUND.
+    let soundness_txt = std::fs::read_to_string(tmp_dir.join("soundness_report.txt")).unwrap();
+    assert!(soundness_txt.contains("Result: BUG FOUND"));
+    assert!(soundness_txt.contains("Bug count: 1"));
+    assert!(soundness_txt.contains("PN007"));
+    assert!(!soundness_txt.contains("PN005"));
+    assert!(!soundness_txt.contains("PN006"));
+
+    // 2. deadlock_report.txt MUST include PN005 LostWakeup and NOT PN006/PN007.
+    let deadlock_txt = std::fs::read_to_string(tmp_dir.join("deadlock_report.txt")).unwrap();
+    assert!(deadlock_txt.contains("Result: BUG FOUND"));
+    assert!(deadlock_txt.contains("Bug count: 1"));
+    assert!(deadlock_txt.contains("PN005"));
+    assert!(!deadlock_txt.contains("PN006"));
+    assert!(!deadlock_txt.contains("PN007"));
+
+    // 3. starvation_report.txt MUST include PN006 Starvation and NOT PN005/PN007.
+    let starvation_txt = std::fs::read_to_string(tmp_dir.join("starvation_report.txt")).unwrap();
+    assert!(starvation_txt.contains("Result: BUG FOUND"));
+    assert!(starvation_txt.contains("Bug count: 1"));
+    assert!(starvation_txt.contains("PN006"));
+    assert!(!starvation_txt.contains("PN005"));
+    assert!(!starvation_txt.contains("PN007"));
+
+    // 4. boundedness_report.txt MUST be emitted with PN011.
+    let boundedness_txt =
+        std::fs::read_to_string(tmp_dir.join("boundedness_report.txt")).unwrap();
+    assert!(boundedness_txt.contains("Result: BUG FOUND"));
+    assert!(boundedness_txt.contains("PN011"));
+
+    // 5. spec_report.txt MUST be emitted with PN050.
+    let spec_txt = std::fs::read_to_string(tmp_dir.join("spec_report.txt")).unwrap();
+    assert!(spec_txt.contains("Result: BUG FOUND"));
+    assert!(spec_txt.contains("PN050"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
