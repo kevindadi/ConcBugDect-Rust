@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-union-and-deep-depth-cap"
+version = "0.1.0"
+edition = "2021"

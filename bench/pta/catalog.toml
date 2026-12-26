@@ -335,3 +335,219 @@ must_not_alias = [
     ["probe_a7", "probe_b7"],
 ]
 singleton_probes = ["probe_a0", "probe_b0"]
+
+# ==============================================================================
+# Category 7: Soundness Edge Cases (5 cases)
+# ==============================================================================
+
+[[cases]]
+id = "byval-arc-struct-and-fntrait"
+category = "soundness-edge-cases"
+path = "bench/pta/soundness-edge-cases/byval-arc-struct-and-fntrait"
+crate_name = "pta-byval-arc-struct-and-fntrait"
+description = "By-value struct holding Arc::clone, FnDef via generic Fn trait, and by-value struct via closure Fn trait"
+must_alias = [
+    ["probe_m1_orig", "probe_m1_byval"],
+    ["probe_m1_orig", "probe_m1_fndef"],
+    ["probe_m1_orig", "probe_m1_closure_byval"],
+]
+must_not_alias = [
+    ["probe_m1_byval", "probe_m2_isolated"],
+    ["probe_m1_fndef", "probe_m2_isolated"],
+    ["probe_m1_closure_byval", "probe_m2_isolated"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_isolated"]
+
+[[cases]]
+id = "try-operator-and-vec-macro"
+category = "soundness-edge-cases"
+path = "bench/pta/soundness-edge-cases/try-operator-and-vec-macro"
+crate_name = "pta-try-operator-and-vec-macro"
+description = "? operator (Try::branch) on Option/Result and vec![...] macro (ShallowInitBox + into_vec)"
+must_alias = [
+    ["probe_m1_orig", "probe_m1_try_opt"],
+    ["probe_m1_orig", "probe_m1_try_res"],
+    ["probe_m1_orig", "probe_m1_vec_macro"],
+]
+must_not_alias = [
+    ["probe_m1_try_opt", "probe_m2_isolated"],
+    ["probe_m1_try_res", "probe_m2_isolated"],
+    ["probe_m1_vec_macro", "probe_m2_isolated"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_isolated"]
+
+[[cases]]
+id = "mem-swap-take-and-atomic-cas"
+category = "soundness-edge-cases"
+path = "bench/pta/soundness-edge-cases/mem-swap-take-and-atomic-cas"
+crate_name = "pta-mem-swap-take-and-atomic-cas"
+description = "std::mem::swap, std::mem::take, RefCell::replace, and AtomicPtr::compare_exchange"
+must_alias = [
+    ["probe_m2_orig", "probe_swapped_a"],
+    ["probe_m1_orig", "probe_taken"],
+    ["probe_m1_orig", "probe_refcell_replaced"],
+    ["probe_cas_orig", "probe_cas_loaded"],
+]
+must_not_alias = [
+    ["probe_taken", "probe_m2_orig"],
+    ["probe_refcell_replaced", "probe_m2_orig"],
+    ["probe_cas_loaded", "probe_other_ptr"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_orig", "probe_cas_orig", "probe_other_ptr"]
+
+[[cases]]
+id = "array-agg-const-vs-dyn-index"
+category = "soundness-edge-cases"
+path = "bench/pta/soundness-edge-cases/array-agg-const-vs-dyn-index"
+crate_name = "pta-array-agg-const-vs-dyn-index"
+description = "Fixed-size stack array of structs mixing const and dynamic by-value reads/writes"
+must_alias = [
+    ["probe_raw_orig", "probe_raw_dyn_read"],
+    ["probe_m1_orig", "probe_dyn_read"],
+    ["probe_m2_orig", "probe_const_read_after_dyn_write"],
+]
+must_not_alias = [
+    ["probe_raw_dyn_read", "probe_raw_other"],
+    ["probe_dyn_read", "probe_isolated"],
+    ["probe_const_read_after_dyn_write", "probe_isolated"],
+]
+singleton_probes = ["probe_raw_orig", "probe_raw_other", "probe_m1_orig", "probe_m2_orig", "probe_isolated"]
+
+[[cases]]
+id = "union-and-deep-depth-cap"
+category = "soundness-edge-cases"
+path = "bench/pta/soundness-edge-cases/union-and-deep-depth-cap"
+crate_name = "pta-union-and-deep-depth-cap"
+description = "Union field punning, MaybeUninit by-value move, and 17-level deep struct associativity past FIELD_DEPTH_CAP"
+must_alias = [
+    ["probe_deep_oneshot", "probe_deep_twostep"],
+    ["probe_union_orig", "probe_union_moved"],
+    ["probe_union_ptr_orig", "probe_union_ptr_punned"],
+]
+must_not_alias = [
+    ["probe_union_moved", "probe_isolated"],
+    ["probe_union_ptr_punned", "probe_union_ptr_other"],
+]
+singleton_probes = ["probe_union_orig", "probe_isolated", "probe_union_ptr_orig", "probe_union_ptr_other"]
+
+# ==============================================================================
+# Category 8: Async & Coroutines (7 cases: 5 zero-dep std::future + 2 Tokio)
+# ==============================================================================
+
+[[cases]]
+id = "async-fn-k1-callsites"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/async-fn-k1-callsites"
+crate_name = "pta-async-fn-k1-callsites"
+description = "Context-sensitive async fn awaited at two call sites with distinct Arc<Mutex<i32>>"
+must_alias = [
+    ["probe_m1_orig", "probe_m1_ret"],
+    ["probe_m2_orig", "probe_m2_ret"],
+]
+must_not_alias = [
+    ["probe_m1_ret", "probe_m2_orig"],
+    ["probe_m2_ret", "probe_m1_orig"],
+    ["probe_m1_ret", "probe_m2_ret"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_orig"]
+
+[[cases]]
+id = "async-cross-await-saved-locals"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/async-cross-await-saved-locals"
+crate_name = "pta-async-cross-await-saved-locals"
+description = "Cross-await coroutine saved locals across distinct suspend variants + projected aggregate return"
+must_alias = [
+    ["probe_a_orig", "probe_after_await1"],
+    ["probe_b_orig", "probe_after_await2"],
+]
+must_not_alias = [
+    ["probe_after_await1", "probe_b_orig"],
+    ["probe_after_await2", "probe_a_orig"],
+    ["probe_after_await1", "probe_after_await2"],
+]
+singleton_probes = ["probe_a_orig", "probe_b_orig"]
+
+[[cases]]
+id = "async-return-value-and-try-op"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/async-return-value-and-try-op"
+crate_name = "pta-async-return-value-and-try-op"
+description = "async fn returning Result<Arc<Mutex<i32>>, ()> unwrapped via .await?"
+must_alias = [
+    ["probe_m1_orig", "probe_m1_awaited"],
+]
+must_not_alias = [
+    ["probe_m1_awaited", "probe_m2_isolated"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_isolated"]
+
+[[cases]]
+id = "async-pin-box-dyn-future"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/async-pin-box-dyn-future"
+crate_name = "pta-async-pin-box-dyn-future"
+description = "Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>> virtual dispatch and return-value separation"
+must_alias = [
+    ["probe_a_orig", "probe_a_dyn"],
+    ["probe_b_orig", "probe_b_dyn"],
+]
+must_not_alias = [
+    ["probe_a_dyn", "probe_b_orig"],
+    ["probe_b_dyn", "probe_a_orig"],
+    ["probe_a_dyn", "probe_b_dyn"],
+]
+singleton_probes = ["probe_a_orig", "probe_b_orig"]
+
+[[cases]]
+id = "async-nested-combinator-and-thread-join"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/async-nested-combinator-and-thread-join"
+crate_name = "pta-async-nested-combinator-and-thread-join"
+description = "Nested async move in struct, thread::spawn join return, Weak::upgrade, and OnceLock::get_or_init"
+must_alias = [
+    ["probe_m1_orig", "probe_m1_nested_async"],
+    ["probe_m1_orig", "probe_m1_thread_join"],
+    ["probe_m1_orig", "probe_m1_weak_upgrade"],
+    ["probe_m1_orig", "probe_m1_oncelock"],
+]
+must_not_alias = [
+    ["probe_m1_nested_async", "probe_m2_isolated"],
+    ["probe_m1_thread_join", "probe_m2_isolated"],
+    ["probe_m1_weak_upgrade", "probe_m2_isolated"],
+    ["probe_m1_oncelock", "probe_m2_isolated"],
+]
+singleton_probes = ["probe_m1_orig", "probe_m2_isolated"]
+
+[[cases]]
+id = "tokio-spawn-join-return-alias"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/tokio-spawn-join-return-alias"
+crate_name = "pta-tokio-spawn-join-return-alias"
+description = "Tokio spawn JoinHandle::await return alias for std::sync::Mutex and tokio::sync::Mutex"
+must_alias = [
+    ["probe_std_m1_orig", "probe_std_m1_joined"],
+    ["probe_tokio_m1_task", "probe_tokio_m1_joined"],
+]
+must_not_alias = [
+    ["probe_std_m1_joined", "probe_std_m2_isolated"],
+    ["probe_tokio_m1_joined", "probe_tokio_m2_isolated"],
+]
+singleton_probes = ["probe_std_m1_orig", "probe_std_m2_isolated", "probe_tokio_m2_isolated"]
+
+[[cases]]
+id = "tokio-channel-arc-transfer"
+category = "async-and-coroutines"
+path = "bench/pta/async-and-coroutines/tokio-channel-arc-transfer"
+crate_name = "pta-tokio-channel-arc-transfer"
+description = "Tokio mpsc and oneshot channel transfer of Arc<Mutex<i32>> across spawned tasks"
+must_alias = [
+    ["probe_mpsc_sent", "probe_mpsc_received"],
+    ["probe_oneshot_sent", "probe_oneshot_received"],
+]
+must_not_alias = [
+    ["probe_mpsc_received", "probe_unrelated"],
+    ["probe_oneshot_received", "probe_unrelated"],
+    ["probe_mpsc_received", "probe_oneshot_received"],
+]
+singleton_probes = ["probe_mpsc_sent", "probe_oneshot_sent", "probe_unrelated"]

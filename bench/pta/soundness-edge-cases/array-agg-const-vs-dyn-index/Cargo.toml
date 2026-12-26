@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-array-agg-const-vs-dyn-index"
+version = "0.1.0"
+edition = "2021"

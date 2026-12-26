@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "pta-tokio-spawn-join-return-alias"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
