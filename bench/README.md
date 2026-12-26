@@ -4,7 +4,7 @@ This directory organizes ConcBugDect-Rust's benchmark suites:
 
 - **Core Concurrency & Verification Artifacts** (`bench/deadlock/`, `bench/data-race/`, `bench/atomic-violation/`, `bench/tokio-async/`, `bench/workspace-deadlock/`) — 47 runnable executable benchmark crates with pre-generated Graphviz DOT graphs and multi-format detection reports under each crate's `output/` directory.
 - **Real-World Concurrency Bug Suite** ([`bench/real-bugs/`](real-bugs/README.md)) — 39 real-world Rust concurrency bugs (31 core, 8 stretch entry-function binary drivers) with strict SARIF evaluation (`run_real_bugs.ps1` / `run_real_bugs.sh`).
-- **Pointer Analysis (PTA) Benchmark Suite** ([`bench/pta/`](pta/README.md)) — 23 standalone zero-dependency crates across 6 PTA axes (field sensitivity, k-CFA context sensitivity, ownership/flow, containers/summary, indirect/virtual calls, and solver scalability) with quantitative RoaringBitmap CIR evaluation and optimization diff tooling (`run_pta_bench.ps1` / `run_pta_bench.sh` / `eval_pta.py`).
+- **Pointer Analysis (PTA) Benchmark Suite** ([`bench/pta/`](pta/README.md)) — 35 executable crates across 8 PTA categories (field sensitivity, k-CFA context sensitivity, ownership/flow, containers/summary, indirect/virtual calls, solver scalability, soundness edge cases, and async/Tokio coroutines) with quantitative RoaringBitmap CIR evaluation and optimization diff tooling (`run_pta_bench.ps1` / `run_pta_bench.sh` / `eval_pta.py`).
 
 - **Core artifact crates analyzed**: 47/47 succeeded (`0` failures, `0` state-space truncations)
 - **Workspace note**: `bench/workspace-deadlock` analyzes the binary crate together with its member library `ws-store` (`bench/workspace-deadlock/store`).
