@@ -1,6 +1,41 @@
+//! Static Stubborn/Ample-Set Partial-Order Reduction (POR) tables and selector.
+//!
+//! # Ample-Set Soundness Conditions (`C0`–`C4`)
+//! Given a state `s` with non-empty enabled transitions `enabled(s)`, [`StaticPor`] selects a
+//! subset `ample(s) <= enabled(s)` satisfying Peled's conditions for the active [`PorMode`]:
+//! - **C0**: `ample(s) != empty` whenever `enabled(s) != empty`.
+//! - **C1**: Along every path from `s` in the full state graph, no transition dependent on
+//!   any `t in ample(s)` can fire before some transition in `ample(s)` fires.
+//!   - **Path A (Unit-Private Sequential Closure)**: When a transition `t` only touches
+//!     `Control(u)`/`FuncStart(u)` places exclusively owned by a unit `u` that satisfies the
+//!     single-token sequential invariant (`sum M[ctrl(u)] <= 1` and no transition touches
+//!     `ctrl(u)` via `Read`/`Inhibitor`/`Reset`/`BroadcastTo` without consuming `Input(1)`
+//!     from `ctrl(u)`), any dependent transition `t'` consuming a *different* control place of
+//!     `u` is provably unreachable until `u`'s active token moves. Closing `ample(s)` over
+//!     `input_conflict` (which tracks all `Input`/`Read`/`Inhibitor`/`Reset`/`BroadcastTo`
+//!     and `Output`-vs-`Inhibitor`/`Reset`/`BroadcastTo` conflicts) therefore enforces C1
+//!     without pulling in downstream sequential steps of `u`.
+//!   - **Path B (General Dependency Closure)**: Fallback that closes `ample(s)` over the full
+//!     static `dependent` relation (all mutating place conflicts and `SharedMem` read/write or
+//!     write/write conflicts) and rejects if any dependent transition is disabled in `s`.
+//! - **C2 (Invisibility)**: Every transition in a proper subset `ample(s) != enabled(s)` MUST
+//!   be invisible: neither `SemanticAction::is_observable()`, nor in `extra_visible`, nor
+//!   mutating (`Input`/`Output`/`Reset`/`BroadcastTo`) any observable place role
+//!   (`FuncEnd`, `UnwindSink`, `ContendWait`, `ParkWait`, or `PlaceRoleKind::is_resource()`),
+//!   nor mutating another unit's `Control`/`FuncStart`, nor altering its own unit's active
+//!   control-token presence. `FuncEnd` is excluded from `place_sole_unit` so entering a
+//!   terminal state is never treated as a private invisible step (preserving `PN009`
+//!   `OrphanedTask` and `PN008` `ResourceLeak` under `PorMode::Branching`).
+//! - **C3 (Cycle Proviso)**: Enforced during exploration in [`mod@crate::explore`].
+//! - **C4 (Branching Singleton)**: Under [`PorMode::Branching`], any proper subset must be a
+//!   singleton (`|ample(s)| == 1`) to preserve CTL* branching equivalence.
+
 use fixedbitset::FixedBitSet;
-use pn_ir::{CompiledNet, ExecUnitId, NetArcKind, PlaceId, PlaceRoleKind, ResourceId, SemanticAction, TransId};
-use rustc_hash::FxHashMap;
+use pn_ir::{
+    CompiledNet, ExecUnitId, NetArcKind, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
+    TransId,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Partial-order reduction mode tailored to the checked property class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,15 +59,56 @@ pub struct StaticPor {
     num_trans: usize,
     /// `dependent[t]` has bit `u` set iff firing `t` and `u` can interact or disable each other.
     dependent: Vec<FixedBitSet>,
-    /// Transitions sharing an `Input` or conflict hazard with `t`.
+    /// Transitions that conflict with `t` on a shared place without relying on sequential
+    /// `Output(p) -> Input(p)` token hand-off (`Input`/`Read`/`Inhibitor`/`Reset`/`BroadcastTo`
+    /// hazards plus `Output`-vs-`Inhibitor`/`Reset`/`BroadcastTo` hazards).
     input_conflict: Vec<FixedBitSet>,
-    /// Visible transitions whose order/occurrence is observable by detectors.
+    /// Visible transitions whose order/occurrence or place mutations are observable by detectors.
     visible: FixedBitSet,
-    /// Transitions touching only places exclusively owned by a single-token sequential unit.
+    /// Transitions touching only non-terminal control places exclusively owned by a
+    /// single-token sequential unit.
     trans_is_unit_private: FixedBitSet,
 }
 
+#[inline]
+fn is_observable_place_role(role: PlaceRoleKind) -> bool {
+    role.is_resource()
+        || matches!(
+            role,
+            PlaceRoleKind::FuncEnd(_)
+                | PlaceRoleKind::UnwindSink
+                | PlaceRoleKind::ContendWait { .. }
+                | PlaceRoleKind::ParkWait { .. }
+        )
+}
+
+#[derive(Default)]
+struct PlaceConflictBuckets {
+    /// Transitions with `Input(_)` or `Read(_)` on this place.
+    inputs_and_reads: Vec<TransId>,
+    /// Transitions with `Input(_)`, `Reset`, or `BroadcastTo(src = this)` on this place.
+    drainers: Vec<TransId>,
+    /// Transitions with `Reset` or `BroadcastTo(src = this)` (no token precondition on this place).
+    non_consuming_drainers: Vec<TransId>,
+    /// Transitions with `Inhibitor(_)` on this place.
+    inhibitors: Vec<TransId>,
+    /// Transitions with `Output(_)` on this place or `BroadcastTo(dst = this)`.
+    producers: Vec<TransId>,
+}
+
+fn mark_bipartite_conflict(conflict: &mut [FixedBitSet], a: &[TransId], b: &[TransId]) {
+    for &t1 in a {
+        for &t2 in b {
+            if t1 != t2 {
+                conflict[t1.index()].insert(t2.index());
+                conflict[t2.index()].insert(t1.index());
+            }
+        }
+    }
+}
+
 impl StaticPor {
+    /// Precomputes static dependency, conflict, visibility, and unit-privacy tables for `net`.
     pub fn build(net: &CompiledNet, extra_visible: &[TransId]) -> Self {
         let num_trans = net.transitions.len();
         let num_places = net.places.len();
@@ -55,10 +131,11 @@ impl StaticPor {
         // are independent ONLY if both have purely non-mutating `Read` arcs on it.
         let mut by_place: FxHashMap<PlaceId, Vec<(TransId, bool /*mutates_or_inhibits*/)>> =
             FxHashMap::default();
-        let mut by_input_place: FxHashMap<PlaceId, Vec<TransId>> = FxHashMap::default();
+        let mut conflict_by_place: FxHashMap<PlaceId, PlaceConflictBuckets> = FxHashMap::default();
 
         // Track unit ownership per place and sequential single-token invariant per ExecUnitId.
-        let mut place_touch_unit: Vec<(bool /*mixed*/, Option<ExecUnitId>)> = vec![(false, None); num_places];
+        let mut place_touch_unit: Vec<(bool /*mixed*/, Option<ExecUnitId>)> =
+            vec![(false, None); num_places];
         let mut unit_ctrl_places: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
         for p in &net.places {
             match p.role {
@@ -103,20 +180,112 @@ impl StaticPor {
                         .push((t.id, ev.is_write));
                 }
             }
+
+            // C2 visibility check: any transition (even `NoopControl`) that mutates an observable
+            // place role, mutates another unit's active control place, or alters its own unit's
+            // active control-token presence MUST be marked visible.
+            let mut mutates_observable = false;
+            let mut in_active_self = false;
+            let mut out_active_self = false;
+
             for arc in net.arcs_of_trans(t.id) {
                 let mutates = !matches!(arc.kind, NetArcKind::Read(_));
                 by_place.entry(arc.place).or_default().push((t.id, mutates));
                 record_touch(arc.place, t.unit);
-                if matches!(
-                    arc.kind,
-                    NetArcKind::Input(_) | NetArcKind::Read(_) | NetArcKind::Inhibitor(_)
-                ) {
-                    by_input_place.entry(arc.place).or_default().push(t.id);
+
+                let buckets = conflict_by_place.entry(arc.place).or_default();
+                let src_role = net.places[arc.place.index()].role;
+                match arc.kind {
+                    NetArcKind::Input(_) => {
+                        buckets.inputs_and_reads.push(t.id);
+                        buckets.drainers.push(t.id);
+                        if is_observable_place_role(src_role) {
+                            mutates_observable = true;
+                        } else if let PlaceRoleKind::Control(v) | PlaceRoleKind::FuncStart(v) =
+                            src_role
+                        {
+                            if t.unit == Some(v) {
+                                in_active_self = true;
+                            } else {
+                                mutates_observable = true;
+                            }
+                        }
+                    }
+                    NetArcKind::Output(_) => {
+                        buckets.producers.push(t.id);
+                        if is_observable_place_role(src_role) {
+                            mutates_observable = true;
+                        } else if let PlaceRoleKind::Control(v) | PlaceRoleKind::FuncStart(v) =
+                            src_role
+                        {
+                            if t.unit == Some(v) {
+                                out_active_self = true;
+                            } else {
+                                mutates_observable = true;
+                            }
+                        }
+                    }
+                    NetArcKind::Read(_) => {
+                        buckets.inputs_and_reads.push(t.id);
+                    }
+                    NetArcKind::Inhibitor(_) => {
+                        buckets.inhibitors.push(t.id);
+                    }
+                    NetArcKind::Reset => {
+                        buckets.drainers.push(t.id);
+                        buckets.non_consuming_drainers.push(t.id);
+                        if is_observable_place_role(src_role) {
+                            mutates_observable = true;
+                        } else if let PlaceRoleKind::Control(v) | PlaceRoleKind::FuncStart(v) =
+                            src_role
+                        {
+                            if t.unit == Some(v) {
+                                in_active_self = true;
+                            } else {
+                                mutates_observable = true;
+                            }
+                        }
+                    }
+                    NetArcKind::BroadcastTo(target) => {
+                        buckets.drainers.push(t.id);
+                        buckets.non_consuming_drainers.push(t.id);
+                        if is_observable_place_role(src_role) {
+                            mutates_observable = true;
+                        } else if let PlaceRoleKind::Control(v) | PlaceRoleKind::FuncStart(v) =
+                            src_role
+                        {
+                            if t.unit == Some(v) {
+                                in_active_self = true;
+                            } else {
+                                mutates_observable = true;
+                            }
+                        }
+
+                        by_place.entry(target).or_default().push((t.id, true));
+                        record_touch(target, t.unit);
+                        conflict_by_place
+                            .entry(target)
+                            .or_default()
+                            .producers
+                            .push(t.id);
+                        let dst_role = net.places[target.index()].role;
+                        if is_observable_place_role(dst_role) {
+                            mutates_observable = true;
+                        } else if let PlaceRoleKind::Control(v) | PlaceRoleKind::FuncStart(v) =
+                            dst_role
+                        {
+                            if t.unit == Some(v) {
+                                out_active_self = true;
+                            } else {
+                                mutates_observable = true;
+                            }
+                        }
+                    }
                 }
-                if let NetArcKind::BroadcastTo(target) = arc.kind {
-                    by_place.entry(target).or_default().push((t.id, true));
-                    record_touch(target, t.unit);
-                }
+            }
+
+            if mutates_observable || (in_active_self != out_active_self) {
+                visible.insert(t.id.index());
             }
         }
 
@@ -144,25 +313,32 @@ impl StaticPor {
             }
         }
 
-        for list in by_input_place.values() {
-            for i in 0..list.len() {
-                let t1 = list[i];
-                for &t2 in &list[(i + 1)..] {
-                    if t1 != t2 {
-                        input_conflict[t1.index()].insert(t2.index());
-                        input_conflict[t2.index()].insert(t1.index());
-                    }
-                }
-            }
+        // Populate `input_conflict` with every conflict hazard EXCEPT sequential
+        // `Output(p) -> Input(p)/Read(p)` hand-offs (which Path A handles via the
+        // single-token sequential unit invariant).
+        for b in conflict_by_place.values() {
+            mark_bipartite_conflict(&mut input_conflict, &b.inputs_and_reads, &b.drainers);
+            mark_bipartite_conflict(&mut input_conflict, &b.drainers, &b.drainers);
+            mark_bipartite_conflict(&mut input_conflict, &b.producers, &b.inhibitors);
+            mark_bipartite_conflict(&mut input_conflict, &b.producers, &b.non_consuming_drainers);
+            mark_bipartite_conflict(&mut input_conflict, &b.inhibitors, &b.drainers);
         }
 
         // Verify per-unit sequential single-token invariant over `unit_ctrl_places`:
-        // sum of initial tokens <= 1 and every transition touching unit u's ctrl places
-        // consumes 1 and produces at most 1 ctrl token of u (and no BroadcastTo targets ctrl(u)).
+        // 1. Sum of initial tokens across `ctrl(u)` <= 1.
+        // 2. No `BroadcastTo` targets any place in `ctrl(u)`.
+        // 3. Every transition touching `ctrl(u)` via `Input`, `Output`, `Read`, `Inhibitor`,
+        //    `Reset`, or `BroadcastTo` MUST consume `Input(1)` from `ctrl(u)` and produce at
+        //    most 1 token into `ctrl(u)`. Any non-consuming `Read`/`Inhibitor`/`Reset`/`BroadcastTo`
+        //    on `ctrl(u)` could be concurrently enabled while `u`'s token sits at another control
+        //    place, invalidating Path A's C1 proof.
         let mut ctrl_unit_by_place: FxHashMap<PlaceId, ExecUnitId> = FxHashMap::default();
         let mut unit_is_single_token: FxHashMap<ExecUnitId, bool> = FxHashMap::default();
         for (&u, ps) in &unit_ctrl_places {
-            let init_sum: u32 = ps.iter().map(|&pid| u32::from(net.places[pid.index()].initial)).sum();
+            let init_sum: u32 = ps
+                .iter()
+                .map(|&pid| u32::from(net.places[pid.index()].initial))
+                .sum();
             unit_is_single_token.insert(u, init_sum <= 1);
             for &pid in ps {
                 ctrl_unit_by_place.insert(pid, u);
@@ -171,6 +347,7 @@ impl StaticPor {
         for t in &net.transitions {
             let mut in_by_u: FxHashMap<ExecUnitId, u32> = FxHashMap::default();
             let mut out_by_u: FxHashMap<ExecUnitId, u32> = FxHashMap::default();
+            let mut non_consuming_ctrl_touch: FxHashSet<ExecUnitId> = FxHashSet::default();
             for arc in net.arcs_of_trans(t.id) {
                 if let NetArcKind::BroadcastTo(target) = arc.kind
                     && let Some(&u) = ctrl_unit_by_place.get(&target)
@@ -187,9 +364,11 @@ impl StaticPor {
                     NetArcKind::Output(w) => {
                         *out_by_u.entry(u).or_default() += u32::from(w);
                     }
-                    NetArcKind::Read(_) | NetArcKind::Inhibitor(_) => {}
-                    NetArcKind::Reset | NetArcKind::BroadcastTo(_) => {
-                        // Reset only drains tokens, never mints an extra token.
+                    NetArcKind::Read(_)
+                    | NetArcKind::Inhibitor(_)
+                    | NetArcKind::Reset
+                    | NetArcKind::BroadcastTo(_) => {
+                        non_consuming_ctrl_touch.insert(u);
                     }
                 }
             }
@@ -204,13 +383,20 @@ impl StaticPor {
                     unit_is_single_token.insert(u, false);
                 }
             }
+            for u in non_consuming_ctrl_touch {
+                let ins = in_by_u.get(&u).copied().unwrap_or(0);
+                if ins != 1 {
+                    unit_is_single_token.insert(u, false);
+                }
+            }
         }
 
+        // Only non-terminal `Control(u)` and `FuncStart(u)` places qualify for `place_sole_unit`.
+        // `FuncEnd(u)` is intentionally excluded so returning into a terminal place is never
+        // treated as a unit-private invisible step (preserving `PN009` OrphanedTask under POR).
         let mut place_sole_unit: Vec<Option<ExecUnitId>> = vec![None; num_places];
         for (pi, p) in net.places.iter().enumerate() {
-            if let PlaceRoleKind::Control(u)
-            | PlaceRoleKind::FuncStart(u)
-            | PlaceRoleKind::FuncEnd(u) = p.role
+            if let PlaceRoleKind::Control(u) | PlaceRoleKind::FuncStart(u) = p.role
                 && !place_touch_unit[pi].0
                 && place_touch_unit[pi].1 == Some(u)
                 && unit_is_single_token.get(&u).copied().unwrap_or(false)
@@ -249,6 +435,8 @@ impl StaticPor {
         }
     }
 
+    /// Returns `true` iff transitions `t1` and `t2` are statically independent (commute and
+    /// cannot disable each other).
     #[inline]
     pub fn are_independent(&self, t1: TransId, t2: TransId) -> bool {
         if t1 == t2 {
@@ -257,11 +445,13 @@ impl StaticPor {
         !self.dependent[t1.index()].contains(t2.index())
     }
 
+    /// Returns `true` iff `t` is observable under POR condition `C2`.
     #[inline]
     pub fn is_visible(&self, t: TransId) -> bool {
         self.visible.contains(t.index())
     }
 
+    /// Returns the bitset of transitions statically dependent on `t`.
     #[inline]
     pub fn dependent_set(&self, t: TransId) -> &FixedBitSet {
         &self.dependent[t.index()]
@@ -479,5 +669,214 @@ mod tests {
             !ample.contains(&t1) || ample.len() == 2,
             "Path A must not select singleton {{t1}} when t_obs reads p1 and is disabled, got {ample:?}"
         );
+    }
+
+    #[test]
+    fn path_a_rejects_output_vs_inhibitor_conflict() {
+        use crate::{ExploreConfig, explore};
+
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let u1 = ExecUnitId(1);
+        let p0 = b.add_place("u0_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("u0_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end = b.add_place("u0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let r_trig = b.add_place("r_trig".into(), PlaceRoleKind::ResourcePool(ResourceId(0)), 0, Some(1), SourceAnchorId::NONE);
+        let r_hit = b.add_place("r_hit".into(), PlaceRoleKind::ResourcePool(ResourceId(1)), 0, Some(1), SourceAnchorId::NONE);
+        let q0 = b.add_place("u1_0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let q_end = b.add_place("u1_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+        let t1 = b.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t1, 1);
+        b.add_output(t1, p1, 1);
+
+        let t2 = b.add_transition("t2".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+        b.add_input(p1, t2, 1);
+        b.add_output(t2, p_end, 1);
+
+        // Same-unit transition with Inhibitor(p1) + Input(r_trig), NO Input from ctrl(u0):
+        // firing t1 produces p1 and DISABLES t_inh!
+        let t_inh = b.add_transition("t_inh".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_arc(p1, t_inh, NetArcKind::Inhibitor(1));
+        b.add_input(r_trig, t_inh, 1);
+        b.add_output(t_inh, r_hit, 1);
+
+        let t_u1 = b.add_transition("t_u1".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(q0, t_u1, 1);
+        b.add_output(t_u1, r_trig, 1);
+        b.add_output(t_u1, q_end, 1);
+
+        let net = b.build();
+        let por = StaticPor::build(&net, &[]);
+        let ample = por.select_ample_for_mode(&[t1, t_u1], &net, PorMode::Branching);
+        assert_eq!(ample.len(), 2, "Path A must not pick singleton {{t1}} when Inhibitor(p1) conflicts");
+
+        for mode in [PorMode::Off, PorMode::Branching, PorMode::Safety] {
+            let g = explore(
+                &net,
+                &ExploreConfig {
+                    por_mode: mode,
+                    ..ExploreConfig::default()
+                },
+                &[],
+            );
+            let reached = g.states.iter().any(|m| m.tokens(&g.layout, r_hit) > 0);
+            assert!(reached, "mode {mode:?} must preserve reachability of r_hit before t1 inhibits t_inh");
+        }
+    }
+
+    #[test]
+    fn path_a_rejects_input_and_output_vs_reset_and_broadcast() {
+        use crate::{ExploreConfig, explore};
+
+        let u0 = ExecUnitId(0);
+        let u1 = ExecUnitId(1);
+
+        // Test both Input(p0) vs Reset/BroadcastTo(p0) and Output(p1) vs Reset/BroadcastTo(p1).
+        for &(target_p1, use_broadcast) in &[(false, false), (false, true), (true, false), (true, true)] {
+            let mut b = NetBuilder::new();
+            let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+            let p1 = b.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p_end = b.add_place("p_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+            let p_bcast_dst = b.add_place("bcast_dst".into(), PlaceRoleKind::ResourcePool(ResourceId(2)), 0, Some(1), SourceAnchorId::NONE);
+            let r_trig = b.add_place("r_trig".into(), PlaceRoleKind::ResourcePool(ResourceId(0)), 0, Some(1), SourceAnchorId::NONE);
+            let q0 = b.add_place("q0".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+            let q_end = b.add_place("q_end".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+
+            let t1 = b.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            b.add_input(p0, t1, 1);
+            b.add_output(t1, p1, 1);
+
+            let t2 = b.add_transition("t2".into(), Some(u0), SemanticAction::FuncReturn { unit: u0 }, SourceAnchorId::NONE);
+            b.add_input(p1, t2, 1);
+            b.add_output(t2, p_end, 1);
+
+            let t_drain = b.add_transition("t_drain".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            b.add_input(r_trig, t_drain, 1);
+            let victim = if target_p1 { p1 } else { p0 };
+            if use_broadcast {
+                b.add_arc(victim, t_drain, NetArcKind::BroadcastTo(p_bcast_dst));
+            } else {
+                b.add_arc(victim, t_drain, NetArcKind::Reset);
+            }
+
+            let t_u1 = b.add_transition("t_u1".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+            b.add_input(q0, t_u1, 1);
+            b.add_output(t_u1, r_trig, 1);
+            b.add_output(t_u1, q_end, 1);
+
+            let net = b.build();
+            let por = StaticPor::build(&net, &[]);
+            let ample = por.select_ample_for_mode(&[t1, t_u1], &net, PorMode::Branching);
+            assert_eq!(
+                ample.len(),
+                2,
+                "Path A must not pick singleton {{t1}} for target_p1={target_p1}, use_broadcast={use_broadcast}"
+            );
+
+            let g_off = explore(&net, &ExploreConfig { por_mode: PorMode::Off, ..ExploreConfig::default() }, &[]);
+            let g_br = explore(&net, &ExploreConfig { por_mode: PorMode::Branching, ..ExploreConfig::default() }, &[]);
+            let off_drained = g_off.states.iter().any(|m| {
+                m.tokens(&g_off.layout, p0) == 0
+                    && m.tokens(&g_off.layout, p1) == 0
+                    && m.tokens(&g_off.layout, p_end) == 0
+            });
+            let br_drained = g_br.states.iter().any(|m| {
+                m.tokens(&g_br.layout, p0) == 0
+                    && m.tokens(&g_br.layout, p1) == 0
+                    && m.tokens(&g_br.layout, p_end) == 0
+            });
+            assert!(off_drained);
+            assert_eq!(
+                off_drained, br_drained,
+                "Branching POR must preserve drained state for target_p1={target_p1}, use_broadcast={use_broadcast}"
+            );
+        }
+    }
+
+    #[test]
+    fn c2_marks_observable_place_mutations_visible_and_preserves_orphaned_task_states() {
+        use crate::{ExploreConfig, explore};
+
+        let mut b = NetBuilder::new();
+        let u_main = ExecUnitId(0);
+        let u_bg = ExecUnitId(1);
+        let r0 = ResourceId(0);
+
+        let m0 = b.add_place("m0".into(), PlaceRoleKind::Control(u_main), 1, Some(1), SourceAnchorId::NONE);
+        let m1 = b.add_place("m1".into(), PlaceRoleKind::Control(u_main), 0, Some(1), SourceAnchorId::NONE);
+        let m_end = b.add_place("m_end".into(), PlaceRoleKind::FuncEnd(u_main), 0, Some(1), SourceAnchorId::NONE);
+
+        let w0 = b.add_place("w0".into(), PlaceRoleKind::Control(u_bg), 1, Some(1), SourceAnchorId::NONE);
+        let w1 = b.add_place("w1".into(), PlaceRoleKind::Control(u_bg), 0, Some(1), SourceAnchorId::NONE);
+        let w_end = b.add_place("w_end".into(), PlaceRoleKind::FuncEnd(u_bg), 0, Some(1), SourceAnchorId::NONE);
+
+        // Additional observable places mutated by NoopControl transitions.
+        let p_res = b.add_place("res".into(), PlaceRoleKind::ResourcePool(r0), 0, Some(1), SourceAnchorId::NONE);
+        let p_wait = b.add_place("wait".into(), PlaceRoleKind::ContendWait { unit: u_bg, res: r0 }, 0, Some(1), SourceAnchorId::NONE);
+        let p_park = b.add_place("park".into(), PlaceRoleKind::ParkWait { unit: u_bg, res: r0 }, 0, Some(1), SourceAnchorId::NONE);
+        let p_unwind = b.add_place("unwind".into(), PlaceRoleKind::UnwindSink, 0, Some(1), SourceAnchorId::NONE);
+
+        // All transitions use `NoopControl` intentionally to test place-role-based C2 visibility.
+        let tm0 = b.add_transition("tm0".into(), Some(u_main), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(m0, tm0, 1);
+        b.add_output(tm0, m1, 1);
+
+        let tm_end = b.add_transition("tm_end".into(), Some(u_main), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(m1, tm_end, 1);
+        b.add_output(tm_end, m_end, 1);
+
+        let tw0 = b.add_transition("tw0".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(w0, tw0, 1);
+        b.add_output(tw0, w1, 1);
+
+        let tw_end = b.add_transition("tw_end".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(w1, tw_end, 1);
+        b.add_output(tw_end, w_end, 1);
+
+        // Unreachable helper transitions mutating ResourcePool / ContendWait / ParkWait / UnwindSink.
+        let p_dead = b.add_place("dead".into(), PlaceRoleKind::Control(ExecUnitId(9)), 0, Some(1), SourceAnchorId::NONE);
+        let t_res = b.add_transition("t_res".into(), Some(ExecUnitId(9)), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_dead, t_res, 1);
+        b.add_output(t_res, p_res, 1);
+
+        let t_wait = b.add_transition("t_wait".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_dead, t_wait, 1);
+        b.add_output(t_wait, p_wait, 1);
+
+        let t_park = b.add_transition("t_park".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_dead, t_park, 1);
+        b.add_output(t_park, p_park, 1);
+
+        let t_unwind = b.add_transition("t_unwind".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_dead, t_unwind, 1);
+        b.add_output(t_unwind, p_unwind, 1);
+
+        let net = b.build();
+        let por = StaticPor::build(&net, &[]);
+        assert!(!por.is_visible(tm0));
+        assert!(!por.is_visible(tw0));
+        assert!(por.is_visible(tm_end), "entering FuncEnd must be visible under C2");
+        assert!(por.is_visible(tw_end), "entering FuncEnd must be visible under C2");
+        assert!(por.is_visible(t_res), "mutating ResourcePool must be visible under C2");
+        assert!(por.is_visible(t_wait), "mutating ContendWait must be visible under C2");
+        assert!(por.is_visible(t_park), "mutating ParkWait must be visible under C2");
+        assert!(por.is_visible(t_unwind), "mutating UnwindSink must be visible under C2");
+
+        // Under Branching POR, both `(m_end == 1, w_end == 0)` (PN009 OrphanedTask!)
+        // and `(m_end == 0, w_end == 1)` MUST remain reachable, while private steps still reduce.
+        let full = explore(&net, &ExploreConfig { por_mode: PorMode::Off, ..ExploreConfig::default() }, &[]);
+        let br = explore(&net, &ExploreConfig { por_mode: PorMode::Branching, ..ExploreConfig::default() }, &[]);
+        assert!(br.state_count() < full.state_count());
+        let main_exits_with_bg_alive = br.states.iter().any(|m| {
+            m.tokens(&br.layout, m_end) == 1
+                && (m.tokens(&br.layout, w0) == 1 || m.tokens(&br.layout, w1) == 1)
+        });
+        let bg_exits_with_main_alive = br.states.iter().any(|m| {
+            m.tokens(&br.layout, w_end) == 1
+                && (m.tokens(&br.layout, m0) == 1 || m.tokens(&br.layout, m1) == 1)
+        });
+        assert!(main_exits_with_bg_alive, "Branching POR must preserve PN009 OrphanedTask state");
+        assert!(bg_exits_with_main_alive, "Branching POR must preserve reverse completion order");
     }
 }

@@ -1,3 +1,26 @@
+//! Compressed Sparse Row (CSR) reachability state graph and structural graph queries.
+//!
+//! # Data Layout & Complexity
+//! [`CsrStateGraph`] stores both forward (`out_offsets` / `out_targets` / `out_trans`) and
+//! reverse (`in_offsets` / `in_sources` / `in_trans`) adjacency lists in flat contiguous
+//! `Vec`s, providing `O(1)` slice iteration over outgoing and incoming edges with zero
+//! per-edge heap allocations.
+//!
+//! # Key Invariants
+//! - **Exact BFS Shortest-Path Tree**: [`CsrStateGraph::from_raw`] computes `bfs_parent`
+//!   via an `O(|V| + |E|)` BFS over the finalized CSR outgoing edges rooted at `initial = 0`.
+//!   As a result, [`CsrStateGraph::shortest_trace_to`] is guaranteed to return a genuine
+//!   minimum-hop trace regardless of whether states were explored with BFS, DFS, POR, or
+//!   parallel work-stealing.
+//! - **Frontier vs. Blocked Separation**: `blocked_states` (zero enabled transitions) and
+//!   `truncated_states` (unexpanded frontier states caused by `state_limit` or
+//!   `fail_fast_deadlock`) are stored sorted and deduplicated for `O(log N)` membership
+//!   tests. `deadlock_states` is the subset of `blocked_states` satisfying
+//!   [`CompiledNet::is_deadlock_marking`].
+//! - **SCC Condensation**: [`CsrStateGraph::compute_sccs`] runs iterative Tarjan's algorithm
+//!   in `O(|V| + |E|)` without risking recursion-stack overflow on deep state graphs.
+
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -51,6 +74,7 @@ pub struct CsrStateGraph {
     pub in_offsets: Vec<u32>,
     pub in_sources: Vec<u32>,
     pub in_trans: Vec<TransId>,
+    /// True shortest-path parent pointers `(parent_state, trans)` rooted at `initial = 0`.
     pub bfs_parent: Vec<Option<(u32, TransId)>>,
     pub blocked_states: Vec<u32>,
     pub truncated_states: Vec<u32>,
@@ -61,13 +85,19 @@ pub struct CsrStateGraph {
 }
 
 impl CsrStateGraph {
+    /// Builds a [`CsrStateGraph`] from raw states, edges, and exploration metadata.
+    ///
+    /// Recomputes `bfs_parent` by running an `O(|V| + |E|)` BFS over the assembled CSR
+    /// outgoing edges from state `0`, ignoring the caller-supplied `_bfs_parent` hint so
+    /// [`Self::shortest_trace_to`] always returns an exact minimum-hop path even when
+    /// exploration ran under DFS, sleep-set re-expansion, or multi-threaded execution.
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw(
         net: &CompiledNet,
         layout: NetLayout,
         states: Vec<CompactMarking>,
         raw_edges: Vec<(u32, u32, TransId)>,
-        bfs_parent: Vec<Option<(u32, TransId)>>,
+        _bfs_parent: Vec<Option<(u32, TransId)>>,
         mut blocked_states: Vec<u32>,
         mut truncated_states: Vec<u32>,
         capacity_overflows: Vec<CapacityOverflowEvent>,
@@ -108,6 +138,30 @@ impl CsrStateGraph {
             in_cursor[d as usize] += 1;
             in_sources[ii] = s;
             in_trans[ii] = t;
+        }
+
+        // Compute an exact minimum-hop BFS spanning tree rooted at initial state `0`
+        // directly over the finalized CSR slices so DFS and parallel explorers still
+        // yield true shortest counterexample traces.
+        let mut bfs_parent = vec![None; n];
+        if n > 0 {
+            let mut visited = vec![false; n];
+            let mut q = VecDeque::with_capacity(n.min(1024));
+            visited[0] = true;
+            q.push_back(0u32);
+            while let Some(u) = q.pop_front() {
+                let start = out_offsets[u as usize] as usize;
+                let end = out_offsets[u as usize + 1] as usize;
+                for ei in start..end {
+                    let v = out_targets[ei];
+                    let vu = v as usize;
+                    if vu < n && !visited[vu] {
+                        visited[vu] = true;
+                        bfs_parent[vu] = Some((u, out_trans[ei]));
+                        q.push_back(v);
+                    }
+                }
+            }
         }
 
         blocked_states.sort_unstable();
@@ -278,16 +332,19 @@ impl CsrStateGraph {
         fired
     }
 
+    /// Returns `true` iff state `s` had zero enabled transitions (deadlock or clean termination).
     #[inline]
     pub fn is_blocked(&self, s: u32) -> bool {
         self.blocked_states.binary_search(&s).is_ok()
     }
 
+    /// Returns `true` iff state `s` is an unexpanded or partially expanded truncation frontier.
     #[inline]
     pub fn is_truncated_frontier(&self, s: u32) -> bool {
         self.truncated_states.binary_search(&s).is_ok()
     }
 
+    /// Returns `true` iff `start` can reach any state in `truncated_states` along forward edges.
     pub fn can_reach_truncated_frontier(&self, start: u32) -> bool {
         if !self.truncated || self.truncated_states.is_empty() {
             return false;
@@ -296,7 +353,7 @@ impl CsrStateGraph {
             return true;
         }
         let mut seen = vec![false; self.states.len()];
-        let mut q = std::collections::VecDeque::new();
+        let mut q = VecDeque::new();
         if (start as usize) < seen.len() {
             seen[start as usize] = true;
             q.push_back(start);
@@ -315,22 +372,26 @@ impl CsrStateGraph {
         false
     }
 
+    /// Total number of discovered states in this reachability graph.
     #[inline]
     pub fn state_count(&self) -> usize {
         self.states.len()
     }
 
+    /// Total number of directed transition edges in this reachability graph.
     #[inline]
     pub fn edge_count(&self) -> usize {
         self.out_targets.len()
     }
 
+    /// Out-degree of state `s` in `O(1)`.
     #[inline]
     pub fn out_degree(&self, s: u32) -> usize {
         let idx = s as usize;
         (self.out_offsets[idx + 1] - self.out_offsets[idx]) as usize
     }
 
+    /// Iterates over `(target_state, transition)` outgoing edges of `s` in `O(1)` setup.
     #[inline]
     pub fn out_edges(&self, s: u32) -> impl Iterator<Item = (u32, TransId)> + '_ {
         let start = self.out_offsets[s as usize] as usize;
@@ -341,6 +402,7 @@ impl CsrStateGraph {
             .zip(self.out_trans[start..end].iter().copied())
     }
 
+    /// Iterates over `(source_state, transition)` incoming edges of `s` in `O(1)` setup.
     #[inline]
     pub fn in_edges(&self, s: u32) -> impl Iterator<Item = (u32, TransId)> + '_ {
         let start = self.in_offsets[s as usize] as usize;
@@ -351,12 +413,13 @@ impl CsrStateGraph {
             .zip(self.in_trans[start..end].iter().copied())
     }
 
+    /// Unpacks the token vector of state `s` indexed by `PlaceId::index()`.
     #[inline]
     pub fn state_tokens(&self, s: u32) -> Vec<u16> {
         self.states[s as usize].to_vec(&self.layout)
     }
 
-    /// Reconstruct shortest edge path `(src, trans, dst)` from initial state `0` to `target`.
+    /// Reconstructs a true shortest edge path `(src, trans, dst)` from `initial` to `target`.
     pub fn shortest_trace_to(&self, target: u32) -> Vec<(u32, TransId, u32)> {
         let mut path = Vec::new();
         let mut cur = target;
@@ -371,6 +434,7 @@ impl CsrStateGraph {
         path
     }
 
+    /// Renders this state graph in Graphviz DOT format, highlighting deadlock states in red.
     pub fn to_dot(&self, net: &CompiledNet) -> String {
         let mut out = String::from("digraph StateGraph {\n  rankdir=LR;\n");
         let mut buf = vec![0u16; self.layout.num_places];
