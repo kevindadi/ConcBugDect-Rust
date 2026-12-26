@@ -30,7 +30,11 @@ use super::constraint::{Constraint, ConstraintSet};
 use super::context::Context;
 use super::loc::{AllocSite, CONST_INDEX_CAP, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
-use super::typeutil::{LeafFieldCache, const_indexable_array_len, leaf_field_paths_cached};
+use super::typeutil::{
+    LeafFieldCache, const_indexable_array_len, is_transparent_wrapper_adt_path,
+    leaf_field_paths_cached,
+};
+use crate::frontend::coroutine_layout::resolve_coroutine_saved_field;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::ownership;
 
@@ -47,6 +51,11 @@ pub struct PendingCall<'tcx> {
     /// True for `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once`, where `args[1]`
     /// is the argument tuple rather than individual formal parameters.
     pub is_fn_trait_call: bool,
+    /// Extra pointer/box dereference layers between `Future::poll`'s `Pin<&mut Self>`
+    /// argument and the concrete coroutine state heap (0 for `Pin<&mut Coro>` or
+    /// `Pin<&mut dyn Future>`, 1 for `Pin<&mut Pin<Box<dyn Future>>>` /
+    /// `Pin<&mut Box<dyn Future>>` / `Pin<&mut Pin<&mut dyn Future>>`).
+    pub future_extra_derefs: u8,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
@@ -291,7 +300,7 @@ pub fn build_body<'a, 'tcx>(
     leaf_cache: &mut LeafFieldCache<'tcx>,
     model_cache: &mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &mut FxHashMap<DefId, Rc<str>>,
-    unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>, FieldPath)>,
     ssa_term_ver: &mut FxHashMap<(u32, u32, u32), u32>,
 ) -> Vec<PendingCall<'tcx>> {
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
@@ -888,7 +897,7 @@ struct ConstraintBuilder<'a, 'tcx> {
     leaf_cache: &'a mut LeafFieldCache<'tcx>,
     model_cache: &'a mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &'a mut FxHashMap<DefId, Rc<str>>,
-    unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>, FieldPath)>,
     /// Single-def constant `usize` locals (`< CONST_INDEX_CAP`) for fixed-array indexing.
     const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
     /// Active SSA version per eligible `Ref`/`RawPtr` local at the current program point.
@@ -930,23 +939,39 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         for (base, elem) in place.iter_projections() {
             match elem {
                 ProjectionElem::Field(f, _) => {
+                    let base_place_ty = base.ty(self.body, self.tcx);
                     let base_ty = crate::util::safe_instantiate_mir_ty(
                         self.tcx,
                         self.caller,
                         self.typing_env,
-                        base.ty(self.body, self.tcx).ty,
+                        base_place_ty.ty,
                     );
+                    if let Some(v_idx) = base_place_ty.variant_index
+                        && let ty::TyKind::Coroutine(cid, coro_args) = *base_ty.kind()
+                    {
+                        if let Some(encoded) =
+                            resolve_coroutine_saved_field(self.tcx, cid, coro_args, v_idx, f)
+                        {
+                            out.push(ProjKind::Field(encoded));
+                        } else {
+                            out.push(ProjKind::Index);
+                            out.push(ProjKind::Field(f.as_u32()));
+                        }
+                        continue;
+                    }
                     // Union fields share overlapping storage at the union's base slot
-                    // (including `core::mem::MaybeUninit<T>`), and `ManuallyDrop<T>` is
-                    // a transparent wrapper (`TransparentWrapperCopyModel`).
+                    // (including `core::mem::MaybeUninit<T>`), `ManuallyDrop<T>` /
+                    // `PinMacroHelper<T>` are transparent wrappers, and `Box<T>.0`
+                    // (`BoxRaw<T>`, emitted by rustc's `BoxDerefTransmute` MIR lowering)
+                    // carries the exact same heap pointer as `Box<T>` itself.
                     let skip_field = base_ty.ty_adt_def().is_some_and(|d| {
                         if d.is_union() {
                             return true;
                         }
                         let p = self.tcx.def_path_str(d.did());
-                        p == "core::mem::manually_drop::ManuallyDrop"
-                            || p == "std::mem::ManuallyDrop"
-                            || p == "core::mem::ManuallyDrop"
+                        is_transparent_wrapper_adt_path(&p)
+                            || (f.as_u32() == 0
+                                && (p == "alloc::boxed::Box" || p == "std::boxed::Box"))
                     });
                     if !skip_field {
                         out.push(ProjKind::Field(f.as_u32()));
@@ -1005,15 +1030,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // dimensionality (`[T]` -> `[T]`), so pushing `Index` here would
                 // double-index subsequent `rest[i]` accesses (`[*][*]`). Treat as
                 // no-op; subsequent indexing on `TyKind::Slice` emits a single `Index`.
-                ProjectionElem::Subslice { .. } => {}
-                ProjectionElem::Downcast(_, _) => {
-                    if matches!(
-                        base.ty(self.body, self.tcx).ty.kind(),
-                        ty::TyKind::Coroutine(..)
-                    ) {
-                        out.push(ProjKind::Index);
-                    }
-                }
+                // `Downcast` on `TyKind::Coroutine` is resolved canonically at the
+                // immediately following `Field` via `CoroutineLayout::variant_fields`.
+                ProjectionElem::Subslice { .. } | ProjectionElem::Downcast(_, _) => {}
                 _ => {}
             }
         }
@@ -1549,8 +1568,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         self.typing_env,
                         *target_ty,
                     );
-                    if let Some((concrete_ty, dyn_ty)) =
-                        extract_unsize_concrete_ty(self.tcx, src_ty, dst_ty)
+                    if let Some((concrete_ty, dyn_ty, field_elems)) =
+                        extract_unsize_concrete_ty(self.tcx, self.typing_env, src_ty, dst_ty)
                     {
                         // Promoted ZST references (`&UnitWorker as &dyn Trait`) have no
                         // `Scalar::Ptr` provenance; materialize an abstract object at
@@ -1575,7 +1594,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                 tmp
                             }
                         };
-                        self.unsize_sites.push((v, concrete_ty, dyn_ty));
+                        let mut offset_path = self.arena.empty_path();
+                        for elem in field_elems {
+                            offset_path = self.arena.extend_path(offset_path, elem);
+                        }
+                        self.unsize_sites
+                            .push((v, concrete_ty, dyn_ty, offset_path));
                     }
                 }
                 if let Some(v) = val_opt {
@@ -1697,9 +1721,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     true
                 } else {
                     let p = self.cached_def_path(*did);
-                    p.as_ref() == "core::mem::manually_drop::ManuallyDrop"
-                        || p.as_ref() == "std::mem::ManuallyDrop"
-                        || p.as_ref() == "core::mem::ManuallyDrop"
+                    is_transparent_wrapper_adt_path(p.as_ref())
                 }
             }
         );
@@ -1970,6 +1992,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: Some((dtor_did, dtor_substs)),
                 callee_node: None,
                 is_fn_trait_call: false,
+                future_extra_derefs: 0,
                 bb,
                 dest,
                 dest_proj_addr: None,
@@ -2081,6 +2104,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     callee: Some((clo_def, clo_substs)),
                     callee_node: None,
                     is_fn_trait_call: false,
+                    future_extra_derefs: 0,
                     bb,
                     dest: clo_ret,
                     dest_proj_addr: None,
@@ -2837,6 +2861,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: Some((def_id, substs)),
                 callee_node,
                 is_fn_trait_call,
+                future_extra_derefs: 0,
                 bb,
                 dest,
                 dest_proj_addr,
@@ -2851,6 +2876,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: None,
                 callee_node,
                 is_fn_trait_call: false,
+                future_extra_derefs: 0,
                 bb,
                 dest,
                 dest_proj_addr,
@@ -2862,26 +2888,65 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     }
 }
 
-/// Extract `(concrete_ty, dyn_ty)` from an `Unsize` coercion that turns a
-/// pointer/smart-pointer to a concrete type into a trait object (`dyn Trait`).
+/// Extract `(concrete_ty, dyn_ty, dst_field_offset)` from an `Unsize` coercion
+/// that turns a pointer/smart-pointer/custom-DST to a concrete type into a
+/// trait object (`dyn Trait`).
 ///
-/// Recursively peels matching `Ref`, `RawPtr`, or `CoerceUnsized` wrapper ADTs
-/// (`Box`, `Arc`, `Rc`, `Pin`, or user-defined smart pointers) until the target
-/// reaches `TyKind::Dynamic(..)`. Returns `None` for non-trait-object unsizing
-/// (e.g. fixed-array-to-slice `[T; N] -> [T]`) or polymorphic source types.
+/// Recursively peels matching `Ref`, `RawPtr`, transparent stdlib smart-pointer
+/// / sync wrappers (`Box`, `Arc`, `Rc`, `Pin`, `NonNull`, `Unique`, `Mutex`,
+/// `RwLock`, `RefCell`, `Cell`, `UnsafeCell`, `ManuallyDrop`), and custom DST
+/// structs (recording each unsized struct tail's `ProjElem::Field(i)` offset so
+/// `w.inner.method()` resolves cleanly) until the target reaches `TyKind::Dynamic(..)`.
 fn extract_unsize_concrete_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     src: ty::Ty<'tcx>,
     dst: ty::Ty<'tcx>,
-) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>)> {
-    extract_unsize_concrete_ty_inner(tcx, src, dst, 0)
+) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>, SmallVec<[ProjElem; 4]>)> {
+    let mut offset = SmallVec::new();
+    let (concrete_ty, dyn_ty) =
+        extract_unsize_concrete_ty_inner(tcx, typing_env, src, dst, 0, &mut offset)?;
+    Some((concrete_ty, dyn_ty, offset))
+}
+
+fn is_unsize_transparent_wrapper_adt(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    let p = tcx.def_path_str(did);
+    let is_std_or_sync = p.starts_with("std::")
+        || p.starts_with("core::")
+        || p.starts_with("alloc::")
+        || p.starts_with("parking_lot::")
+        || p.starts_with("tokio::sync::")
+        || p.starts_with("spin::");
+    if !is_std_or_sync {
+        return false;
+    }
+    let name = p.rsplit("::").next().unwrap_or("");
+    matches!(
+        name,
+        "Box"
+            | "Arc"
+            | "Rc"
+            | "Weak"
+            | "Pin"
+            | "PinMacroHelper"
+            | "NonNull"
+            | "Unique"
+            | "ManuallyDrop"
+            | "UnsafeCell"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+    )
 }
 
 fn extract_unsize_concrete_ty_inner<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     src: ty::Ty<'tcx>,
     dst: ty::Ty<'tcx>,
     depth: usize,
+    offset: &mut SmallVec<[ProjElem; 4]>,
 ) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>)> {
     if depth >= 8 {
         return None;
@@ -2889,16 +2954,48 @@ fn extract_unsize_concrete_ty_inner<'tcx>(
     match (src.kind(), dst.kind()) {
         (ty::TyKind::Ref(_, s, _), ty::TyKind::Ref(_, d, _))
         | (ty::TyKind::RawPtr(s, _), ty::TyKind::RawPtr(d, _)) => {
-            extract_unsize_concrete_ty_inner(tcx, *s, *d, depth + 1)
+            extract_unsize_concrete_ty_inner(tcx, typing_env, *s, *d, depth + 1, offset)
         }
         (ty::TyKind::Adt(sd, sargs), ty::TyKind::Adt(dd, dargs)) if sd.did() == dd.did() => {
-            for (sa, da) in sargs.iter().zip(dargs.iter()) {
-                if let (Some(st), Some(dt)) = (sa.as_type(), da.as_type())
-                    && st != dt
-                {
-                    if let Some(found) = extract_unsize_concrete_ty_inner(tcx, st, dt, depth + 1) {
+            if is_unsize_transparent_wrapper_adt(tcx, sd.did()) || !sd.is_struct() {
+                for (sa, da) in sargs.iter().zip(dargs.iter()) {
+                    if let (Some(st), Some(dt)) = (sa.as_type(), da.as_type())
+                        && st != dt
+                        && let Some(found) = extract_unsize_concrete_ty_inner(
+                            tcx,
+                            typing_env,
+                            st,
+                            dt,
+                            depth + 1,
+                            offset,
+                        )
+                    {
                         return Some(found);
                     }
+                }
+                return None;
+            }
+            // Custom DST struct (`struct Wrapper<T: ?Sized> { ..., inner: T }`):
+            // find the concrete field whose type changed under unsizing and record
+            // its `ProjElem::Field(i)` offset.
+            let variant = sd.non_enum_variant();
+            for (i, field) in variant.fields.iter().enumerate() {
+                let st = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, *sargs));
+                let dt = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, *dargs));
+                if st != dt {
+                    let saved_len = offset.len();
+                    offset.push(ProjElem::Field(i as u32));
+                    if let Some(found) = extract_unsize_concrete_ty_inner(
+                        tcx,
+                        typing_env,
+                        st,
+                        dt,
+                        depth + 1,
+                        offset,
+                    ) {
+                        return Some(found);
+                    }
+                    offset.truncate(saved_len);
                 }
             }
             None

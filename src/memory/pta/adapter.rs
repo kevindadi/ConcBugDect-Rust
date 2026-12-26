@@ -95,19 +95,31 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         }
 
         self.pta.build_reachable(primary_roots);
+        self.build_us += t_build.elapsed().as_micros() as u64;
+
+        // Solve primary reachable functions first so indirect and virtual call
+        // targets (including `Pin<Box<dyn Future>>` coroutines) are built under
+        // their real call-site k-CFA contexts before seeding genuinely detached
+        // stragglers under `Context::empty()`.
+        let t_solve = std::time::Instant::now();
+        let mut res = self.pta.solve();
+        self.solve_us += t_solve.elapsed().as_micros() as u64;
 
         let stragglers: Vec<Instance<'tcx>> = all_with_body
             .into_iter()
             .filter(|inst| !self.pta.has_built_any_context(*inst))
             .collect();
         if !stragglers.is_empty() {
-            self.pta.build_reachable(stragglers);
+            let t_strag = std::time::Instant::now();
+            let newly_built = self.pta.build_reachable(stragglers);
+            self.build_us += t_strag.elapsed().as_micros() as u64;
+            if newly_built > 0 {
+                let t_solve2 = std::time::Instant::now();
+                res = self.pta.solve();
+                self.solve_us += t_solve2.elapsed().as_micros() as u64;
+            }
         }
-
-        self.build_us += t_build.elapsed().as_micros() as u64;
-        let t_solve = std::time::Instant::now();
-        self.result = Some(self.pta.solve());
-        self.solve_us += t_solve.elapsed().as_micros() as u64;
+        self.result = Some(res);
     }
 
     /// Incrementally build any newly discovered call-graph `WithBody` instances

@@ -238,6 +238,12 @@ fn is_transparent_wrapper_copy_path(path: &str, first_subst_ty: Option<&str>) ->
         {
             return true;
         }
+        if matches!(
+            path,
+            "core::pin::pin_new_unchecked_in_helper" | "std::pin::pin_new_unchecked_in_helper"
+        ) {
+            return true;
+        }
         if is_non_null_path(path) && matches!(method, "new" | "new_unchecked" | "as_ptr") {
             return true;
         }

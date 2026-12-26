@@ -4,8 +4,9 @@ use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
 
 use pn_ir::{AliasPath, AliasProj};
 
+use crate::frontend::coroutine_layout::resolve_coroutine_saved_field;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
-use crate::memory::pta::typeutil::const_indexable_array_len;
+use crate::memory::pta::typeutil::{const_indexable_array_len, is_transparent_wrapper_adt_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomicApi {
@@ -146,22 +147,38 @@ fn place_projections_to_alias_path<'tcx>(
         match elem {
             ProjectionElem::Field(f, _) => {
                 seen_non_deref = true;
+                let base_place_ty = base.ty(body, tcx);
                 let base_ty = crate::util::safe_instantiate_mir_ty(
                     tcx,
                     instance,
                     typing_env,
-                    base.ty(body, tcx).ty,
+                    base_place_ty.ty,
                 );
+                if let Some(v_idx) = base_place_ty.variant_index
+                    && let rustc_middle::ty::TyKind::Coroutine(cid, coro_args) = *base_ty.kind()
+                {
+                    if let Some(encoded) =
+                        resolve_coroutine_saved_field(tcx, cid, coro_args, v_idx, f)
+                    {
+                        path.push(AliasProj::Field(encoded));
+                    } else {
+                        path.push(AliasProj::Index);
+                        path.push(AliasProj::Field(f.as_u32()));
+                    }
+                    continue;
+                }
                 // Union fields share overlapping storage at the union's base slot,
-                // and `ManuallyDrop<T>` is a transparent wrapper (matching PTA's `place_proj_kinds`).
+                // `ManuallyDrop<T>` / `PinMacroHelper<T>` are transparent wrappers,
+                // and `Box<T>.0` (`BoxRaw<T>`, emitted by rustc's `BoxDerefTransmute`
+                // lowering) aliases `Box<T>` itself (matching PTA's `place_proj_kinds`).
                 let skip_field = base_ty.ty_adt_def().is_some_and(|d| {
                     if d.is_union() {
                         return true;
                     }
                     let p = tcx.def_path_str(d.did());
-                    p == "core::mem::manually_drop::ManuallyDrop"
-                        || p == "std::mem::ManuallyDrop"
-                        || p == "core::mem::ManuallyDrop"
+                    is_transparent_wrapper_adt_path(&p)
+                        || (f.as_u32() == 0
+                            && (p == "alloc::boxed::Box" || p == "std::boxed::Box"))
                 });
                 if !skip_field {
                     path.push(AliasProj::Field(f.as_u32()));

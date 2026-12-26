@@ -346,12 +346,24 @@ fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
 /// rather than MIR expansion. Respects `expansion_policy`: if a crate is
 /// explicitly expanded into MIR (`--expand-crates` / `-l`), its ADTs are NOT
 /// treated as opaque leaves.
+/// Returns `true` for `#[repr(transparent)]` single-field stdlib wrapper ADTs
+/// whose inner value shares the exact base path (`ManuallyDrop<T>` and
+/// `std::pin::PinMacroHelper<T>`). Shared across `typeutil`, `builder`, and `mir_utils`.
 #[inline]
-fn is_manually_drop_adt(tcx: TyCtxt<'_>, def: AdtDef<'_>) -> bool {
-    let path = tcx.def_path_str(def.did());
-    path == "core::mem::manually_drop::ManuallyDrop"
-        || path == "std::mem::ManuallyDrop"
-        || path == "core::mem::ManuallyDrop"
+pub fn is_transparent_wrapper_adt_path(path: &str) -> bool {
+    matches!(
+        path,
+        "core::mem::manually_drop::ManuallyDrop"
+            | "std::mem::ManuallyDrop"
+            | "core::mem::ManuallyDrop"
+            | "core::pin::PinMacroHelper"
+            | "std::pin::PinMacroHelper"
+    )
+}
+
+#[inline]
+fn is_transparent_wrapper_adt(tcx: TyCtxt<'_>, def: AdtDef<'_>) -> bool {
+    is_transparent_wrapper_adt_path(&tcx.def_path_str(def.did()))
 }
 
 fn is_opaque_stdlib_leaf_adt<'tcx>(
@@ -406,6 +418,7 @@ fn is_opaque_stdlib_leaf_adt<'tcx>(
             | "AtomicU64"
             | "AtomicUsize"
             | "AtomicPtr"
+            | "Atomic"
             | "Vec"
             | "VecDeque"
             | "HashMap"
@@ -457,9 +470,10 @@ fn flatten<'tcx>(
                 out.push(path);
                 return;
             }
-            // `ManuallyDrop<T>` is `#[repr(transparent)]`; flatten `T` directly at
-            // `path` (matching `place_proj_kinds` and `TransparentWrapperCopyModel`).
-            if is_manually_drop_adt(tcx, *def) {
+            // `ManuallyDrop<T>` and `PinMacroHelper<T>` are `#[repr(transparent)]`;
+            // flatten `T` directly at `path` (matching `place_proj_kinds` and
+            // `TransparentWrapperCopyModel`).
+            if is_transparent_wrapper_adt(tcx, *def) {
                 if let Some(f) = def.non_enum_variant().fields.iter().next() {
                     let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
                     flatten(tcx, env, fty, path, depth + 1, arena, expansion_policy, out);
