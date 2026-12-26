@@ -77,10 +77,12 @@ python3 bench/pta/eval_pta.py compare --baseline tmp/pta-before/results.json --c
 | `1` | `34 / 35` | `64 / 64` (`100%`) | `80 / 82` (`97.6%`) | `75 / 75` | `4 / 4` (`100%`) | `11,604` | `10,207` | `11.17 ms` / `3.77 ms` / `1.06 ms` (`16.00 ms`) |
 | `2` | `34 / 35` | `64 / 64` (`100%`) | `81 / 82` (`98.8%`) | `75 / 75` | `4 / 4` (`100%`) | `12,412` | `10,897` | `11.45 ms` / `3.97 ms` / `1.18 ms` (`16.60 ms`) |
 
-Progression highlights (pre-audit baseline -> current engine):
+Progression highlights (unthrottled pre-audit baseline -> current engine):
 - **12 New Soundness & Async Benchmarks**: `0 / 12` EXACT on pre-audit baseline -> **`12 / 12` EXACT** at `k >= 1` (`31 / 31` `must_alias`, `33 / 33` `must_not_alias`, `33 / 33` `summary`).
-- **Original 23 Crates (69 runs, `k = 0, 1, 2`)**: Pure PTA latency dropped from `118.55 ms` -> **`23.84 ms`** (**`-79.9%`**, **`4.97x` faster**), with `99 / 99` `must_alias` and `131 / 147` `must_not_alias` (`95.9%` at `k = 1`, `98.0%` at `k = 2`).
-- **Full 35 Crates Including Tokio Async Crates (105 runs, `k = 0, 1, 2`)**: Pure PTA latency dropped from `2,839.80 ms` (before whole-program performance optimizations) -> **`47.70 ms`** (**`-98.3%`**, **`59.5x` faster**); `tokio-channel-arc-transfer` (`k = 1`) dropped from `44,070` locs / `322.97 ms` -> **`1,290` locs / `1.25 ms`**.
+- **Original 23 Crates (69 runs, `k = 0, 1, 2`, same unthrottled host clock)**: Pure PTA latency dropped from `118.55 ms` -> **`23.84 ms`** (**`-79.9%`**, **`4.97x` faster**; `k = 1` total locs `43,256` -> `4,754`, **`-89.0%`**), with `99 / 99` `must_alias` and `131 / 147` `must_not_alias` (`95.9%` at `k = 1`, `98.0%` at `k = 2`).
+- **Source Breakdown of Speedup**:
+  - **Enforcing `allows_def_for_cir` on PTA root seeding (`adapter.rs`)** eliminated 1,000+ unqueried stdlib/Tokio CGU mono items that were previously translated as disconnected islands (`hashmap-container-roundtrip`: `7,948 -> 107` locs, `5.51 ms -> 0.33 ms`, **`16.6x`**; `tokio-channel-arc-transfer` at `k = 0`: `32,906 -> 1,290` locs, unthrottled `40.28 ms -> 1.18 ms`, **`34.1x`**; `tokio-spawn-join-return-alias` at `k = 0`: `17,197 -> 795` locs, unthrottled `19.30 ms -> 0.94 ms`, **`20.5x`**).
+  - **Algorithmic & data-structure optimizations** (direct pure-field `PlaceWalk`/`Rvalue::Ref` fast paths, prefix-trie `LocArena`, cached `CachedBodyAnalysis`, targeted incremental `Load`/`Store`/`Offset`, epoch-stamped online LCD, zero-copy `solve_in_place`, lazy `value_flow_succ`) cut user-code-heavy stress benchmarks by **`2.8x–3.3x`** (`dense-bipartite-solver-stress`: `3,062 -> 1,172` locs, `2.70 ms -> 0.97 ms`; `cyclic-alias-chain-stress`: `2,142 -> 664` locs, `1.73 ms -> 0.52 ms`).
 
 ### 3.2 Per-Case Matrix (`k = 0, 1, 2` Precision & `k = 1` Graph/Timing Telemetry)
 
