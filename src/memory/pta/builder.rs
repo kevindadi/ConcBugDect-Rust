@@ -220,6 +220,16 @@ impl<'a> PlaceWalk<'a> {
     /// Node whose points-to set is the set of lvalue locations `place` denotes
     /// (i.e. what `&place` points to).
     pub fn place_addr(&mut self, local: u32, proj: &[ProjKind]) -> LocId {
+        if is_pure_field_proj(proj) {
+            let path = self.intern_suffix(proj);
+            let slot = self.slot(local, path);
+            let cur0 = self.fresh();
+            self.cs.add(Constraint::AddressOf {
+                dst: cur0,
+                obj: slot,
+            });
+            return cur0;
+        }
         let empty = self.empty();
         let slot = self.slot(local, empty);
         let cur0 = self.fresh();
@@ -263,14 +273,47 @@ impl<'a> PlaceWalk<'a> {
 
     /// Node whose points-to set is the value held at `place`.
     pub fn place_value(&mut self, local: u32, proj: &[ProjKind]) -> LocId {
-        if proj.is_empty() {
-            let empty = self.empty();
-            return self.slot(local, empty);
+        if is_pure_field_proj(proj) {
+            let path = self.intern_suffix(proj);
+            return self.slot(local, path);
         }
         let addr = self.place_addr(local, proj);
         let v = self.fresh();
         self.cs.add(Constraint::Load { dst: v, src: addr }); // value = *addr
         v
+    }
+}
+
+#[inline]
+fn is_pure_field_proj(proj: &[ProjKind]) -> bool {
+    proj.len() <= super::loc::FIELD_DEPTH_CAP
+        && proj.iter().all(|e| matches!(e, ProjKind::Field(_)))
+}
+
+/// Context-independent intra-procedural MIR analysis cached per `Instance` so
+/// k-CFA (`k >= 1`) never recomputes constant array indices or SSA renaming
+/// plans when translating the same body under multiple calling contexts.
+pub struct CachedBodyAnalysis {
+    const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
+    ssa_plan: SsaPlan,
+    next_temp_after_ssa: u32,
+}
+
+pub(crate) fn compute_body_analysis<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    caller: Instance<'tcx>,
+) -> CachedBodyAnalysis {
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
+    let mut next_temp = u32::try_from(body.local_decls.len())
+        .unwrap_or(1_000_000)
+        .max(1_000_000);
+    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
+    let ssa_plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut next_temp);
+    CachedBodyAnalysis {
+        const_usize_locals,
+        ssa_plan,
+        next_temp_after_ssa: next_temp,
     }
 }
 
@@ -290,6 +333,7 @@ pub fn build_body<'a, 'tcx>(
     registry: &ModelRegistry,
     expansion_policy: &'a CrateExpansionPolicy,
     loop_bbs: &'a FxHashSet<u32>,
+    body_analysis: &'a CachedBodyAnalysis,
     arena: &mut LocArena,
     constraints: &mut ConstraintSet,
     closure_envs: &mut FxHashMap<DefId, SmallVec<[LocId; 2]>>,
@@ -304,11 +348,8 @@ pub fn build_body<'a, 'tcx>(
     ssa_term_ver: &mut FxHashMap<(u32, u32, u32), u32>,
 ) -> Vec<PendingCall<'tcx>> {
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
-    let mut next_temp = u32::try_from(body.local_decls.len())
-        .unwrap_or(1_000_000)
-        .max(1_000_000);
-    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
-    let ssa_plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut next_temp);
+    let next_temp = body_analysis.next_temp_after_ssa;
+    let ssa_plan = &body_analysis.ssa_plan;
 
     // Emit SSA phi-merge edges and pure-sink back-edges into each original MIR
     // local slot (ensuring external queries on original locals remain sound
@@ -347,7 +388,7 @@ pub fn build_body<'a, 'tcx>(
         model_cache,
         def_path_cache,
         unsize_sites,
-        const_usize_locals,
+        const_usize_locals: &body_analysis.const_usize_locals,
         cur_ssa: FxHashMap::default(),
         pending: Vec::new(),
         call_counter: 0,
@@ -899,7 +940,7 @@ struct ConstraintBuilder<'a, 'tcx> {
     def_path_cache: &'a mut FxHashMap<DefId, Rc<str>>,
     unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>, FieldPath)>,
     /// Single-def constant `usize` locals (`< CONST_INDEX_CAP`) for fixed-array indexing.
-    const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
+    const_usize_locals: &'a FxHashMap<rustc_middle::mir::Local, u32>,
     /// Active SSA version per eligible `Ref`/`RawPtr` local at the current program point.
     cur_ssa: FxHashMap<u32, u32>,
     /// Call sites awaiting interprocedural resolution by the driver.
@@ -934,7 +975,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     /// offsets; slices, larger/high-fanout arrays, and dynamic indices use
     /// `Index` (which soundly intersects `ConstIndex` children in the solver).
     /// `Subslice` preserves slice dimensionality and is a projection no-op.
-    fn place_proj_kinds(&self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
+    fn place_proj_kinds(&mut self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
         let mut out: SmallVec<[ProjKind; 4]> = SmallVec::new();
         for (base, elem) in place.iter_projections() {
             match elem {
@@ -964,15 +1005,19 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     // `PinMacroHelper<T>` are transparent wrappers, and `Box<T>.0`
                     // (`BoxRaw<T>`, emitted by rustc's `BoxDerefTransmute` MIR lowering)
                     // carries the exact same heap pointer as `Box<T>` itself.
-                    let skip_field = base_ty.ty_adt_def().is_some_and(|d| {
+                    let skip_field = if let Some(d) = base_ty.ty_adt_def() {
                         if d.is_union() {
-                            return true;
+                            true
+                        } else {
+                            let p = self.cached_def_path(d.did());
+                            is_transparent_wrapper_adt_path(p.as_ref())
+                                || (f.as_u32() == 0
+                                    && (p.as_ref() == "alloc::boxed::Box"
+                                        || p.as_ref() == "std::boxed::Box"))
                         }
-                        let p = self.tcx.def_path_str(d.did());
-                        is_transparent_wrapper_adt_path(&p)
-                            || (f.as_u32() == 0
-                                && (p == "alloc::boxed::Box" || p == "std::boxed::Box"))
-                    });
+                    } else {
+                        false
+                    };
                     if !skip_field {
                         out.push(ProjKind::Field(f.as_u32()));
                     }
@@ -1085,8 +1130,13 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     fn operand_arg_value(&mut self, op: &Operand<'tcx>) -> Option<LocId> {
         let val = self.operand_value(op)?;
         if let Some(p) = op.place()
-            && !self.place_proj_kinds(&p).is_empty()
-            && let super::loc::AbstractLoc::Var { base: temp_base, .. } = *self.arena.loc(val)
+            && let super::loc::AbstractLoc::Var {
+                base: temp_base,
+                path,
+                ..
+            } = *self.arena.loc(val)
+            && temp_base >= 1_000_000
+            && self.arena.path(path).is_empty()
         {
             let ty = p.ty(self.body, self.tcx).ty;
             self.expand_aggregate_copy_ty(ty, &[], temp_base, op);
@@ -1243,6 +1293,20 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     fn store_value(&mut self, lhs_proj: &[ProjKind], lhs_local: u32, value: LocId) {
         if lhs_proj.is_empty() {
             self.copy_with_aggregate_expansion(lhs_local, value);
+            return;
+        }
+        if is_pure_field_proj(lhs_proj) {
+            let mut p = self.arena.empty_path();
+            for e in lhs_proj {
+                if let ProjKind::Field(f) = *e {
+                    p = self.arena.extend_path(p, ProjElem::Field(f));
+                }
+            }
+            let dst_slot = self.arena.var_ctx_id(self.ctx_id, self.func, lhs_local, p);
+            self.constraints.add(Constraint::Copy {
+                dst: dst_slot,
+                src: value,
+            });
             return;
         }
         let addr = {
@@ -1532,13 +1596,31 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             Rvalue::Ref(_, _, src)
             | Rvalue::RawPtr(_, src)
             | Rvalue::Reborrow(_, _, src) => {
-                let src_addr = {
-                    let proj = self.place_proj_kinds(src);
-                    let src_local = self.read_local(src.local.as_u32());
-                    let mut w = self.walk();
-                    w.place_addr(src_local, &proj)
-                };
-                self.store_value(&lhs_proj, lhs_local, src_addr);
+                let proj = self.place_proj_kinds(src);
+                let src_local = self.read_local(src.local.as_u32());
+                if lhs_proj.is_empty() && is_pure_field_proj(&proj) {
+                    let mut p = self.arena.empty_path();
+                    for e in &proj {
+                        if let ProjKind::Field(f) = *e {
+                            p = self.arena.extend_path(p, ProjElem::Field(f));
+                        }
+                    }
+                    let empty = self.arena.empty_path();
+                    let dst_slot = self
+                        .arena
+                        .var_ctx_id(self.ctx_id, self.func, lhs_local, empty);
+                    let obj_slot = self.arena.var_ctx_id(self.ctx_id, self.func, src_local, p);
+                    self.constraints.add(Constraint::AddressOf {
+                        dst: dst_slot,
+                        obj: obj_slot,
+                    });
+                } else {
+                    let src_addr = {
+                        let mut w = self.walk();
+                        w.place_addr(src_local, &proj)
+                    };
+                    self.store_value(&lhs_proj, lhs_local, src_addr);
+                }
             }
             Rvalue::Use(op, _) => {
                 if let Some(v) = self.operand_value(op) {

@@ -326,7 +326,7 @@ pub fn leaf_field_paths_cached<'tcx>(
 /// are deliberately excluded so `struct SendPtr(usize)` keeps its pointer flow)
 /// or synchronization identities when nested inside aggregates.
 #[inline]
-fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
+pub(crate) fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
     match ty.kind() {
         TyKind::Bool
         | TyKind::Char

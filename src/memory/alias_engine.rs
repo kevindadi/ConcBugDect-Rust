@@ -52,6 +52,11 @@ impl<'tcx> AliasEngine<'tcx> {
         self.pta.finalize_virtual_fallbacks();
     }
 
+    /// Whether `instance` was translated into the PTA engine.
+    pub fn has_pta_func(&self, instance: Instance<'tcx>) -> bool {
+        self.pta.has_pta_func(instance)
+    }
+
     pub fn resolve_indirect_callees(
         &self,
         caller: Instance<'tcx>,

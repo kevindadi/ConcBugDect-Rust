@@ -55,6 +55,11 @@ impl KCallSite {
     pub fn new(k: usize) -> Self {
         Self { k }
     }
+
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.k
+    }
 }
 
 impl ContextPolicy for KCallSite {

@@ -19,7 +19,7 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use super::constraint::{Constraint, ConstraintSet};
-use super::loc::{FieldPath, LocArena, LocId, ProjElem};
+use super::loc::{FIELD_DEPTH_CAP, FieldPath, LocArena, LocId, ProjElem};
 
 /// Per-search node visit cap for online Lazy Cycle Detection so a non-cyclic
 /// reachable region never stalls propagation. Any SCC already completed before
@@ -599,6 +599,19 @@ pub struct SolverState {
     wildcard_index_watchers: FxHashMap<LocId, SmallVec<[(LocId, FieldPath); 2]>>,
     /// Number of `LocArena::const_index_events` already processed.
     synced_const_index_events: usize,
+    /// Newly added `Offset` constraints on nodes with non-empty `old_pts`,
+    /// fired selectively against `old_pts` in `solve()` without clearing `old_pts`.
+    pending_new_offsets: Vec<(LocId, LocId, FieldPath)>,
+    /// Reusable epoch-stamped buffers for zero-allocation online LCD searches.
+    lcd_epoch: u32,
+    lcd_visit: Vec<u32>,
+    lcd_index: Vec<u32>,
+    lcd_lowlink: Vec<u32>,
+    lcd_on_stack: Vec<u32>,
+    lcd_stack: Vec<LocId>,
+    lcd_edge_pool: Vec<LocId>,
+    lcd_frames: Vec<(LocId, usize, usize, usize)>,
+    lcd_sccs: Vec<SmallVec<[LocId; 4]>>,
     has_solved_once: bool,
     needs_offline_scc: bool,
 }
@@ -626,6 +639,10 @@ impl SolverState {
         self.stores.resize_with(len, EdgeSet::default);
         self.offsets.resize_with(len, SmallVec::new);
         self.in_wl.resize(len, false);
+        self.lcd_visit.resize(len, 0);
+        self.lcd_index.resize(len, 0);
+        self.lcd_lowlink.resize(len, 0);
+        self.lcd_on_stack.resize(len, 0);
     }
 
     /// Ingest a slice of newly generated constraints without discarding prior
@@ -671,21 +688,53 @@ impl SolverState {
                 Constraint::Load { dst, src } => {
                     let rsrc = uf_find(&mut self.parent, src);
                     let rdst = uf_find(&mut self.parent, dst);
-                    if self.loads[rsrc as usize].insert(rdst)
-                        && !self.pts[rsrc as usize].is_empty()
-                    {
-                        self.old_pts[rsrc as usize].clear();
-                        enqueue(&mut self.worklist, &mut self.in_wl, rsrc);
+                    if self.loads[rsrc as usize].insert(rdst) {
+                        // Fire ONLY this new Load against already-processed `old_pts[rsrc]`
+                        // rather than wiping `old_pts` and re-firing every existing edge.
+                        if !self.old_pts[rsrc as usize].is_empty() {
+                            let old_objs: SmallVec<[LocId; 8]> =
+                                self.old_pts[rsrc as usize].iter().collect();
+                            for o in old_objs {
+                                let ro = uf_find(&mut self.parent, o);
+                                let rd = uf_find(&mut self.parent, rdst);
+                                if ro != rd && self.copy_succ[ro as usize].insert(rd) {
+                                    new_copy_edges += 1;
+                                    if !self.pts[ro as usize].is_empty()
+                                        && union_sets(&mut self.pts, rd as usize, ro as usize)
+                                    {
+                                        enqueue(&mut self.worklist, &mut self.in_wl, rd);
+                                    }
+                                }
+                            }
+                        }
+                        if self.pts[rsrc as usize].len() > self.old_pts[rsrc as usize].len() {
+                            enqueue(&mut self.worklist, &mut self.in_wl, rsrc);
+                        }
                     }
                 }
                 Constraint::Store { dst, src } => {
                     let rdst = uf_find(&mut self.parent, dst);
                     let rsrc = uf_find(&mut self.parent, src);
-                    if self.stores[rdst as usize].insert(rsrc)
-                        && !self.pts[rdst as usize].is_empty()
-                    {
-                        self.old_pts[rdst as usize].clear();
-                        enqueue(&mut self.worklist, &mut self.in_wl, rdst);
+                    if self.stores[rdst as usize].insert(rsrc) {
+                        if !self.old_pts[rdst as usize].is_empty() {
+                            let old_objs: SmallVec<[LocId; 8]> =
+                                self.old_pts[rdst as usize].iter().collect();
+                            for o in old_objs {
+                                let ro = uf_find(&mut self.parent, o);
+                                let rs = uf_find(&mut self.parent, rsrc);
+                                if rs != ro && self.copy_succ[rs as usize].insert(ro) {
+                                    new_copy_edges += 1;
+                                    if !self.pts[rs as usize].is_empty()
+                                        && union_sets(&mut self.pts, ro as usize, rs as usize)
+                                    {
+                                        enqueue(&mut self.worklist, &mut self.in_wl, ro);
+                                    }
+                                }
+                            }
+                        }
+                        if self.pts[rdst as usize].len() > self.old_pts[rdst as usize].len() {
+                            enqueue(&mut self.worklist, &mut self.in_wl, rdst);
+                        }
                     }
                 }
                 Constraint::Offset { dst, src, suffix } => {
@@ -694,8 +743,10 @@ impl SolverState {
                     let entry = &mut self.offsets[rsrc as usize];
                     if !entry.contains(&(rdst, suffix)) {
                         entry.push((rdst, suffix));
-                        if !self.pts[rsrc as usize].is_empty() {
-                            self.old_pts[rsrc as usize].clear();
+                        if !self.old_pts[rsrc as usize].is_empty() {
+                            self.pending_new_offsets.push((rsrc, rdst, suffix));
+                        }
+                        if self.pts[rsrc as usize].len() > self.old_pts[rsrc as usize].len() {
                             enqueue(&mut self.worklist, &mut self.in_wl, rsrc);
                         }
                     }
@@ -711,6 +762,9 @@ impl SolverState {
     /// Advance the solver to least fixed point over all ingested constraints.
     pub fn solve(&mut self, arena: &mut LocArena) {
         self.ensure_len(arena.loc_count());
+        if !self.pending_new_offsets.is_empty() {
+            self.drain_pending_new_offsets(arena);
+        }
         self.drain_const_index_events(arena);
         if self.needs_offline_scc {
             self.collapse_copy_sccs_offline();
@@ -864,6 +918,70 @@ impl SolverState {
         }
     }
 
+    /// Fire newly added `Offset` constraints selectively against already-processed
+    /// `old_pts` without wiping `old_pts` on hub nodes.
+    fn drain_pending_new_offsets(&mut self, arena: &mut LocArena) {
+        let pending = std::mem::take(&mut self.pending_new_offsets);
+        let mut expanded: SmallVec<[LocId; 4]> = SmallVec::new();
+        let mut max_proj = 0u32;
+        let mut any_proj = false;
+        for (src, dst, suffix) in pending {
+            let rsrc = uf_find(&mut self.parent, src);
+            let rdst = uf_find(&mut self.parent, dst);
+            if self.old_pts[rsrc as usize].is_empty() {
+                continue;
+            }
+            let has_wildcard = arena
+                .path(suffix)
+                .iter()
+                .any(|e| matches!(e, ProjElem::Index));
+            let old_objs: SmallVec<[LocId; 8]> = self.old_pts[rsrc as usize].iter().collect();
+            let dst_set = &mut self.pts[rdst as usize];
+            let before = dst_set.len();
+            if !has_wildcard {
+                for o in old_objs {
+                    if let Some(proj) = arena.project(o, suffix) {
+                        dst_set.insert(proj);
+                        if proj > max_proj {
+                            max_proj = proj;
+                        }
+                        any_proj = true;
+                    }
+                }
+            } else {
+                for o in old_objs {
+                    expanded.clear();
+                    expand_wildcard_offset(
+                        arena,
+                        o,
+                        suffix,
+                        rdst,
+                        &mut self.wildcard_index_watchers,
+                        &mut expanded,
+                    );
+                    for &proj in &expanded {
+                        dst_set.insert(proj);
+                        if proj > max_proj {
+                            max_proj = proj;
+                        }
+                        any_proj = true;
+                    }
+                }
+            }
+            if dst_set.len() > before {
+                enqueue(&mut self.worklist, &mut self.in_wl, rdst);
+            }
+        }
+        let needed = arena.loc_count().max(if any_proj {
+            max_proj as usize + 1
+        } else {
+            0
+        });
+        if needed > self.parent.len() {
+            self.ensure_len(needed);
+        }
+    }
+
     /// Notify active wildcard `Index` watchers whenever new `ConstIndex(k)`
     /// children are materialized in `arena` (handles arbitrary solve order
     /// between constant and dynamic array accesses).
@@ -930,6 +1048,18 @@ impl SolverState {
             r = self.parent[r as usize];
         }
         self.pts.get(r as usize).unwrap_or(&EMPTY)
+    }
+
+    /// Zero-copy iteration over all nodes with non-empty points-to sets.
+    pub fn iter_non_empty(&self) -> impl Iterator<Item = (LocId, &PtsSet)> {
+        (0..self.parent.len()).filter_map(|i| {
+            let mut r = i as LocId;
+            while self.parent[r as usize] != r {
+                r = self.parent[r as usize];
+            }
+            let set = &self.pts[r as usize];
+            (!set.is_empty()).then_some((i as LocId, set))
+        })
     }
 
     /// Snapshot the solved state into an immutable [`PointsTo`] relation.
@@ -1063,9 +1193,11 @@ impl SolverState {
 
     /// Online Lazy Cycle Detection: for each pending candidate `(u, v)` with
     /// equal non-empty points-to sets, run bounded iterative Tarjan from `v`
+    /// using reusable epoch-stamped flat arrays (zero heap allocation per search)
     /// and collapse any discovered strongly connected components.
     fn run_online_lcd(&mut self) {
         let candidates = std::mem::take(&mut self.pending_lcd);
+        let mut sccs = std::mem::take(&mut self.lcd_sccs);
         for (u0, v0) in candidates {
             let u = uf_find(&mut self.parent, u0);
             let v = uf_find(&mut self.parent, v0);
@@ -1073,90 +1205,98 @@ impl SolverState {
                 continue;
             }
 
-            let mut index: FxHashMap<LocId, u32> = FxHashMap::default();
-            let mut lowlink: FxHashMap<LocId, u32> = FxHashMap::default();
-            let mut on_stack: FxHashSet<LocId> = FxHashSet::default();
-            let mut tarjan_stack: Vec<LocId> = Vec::new();
-            let mut edge_pool: Vec<LocId> = Vec::new();
-            let mut frames: Vec<(LocId, usize, usize, usize)> = Vec::new();
-            let mut sccs_to_merge: Vec<SmallVec<[LocId; 4]>> = Vec::new();
+            if self.lcd_epoch == u32::MAX {
+                self.lcd_visit.fill(0);
+                self.lcd_on_stack.fill(0);
+                self.lcd_epoch = 0;
+            }
+            self.lcd_epoch += 1;
+            let epoch = self.lcd_epoch;
+
+            self.lcd_stack.clear();
+            self.lcd_edge_pool.clear();
+            self.lcd_frames.clear();
+            sccs.clear();
             let mut next_idx = 0u32;
 
-            index.insert(v, next_idx);
-            lowlink.insert(v, next_idx);
+            let vu = v as usize;
+            self.lcd_visit[vu] = epoch;
+            self.lcd_index[vu] = next_idx;
+            self.lcd_lowlink[vu] = next_idx;
+            self.lcd_on_stack[vu] = epoch;
             next_idx += 1;
-            tarjan_stack.push(v);
-            on_stack.insert(v);
-            let e_start = edge_pool.len();
-            self.copy_succ[v as usize].for_each(|dst| {
+            self.lcd_stack.push(v);
+            let e_start = self.lcd_edge_pool.len();
+            self.copy_succ[vu].for_each(|dst| {
                 let rdst = uf_find(&mut self.parent, dst);
                 if rdst != v {
-                    edge_pool.push(rdst);
+                    self.lcd_edge_pool.push(rdst);
                 }
             });
-            let e_end = edge_pool.len();
-            frames.push((v, e_start, e_end, e_start));
+            let e_end = self.lcd_edge_pool.len();
+            self.lcd_frames.push((v, e_start, e_end, e_start));
 
-            'dfs: while let Some(&mut (cur, fs, fe, ref mut cursor)) = frames.last_mut() {
+            'dfs: while let Some(&mut (cur, fs, fe, ref mut cursor)) = self.lcd_frames.last_mut() {
                 if *cursor < fe {
-                    let w = edge_pool[*cursor];
+                    let w = self.lcd_edge_pool[*cursor];
                     *cursor += 1;
-                    if !index.contains_key(&w) {
+                    let wu = w as usize;
+                    if self.lcd_visit[wu] != epoch {
                         if next_idx as usize >= LCD_VISIT_BUDGET {
                             break 'dfs;
                         }
-                        index.insert(w, next_idx);
-                        lowlink.insert(w, next_idx);
+                        self.lcd_visit[wu] = epoch;
+                        self.lcd_index[wu] = next_idx;
+                        self.lcd_lowlink[wu] = next_idx;
+                        self.lcd_on_stack[wu] = epoch;
                         next_idx += 1;
-                        tarjan_stack.push(w);
-                        on_stack.insert(w);
-                        let ws = edge_pool.len();
-                        self.copy_succ[w as usize].for_each(|dst| {
+                        self.lcd_stack.push(w);
+                        let ws = self.lcd_edge_pool.len();
+                        self.copy_succ[wu].for_each(|dst| {
                             let rdst = uf_find(&mut self.parent, dst);
                             if rdst != w {
-                                edge_pool.push(rdst);
+                                self.lcd_edge_pool.push(rdst);
                             }
                         });
-                        let we = edge_pool.len();
-                        frames.push((w, ws, we, ws));
-                    } else if on_stack.contains(&w) {
-                        let w_idx = index[&w];
-                        if let Some(cur_low) = lowlink.get_mut(&cur)
-                            && w_idx < *cur_low
-                        {
-                            *cur_low = w_idx;
+                        let we = self.lcd_edge_pool.len();
+                        self.lcd_frames.push((w, ws, we, ws));
+                    } else if self.lcd_on_stack[wu] == epoch {
+                        let w_idx = self.lcd_index[wu];
+                        if w_idx < self.lcd_lowlink[cur as usize] {
+                            self.lcd_lowlink[cur as usize] = w_idx;
                         }
                     }
                 } else {
-                    frames.pop();
-                    edge_pool.truncate(fs);
-                    let cur_low = lowlink[&cur];
-                    if cur_low == index[&cur] {
+                    self.lcd_frames.pop();
+                    self.lcd_edge_pool.truncate(fs);
+                    let cur_low = self.lcd_lowlink[cur as usize];
+                    if cur_low == self.lcd_index[cur as usize] {
                         let mut comp: SmallVec<[LocId; 4]> = SmallVec::new();
-                        while let Some(w) = tarjan_stack.pop() {
-                            on_stack.remove(&w);
+                        while let Some(w) = self.lcd_stack.pop() {
+                            self.lcd_on_stack[w as usize] = 0;
                             comp.push(w);
                             if w == cur {
                                 break;
                             }
                         }
                         if comp.len() > 1 {
-                            sccs_to_merge.push(comp);
+                            sccs.push(comp);
                         }
                     }
-                    if let Some(&(parent_v, _, _, _)) = frames.last()
-                        && let Some(p_low) = lowlink.get_mut(&parent_v)
-                        && cur_low < *p_low
-                    {
-                        *p_low = cur_low;
+                    if let Some(&(parent_v, _, _, _)) = self.lcd_frames.last() {
+                        if cur_low < self.lcd_lowlink[parent_v as usize] {
+                            self.lcd_lowlink[parent_v as usize] = cur_low;
+                        }
                     }
                 }
             }
 
-            for comp in &sccs_to_merge {
+            for comp in &sccs {
                 self.merge_scc(comp);
             }
         }
+        sccs.clear();
+        self.lcd_sccs = sccs;
     }
 
     /// Collapse all nodes in `comp` into a single Union-Find representative,
@@ -1239,7 +1379,7 @@ fn expand_wildcard_offset(
     watchers: &mut FxHashMap<LocId, SmallVec<[(LocId, FieldPath); 2]>>,
     out: &mut SmallVec<[LocId; 4]>,
 ) {
-    let elems = arena.path(suffix).to_vec();
+    let elems: SmallVec<[ProjElem; FIELD_DEPTH_CAP]> = SmallVec::from_slice(arena.path(suffix));
     let Some(idx_pos) = elems.iter().position(|e| matches!(e, ProjElem::Index)) else {
         if let Some(p) = arena.project(obj, suffix) {
             out.push(p);

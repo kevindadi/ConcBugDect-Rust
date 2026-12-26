@@ -127,6 +127,9 @@ impl<'tcx> CallGraph<'tcx> {
             let CallGraphNode::WithBody(caller) = self.graph[idx] else {
                 continue;
             };
+            if !alias_engine.has_pta_func(caller) {
+                continue;
+            }
             let body = tcx.instance_mir(caller.def);
             if body.source.promoted.is_some() {
                 continue;
