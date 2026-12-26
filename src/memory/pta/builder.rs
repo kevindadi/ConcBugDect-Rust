@@ -30,7 +30,11 @@ use super::constraint::{Constraint, ConstraintSet};
 use super::context::Context;
 use super::loc::{AllocSite, CONST_INDEX_CAP, ContextId, FieldPath, LocArena, LocId, ProjElem};
 use super::model::{CallNodes, ModelRegistry};
-use super::typeutil::{LeafFieldCache, const_indexable_array_len, leaf_field_paths_cached};
+use super::typeutil::{
+    LeafFieldCache, const_indexable_array_len, is_transparent_wrapper_adt_path,
+    leaf_field_paths_cached,
+};
+use crate::frontend::coroutine_layout::resolve_coroutine_saved_field;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
 use crate::memory::ownership;
 
@@ -47,10 +51,20 @@ pub struct PendingCall<'tcx> {
     /// True for `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once`, where `args[1]`
     /// is the argument tuple rather than individual formal parameters.
     pub is_fn_trait_call: bool,
+    /// Extra pointer/box dereference layers between `Future::poll`'s `Pin<&mut Self>`
+    /// argument and the concrete coroutine state heap (0 for `Pin<&mut Coro>` or
+    /// `Pin<&mut dyn Future>`, 1 for `Pin<&mut Pin<Box<dyn Future>>>` /
+    /// `Pin<&mut Box<dyn Future>>` / `Pin<&mut Pin<&mut dyn Future>>`).
+    pub future_extra_derefs: u8,
     /// Basic block of the call terminator in the caller; combined with the
     /// caller's `func` id it forms the `CallSite` for context extension.
     pub bb: u32,
     pub dest: LocId,
+    /// When the call's MIR destination is a projected place (e.g. `(*p).f = call()`
+    /// or a coroutine's `((*_1.0) as variant#N).k = call()`), holds the lvalue
+    /// address of that projected destination so aggregate return fields written
+    /// onto `dest.prefix` are also stored into `(*dest_proj_addr).prefix`.
+    pub dest_proj_addr: Option<LocId>,
     pub args: SmallVec<[Option<LocId>; 4]>,
     pub mut_ref_args: SmallVec<[bool; 4]>,
     pub fresh_heap: LocId,
@@ -206,6 +220,16 @@ impl<'a> PlaceWalk<'a> {
     /// Node whose points-to set is the set of lvalue locations `place` denotes
     /// (i.e. what `&place` points to).
     pub fn place_addr(&mut self, local: u32, proj: &[ProjKind]) -> LocId {
+        if is_pure_field_proj(proj) {
+            let path = self.intern_suffix(proj);
+            let slot = self.slot(local, path);
+            let cur0 = self.fresh();
+            self.cs.add(Constraint::AddressOf {
+                dst: cur0,
+                obj: slot,
+            });
+            return cur0;
+        }
         let empty = self.empty();
         let slot = self.slot(local, empty);
         let cur0 = self.fresh();
@@ -249,14 +273,47 @@ impl<'a> PlaceWalk<'a> {
 
     /// Node whose points-to set is the value held at `place`.
     pub fn place_value(&mut self, local: u32, proj: &[ProjKind]) -> LocId {
-        if proj.is_empty() {
-            let empty = self.empty();
-            return self.slot(local, empty);
+        if is_pure_field_proj(proj) {
+            let path = self.intern_suffix(proj);
+            return self.slot(local, path);
         }
         let addr = self.place_addr(local, proj);
         let v = self.fresh();
         self.cs.add(Constraint::Load { dst: v, src: addr }); // value = *addr
         v
+    }
+}
+
+#[inline]
+fn is_pure_field_proj(proj: &[ProjKind]) -> bool {
+    proj.len() <= super::loc::FIELD_DEPTH_CAP
+        && proj.iter().all(|e| matches!(e, ProjKind::Field(_)))
+}
+
+/// Context-independent intra-procedural MIR analysis cached per `Instance` so
+/// k-CFA (`k >= 1`) never recomputes constant array indices or SSA renaming
+/// plans when translating the same body under multiple calling contexts.
+pub struct CachedBodyAnalysis {
+    const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
+    ssa_plan: SsaPlan,
+    next_temp_after_ssa: u32,
+}
+
+pub(crate) fn compute_body_analysis<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    caller: Instance<'tcx>,
+) -> CachedBodyAnalysis {
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
+    let mut next_temp = u32::try_from(body.local_decls.len())
+        .unwrap_or(1_000_000)
+        .max(1_000_000);
+    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
+    let ssa_plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut next_temp);
+    CachedBodyAnalysis {
+        const_usize_locals,
+        ssa_plan,
+        next_temp_after_ssa: next_temp,
     }
 }
 
@@ -276,6 +333,7 @@ pub fn build_body<'a, 'tcx>(
     registry: &ModelRegistry,
     expansion_policy: &'a CrateExpansionPolicy,
     loop_bbs: &'a FxHashSet<u32>,
+    body_analysis: &'a CachedBodyAnalysis,
     arena: &mut LocArena,
     constraints: &mut ConstraintSet,
     closure_envs: &mut FxHashMap<DefId, SmallVec<[LocId; 2]>>,
@@ -286,15 +344,12 @@ pub fn build_body<'a, 'tcx>(
     leaf_cache: &mut LeafFieldCache<'tcx>,
     model_cache: &mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &mut FxHashMap<DefId, Rc<str>>,
-    unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    unsize_sites: &mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>, FieldPath)>,
     ssa_term_ver: &mut FxHashMap<(u32, u32, u32), u32>,
 ) -> Vec<PendingCall<'tcx>> {
     let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, caller.def_id());
-    let mut next_temp = u32::try_from(body.local_decls.len())
-        .unwrap_or(1_000_000)
-        .max(1_000_000);
-    let const_usize_locals = compute_const_usize_locals(tcx, body, typing_env);
-    let ssa_plan = build_mir_ssa_plan(tcx, body, caller, typing_env, &mut next_temp);
+    let next_temp = body_analysis.next_temp_after_ssa;
+    let ssa_plan = &body_analysis.ssa_plan;
 
     // Emit SSA phi-merge edges and pure-sink back-edges into each original MIR
     // local slot (ensuring external queries on original locals remain sound
@@ -333,7 +388,7 @@ pub fn build_body<'a, 'tcx>(
         model_cache,
         def_path_cache,
         unsize_sites,
-        const_usize_locals,
+        const_usize_locals: &body_analysis.const_usize_locals,
         cur_ssa: FxHashMap::default(),
         pending: Vec::new(),
         call_counter: 0,
@@ -602,7 +657,10 @@ pub(crate) fn compute_const_usize_locals<'tcx>(
                         const_val.insert(place.local, val as u32);
                     }
                 }
-                if let Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) = rvalue {
+                if let Rvalue::Ref(_, _, src)
+                | Rvalue::RawPtr(_, src)
+                | Rvalue::Reborrow(_, _, src) = rvalue
+                {
                     disqualified.insert(src.local);
                 }
             }
@@ -713,7 +771,10 @@ fn build_mir_ssa_plan<'tcx>(
                 }
                 // Distinguish `&r` (address-taken stack slot -> exclude) from
                 // `&(*r)` / `&(*r).f` reborrow (first projection is `Deref` -> read-only).
-                if let Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) = rvalue {
+                if let Rvalue::Ref(_, _, src)
+                | Rvalue::RawPtr(_, src)
+                | Rvalue::Reborrow(_, _, src) = rvalue
+                {
                     let src_id = src.local.as_u32();
                     if candidates.contains(&src_id)
                         && src.projection.first() != Some(&ProjectionElem::Deref)
@@ -877,9 +938,9 @@ struct ConstraintBuilder<'a, 'tcx> {
     leaf_cache: &'a mut LeafFieldCache<'tcx>,
     model_cache: &'a mut FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     def_path_cache: &'a mut FxHashMap<DefId, Rc<str>>,
-    unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>)>,
+    unsize_sites: &'a mut Vec<(LocId, ty::Ty<'tcx>, ty::Ty<'tcx>, FieldPath)>,
     /// Single-def constant `usize` locals (`< CONST_INDEX_CAP`) for fixed-array indexing.
-    const_usize_locals: FxHashMap<rustc_middle::mir::Local, u32>,
+    const_usize_locals: &'a FxHashMap<rustc_middle::mir::Local, u32>,
     /// Active SSA version per eligible `Ref`/`RawPtr` local at the current program point.
     cur_ssa: FxHashMap<u32, u32>,
     /// Call sites awaiting interprocedural resolution by the driver.
@@ -914,11 +975,53 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     /// offsets; slices, larger/high-fanout arrays, and dynamic indices use
     /// `Index` (which soundly intersects `ConstIndex` children in the solver).
     /// `Subslice` preserves slice dimensionality and is a projection no-op.
-    fn place_proj_kinds(&self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
+    fn place_proj_kinds(&mut self, place: &Place<'tcx>) -> SmallVec<[ProjKind; 4]> {
         let mut out: SmallVec<[ProjKind; 4]> = SmallVec::new();
         for (base, elem) in place.iter_projections() {
             match elem {
-                ProjectionElem::Field(f, _) => out.push(ProjKind::Field(f.as_u32())),
+                ProjectionElem::Field(f, _) => {
+                    let base_place_ty = base.ty(self.body, self.tcx);
+                    let base_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        self.caller,
+                        self.typing_env,
+                        base_place_ty.ty,
+                    );
+                    if let Some(v_idx) = base_place_ty.variant_index
+                        && let ty::TyKind::Coroutine(cid, coro_args) = *base_ty.kind()
+                    {
+                        if let Some(encoded) =
+                            resolve_coroutine_saved_field(self.tcx, cid, coro_args, v_idx, f)
+                        {
+                            out.push(ProjKind::Field(encoded));
+                        } else {
+                            out.push(ProjKind::Index);
+                            out.push(ProjKind::Field(f.as_u32()));
+                        }
+                        continue;
+                    }
+                    // Union fields share overlapping storage at the union's base slot
+                    // (including `core::mem::MaybeUninit<T>`), `ManuallyDrop<T>` /
+                    // `PinMacroHelper<T>` are transparent wrappers, and `Box<T>.0`
+                    // (`BoxRaw<T>`, emitted by rustc's `BoxDerefTransmute` MIR lowering)
+                    // carries the exact same heap pointer as `Box<T>` itself.
+                    let skip_field = if let Some(d) = base_ty.ty_adt_def() {
+                        if d.is_union() {
+                            true
+                        } else {
+                            let p = self.cached_def_path(d.did());
+                            is_transparent_wrapper_adt_path(p.as_ref())
+                                || (f.as_u32() == 0
+                                    && (p.as_ref() == "alloc::boxed::Box"
+                                        || p.as_ref() == "std::boxed::Box"))
+                        }
+                    } else {
+                        false
+                    };
+                    if !skip_field {
+                        out.push(ProjKind::Field(f.as_u32()));
+                    }
+                }
                 ProjectionElem::Deref => out.push(ProjKind::Deref),
                 ProjectionElem::Index(idx_local) => {
                     let base_ty = crate::util::safe_instantiate_mir_ty(
@@ -972,15 +1075,9 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // dimensionality (`[T]` -> `[T]`), so pushing `Index` here would
                 // double-index subsequent `rest[i]` accesses (`[*][*]`). Treat as
                 // no-op; subsequent indexing on `TyKind::Slice` emits a single `Index`.
-                ProjectionElem::Subslice { .. } => {}
-                ProjectionElem::Downcast(_, _) => {
-                    if matches!(
-                        base.ty(self.body, self.tcx).ty.kind(),
-                        ty::TyKind::Coroutine(..)
-                    ) {
-                        out.push(ProjKind::Index);
-                    }
-                }
+                // `Downcast` on `TyKind::Coroutine` is resolved canonically at the
+                // immediately following `Field` via `CoroutineLayout::variant_fields`.
+                ProjectionElem::Subslice { .. } | ProjectionElem::Downcast(_, _) => {}
                 _ => {}
             }
         }
@@ -1022,6 +1119,52 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 .static_ref_global(c.const_)
                 .or_else(|| self.fn_item_global(c.ty())),
             _ => None,
+        }
+    }
+
+    /// Value node for a call argument operand. When the argument is a projected
+    /// aggregate place (`foo(outer.holder)` or `Arc::new(outer.holder)`),
+    /// `place_value` loads only the base slot into a fresh temporary; materialize
+    /// its aggregate subfields on that temporary so callee / box-ctor binding
+    /// preserves every field soundly.
+    fn operand_arg_value(&mut self, op: &Operand<'tcx>) -> Option<LocId> {
+        let val = self.operand_value(op)?;
+        if let Some(p) = op.place()
+            && let super::loc::AbstractLoc::Var {
+                base: temp_base,
+                path,
+                ..
+            } = *self.arena.loc(val)
+            && temp_base >= 1_000_000
+            && self.arena.path(path).is_empty()
+        {
+            let ty = p.ty(self.body, self.tcx).ty;
+            self.expand_aggregate_copy_ty(ty, &[], temp_base, op);
+        }
+        Some(val)
+    }
+
+    /// Forward `dest.prefix` into `(*dest_proj_addr).prefix` when a call's MIR
+    /// destination is a projected place (e.g. coroutine saved locals or `(*p).f`).
+    fn forward_dest_prefix_to_proj_addr(
+        &mut self,
+        dest_proj_addr: Option<LocId>,
+        dest: LocId,
+        prefix: FieldPath,
+    ) {
+        if let Some(addr) = dest_proj_addr
+            && let Some(dest_f) = self.arena.project(dest, prefix)
+        {
+            let addr_f = self.walk().fresh();
+            self.constraints.add(Constraint::Offset {
+                dst: addr_f,
+                src: addr,
+                suffix: prefix,
+            });
+            self.constraints.add(Constraint::Store {
+                dst: addr_f,
+                src: dest_f,
+            });
         }
     }
 
@@ -1152,6 +1295,20 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             self.copy_with_aggregate_expansion(lhs_local, value);
             return;
         }
+        if is_pure_field_proj(lhs_proj) {
+            let mut p = self.arena.empty_path();
+            for e in lhs_proj {
+                if let ProjKind::Field(f) = *e {
+                    p = self.arena.extend_path(p, ProjElem::Field(f));
+                }
+            }
+            let dst_slot = self.arena.var_ctx_id(self.ctx_id, self.func, lhs_local, p);
+            self.constraints.add(Constraint::Copy {
+                dst: dst_slot,
+                src: value,
+            });
+            return;
+        }
         let addr = {
             let mut w = self.walk();
             w.place_addr(lhs_local, lhs_proj)
@@ -1213,12 +1370,21 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             rustc_middle::ty::TyKind::Adt(..)
                 | rustc_middle::ty::TyKind::Tuple(..)
                 | rustc_middle::ty::TyKind::Array(..)
+                | rustc_middle::ty::TyKind::Closure(..)
+                | rustc_middle::ty::TyKind::Coroutine(..)
+                | rustc_middle::ty::TyKind::CoroutineClosure(..)
         ) {
             return;
         }
 
-        let src_has_deref = src_proj.iter().any(|e| matches!(e, ProjKind::Deref));
-        let src_prefix: Vec<ProjElem> = if src_has_deref {
+        // Route through `PlaceWalk` (`Constraint::Offset`) whenever `src_proj`
+        // or `lhs_proj` contains `Deref`, `Index`, or `ConstIndex`, so the
+        // solver's wildcard `Index` <-> `ConstIndex(k)` watchers fire soundly
+        // for stack arrays of aggregates as well as heap-dereferenced arrays.
+        let src_needs_offset = src_proj
+            .iter()
+            .any(|e| matches!(e, ProjKind::Deref | ProjKind::Index | ProjKind::ConstIndex(_)));
+        let src_prefix: Vec<ProjElem> = if src_needs_offset {
             Vec::new()
         } else {
             src_proj
@@ -1231,14 +1397,16 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 })
                 .collect()
         };
-        let src_addr = if src_has_deref {
+        let src_addr = if src_needs_offset {
             let mut w = self.walk();
             Some(w.place_addr(src_local, &src_proj))
         } else {
             None
         };
-        let lhs_has_deref = lhs_proj.iter().any(|e| matches!(e, ProjKind::Deref));
-        let lhs_prefix: Vec<ProjElem> = if lhs_has_deref {
+        let lhs_needs_offset = lhs_proj
+            .iter()
+            .any(|e| matches!(e, ProjKind::Deref | ProjKind::Index | ProjKind::ConstIndex(_)));
+        let lhs_prefix: Vec<ProjElem> = if lhs_needs_offset {
             Vec::new()
         } else {
             lhs_proj
@@ -1251,7 +1419,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 })
                 .collect()
         };
-        let lhs_addr = if lhs_has_deref {
+        let lhs_addr = if lhs_needs_offset {
             let mut w = self.walk();
             Some(w.place_addr(lhs_local, lhs_proj))
         } else {
@@ -1297,15 +1465,15 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         prefix
                     } else {
                         let tail: Vec<ProjElem> = self.arena.path(prefix).to_vec();
-                        if src_prefix.len() + tail.len() > super::loc::FIELD_DEPTH_CAP {
-                            continue;
-                        }
+                        let take = super::loc::FIELD_DEPTH_CAP
+                            .saturating_sub(src_prefix.len())
+                            .min(tail.len());
                         let mut combined = empty;
-                        for pe in &src_prefix {
+                        for pe in &src_prefix[..src_prefix.len().min(super::loc::FIELD_DEPTH_CAP)] {
                             combined = self.arena.extend_path(combined, *pe);
                         }
-                        for te in tail {
-                            combined = self.arena.extend_path(combined, te);
+                        for te in &tail[..take] {
+                            combined = self.arena.extend_path(combined, *te);
                         }
                         combined
                     };
@@ -1332,15 +1500,15 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         prefix
                     } else {
                         let tail: Vec<ProjElem> = self.arena.path(prefix).to_vec();
-                        if lhs_prefix.len() + tail.len() > super::loc::FIELD_DEPTH_CAP {
-                            continue;
-                        }
+                        let take = super::loc::FIELD_DEPTH_CAP
+                            .saturating_sub(lhs_prefix.len())
+                            .min(tail.len());
                         let mut combined = empty;
-                        for pe in &lhs_prefix {
+                        for pe in &lhs_prefix[..lhs_prefix.len().min(super::loc::FIELD_DEPTH_CAP)] {
                             combined = self.arena.extend_path(combined, *pe);
                         }
-                        for te in tail {
-                            combined = self.arena.extend_path(combined, te);
+                        for te in &tail[..take] {
+                            combined = self.arena.extend_path(combined, *te);
                         }
                         combined
                     };
@@ -1376,6 +1544,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         substs.as_closure().upvar_tys().into_iter().collect();
                     self.process_closure_aggregate(
                         lhs_local,
+                        &lhs_proj,
                         *def_id,
                         Some(*substs),
                         &upvar_tys,
@@ -1385,7 +1554,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 AggregateKind::Coroutine(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> =
                         substs.as_coroutine().upvar_tys().into_iter().collect();
-                    self.process_closure_aggregate(lhs_local, *def_id, None, &upvar_tys, fields);
+                    self.process_closure_aggregate(
+                        lhs_local,
+                        &lhs_proj,
+                        *def_id,
+                        None,
+                        &upvar_tys,
+                        fields,
+                    );
                 }
                 AggregateKind::CoroutineClosure(def_id, substs) => {
                     let upvar_tys: SmallVec<[ty::Ty<'tcx>; 8]> = substs
@@ -1394,7 +1570,14 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .into_iter()
                         .collect();
                     let coro_def = self.tcx.coroutine_for_closure(*def_id);
-                    self.process_closure_aggregate(lhs_local, *def_id, None, &upvar_tys, fields);
+                    self.process_closure_aggregate(
+                        lhs_local,
+                        &lhs_proj,
+                        *def_id,
+                        None,
+                        &upvar_tys,
+                        fields,
+                    );
                     if let Some(heap) = self.closure_envs.get(def_id).and_then(|v| v.last()).copied()
                     {
                         self.closure_envs.entry(coro_def).or_default().push(heap);
@@ -1410,14 +1593,34 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     self.assign_aggregate(lhs_local, &lhs_proj, lhs_ty, other, fields);
                 }
             },
-            Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) => {
-                let src_addr = {
-                    let proj = self.place_proj_kinds(src);
-                    let src_local = self.read_local(src.local.as_u32());
-                    let mut w = self.walk();
-                    w.place_addr(src_local, &proj)
-                };
-                self.store_value(&lhs_proj, lhs_local, src_addr);
+            Rvalue::Ref(_, _, src)
+            | Rvalue::RawPtr(_, src)
+            | Rvalue::Reborrow(_, _, src) => {
+                let proj = self.place_proj_kinds(src);
+                let src_local = self.read_local(src.local.as_u32());
+                if lhs_proj.is_empty() && is_pure_field_proj(&proj) {
+                    let mut p = self.arena.empty_path();
+                    for e in &proj {
+                        if let ProjKind::Field(f) = *e {
+                            p = self.arena.extend_path(p, ProjElem::Field(f));
+                        }
+                    }
+                    let empty = self.arena.empty_path();
+                    let dst_slot = self
+                        .arena
+                        .var_ctx_id(self.ctx_id, self.func, lhs_local, empty);
+                    let obj_slot = self.arena.var_ctx_id(self.ctx_id, self.func, src_local, p);
+                    self.constraints.add(Constraint::AddressOf {
+                        dst: dst_slot,
+                        obj: obj_slot,
+                    });
+                } else {
+                    let src_addr = {
+                        let mut w = self.walk();
+                        w.place_addr(src_local, &proj)
+                    };
+                    self.store_value(&lhs_proj, lhs_local, src_addr);
+                }
             }
             Rvalue::Use(op, _) => {
                 if let Some(v) = self.operand_value(op) {
@@ -1447,8 +1650,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         self.typing_env,
                         *target_ty,
                     );
-                    if let Some((concrete_ty, dyn_ty)) =
-                        extract_unsize_concrete_ty(self.tcx, src_ty, dst_ty)
+                    if let Some((concrete_ty, dyn_ty, field_elems)) =
+                        extract_unsize_concrete_ty(self.tcx, self.typing_env, src_ty, dst_ty)
                     {
                         // Promoted ZST references (`&UnitWorker as &dyn Trait`) have no
                         // `Scalar::Ptr` provenance; materialize an abstract object at
@@ -1473,12 +1676,39 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                 tmp
                             }
                         };
-                        self.unsize_sites.push((v, concrete_ty, dyn_ty));
+                        let mut offset_path = self.arena.empty_path();
+                        for elem in field_elems {
+                            offset_path = self.arena.extend_path(offset_path, elem);
+                        }
+                        self.unsize_sites
+                            .push((v, concrete_ty, dyn_ty, offset_path));
                     }
                 }
                 if let Some(v) = val_opt {
                     self.store_value(&lhs_proj, lhs_local, v);
                 }
+                if is_unsize {
+                    self.expand_aggregate_copy(place, &lhs_proj, lhs_local, op);
+                }
+            }
+            Rvalue::WrapUnsafeBinder(op, _) => {
+                if let Some(v) = self.operand_value(op) {
+                    self.store_value(&lhs_proj, lhs_local, v);
+                }
+                self.expand_aggregate_copy(place, &lhs_proj, lhs_local, op);
+            }
+            Rvalue::ThreadLocalRef(def_id) => {
+                let key = 0x2000_0000_0000_0000
+                    | ((def_id.krate.as_u32() as u64) << 32)
+                    | (def_id.index.as_u32() as u64);
+                let empty = self.arena.empty_path();
+                let global = self.arena.global(key, empty);
+                let tmp = self.walk().fresh();
+                self.constraints.add(Constraint::AddressOf {
+                    dst: tmp,
+                    obj: global,
+                });
+                self.store_value(&lhs_proj, lhs_local, tmp);
             }
             Rvalue::Repeat(op, _) => {
                 if let Some(v) = self.operand_value(op) {
@@ -1540,7 +1770,6 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1555,6 +1784,29 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let expand_nested = self
             .expansion_policy
             .allows_def_for_cir(self.tcx, self.caller.def_id());
+        // Fat raw-pointer construction (`ptr::slice_from_raw_parts_mut`, etc.):
+        // field 0 is the backing data pointer; store it directly at the pointer
+        // slot rather than a synthetic `.0` field so `*ptr` dereferences resolve.
+        if matches!(kind, AggregateKind::RawPtr(..)) {
+            if let Some(data_op) = fields.raw.first()
+                && let Some(val) = self.operand_value(data_op)
+            {
+                self.store_value(lhs_proj, dst_local, val);
+            }
+            return;
+        }
+        let is_transparent_wrapper = matches!(
+            kind,
+            AggregateKind::Adt(did, ..) if {
+                let def = self.tcx.adt_def(*did);
+                if def.is_union() {
+                    true
+                } else {
+                    let p = self.cached_def_path(*did);
+                    is_transparent_wrapper_adt_path(p.as_ref())
+                }
+            }
+        );
         let is_array = matches!(kind, AggregateKind::Array(_));
         let const_arr_len = if is_array {
             const_indexable_array_len(self.tcx, self.typing_env, lhs_ty, self.expansion_policy)
@@ -1573,7 +1825,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 } else {
                     proj.push(ProjKind::Index);
                 }
-            } else {
+            } else if !is_transparent_wrapper {
                 proj.push(ProjKind::Field(i.as_u32()));
             }
             self.store_value(&proj, dst_local, value);
@@ -1587,6 +1839,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     fn process_closure_aggregate(
         &mut self,
         dst_local: u32,
+        lhs_proj: &[ProjKind],
         def_id: DefId,
         closure_substs: Option<GenericArgs<'tcx>>,
         upvar_tys: &[ty::Ty<'tcx>],
@@ -1650,11 +1903,19 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     rustc_middle::ty::TyKind::Adt(..)
                         | rustc_middle::ty::TyKind::Tuple(..)
                         | rustc_middle::ty::TyKind::Array(..)
+                        | rustc_middle::ty::TyKind::Closure(..)
+                        | rustc_middle::ty::TyKind::Coroutine(..)
+                        | rustc_middle::ty::TyKind::CoroutineClosure(..)
                 ) {
                     let base_proj = self.place_proj_kinds(&place);
-                    let has_deref = base_proj.iter().any(|k| matches!(k, ProjKind::Deref));
+                    let needs_offset = base_proj.iter().any(|k| {
+                        matches!(
+                            k,
+                            ProjKind::Deref | ProjKind::Index | ProjKind::ConstIndex(_)
+                        )
+                    });
                     let mut base_path = empty;
-                    if !has_deref {
+                    if !needs_offset {
                         for &pk in &base_proj {
                             match pk {
                                 ProjKind::Field(f) => {
@@ -1698,7 +1959,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                 .or_default()
                                 .push(combined);
                             if let Some(dst) = self.arena.project(clo_heap, combined) {
-                                let src = if !has_deref {
+                                let src = if !needs_offset {
                                     let src_path = self.extend_path_with(base_path, prefix);
                                     self.arena.var_ctx_id(
                                         self.ctx_id,
@@ -1746,14 +2007,25 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             }
         }
 
-        // Point dst_local (the closure variable) at this heap
-        let dst_slot = self
-            .arena
-            .var_ctx_id(self.ctx_id, self.func, dst_local, empty);
-        self.constraints.add(Constraint::AddressOf {
-            dst: dst_slot,
-            obj: clo_heap,
-        });
+        // Store the closure/coroutine heap address into the full LHS place
+        // (honoring projected destinations like `s.cb = || ...` or coroutine
+        // saved-local slots `((*_1.0) as variant#N).k = {coroutine}(...)`).
+        if lhs_proj.is_empty() {
+            let dst_slot = self
+                .arena
+                .var_ctx_id(self.ctx_id, self.func, dst_local, empty);
+            self.constraints.add(Constraint::AddressOf {
+                dst: dst_slot,
+                obj: clo_heap,
+            });
+        } else {
+            let clo_addr = self.walk().fresh();
+            self.constraints.add(Constraint::AddressOf {
+                dst: clo_addr,
+                obj: clo_heap,
+            });
+            self.store_value(lhs_proj, dst_local, clo_addr);
+        }
     }
 
     fn process_drop(&mut self, bb: u32, place: &Place<'tcx>) {
@@ -1802,8 +2074,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: Some((dtor_did, dtor_substs)),
                 callee_node: None,
                 is_fn_trait_call: false,
+                future_extra_derefs: 0,
                 bb,
                 dest,
+                dest_proj_addr: None,
                 args: smallvec::smallvec![Some(self_addr)],
                 mut_ref_args: smallvec::smallvec![true],
                 fresh_heap,
@@ -1853,7 +2127,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
         let mut arg_nodes: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
         let mut mut_ref_args: SmallVec<[bool; 4]> = SmallVec::new();
         for a in args {
-            arg_nodes.push(self.operand_value(&a.node));
+            arg_nodes.push(self.operand_arg_value(&a.node));
             let arg_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, a.node.ty(self.body, self.tcx));
             let is_mut = matches!(
                 arg_ty.kind(),
@@ -1863,16 +2137,30 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
             mut_ref_args.push(is_mut);
         }
 
-        // Closures passed by value already capture their real environment via
-        // `AggregateKind::Closure` + `self.closure_envs`. Queue the closure body
-        // with its own fresh return node and `clo_obj` as the environment parameter.
+        // Closures and coroutines passed by value already capture their real
+        // environment via `AggregateKind::{Closure, Coroutine, CoroutineClosure}`
+        // + `self.closure_envs`. Queue their body with a fresh return node (and
+        // its `.0` payload slot for `Poll::Ready(T)` / `Option::Some(T)`) so
+        // spawn/combinator models (`tokio::spawn`, `thread::spawn`, `OnceLock`,
+        // `Entry::or_insert_with`) receive the returned values cleanly.
         let mut closure_arg_ret: Option<LocId> = None;
+        let mut closure_arg_ret_f0: Option<LocId> = None;
         for (i, a) in args.iter().enumerate() {
             let Some(Some(clo_obj)) = arg_nodes.get(i).copied() else {
                 continue;
             };
-            let arg_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, a.node.ty(self.body, self.tcx));
-            if let ty::Closure(clo_def, clo_substs) = *arg_ty.kind() {
+            let arg_ty = crate::util::safe_instantiate_mir_ty(
+                self.tcx,
+                self.caller,
+                self.typing_env,
+                a.node.ty(self.body, self.tcx),
+            );
+            let callable_target = match *arg_ty.kind() {
+                ty::Closure(def, substs) | ty::Coroutine(def, substs) => Some((def, substs)),
+                ty::CoroutineClosure(def, substs) => Some((def, substs)),
+                _ => None,
+            };
+            if let Some((clo_def, clo_substs)) = callable_target {
                 self.call_counter += 1;
                 let empty = self.arena.empty_path();
                 let clo_ret_base = self.next_temp;
@@ -1882,6 +2170,8 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         .var_ctx_id(self.ctx_id, self.func, clo_ret_base, empty);
                 if closure_arg_ret.is_none() {
                     closure_arg_ret = Some(clo_ret);
+                    let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                    closure_arg_ret_f0 = self.arena.project(clo_ret, f0);
                 }
                 let clo_fresh = self.arena.heap_ctx_id(
                     self.ctx_id,
@@ -1896,8 +2186,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     callee: Some((clo_def, clo_substs)),
                     callee_node: None,
                     is_fn_trait_call: false,
+                    future_extra_derefs: 0,
                     bb,
                     dest: clo_ret,
+                    dest_proj_addr: None,
                     args: smallvec::smallvec![Some(clo_obj)],
                     mut_ref_args: smallvec::smallvec![],
                     fresh_heap: clo_fresh,
@@ -1940,7 +2232,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 // accesses, so point every field-slot prefix of the pointer's
                 // type at the heap to make the raw pointer resolve to the shared
                 // object.
-                let box_ty = self.body.local_decls[destination.local].ty;
+                let box_ty = destination.ty(self.body, self.tcx).ty;
                 let box_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, box_ty);
                 let box_paths = leaf_field_paths_cached(
                     self.tcx,
@@ -1950,16 +2242,21 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     self.expansion_policy,
                     self.leaf_cache,
                 );
+                let mut seen_box_prefix: FxHashSet<FieldPath> = FxHashSet::default();
                 for p in box_paths {
                     let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
                     let mut prefix = self.arena.empty_path();
                     for e in elems {
                         prefix = self.arena.extend_path(prefix, e);
+                        if !seen_box_prefix.insert(prefix) {
+                            continue;
+                        }
                         if let Some(dest_field) = self.arena.project(dest, prefix) {
                             self.constraints.add(Constraint::AddressOf {
                                 dst: dest_field,
                                 obj: fresh_heap,
                             });
+                            self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
                         }
                     }
                 }
@@ -2000,19 +2297,26 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
 
             let def_path = self.cached_def_path(def_id);
             let method = def_path.rsplit("::").next().unwrap_or("");
-            let is_mem_replace =
-                def_path.as_ref() == "core::mem::replace" || def_path.as_ref() == "std::mem::replace";
+            let is_mem_or_ptr_replace = matches!(
+                def_path.as_ref(),
+                "core::mem::replace"
+                    | "std::mem::replace"
+                    | "core::ptr::replace"
+                    | "std::ptr::replace"
+            );
+            let is_mem_take =
+                def_path.as_ref() == "core::mem::take" || def_path.as_ref() == "std::mem::take";
             let is_ptr_read_any = (def_path.starts_with("core::ptr::")
                 || def_path.starts_with("std::ptr::"))
                 && matches!(method, "read" | "read_volatile" | "read_unaligned");
-            if (is_mem_replace || is_ptr_read_any)
+            if (is_mem_or_ptr_replace || is_mem_take || is_ptr_read_any)
                 && let Some(Some(arg0)) = arg_nodes.first().copied()
             {
                 self.constraints.add(Constraint::Load {
                     dst: dest,
                     src: arg0,
                 });
-                let ret_ty = self.body.local_decls[destination.local].ty;
+                let ret_ty = destination.ty(self.body, self.tcx).ty;
                 let ret_ty = crate::util::safe_instantiate_mir_ty(self.tcx, self.caller, self.typing_env, ret_ty);
                 let paths = leaf_field_paths_cached(
                     self.tcx,
@@ -2024,7 +2328,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 );
                 let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
                 let empty = self.arena.empty_path();
-                let arg1 = if is_mem_replace {
+                let arg1 = if is_mem_or_ptr_replace {
                     arg_nodes.get(1).copied().flatten()
                 } else {
                     None
@@ -2054,6 +2358,7 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                 dst: dest_f,
                                 src: tmp,
                             });
+                            self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
                         }
                         if let Some(a1) = arg1
                             && let Some(src_f) = self.arena.project(a1, prefix)
@@ -2068,12 +2373,269 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 return;
             }
 
+            // `core::mem::swap` / `core::ptr::swap` / `core::ptr::swap_nonoverlapping`:
+            // swap `*arg0` and `*arg1` field-wise (base + every prefix of pointee `T`).
+            let is_mem_or_ptr_swap = matches!(
+                def_path.as_ref(),
+                "core::mem::swap"
+                    | "std::mem::swap"
+                    | "core::ptr::swap"
+                    | "std::ptr::swap"
+                    | "core::ptr::swap_nonoverlapping"
+                    | "std::ptr::swap_nonoverlapping"
+            );
+            if is_mem_or_ptr_swap
+                && let (Some(Some(arg0)), Some(Some(arg1))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                let v0 = self.walk().fresh();
+                let v1 = self.walk().fresh();
+                self.constraints.add(Constraint::Load { dst: v0, src: arg0 });
+                self.constraints.add(Constraint::Load { dst: v1, src: arg1 });
+                self.constraints.add(Constraint::Store { dst: arg0, src: v1 });
+                self.constraints.add(Constraint::Store { dst: arg1, src: v0 });
+                let raw_arg0_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[0].node.ty(self.body, self.tcx),
+                );
+                let pointee_ty = match raw_arg0_ty.kind() {
+                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => *inner,
+                    _ => raw_arg0_ty,
+                };
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    pointee_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        let (a0_f, a1_f, lv0, lv1) = {
+                            let mut w = self.walk();
+                            (w.fresh(), w.fresh(), w.fresh(), w.fresh())
+                        };
+                        self.constraints.add(Constraint::Offset {
+                            dst: a0_f,
+                            src: arg0,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Offset {
+                            dst: a1_f,
+                            src: arg1,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load { dst: lv0, src: a0_f });
+                        self.constraints.add(Constraint::Load { dst: lv1, src: a1_f });
+                        self.constraints.add(Constraint::Store { dst: a0_f, src: lv1 });
+                        self.constraints.add(Constraint::Store { dst: a1_f, src: lv0 });
+                    }
+                }
+                return;
+            }
+
+            // `core::ptr::{write, write_volatile, write_unaligned}(dst, src)`:
+            // store `src` and every field-path prefix of `src` into `*dst`.
+            let is_ptr_write_any = (def_path.starts_with("core::ptr::")
+                || def_path.starts_with("std::ptr::"))
+                && matches!(method, "write" | "write_volatile" | "write_unaligned");
+            if is_ptr_write_any
+                && let (Some(Some(dst_ptr)), Some(Some(src_val))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                self.constraints.add(Constraint::Store {
+                    dst: dst_ptr,
+                    src: src_val,
+                });
+                let val_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[1].node.ty(self.body, self.tcx),
+                );
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    val_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        if let Some(src_f) = self.arena.project(src_val, prefix) {
+                            let dst_f = self.walk().fresh();
+                            self.constraints.add(Constraint::Offset {
+                                dst: dst_f,
+                                src: dst_ptr,
+                                suffix: prefix,
+                            });
+                            self.constraints.add(Constraint::Store {
+                                dst: dst_f,
+                                src: src_f,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+
+            // `core::ptr::{copy, copy_nonoverlapping}(src, dst, count)`:
+            // copy `*src` (and every prefix of pointee `T`) into `*dst`.
+            let is_ptr_copy_any = (def_path.starts_with("core::ptr::")
+                || def_path.starts_with("std::ptr::"))
+                && matches!(method, "copy" | "copy_nonoverlapping");
+            if is_ptr_copy_any
+                && let (Some(Some(src_ptr)), Some(Some(dst_ptr))) =
+                    (arg_nodes.first().copied(), arg_nodes.get(1).copied())
+            {
+                let v = self.walk().fresh();
+                self.constraints.add(Constraint::Load { dst: v, src: src_ptr });
+                self.constraints.add(Constraint::Store { dst: dst_ptr, src: v });
+                let raw_src_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    args[0].node.ty(self.body, self.tcx),
+                );
+                let pointee_ty = match raw_src_ty.kind() {
+                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => *inner,
+                    _ => raw_src_ty,
+                };
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    pointee_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                let empty = self.arena.empty_path();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        let (s_f, d_f, lv) = {
+                            let mut w = self.walk();
+                            (w.fresh(), w.fresh(), w.fresh())
+                        };
+                        self.constraints.add(Constraint::Offset {
+                            dst: s_f,
+                            src: src_ptr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Offset {
+                            dst: d_f,
+                            src: dst_ptr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load { dst: lv, src: s_f });
+                        self.constraints.add(Constraint::Store { dst: d_f, src: lv });
+                    }
+                }
+                return;
+            }
+
+            // `?` operator (`core::ops::try_trait::Try::branch(arg0) -> ControlFlow<B, C>`):
+            // propagate `Option::Some` / `Result::Ok` payload (`arg0.0` and fallback
+            // `arg0`) and all nested prefixes into `ControlFlow::Continue` (`dest.0`).
+            let is_try_branch = matches!(
+                def_path.as_ref(),
+                "core::ops::try_trait::Try::branch" | "std::ops::Try::branch"
+            ) || (def_path.contains("try_trait::") && method == "branch");
+            if is_try_branch
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                self.constraints.add(Constraint::Copy { dst: dest, src: arg0 });
+                let arg0_f0 = self.arena.project(arg0, field0);
+                let dest_f0 = self.arena.project(dest, field0);
+                if let Some(df0) = dest_f0 {
+                    self.constraints.add(Constraint::Copy { dst: df0, src: arg0 });
+                    if let Some(af0) = arg0_f0 {
+                        self.constraints.add(Constraint::Copy { dst: df0, src: af0 });
+                    }
+                    self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                }
+                let ret_ty = crate::util::safe_instantiate_mir_ty(
+                    self.tcx,
+                    self.caller,
+                    self.typing_env,
+                    destination.ty(self.body, self.tcx).ty,
+                );
+                let paths = leaf_field_paths_cached(
+                    self.tcx,
+                    self.typing_env,
+                    ret_ty,
+                    self.arena,
+                    self.expansion_policy,
+                    self.leaf_cache,
+                );
+                let mut seen: FxHashSet<FieldPath> = FxHashSet::default();
+                for p in paths {
+                    let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                    let mut prefix = empty;
+                    for e in elems {
+                        prefix = self.arena.extend_path(prefix, e);
+                        if !seen.insert(prefix) {
+                            continue;
+                        }
+                        if let Some(dst_f) = self.arena.project(dest, prefix) {
+                            if let Some(src_f) = self.arena.project(arg0, prefix) {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: src_f,
+                                });
+                            }
+                            self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
+                        }
+                    }
+                }
+                return;
+            }
+
             let is_result_or_option = def_path.starts_with("core::result::Result")
                 || def_path.starts_with("std::result::Result")
                 || def_path.starts_with("core::option::Option")
                 || def_path.starts_with("std::option::Option");
             if is_result_or_option
-                && matches!(method, "unwrap" | "expect" | "ok")
+                && matches!(
+                    method,
+                    "unwrap"
+                        | "expect"
+                        | "ok"
+                        | "unwrap_unchecked"
+                        | "unwrap_or"
+                        | "unwrap_or_else"
+                        | "unwrap_or_default"
+                        | "unwrap_err"
+                        | "expect_err"
+                )
                 && let Some(Some(arg0)) = arg_nodes.first().copied()
             {
                 self.constraints.add(Constraint::Copy {
@@ -2089,7 +2651,17 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         src: f0,
                     });
                 }
-                let ret_ty = self.body.local_decls[destination.local].ty;
+                let alt_val = if method == "unwrap_or" {
+                    arg_nodes.get(1).copied().flatten()
+                } else if method == "unwrap_or_else" {
+                    closure_arg_ret
+                } else {
+                    None
+                };
+                if let Some(alt) = alt_val {
+                    self.constraints.add(Constraint::Copy { dst: dest, src: alt });
+                }
+                let ret_ty = destination.ty(self.body, self.tcx).ty;
                 let ret_ty = crate::util::safe_instantiate_mir_ty(
                     self.tcx,
                     self.caller,
@@ -2128,8 +2700,101 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                                     src: src_f0,
                                 });
                             }
+                            if let Some(alt) = alt_val
+                                && let Some(alt_f) = self.arena.project(alt, prefix)
+                            {
+                                self.constraints.add(Constraint::Copy {
+                                    dst: dst_f,
+                                    src: alt_f,
+                                });
+                            }
+                            self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, prefix);
                         }
                     }
+                }
+                return;
+            }
+
+            // `Option::{as_ref, as_mut, as_deref, as_deref_mut, take, replace}` and
+            // `Result::{as_ref, as_mut, as_deref, as_deref_mut}`:
+            if is_result_or_option
+                && matches!(
+                    method,
+                    "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "take" | "replace"
+                )
+                && let Some(Some(arg0)) = arg_nodes.first().copied()
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                let addr_f0 = self.walk().fresh();
+                self.constraints.add(Constraint::Offset {
+                    dst: addr_f0,
+                    src: arg0,
+                    suffix: field0,
+                });
+                let dest_f0 = self.arena.project(dest, field0);
+                if matches!(method, "as_ref" | "as_mut") {
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Copy {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                } else if matches!(method, "as_deref" | "as_deref_mut") {
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Load {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                } else {
+                    // `Option::{take, replace}(&mut self, ...) -> Option<T>`:
+                    self.constraints.add(Constraint::Load {
+                        dst: dest,
+                        src: arg0,
+                    });
+                    if let Some(df0) = dest_f0 {
+                        self.constraints.add(Constraint::Load {
+                            dst: df0,
+                            src: addr_f0,
+                        });
+                        self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
+                    }
+                    if method == "replace"
+                        && let Some(Some(val)) = arg_nodes.get(1).copied()
+                    {
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0,
+                            src: val,
+                        });
+                    }
+                }
+                return;
+            }
+
+            // `Option/Result::{map, and_then}`: forward closure return value into
+            // `dest` and `dest.0` (`Some`/`Ok` payload).
+            if is_result_or_option
+                && matches!(method, "map" | "and_then")
+                && let Some(clo_ret) = closure_arg_ret
+            {
+                let empty = self.arena.empty_path();
+                let field0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                self.constraints.add(Constraint::Copy {
+                    dst: dest,
+                    src: clo_ret,
+                });
+                if let Some(df0) = self.arena.project(dest, field0) {
+                    self.constraints.add(Constraint::Copy {
+                        dst: df0,
+                        src: clo_ret,
+                    });
+                    if let Some(cf0) = closure_arg_ret_f0 {
+                        self.constraints.add(Constraint::Copy { dst: df0, src: cf0 });
+                    }
+                    self.forward_dest_prefix_to_proj_addr(dest_proj_addr, dest, field0);
                 }
                 return;
             }
@@ -2151,19 +2816,22 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                     })
             };
             if let Some(idx) = model_idx {
-                let (dest_field0, dest_field0_1, f0_path, f0_1_path) =
+                let (dest_field0, dest_field1, dest_field0_1, f0_path, f1_path, f0_1_path) =
                     if registry.needs_dest_fields(idx) {
                         let empty = self.arena.empty_path();
                         let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                        let f1 = self.arena.extend_path(empty, ProjElem::Field(1));
                         let f0_1 = self.arena.extend_path(f0, ProjElem::Field(1));
                         (
                             self.arena.project(dest, f0),
+                            self.arena.project(dest, f1),
                             self.arena.project(dest, f0_1),
                             Some(f0),
+                            Some(f1),
                             Some(f0_1),
                         )
                     } else {
-                        (None, None, None, None)
+                        (None, None, None, None, None, None)
                     };
                 let container_elem_addr = if registry.needs_container_elem_addr(idx)
                     && let Some(Some(container_arg)) = arg_nodes.first().copied()
@@ -2204,10 +2872,12 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 let nodes = CallNodes {
                     dest,
                     dest_field0,
+                    dest_field1,
                     dest_field0_1,
                     container_elem_addr,
                     deref_arg0,
                     closure_arg_ret,
+                    closure_arg_ret_f0,
                     args: arg_nodes,
                     mut_ref_args,
                     fresh_heap,
@@ -2225,6 +2895,18 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                         self.constraints.add(Constraint::Store {
                             dst: addr_f0,
                             src: f0,
+                        });
+                    }
+                    if let (Some(f1), Some(f1_p)) = (nodes.dest_field1, f1_path) {
+                        let addr_f1 = self.walk().fresh();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f1,
+                            src: addr,
+                            suffix: f1_p,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f1,
+                            src: f1,
                         });
                     }
                     if let (Some(f0_1), Some(f0_1_p)) = (nodes.dest_field0_1, f0_1_path) {
@@ -2261,8 +2943,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: Some((def_id, substs)),
                 callee_node,
                 is_fn_trait_call,
+                future_extra_derefs: 0,
                 bb,
                 dest,
+                dest_proj_addr,
                 args: arg_nodes,
                 mut_ref_args,
                 fresh_heap,
@@ -2274,8 +2958,10 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
                 callee: None,
                 callee_node,
                 is_fn_trait_call: false,
+                future_extra_derefs: 0,
                 bb,
                 dest,
+                dest_proj_addr,
                 args: arg_nodes,
                 mut_ref_args,
                 fresh_heap,
@@ -2284,26 +2970,65 @@ impl<'a, 'tcx> ConstraintBuilder<'a, 'tcx> {
     }
 }
 
-/// Extract `(concrete_ty, dyn_ty)` from an `Unsize` coercion that turns a
-/// pointer/smart-pointer to a concrete type into a trait object (`dyn Trait`).
+/// Extract `(concrete_ty, dyn_ty, dst_field_offset)` from an `Unsize` coercion
+/// that turns a pointer/smart-pointer/custom-DST to a concrete type into a
+/// trait object (`dyn Trait`).
 ///
-/// Recursively peels matching `Ref`, `RawPtr`, or `CoerceUnsized` wrapper ADTs
-/// (`Box`, `Arc`, `Rc`, `Pin`, or user-defined smart pointers) until the target
-/// reaches `TyKind::Dynamic(..)`. Returns `None` for non-trait-object unsizing
-/// (e.g. fixed-array-to-slice `[T; N] -> [T]`) or polymorphic source types.
+/// Recursively peels matching `Ref`, `RawPtr`, transparent stdlib smart-pointer
+/// / sync wrappers (`Box`, `Arc`, `Rc`, `Pin`, `NonNull`, `Unique`, `Mutex`,
+/// `RwLock`, `RefCell`, `Cell`, `UnsafeCell`, `ManuallyDrop`), and custom DST
+/// structs (recording each unsized struct tail's `ProjElem::Field(i)` offset so
+/// `w.inner.method()` resolves cleanly) until the target reaches `TyKind::Dynamic(..)`.
 fn extract_unsize_concrete_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     src: ty::Ty<'tcx>,
     dst: ty::Ty<'tcx>,
-) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>)> {
-    extract_unsize_concrete_ty_inner(tcx, src, dst, 0)
+) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>, SmallVec<[ProjElem; 4]>)> {
+    let mut offset = SmallVec::new();
+    let (concrete_ty, dyn_ty) =
+        extract_unsize_concrete_ty_inner(tcx, typing_env, src, dst, 0, &mut offset)?;
+    Some((concrete_ty, dyn_ty, offset))
+}
+
+fn is_unsize_transparent_wrapper_adt(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    let p = tcx.def_path_str(did);
+    let is_std_or_sync = p.starts_with("std::")
+        || p.starts_with("core::")
+        || p.starts_with("alloc::")
+        || p.starts_with("parking_lot::")
+        || p.starts_with("tokio::sync::")
+        || p.starts_with("spin::");
+    if !is_std_or_sync {
+        return false;
+    }
+    let name = p.rsplit("::").next().unwrap_or("");
+    matches!(
+        name,
+        "Box"
+            | "Arc"
+            | "Rc"
+            | "Weak"
+            | "Pin"
+            | "PinMacroHelper"
+            | "NonNull"
+            | "Unique"
+            | "ManuallyDrop"
+            | "UnsafeCell"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+    )
 }
 
 fn extract_unsize_concrete_ty_inner<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
     src: ty::Ty<'tcx>,
     dst: ty::Ty<'tcx>,
     depth: usize,
+    offset: &mut SmallVec<[ProjElem; 4]>,
 ) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>)> {
     if depth >= 8 {
         return None;
@@ -2311,16 +3036,48 @@ fn extract_unsize_concrete_ty_inner<'tcx>(
     match (src.kind(), dst.kind()) {
         (ty::TyKind::Ref(_, s, _), ty::TyKind::Ref(_, d, _))
         | (ty::TyKind::RawPtr(s, _), ty::TyKind::RawPtr(d, _)) => {
-            extract_unsize_concrete_ty_inner(tcx, *s, *d, depth + 1)
+            extract_unsize_concrete_ty_inner(tcx, typing_env, *s, *d, depth + 1, offset)
         }
         (ty::TyKind::Adt(sd, sargs), ty::TyKind::Adt(dd, dargs)) if sd.did() == dd.did() => {
-            for (sa, da) in sargs.iter().zip(dargs.iter()) {
-                if let (Some(st), Some(dt)) = (sa.as_type(), da.as_type())
-                    && st != dt
-                {
-                    if let Some(found) = extract_unsize_concrete_ty_inner(tcx, st, dt, depth + 1) {
+            if is_unsize_transparent_wrapper_adt(tcx, sd.did()) || !sd.is_struct() {
+                for (sa, da) in sargs.iter().zip(dargs.iter()) {
+                    if let (Some(st), Some(dt)) = (sa.as_type(), da.as_type())
+                        && st != dt
+                        && let Some(found) = extract_unsize_concrete_ty_inner(
+                            tcx,
+                            typing_env,
+                            st,
+                            dt,
+                            depth + 1,
+                            offset,
+                        )
+                    {
                         return Some(found);
                     }
+                }
+                return None;
+            }
+            // Custom DST struct (`struct Wrapper<T: ?Sized> { ..., inner: T }`):
+            // find the concrete field whose type changed under unsizing and record
+            // its `ProjElem::Field(i)` offset.
+            let variant = sd.non_enum_variant();
+            for (i, field) in variant.fields.iter().enumerate() {
+                let st = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, *sargs));
+                let dt = crate::util::safe_normalize_ty(tcx, typing_env, field.ty(tcx, *dargs));
+                if st != dt {
+                    let saved_len = offset.len();
+                    offset.push(ProjElem::Field(i as u32));
+                    if let Some(found) = extract_unsize_concrete_ty_inner(
+                        tcx,
+                        typing_env,
+                        st,
+                        dt,
+                        depth + 1,
+                        offset,
+                    ) {
+                        return Some(found);
+                    }
+                    offset.truncate(saved_len);
                 }
             }
             None

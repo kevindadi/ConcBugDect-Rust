@@ -11,16 +11,16 @@ flowchart TD
     subgraph CALLGRAPH["1. CallGraph & Scope Selection (src/frontend/callgraph.rs)"]
         MONO_FN["CGU MonoItem::Fn (entry_fn required)"]
         CS["CallSiteCollector: Direct, Spawn/Join, collect_nested_callables, collect_custom_drop_defs_matching"]
-        IND_CG["1-Round PTA Indirect Expansion (FnPtr & Fn/FnMut/FnOnce)"]
+        IND_CG["Bounded CallGraph+PTA Fixed-Point Expansion (FnPtr, Fn*, &dyn Trait, Pin<Box<dyn Future>>)"]
         SCOPE["Reachability Filter: entry_reachable + translate_concurrent_roots - should_ignore_function - seen_defs"]
         MONO_FN --> CS --> IND_CG --> SCOPE
     end
 
     subgraph MEMORY["2. Whole-Program k-CFA PTA (src/memory/pta/)"]
-        BUILDER["ConstraintBuilder: AddressOf / Copy / Load / Store / Offset (FIELD_DEPTH_CAP=8, FLATTEN_DEPTH=6)"]
-        MODELS["Library Models: Box/Arc/Rc::new, Clone, ArcRcDeref, Index, AtomicPtr, Unknown"]
-        SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + IndexModel -> summary_nodes"]
-        SOLVER["PointerAnalysis::solve(): KCallSite (pta_k), Context-Sensitive Heap (pta_k), 4-Round Indirect Call Resolution"]
+        BUILDER["ConstraintBuilder: AddressOf/Copy/Load/Store/Offset (FIELD_DEPTH_CAP=16, FLATTEN_DEPTH=12, ConstIndex, CoroutineSavedLocal, SSA)"]
+        MODELS["CallModels: Box/Arc/Rc/Weak, Collections/Maps/VecMacro, Try::branch, mem::swap/take, AtomicPtr CAS, Spawn/Join, Channels, OnceLock"]
+        SUMMARY_TAG["Summary Tagging: compute_mir_loop_bbs + Index/Container Models -> summary_nodes"]
+        SOLVER["Incremental SolverState: Adaptive PtsSet, Delta/SCC/Epoch-LCD, Selective k-CFA, 16-Round Indirect/Virtual Dispatch"]
         EXPORT["PtaAliasAnalysis::export_points_to_index() -> PointsToIndex (RoaringBitmap + type_param_groups + summary_allocs)"]
         BUILDER --> MODELS --> SUMMARY_TAG --> SOLVER --> EXPORT
     end
@@ -52,9 +52,9 @@ flowchart TD
 3. **Custom `Drop` Glue Discovery**:
    - On `TerminatorKind::Drop`, `collect_custom_drop_defs_matching` recursively inspects `Adt::destructor(tcx)`, fields, tuples, and arrays up to `MAX_CUSTOM_DROP_DEPTH = 8` for policy-allowed custom `Drop::drop` implementations and adds call-graph edges.
    - During lowering (`mir_to_cir.rs`), each `Drop` (and `core::mem::drop` / `std::mem::drop`) emits `CirTerminator::DropGlueCall { callee_funcs: Vec<u32>, .. }` chaining all resolvable composite destructors in drop order.
-4. **One-Round PTA Indirect-Call Expansion**:
-   - `collect_indirect_callees_via_pta` scans `TyKind::FnPtr` and `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once` sites, querying `AliasEngine::resolve_indirect_callees`.
-   - `resolve_indirect_callees_via_pta` populates `indirect_call_targets[(caller_def, bb_idx)]`, adds edges, and runs `CallGraph::analyze` on newly discovered instances before `callback.rs` rebuilds `AliasEngine`.
+4. **Bounded CallGraph+PTA Indirect & Virtual-Call Expansion**:
+   - `collect_indirect_callees_via_pta` skips unanalyzed stdlib bodies (`!alias_engine.has_pta_func(caller)`), scans `TyKind::FnPtr` / `Fn*` sites via `resolve_indirect_callees`, and unconditionally queries `resolve_virtual_callees` for all `FnDef` sites (covering both `InstanceKind::Virtual` and wrapper virtual calls like `<Pin<Box<dyn Future>> as Future>::poll`).
+   - `callback.rs` iterates up to 8 CallGraph+PTA rounds using incremental `extend_from_callgraph` and zero-copy `solve_in_place`, then invokes `finalize_virtual_fallbacks()` once expansion converges so unresolved indirect/virtual sites receive conservative fallback without polluting earlier rounds.
 5. **Reachability Filtering & Deduplication (`mir_to_cir.rs`)**:
    - `compute_reachable_instances` combines `entry_reachable` (BFS from `entry_fn`) and `translate_concurrent_roots` (local `WithBody` functions where `BlockingCollector` or `body_uses_concurrency_apis` finds concurrency primitives, plus all transitive callees).
    - `extract_mir_cir` excludes functions failing `crate_filter_match` or matching `should_ignore_function` (`::fmt::`, `::test::`, `::tests::`, `::bench`, `serialize`/`deserialize`), and deduplicates monomorphizations by `DefId` (`seen_defs`).
@@ -71,17 +71,16 @@ flowchart TD
 
 ### 2.2 Context Sensitivity, Field Sensitivity & Coroutine Layouts
 
-- **k-CFA Contexts**: `KCallSite` retains the last `pta_k` (default `1`, `--pta-k`) `CallSite { func, bb }` entries. Heap allocations (`LocArena::heap_ctx`) carry the bounded k-CFA calling context `self.ctx` preserved in `CiKey::Heap { ctx: ContextId, site, path }` so factory helpers called from distinct call sites (up to depth `pta_k`) remain distinct abstract objects. `PtaAliasAnalysis::build` seeds every call-graph node under `Context::empty()`, and `collapsed_receiver_points_to` collapses `Var` contexts while preserving `Heap` contexts into `CiKey`s at query time — falling back to `stored_into` only when `base_pointees.is_empty()` so empty `Context::empty()` stubs never merge distinct caller parameters through shared callees such as `Mutex::lock`.
-- **Field Sensitivity**: `PlaceWalk` converts `Field(f)` projections into `Constraint::Offset` (resolved dynamically in `Solver::solve` up to `FIELD_DEPTH_CAP = 8`) and collapses `Index`/`ConstantIndex`/`Subslice`/`Downcast` to `ProjKind::Index`. `typeutil::leaf_field_paths` flattens structs, tuples, closures, enums (merging variant fields and deduplicating leaf paths), and arrays/slices up to `FLATTEN_DEPTH = 6` (`expand_aggregate_copy` skips dereferenced sources cleanly and composes `src_prefix · leaf_path`).
-- **Closure vs Coroutine Environment Binding (`builder.rs` & `analysis.rs`)**:
-  - `process_closure_aggregate` binds up to `MAX_UPVAR_FIELDS = 32` captured fields onto `clo_heap` (including `AggregateKind::CoroutineClosure` mapped to `tcx.coroutine_for_closure(*def_id)`), and `process_call` queues passed closures with their own return node rather than copying outer call arguments onto `clo_heap`.
-  - Phase-2 environment binding branches on `tcx.is_coroutine(def_id)`: closures bind `_1.field_i ⊇ clo_heap.field_i`, whereas **coroutines** bind `_1.0` (`Pin<&mut State>`) to `clo_heap`, enabling `(*_1.0 as variant#N).k` projections inside async tasks to alias outer `Arc<Mutex<T>>` allocations.
-- **Internal 4-Round Indirect Solving**: `PointerAnalysis::solve` performs up to 4 fixed-point rounds of indirect-call edge binding for policy-allowed non-generic `fn_item_global` and `Closure` heaps (unpacking local `Fn*` tuple args).
+- **Selective k-CFA & Scoped Root Seeding**: `KCallSite::extend_for_callee` retains the last `pta_k` (default `1`, `--pta-k`) `CallSite { func, bb }` entries with recursion preservation, single-callsite context tunneling, pure-scalar signature tunneling, and a per-function cap (`MAX_CONTEXTS_PER_FUNC = 32`). `PtaAliasAnalysis::build_from_callgraph` strictly filters CallGraph `WithBody` seeds through `CrateExpansionPolicy::allows_def_for_cir` and solves primary reachable roots before seeding detached stragglers, avoiding redundant `Context::empty()` clones and 1,300+ unqueried stdlib/third-party mono items. Heap allocations carry `ContextId` preserved in `CiKey::Heap`, and `collapsed_receiver_objects` stays strictly read-only on `LocArena`.
+- **Field, Array, Union & Coroutine Sensitivity**: `LocArena` uses an O(1) `path_ext` prefix trie with associative prefix truncation at `FIELD_DEPTH_CAP = 16` (`FLATTEN_DEPTH = 12`). Pure-field projections take direct zero-temp fast paths (`PlaceWalk`, `store_value`, `Rvalue::Ref`); fixed-size arrays within budget use element-precise `ProjElem::ConstIndex(k)` with sound dynamic `ProjElem::Index` wildcard watchers; unions flatten to base slots; `ManuallyDrop<T>`, `PinMacroHelper<T>`, and `Box<T>.0` (`BoxDerefTransmute`) are handled transparently; and coroutine `Downcast(v) + Field(f)` projections resolve canonically via `CoroutineLayout::variant_fields` (`COROUTINE_SAVED_FIELD_TAG | saved_local`) in both `builder.rs` and `mir_utils.rs`. Non-address-taken reassigned `Ref`/`RawPtr` locals are split via cached intra-procedural SSA (`CachedBodyAnalysis`).
+- **Context-Sensitive Closure/Coroutine Binding & Virtual `dyn Future` Dispatch (`builder.rs` & `analysis.rs`)**:
+  - `process_closure_aggregate` captures exact upvar slots and nested aggregate prefixes onto `clo_heap`, honoring projected LHS places; `bind_callee` unwraps `ShimKind::ClosureOnce`, unpacks `Fn*` tuple args for both closures and `FnDef`s, and binds closure/coroutine environments (`_1` / `_1.0`) directly from the call site's `args[0]` (`call_bound_closures`), skipping the context-insensitive Phase-2 `closure_envs` fallback so k-CFA isolates distinct `.await` / call sites.
+  - Up to 16 incremental fixed-point rounds in `SolverState` (adaptive inline-`SmallVec`/`RoaringBitmap` `PtsSet`, delta propagation, targeted incremental `Load`/`Store`/`Offset` firing, offline Tarjan SCC wave seeding, and epoch-stamped zero-alloc online LCD) resolve indirect calls (`fn_targets`) and virtual dispatch (`PointerCoercion::Unsize` with custom DST field offsets, trait/HRTB/const/supertrait filtering, and wrapper virtual dispatch for `<Pin<Box<dyn Future>> as Future>::poll`).
 
 ### 2.3 Library Call Models, Summary Resources & Export
 
-- **Built-in Models (`pta/builder.rs` & `pta/model/`)**: `Box`/`Arc`/`Rc::new` (fresh heap + field copy), `Box::into_raw`, `CloneModel` (`Arc/Rc::clone`, `ptr::read`), `ArcRcDerefModel`, `IndexModel` (`::index`), `AtomicPtrStoreModel` + `AtomicPtrLoadModel` (`store`/`load`/`swap` emitting `Store`/`Load` + `Copy`), and `UnknownModel` (seeds fresh heap, copies pointer arguments into `dest`, writes sibling pointer arguments through `mut_ref_args`, and uses dedicated `CallNodes::fresh_ptr` to write `fresh_heap` without feeding `dest`/`args` back into `&mut` slots).
-- **Must-Singleton vs Summary Classification**: `compute_mir_loop_bbs` detects intraprocedural MIR loop blocks and inserts loop-local `Call` heap allocations into `summary_nodes`; `IndexModel` adds both `dest` and container `arg0` to `summary_nodes`. `export_points_to_index` materializes `summary_allocs` alongside `RoaringBitmap` points-to sets and `type_param_groups` (guarded to locals with empty/unresolved pointees, preserving inner ADT names for `Arc`/`Rc`/`Box` wrappers).
+- **Built-in Models (`pta/builder.rs` & `pta/model/`)**: `Box`/`Arc`/`Rc::new` & `Box::pin`, `Box::into_raw`/`from_raw`, `CloneModel` (`Arc`/`Rc`/`Weak`/channel handles), `ArcRcWeakRawModel` (`downgrade`/`upgrade`/`get_mut`/`make_mut`/`into_raw`/`from_raw`/`as_ptr`), `ArcRcDerefModel`, `IndexModel` & `RangeIndexModel`, `BoxNewUninitModel` & `SliceIntoVecModel` (`vec![...]`), `Try::branch` (`?` operator), `mem::{replace, swap, take}`, `ptr::{read*, write*, replace, swap*, copy*}`, `Option`/`Result` combinators, `AtomicPtr` / `Atomic<*mut T>` (`new`, `load`, `store`, `swap`, `compare_exchange*`, `fetch_update`), `SpawnHandleModel` / `JoinHandleJoinModel` (`std::thread` & `tokio::spawn`), `ChannelCreateModel`/`Send`/`RecvSync`/`RecvAsync` (`std::sync::mpsc` & `tokio::sync::{mpsc, oneshot}`), `OnceLock`/`LazyLock`, `RefCell::{replace, take, swap}`, `HashMap`/`BTreeMap`/`Vec`/`VecDeque`/`Entry`/iterators, and deferred `UnknownModel` fallback.
+- **Must-Singleton vs Summary Classification & Lazy Export**: `compute_mir_loop_bbs` tags loop-allocated heaps as `summary_nodes`; container/index models tag `H_container[*]`. `value_flow_succ` is built lazily via `OnceCell` only when `stored_into` is queried, and `export_points_to_index` materializes `RoaringBitmap` points-to sets, `summary_allocs`, wildcard-reconciled `ConstIndex` siblings, scoped `SharedMemAccess` prefix-to-descendant propagation, and guarded `type_param_groups`.
 
 ---
 

@@ -2096,3 +2096,226 @@ fn mir_pta_interface_nested_fields_array_ssa_range_and_raw_ptr_fields() {
         rep_mf.findings
     );
 }
+
+// ============================================================================
+// Suite 8: Async Coroutine PTA, Boxed dyn Future Dispatch & Soundness Edge Cases
+// ============================================================================
+
+#[test]
+fn mir_pta_async_coroutines_and_soundness_edge_cases() {
+    // 8.1 Context-sensitive `async fn` called at two distinct `.await` sites (`k = 1`):
+    //     canonical `CoroutineSavedLocal` projection + call-site-bound coroutine env
+    //     keeps `r1` and `r2` strictly disjoint (2 distinct `SyncMutex` resources, 0 false PN001).
+    let art_async_k1 = compile_std_mir_fixture(
+        "mir_pta_async_k1_two_awaits",
+        r#"
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        struct YieldOnce(bool);
+        impl Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending }
+            }
+        }
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+        }
+        #[inline(never)]
+        async fn passthrough(m: Arc<Mutex<i32>>) -> Arc<Mutex<i32>> {
+            YieldOnce(false).await;
+            m
+        }
+        async fn driver() {
+            let m1 = Arc::new(Mutex::new(1));
+            let m2 = Arc::new(Mutex::new(2));
+            let r1 = passthrough(Arc::clone(&m1)).await;
+            let r2 = passthrough(Arc::clone(&m2)).await;
+            let _g1 = r1.lock().unwrap();
+            let _g2 = r2.lock().unwrap();
+        }
+        fn main() {
+            block_on(driver());
+        }
+        "#,
+        "",
+        false,
+    );
+    let async_k1_mutexes = art_async_k1
+        .diag
+        .resources
+        .iter()
+        .filter(|r| matches!(r.kind, ResourceKind::SyncMutex))
+        .count();
+    assert_eq!(
+        async_k1_mutexes, 2,
+        "async fn called at 2 awaits under k=1 must keep r1 and r2 as 2 distinct SyncMutex resources, got {:?}",
+        art_async_k1.diag.resources
+    );
+    let db_ak1 = art_async_k1.diag.to_diagnostic_db();
+    let g_ak1 = explore(&art_async_k1.net_reduced, &ExploreConfig::default(), &[]);
+    let rep_ak1 = run_checks(
+        &art_async_k1.net_reduced,
+        &db_ak1,
+        &g_ak1,
+        &CheckConfig {
+            modes: vec![CheckMode::Deadlock],
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        rep_ak1.findings.is_empty(),
+        "locking disjoint async fn return values r1 and r2 must report 0 PN001 false positives, got {:?}",
+        rep_ak1.findings
+    );
+
+    // 8.2 Type-erased `Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>>`:
+    //     virtual dispatch through `<Pin<Box<dyn Future>> as Future>::poll` must resolve
+    //     concrete coroutine `produce_a` so `out` soundly aliases `ma` and stays disjoint from `mb`.
+    let art_pin_dyn = compile_std_mir_fixture(
+        "mir_pta_pin_box_dyn_future_dispatch",
+        r#"
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        struct YieldOnce(bool);
+        impl Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending }
+            }
+        }
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+        }
+        #[inline(never)]
+        async fn produce_a(m: Arc<Mutex<i32>>) -> Arc<Mutex<i32>> {
+            YieldOnce(false).await;
+            m
+        }
+        #[inline(never)]
+        async fn produce_b(m: Arc<Mutex<i32>>) -> Arc<Mutex<i32>> {
+            YieldOnce(false).await;
+            m
+        }
+        #[inline(never)]
+        fn probe_orig_a(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        #[inline(never)]
+        fn probe_dyn_a(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        #[inline(never)]
+        fn probe_dyn_b(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        async fn poll_a(fut: Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>>) {
+            let out = fut.await;
+            probe_dyn_a(&out);
+        }
+        async fn poll_b(fut: Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>>) {
+            let out = fut.await;
+            probe_dyn_b(&out);
+        }
+        fn main() {
+            let ma = Arc::new(Mutex::new(1));
+            let mb = Arc::new(Mutex::new(2));
+            probe_orig_a(&ma);
+            let fa: Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>> = Box::pin(produce_a(Arc::clone(&ma)));
+            let fb: Pin<Box<dyn Future<Output = Arc<Mutex<i32>>>>> = Box::pin(produce_b(Arc::clone(&mb)));
+            block_on(poll_a(fa));
+            block_on(poll_b(fb));
+        }
+        "#,
+        "",
+        false,
+    );
+    let find_lock_key = |art: &MirNetArtifact, fn_substr: &str| -> pn_ir::AliasKey {
+        let f = art
+            .cir
+            .funcs
+            .iter()
+            .find(|f| {
+                art.diag
+                    .resolve(f.def_path)
+                    .is_some_and(|s| s.contains(fn_substr))
+            })
+            .unwrap_or_else(|| panic!("missing CIR func containing {fn_substr}"));
+        f.blocks
+            .iter()
+            .find_map(|b| match b.term {
+                CirTerminator::LockAcquire { receiver_key, .. } => Some(receiver_key),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing LockAcquire in {fn_substr}"))
+    };
+    let k_orig_a = find_lock_key(&art_pin_dyn, "probe_orig_a");
+    let k_dyn_a = find_lock_key(&art_pin_dyn, "probe_dyn_a");
+    let k_dyn_b = find_lock_key(&art_pin_dyn, "probe_dyn_b");
+    assert!(
+        art_pin_dyn.cir.pts.may_alias(&k_orig_a, &k_dyn_a, false),
+        "Pin<Box<dyn Future>> virtual dispatch must alias probe_orig_a and probe_dyn_a"
+    );
+    assert!(
+        !art_pin_dyn.cir.pts.may_alias(&k_orig_a, &k_dyn_b, false),
+        "Pin<Box<dyn Future>> virtual dispatch must keep probe_orig_a and probe_dyn_b disjoint"
+    );
+
+    // 8.3 `?` operator (`Try::branch`), `vec![...]` (`box_new_uninit` + `ManuallyDrop`),
+    //     and `core::mem::swap` must soundly propagate `Arc<Mutex<i32>>` aliases.
+    let art_edge = compile_std_mir_fixture(
+        "mir_pta_try_vec_macro_and_mem_swap",
+        r#"
+        use std::sync::{Arc, Mutex};
+        #[inline(never)]
+        fn unwrap_try(opt: Option<Arc<Mutex<i32>>>) -> Option<Arc<Mutex<i32>>> {
+            let v = opt?;
+            Some(v)
+        }
+        #[inline(never)]
+        fn probe_orig(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        #[inline(never)]
+        fn probe_after_try_and_swap(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        #[inline(never)]
+        fn probe_vec_elem(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }
+        fn main() {
+            let m1 = Arc::new(Mutex::new(1));
+            let m2 = Arc::new(Mutex::new(2));
+            probe_orig(&m1);
+            let mut a = unwrap_try(Some(Arc::clone(&m1))).unwrap();
+            let mut b = Arc::clone(&m2);
+            std::mem::swap(&mut a, &mut b);
+            probe_after_try_and_swap(&b);
+            let v = vec![Arc::clone(&m1)];
+            probe_vec_elem(&v[0]);
+        }
+        "#,
+        "",
+        false,
+    );
+    let k_e_orig = find_lock_key(&art_edge, "probe_orig");
+    let k_e_swap = find_lock_key(&art_edge, "probe_after_try_and_swap");
+    let k_e_vec = find_lock_key(&art_edge, "probe_vec_elem");
+    assert!(
+        art_edge.cir.pts.may_alias(&k_e_orig, &k_e_swap, false),
+        "`?` operator + `mem::swap` must soundly alias probe_orig and probe_after_try_and_swap"
+    );
+    assert!(
+        art_edge.cir.pts.may_alias(&k_e_orig, &k_e_vec, false),
+        "`vec![...]` macro must soundly alias probe_orig and probe_vec_elem"
+    );
+}

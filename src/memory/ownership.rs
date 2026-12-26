@@ -152,11 +152,6 @@ pub fn is_arc_rc_deref<'tcx>(
 }
 
 #[inline]
-pub fn is_ptr_read(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
-    tcx.def_path_str(def_id).starts_with("std::ptr::read::<")
-}
-
-#[inline]
 pub fn is_index(def_id: DefId, tcx: TyCtxt<'_>) -> bool {
     matches!(
         tcx.def_path_str(def_id).as_str(),

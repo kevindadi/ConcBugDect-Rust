@@ -74,12 +74,15 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         self.sync_callgraph_instances(callgraph);
         let t_build = std::time::Instant::now();
 
-        let entry_def = self.pta.tcx().entry_fn(()).map(|(def_id, _)| def_id);
+        let tcx = self.pta.tcx();
+        let entry_def = tcx.entry_fn(()).map(|(def_id, _)| def_id);
         let mut primary_roots: Vec<Instance<'tcx>> = Vec::new();
         let mut all_with_body: Vec<Instance<'tcx>> = Vec::new();
 
         for idx in callgraph.graph.node_indices() {
-            if let Some(CallGraphNode::WithBody(inst)) = callgraph.index_to_instance(idx) {
+            if let Some(CallGraphNode::WithBody(inst)) = callgraph.index_to_instance(idx)
+                && self.pta.expansion_policy().allows_def_for_cir(tcx, inst.def_id())
+            {
                 all_with_body.push(*inst);
                 let is_entry = entry_def == Some(inst.def_id());
                 let in_deg = callgraph
@@ -95,19 +98,31 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         }
 
         self.pta.build_reachable(primary_roots);
+        self.build_us += t_build.elapsed().as_micros() as u64;
+
+        // Solve primary reachable functions in place (no snapshot clone) so
+        // indirect and virtual call targets (including `Pin<Box<dyn Future>>`
+        // coroutines) are built under their real call-site k-CFA contexts before
+        // seeding genuinely detached stragglers under `Context::empty()`.
+        let t_solve = std::time::Instant::now();
+        self.pta.solve_in_place();
+        self.solve_us += t_solve.elapsed().as_micros() as u64;
 
         let stragglers: Vec<Instance<'tcx>> = all_with_body
             .into_iter()
             .filter(|inst| !self.pta.has_built_any_context(*inst))
             .collect();
         if !stragglers.is_empty() {
-            self.pta.build_reachable(stragglers);
+            let t_strag = std::time::Instant::now();
+            let newly_built = self.pta.build_reachable(stragglers);
+            self.build_us += t_strag.elapsed().as_micros() as u64;
+            if newly_built > 0 {
+                let t_solve2 = std::time::Instant::now();
+                self.pta.solve_in_place();
+                self.solve_us += t_solve2.elapsed().as_micros() as u64;
+            }
         }
-
-        self.build_us += t_build.elapsed().as_micros() as u64;
-        let t_solve = std::time::Instant::now();
-        self.result = Some(self.pta.solve());
-        self.solve_us += t_solve.elapsed().as_micros() as u64;
+        self.result = None;
     }
 
     /// Incrementally build any newly discovered call-graph `WithBody` instances
@@ -115,12 +130,14 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
     /// discarding previously built constraints.
     pub fn extend_from_callgraph(&mut self, callgraph: &CallGraph<'tcx>) {
         self.sync_callgraph_instances(callgraph);
+        let tcx = self.pta.tcx();
         let new_roots: Vec<Instance<'tcx>> = callgraph
             .graph
             .node_indices()
             .filter_map(|idx| match callgraph.index_to_instance(idx) {
                 Some(CallGraphNode::WithBody(inst))
-                    if !self.pta.has_built_any_context(*inst) =>
+                    if self.pta.expansion_policy().allows_def_for_cir(tcx, inst.def_id())
+                        && !self.pta.has_built_any_context(*inst) =>
                 {
                     Some(*inst)
                 }
@@ -137,18 +154,24 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
             return;
         }
         let t_solve = std::time::Instant::now();
-        self.result = Some(self.pta.solve());
+        self.pta.solve_in_place();
+        self.solve_us += t_solve.elapsed().as_micros() as u64;
+        self.result = None;
+    }
+
+    /// Apply conservative fallback for any virtual or indirect call site that
+    /// still has zero resolved concrete targets after CallGraph+PTA expansion
+    /// converges, then snapshot the final immutable points-to relation once.
+    pub fn finalize_virtual_fallbacks(&mut self) {
+        let t_solve = std::time::Instant::now();
+        let _ = self.pta.finalize_unresolved_virtual_fallbacks_in_place();
+        self.result = Some(self.pta.snapshot_result());
         self.solve_us += t_solve.elapsed().as_micros() as u64;
     }
 
-    /// Apply conservative fallback for any virtual call site that still has
-    /// zero resolved concrete targets after CallGraph+PTA expansion converges.
-    pub fn finalize_virtual_fallbacks(&mut self) {
-        let t_solve = std::time::Instant::now();
-        if let Some(updated) = self.pta.finalize_unresolved_virtual_fallbacks() {
-            self.result = Some(updated);
-            self.solve_us += t_solve.elapsed().as_micros() as u64;
-        }
+    /// Whether `instance` was translated into the PTA engine.
+    pub fn has_pta_func(&self, instance: Instance<'tcx>) -> bool {
+        self.pta.func_id(instance).is_some()
     }
 
     fn sync_callgraph_instances(&mut self, callgraph: &CallGraph<'tcx>) {
@@ -160,6 +183,7 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
 
         for idx in callgraph.graph.node_indices() {
             if let Some(CallGraphNode::WithBody(inst)) = callgraph.index_to_instance(idx)
+                && self.pta.expansion_policy().allows_def_for_cir(tcx, inst.def_id())
                 && entry_def != Some(inst.def_id())
                 && !tcx.is_closure_like(inst.def_id())
             {
@@ -181,21 +205,19 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
 
     /// Human-readable dump of the solved points-to relation with build/solve/export timing.
     pub fn format_report(&self) -> String {
-        match &self.result {
-            Some(r) => {
-                let mut header = format!(
-                    "pta-build-us: {}\npta-solve-us: {}\npta-export-us: {}\n",
-                    self.build_us, self.solve_us, self.export_us
-                );
-                let body = self.pta.format_report(r);
-                if let Some((first, rest)) = body.split_once('\n') {
-                    header = format!("{first}\n{header}{rest}");
-                    header
-                } else {
-                    format!("{header}{body}")
-                }
-            }
-            None => String::from("=== PTA Points-To Report (unsolved) ===\n"),
+        let mut header = format!(
+            "pta-build-us: {}\npta-solve-us: {}\npta-export-us: {}\n",
+            self.build_us, self.solve_us, self.export_us
+        );
+        let body = match &self.result {
+            Some(r) => self.pta.format_report(r),
+            None => self.pta.format_report_live(),
+        };
+        if let Some((first, rest)) = body.split_once('\n') {
+            header = format!("{first}\n{header}{rest}");
+            header
+        } else {
+            format!("{header}{body}")
         }
     }
 
@@ -205,11 +227,14 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         caller: Instance<'tcx>,
         local: Local,
     ) -> Vec<Instance<'tcx>> {
-        let Some(result) = self.result.as_ref() else {
-            return Vec::new();
-        };
-        self.pta
-            .resolve_indirect_callees(result, caller, local.as_u32())
+        match &self.result {
+            Some(result) => self
+                .pta
+                .resolve_indirect_callees(result, caller, local.as_u32()),
+            None => self
+                .pta
+                .resolve_indirect_callees_live(caller, local.as_u32()),
+        }
     }
 
     /// Resolve concrete `impl` callees discovered for a virtual call at `(caller, bb)`.
@@ -243,6 +268,9 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
 
         let t_export = std::time::Instant::now();
         let mut out = pn_ir::PointsToIndex::default();
+        if self.result.is_none() {
+            self.result = Some(self.pta.snapshot_result());
+        }
         let Some(result) = self.result.as_ref() else {
             return out;
         };

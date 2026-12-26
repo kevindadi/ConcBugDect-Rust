@@ -29,6 +29,34 @@ pub const fn decode_saved_local(encoded: u32) -> Option<CoroutineSavedLocal> {
     }
 }
 
+/// Resolve `(variant_idx, field_idx)` on a `TyKind::Coroutine(cid, coro_args)`
+/// place to its canonical `COROUTINE_SAVED_FIELD_TAG | saved_local` field key.
+///
+/// Using `CoroutineSavedLocal` (instead of variant-local field index) keeps
+/// distinct saved locals disjoint across suspend points while unifying a saved
+/// local that appears at different field indices in different suspend variants.
+pub fn resolve_coroutine_saved_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cid: DefId,
+    coro_args: GenericArgs<'tcx>,
+    v_idx: VariantIdx,
+    f: FieldIdx,
+) -> Option<u32> {
+    let layout = if !coro_args.has_non_region_param() {
+        tcx.coroutine_layout(cid, coro_args).ok().or_else(|| {
+            tcx.is_mir_available(cid)
+                .then(|| tcx.optimized_mir(cid).coroutine_layout_raw())
+                .flatten()
+        })
+    } else {
+        tcx.is_mir_available(cid)
+            .then(|| tcx.optimized_mir(cid).coroutine_layout_raw())
+            .flatten()
+    }?;
+    let &saved_local = layout.variant_fields.get(v_idx)?.get(f)?;
+    Some(encode_saved_local(saved_local))
+}
+
 #[derive(Clone, Debug)]
 pub enum CoroutinePlaceSlot<'tcx> {
     SavedLocal {

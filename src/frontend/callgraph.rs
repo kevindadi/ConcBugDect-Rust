@@ -127,6 +127,9 @@ impl<'tcx> CallGraph<'tcx> {
             let CallGraphNode::WithBody(caller) = self.graph[idx] else {
                 continue;
             };
+            if !alias_engine.has_pta_func(caller) {
+                continue;
+            }
             let body = tcx.instance_mir(caller.def);
             if body.source.promoted.is_some() {
                 continue;
@@ -149,7 +152,7 @@ impl<'tcx> CallGraph<'tcx> {
                             targets = alias_engine.resolve_indirect_callees(caller, qlocal);
                         }
                     }
-                    TyKind::FnDef(did, substs) => {
+                    TyKind::FnDef(did, _substs) => {
                         let path = tcx.def_path_str(did);
                         if path.contains("Fn::call")
                             || path.contains("FnMut::call_mut")
@@ -161,17 +164,13 @@ impl<'tcx> CallGraph<'tcx> {
                                 targets = alias_engine.resolve_indirect_callees(caller, qlocal);
                             }
                         }
-                        if let Some(inst) = crate::util::safe_resolve_instance(
-                            tcx,
-                            typing_env,
-                            did,
-                            substs.skip_binder(),
-                        ) && matches!(inst.def, ty::InstanceKind::Virtual(..))
-                        {
-                            for vt in alias_engine.resolve_virtual_callees(caller, bb_idx.as_u32()) {
-                                if !targets.contains(&vt) {
-                                    targets.push(vt);
-                                }
+                        // Query PTA virtual dispatch targets unconditionally for every FnDef
+                        // site (O(1) map lookup), covering both direct `InstanceKind::Virtual`
+                        // trait-object calls and wrapper virtual calls like
+                        // `<Pin<Box<dyn Future>> as Future>::poll`.
+                        for vt in alias_engine.resolve_virtual_callees(caller, bb_idx.as_u32()) {
+                            if !targets.contains(&vt) {
+                                targets.push(vt);
                             }
                         }
                     }

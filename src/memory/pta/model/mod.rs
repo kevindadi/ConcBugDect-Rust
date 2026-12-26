@@ -70,6 +70,9 @@ pub struct CallNodes {
     /// Optional `.0` field slot of `dest` (e.g. the `Some(T)` / `Ok(T)` payload
     /// slot for stdlib calls returning `Option<T>` / `Result<T, E>`).
     pub dest_field0: Option<LocId>,
+    /// Optional `.1` field slot of `dest` (e.g. the `Receiver` element of a
+    /// `(Sender<T>, Receiver<T>)` channel creation tuple).
+    pub dest_field1: Option<LocId>,
     /// Optional `.0.1` nested slot of `dest` (e.g. the value `V` in `Option<(&K, &V)>`
     /// returned by map iterators).
     pub dest_field0_1: Option<LocId>,
@@ -81,9 +84,12 @@ pub struct CallNodes {
     /// for models taking `&mut iter` or `&mut OccupiedEntry` whose pointee holds
     /// the container element address `H_container[*]`.
     pub deref_arg0: Option<LocId>,
-    /// Optional return-value `LocId` of a closure argument queued at this call
-    /// site (e.g. `Entry::or_insert_with(self, || val)`).
+    /// Optional return-value `LocId` of a closure/coroutine argument queued at this
+    /// call site (e.g. `Entry::or_insert_with`, `OnceLock::get_or_init`, `thread::spawn`).
     pub closure_arg_ret: Option<LocId>,
+    /// Optional `.0` payload slot of `closure_arg_ret` (e.g. `Poll::Ready(T)` for
+    /// a coroutine passed to `tokio::spawn`, or `Option::Some(T)` for `fetch_update`).
+    pub closure_arg_ret_f0: Option<LocId>,
     pub args: SmallVec<[Option<LocId>; 4]>,
     pub mut_ref_args: SmallVec<[bool; 4]>,
     /// A fresh allocation object available to conservative models.
@@ -144,12 +150,30 @@ impl ModelRegistry {
             models: vec![
                 Box::new(arc_rc::CloneModel),
                 Box::new(arc_rc::ArcRcDerefModel),
+                Box::new(arc_rc::ArcRcWeakRawModel),
                 Box::new(index::RangeIndexModel),
                 Box::new(index::IndexModel),
+                Box::new(atomic::AtomicPtrNewModel),
                 Box::new(atomic::AtomicPtrStoreModel),
                 Box::new(atomic::AtomicPtrLoadModel),
+                Box::new(atomic::AtomicPtrCasModel),
+                Box::new(atomic::AtomicPtrFetchUpdateModel),
+                Box::new(atomic::AtomicPtrAccessModel),
                 Box::new(std_sync::SyncContainerNewModel),
                 Box::new(std_sync::SyncValueNewModel),
+                Box::new(std_sync::BoxNewUninitModel),
+                Box::new(std_sync::SliceIntoVecModel),
+                Box::new(std_sync::SpawnHandleModel),
+                Box::new(std_sync::JoinHandleJoinModel),
+                Box::new(std_sync::ChannelCreateModel),
+                Box::new(std_sync::ChannelSendModel),
+                Box::new(std_sync::ChannelRecvSyncModel),
+                Box::new(std_sync::ChannelRecvAsyncModel),
+                Box::new(std_sync::OnceLockNewModel),
+                Box::new(std_sync::OnceLockSetModel),
+                Box::new(std_sync::OnceLockGetModel),
+                Box::new(std_sync::OnceLockGetOrInitModel),
+                Box::new(std_sync::LazyNewModel),
                 Box::new(std_sync::TransparentWrapperCopyModel),
                 Box::new(std_sync::PointerRefDerefModel),
                 Box::new(std_sync::SyncLockAndDerefModel),
@@ -158,6 +182,9 @@ impl ModelRegistry {
                 Box::new(std_sync::CellReplaceModel),
                 Box::new(std_sync::CellGetTakeModel),
                 Box::new(std_sync::CellSwapModel),
+                Box::new(std_sync::RefCellReplaceModel),
+                Box::new(std_sync::RefCellTakeModel),
+                Box::new(std_sync::RefCellSwapModel),
                 Box::new(std_sync::CollectionNewModel),
                 Box::new(std_sync::ContainerIterCreateModel),
                 Box::new(std_sync::VecPushModel),

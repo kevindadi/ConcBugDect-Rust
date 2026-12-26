@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-async-cross-await-saved-locals"
+version = "0.1.0"
+edition = "2021"

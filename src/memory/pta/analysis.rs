@@ -10,6 +10,7 @@
 
 extern crate rustc_middle;
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -20,7 +21,9 @@ use rustc_middle::ty::{
 };
 use smallvec::SmallVec;
 
-use super::builder::{PendingCall, build_body, compute_mir_loop_bbs};
+use super::builder::{
+    CachedBodyAnalysis, PendingCall, build_body, compute_body_analysis, compute_mir_loop_bbs,
+};
 use super::constraint::{Constraint, ConstraintSet};
 use super::context::{CallSite, Context, ContextPolicy, KCallSite};
 use super::interproc::FuncMap;
@@ -30,8 +33,13 @@ use super::loc::{
 use super::model::{CallNodes, ModelRegistry};
 use super::result::PointsToResult;
 use super::solver::SolverState;
-use super::typeutil::{LeafFieldCache, leaf_field_paths_cached};
+use super::typeutil::{LeafFieldCache, is_pure_scalar_ty, leaf_field_paths_cached};
 use crate::frontend::crate_scope::CrateExpansionPolicy;
+
+/// Maximum distinct non-empty k-CFA contexts materialized per function before
+/// collapsing additional call sites to `Context::empty()`, bounding worst-case
+/// context growth on large real-world crates under `k >= 2`.
+const MAX_CONTEXTS_PER_FUNC: usize = 32;
 
 /// Base object identity (context-collapsed for `Var`, k-CFA context-preserving
 /// for `Heap`, item-keyed for `Global`), independent of access-path suffix.
@@ -90,19 +98,20 @@ pub struct PointerAnalysis<'tcx> {
     /// bind cleanly.
     built_closures: Vec<(Instance<'tcx>, ContextId, u32)>,
     built_closures_seen: FxHashSet<(ContextId, u32)>,
+    /// Closure/coroutine `(ctx_id, func)` pairs whose environment param (`_1` / `_1.0`)
+    /// was already bound context-sensitively from a concrete call site in `bind_callee`.
+    /// Skipped in the context-insensitive Phase-2 `closure_envs` fallback so k-CFA
+    /// isolates distinct call sites (e.g. `async fn` called at multiple `.await`s).
+    call_bound_closures: FxHashSet<(ContextId, u32)>,
     bound_closure_heaps: FxHashSet<(ContextId, u32, LocId)>,
     bound_closure_paths: FxHashSet<(ContextId, u32, LocId, FieldPath)>,
     /// Monotonic counter for temporary loc ids used by interprocedural binding.
     temp_counter: u32,
     /// LocIds belonging to loop allocations or container-indexed elements.
     summary_nodes: FxHashSet<LocId>,
-    /// Reverse value-flow edges `src -> dst`: a value at `src` flows to `dst`
-    /// through `Copy` (moves/copies) or is stored into `dst` (a pointee of a
-    /// `Store` address). Ownership-insensitive: moves carry the value just like
-    /// copies, since the Petri net (not Rust move semantics) drives control
-    /// flow. Used by [`Self::stored_into`] to match a value (e.g. the result of
-    /// `Condvar::new()`) to the references that point at its heap slot.
-    value_flow_succ: FxHashMap<LocId, FxHashSet<LocId>>,
+    /// Reverse value-flow edges `src -> dst` built lazily on first `stored_into`
+    /// query (invalidated whenever new constraints are solved).
+    value_flow_succ: OnceCell<FxHashMap<LocId, FxHashSet<LocId>>>,
     /// Maps tagged fn-item globals and closure heaps (by `CiKey`) to their monomorphized `Instance`.
     fn_targets: FxHashMap<CiKey, Instance<'tcx>>,
     fn_obj_ids: FxHashMap<Instance<'tcx>, u64>,
@@ -110,8 +119,13 @@ pub struct PointerAnalysis<'tcx> {
     indirect_calls: Vec<(Instance<'tcx>, u32, ContextId, Context, PendingCall<'tcx>)>,
     /// Trait-object `InstanceKind::Virtual` call sites resolved via `unsize_sites`.
     virtual_calls: Vec<VirtualCallSite<'tcx>>,
-    /// `(src_value_loc, concrete_ty, dyn_ty)` tuples recorded at `PointerCoercion::Unsize` casts.
-    unsize_sites: Vec<(LocId, Ty<'tcx>, Ty<'tcx>)>,
+    /// `(src_value_loc, concrete_ty, dyn_ty, dst_field_offset)` tuples recorded at
+    /// `PointerCoercion::Unsize` casts.
+    unsize_sites: Vec<(LocId, Ty<'tcx>, Ty<'tcx>, FieldPath)>,
+    /// Incrementally maintained map from coerced object `CiKey` to `(concrete_ty, dyn_ty)`.
+    obj_concrete_tys: FxHashMap<CiKey, SmallVec<[(Ty<'tcx>, Ty<'tcx>); 2]>>,
+    /// Last synced `points_to(src_loc).len()` for each entry in `unsize_sites`.
+    synced_unsize_pts: Vec<usize>,
     /// Resolved concrete `impl` targets for virtual calls keyed by `(caller, bb)`.
     resolved_virtual_targets: FxHashMap<(Instance<'tcx>, u32), Vec<Instance<'tcx>>>,
     /// Indirect or virtual call sites `(caller_ctx_id, caller_func, bb)` that resolved >= 1 target.
@@ -121,6 +135,13 @@ pub struct PointerAnalysis<'tcx> {
     bound_indirect: FxHashSet<(ContextId, u32, u32, Instance<'tcx>)>,
     /// Per-function cached MIR loop basic blocks (reused across k-CFA contexts).
     loop_bbs_cache: FxHashMap<DefId, Rc<FxHashSet<u32>>>,
+    /// Per-instance cached intra-procedural `const_usize_locals` & `SsaPlan`
+    /// (reused across k-CFA contexts).
+    body_analysis_cache: FxHashMap<Instance<'tcx>, Rc<CachedBodyAnalysis>>,
+    /// Per-function distinct non-empty k-CFA contexts allocated so far (budget cap).
+    func_contexts: FxHashMap<u32, FxHashSet<Context>>,
+    /// Cached check for pure-scalar function signatures (no pointer inputs or outputs).
+    pure_scalar_fn_cache: FxHashMap<Instance<'tcx>, bool>,
     /// Per-type cached leaf field paths (reused across assignments/calls/contexts).
     leaf_cache: LeafFieldCache<'tcx>,
     /// Per-call-signature cached `ModelRegistry` match index.
@@ -172,21 +193,27 @@ impl<'tcx> PointerAnalysis<'tcx> {
             closure_env_paths: FxHashMap::default(),
             built_closures: Vec::new(),
             built_closures_seen: FxHashSet::default(),
+            call_bound_closures: FxHashSet::default(),
             bound_closure_heaps: FxHashSet::default(),
             bound_closure_paths: FxHashSet::default(),
             temp_counter: 1_000_000,
             summary_nodes: FxHashSet::default(),
-            value_flow_succ: FxHashMap::default(),
+            value_flow_succ: OnceCell::new(),
             fn_targets: FxHashMap::default(),
             fn_obj_ids: FxHashMap::default(),
             indirect_calls: Vec::new(),
             virtual_calls: Vec::new(),
             unsize_sites: Vec::new(),
+            obj_concrete_tys: FxHashMap::default(),
+            synced_unsize_pts: Vec::new(),
             resolved_virtual_targets: FxHashMap::default(),
             bound_any_at_site: FxHashSet::default(),
             virtual_fallback_applied: FxHashSet::default(),
             bound_indirect: FxHashSet::default(),
             loop_bbs_cache: FxHashMap::default(),
+            body_analysis_cache: FxHashMap::default(),
+            func_contexts: FxHashMap::default(),
+            pure_scalar_fn_cache: FxHashMap::default(),
             leaf_cache: FxHashMap::default(),
             model_cache: FxHashMap::default(),
             def_path_cache: FxHashMap::default(),
@@ -256,6 +283,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 .entry(inst.def_id())
                 .or_insert_with(|| Rc::new(compute_mir_loop_bbs(body)))
                 .clone();
+            let body_analysis = self
+                .body_analysis_cache
+                .entry(inst)
+                .or_insert_with(|| Rc::new(compute_body_analysis(self.tcx, body, inst)))
+                .clone();
             let pending = build_body(
                 self.tcx,
                 body,
@@ -265,6 +297,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &self.registry,
                 &self.expansion_policy,
                 &loop_bbs,
+                &body_analysis,
                 &mut self.arena,
                 &mut self.constraints,
                 &mut self.closure_envs,
@@ -286,10 +319,16 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
 
-        // Phase 2: bind every built closure's env param (`_1`) to any newly
-        // discovered environment heaps / captured paths across all passes.
+        // Phase 2: fallback binding for closures/coroutines that were NOT reached
+        // via a concrete call site with an environment argument (e.g. detached
+        // stragglers or zero-sized ZST callables). Call-bound closures/coroutines
+        // already received their exact call-site environment in `bind_callee`, so
+        // skipping them preserves k-CFA isolation across call sites.
         let closures_snapshot = self.built_closures.clone();
         for (inst, ctx_id, func) in closures_snapshot {
+            if self.call_bound_closures.contains(&(ctx_id, func)) {
+                continue;
+            }
             let Some(heaps) = self.closure_envs.get(&inst.def_id()).cloned() else {
                 continue;
             };
@@ -408,7 +447,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // so we resolve them in the caller's environment.
             let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
             let resolved =
-                crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs);
+                crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs)
+                    .map(|inst| Self::unwrap_callable_instance(self.tcx, inst));
             if let Some(callee) = resolved {
                 if matches!(callee.def, InstanceKind::Virtual(..))
                     && let Some(Some(recv_node)) = pc.args.first().copied()
@@ -445,10 +485,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         };
                         let callee_func = self.funcs.intern(callee);
                         let is_single = self.single_callsite_instances.contains(&callee);
-                        let callee_ctx = self.policy.extend_for_callee(
+                        let callee_ctx = self.select_callee_context(
+                            callee,
+                            callee_func,
                             caller_ctx.clone(),
                             site,
-                            callee_func,
                             is_single,
                         );
                         self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
@@ -459,15 +500,46 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     }
                 }
             }
+            // Wrapper virtual dispatch for type-erased boxed/pinned futures
+            // (`<Pin<Box<dyn Future>> as Future>::poll`, `<Box<dyn Future> as Future>::poll`,
+            // `<Pin<&mut dyn Future> as Future>::poll`): rustc resolves these to stdlib's
+            // blanket `impl<P: DerefMut<Target: Future>> Future for Pin<P>`, not
+            // `InstanceKind::Virtual`. Route them through `virtual_calls` using the
+            // peeled `dyn Future` type so concrete coroutine bodies are discovered.
+            if self.is_future_poll_def_id(def_id)
+                && pc.args.len() == 2
+                && let Some(Some(recv_node)) = pc.args.first().copied()
+                && let Some(self_ty) = substs.types().next()
+                && let Some((dyn_ty, extra_derefs)) = peel_future_self_to_dyn(self.tcx, self_ty)
+            {
+                let dyn_substs = self.tcx.mk_args_from_iter(
+                    std::iter::once(GenericArg::from(dyn_ty)).chain(substs.iter().skip(1)),
+                );
+                let mut vpc = pc;
+                vpc.future_extra_derefs = extra_derefs;
+                self.virtual_calls.push(VirtualCallSite {
+                    caller,
+                    caller_func,
+                    caller_ctx_id,
+                    caller_ctx: caller_ctx.clone(),
+                    trait_method_did: def_id,
+                    substs: dyn_substs,
+                    recv_node,
+                    pc: vpc,
+                });
+                return;
+            }
             if self.apply_external_future_model(def_id, &pc) {
                 return;
             }
         }
-        // Indirect, unresolved, intrinsic/shim, or no MIR: record if `callee_node` is present
-        // so `solve()` can bind resolved `fn_targets` iteratively, plus apply conservative fallback.
+        // Indirect (`fn` ptr / `dyn Fn` / closure) call: defer conservative
+        // `UnknownModel` fallback to `finalize_unresolved_virtual_fallbacks()`
+        // so resolved indirect targets are not polluted by `fresh_heap`/`fresh_ptr`.
         if pc.callee_node.is_some() {
             self.indirect_calls
-                .push((caller, caller_func, caller_ctx_id, caller_ctx.clone(), pc.clone()));
+                .push((caller, caller_func, caller_ctx_id, caller_ctx.clone(), pc));
+            return;
         }
         self.apply_unknown(pc);
     }
@@ -481,6 +553,74 @@ impl<'tcx> PointerAnalysis<'tcx> {
         matches!(inst.def, InstanceKind::Item(_)) && tcx.is_mir_available(inst.def_id())
     }
 
+    /// Whether `callee` has strictly pure-scalar parameter and return types
+    /// (no references, raw pointers, `usize`/`u64` provenance ints, ADTs,
+    /// closures, or coroutines), making k-CFA context cloning unnecessary.
+    fn is_pure_scalar_fn(&mut self, callee: Instance<'tcx>) -> bool {
+        if let Some(&cached) = self.pure_scalar_fn_cache.get(&callee) {
+            return cached;
+        }
+        let is_scalar = if self.tcx.is_closure_like(callee.def_id()) {
+            false
+        } else {
+            let body = self.tcx.instance_mir(callee.def);
+            let typing_env =
+                TypingEnv::post_analysis_no_rigid_aliases(self.tcx, callee.def_id());
+            (0..=body.arg_count).all(|i| {
+                let raw = body.local_decls[rustc_middle::mir::Local::from_usize(i)].ty;
+                let ty = crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, raw);
+                is_pure_scalar_ty(ty)
+            })
+        };
+        self.pure_scalar_fn_cache.insert(callee, is_scalar);
+        is_scalar
+    }
+
+    /// Selective k-CFA context derivation: skips context cloning for pure-scalar
+    /// signatures and caps distinct non-empty contexts per callee at
+    /// `MAX_CONTEXTS_PER_FUNC` to avoid exponential blowup on large crates.
+    fn select_callee_context(
+        &mut self,
+        callee: Instance<'tcx>,
+        callee_func: u32,
+        caller_ctx: Context,
+        site: CallSite,
+        is_single_callsite: bool,
+    ) -> Context {
+        if self.policy.depth() == 0 || self.is_pure_scalar_fn(callee) {
+            return Context::empty();
+        }
+        let cand = self
+            .policy
+            .extend_for_callee(caller_ctx, site, callee_func, is_single_callsite);
+        if cand.is_empty() {
+            return cand;
+        }
+        let entry = self.func_contexts.entry(callee_func).or_default();
+        if entry.contains(&cand) {
+            return cand;
+        }
+        if entry.len() < MAX_CONTEXTS_PER_FUNC {
+            entry.insert(cand.clone());
+            cand
+        } else {
+            Context::empty()
+        }
+    }
+
+    /// Unwrap `InstanceKind::Shim(ShimKind::ClosureOnce { closure, .. })`
+    /// (produced when a `Fn`/`FnMut` closure is invoked through `FnOnce::call_once`)
+    /// to its underlying `InstanceKind::Item(closure)` MIR body.
+    fn unwrap_callable_instance(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Instance<'tcx> {
+        if let InstanceKind::Shim(rustc_middle::ty::ShimKind::ClosureOnce { closure, .. }) =
+            inst.def
+            && tcx.is_mir_available(closure)
+        {
+            return Instance::new_raw(closure, inst.args);
+        }
+        inst
+    }
+
     fn bind_pending_callee(
         &mut self,
         callee: Instance<'tcx>,
@@ -489,15 +629,21 @@ impl<'tcx> PointerAnalysis<'tcx> {
         pc: &PendingCall<'tcx>,
     ) {
         if pc.is_fn_trait_call
-            && Self::is_closure(self.tcx, callee)
             && self
                 .expansion_policy
                 .allows_closure_or_fn_target(self.tcx, callee.def_id())
         {
             let mut unpacked: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
-            unpacked.push(pc.args.first().copied().flatten());
+            let is_clo = Self::is_closure(self.tcx, callee);
+            if is_clo {
+                unpacked.push(pc.args.first().copied().flatten());
+            }
             let tuple_arg = pc.args.get(1).copied().flatten();
-            let user_arity = arg_count.saturating_sub(1);
+            let user_arity = if is_clo {
+                arg_count.saturating_sub(1)
+            } else {
+                arg_count
+            };
             let empty = self.arena.empty_path();
             for j in 0..user_arity {
                 let elem_loc = tuple_arg.and_then(|tl| {
@@ -560,12 +706,143 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         dst: dst_f,
                         src: ret_f,
                     });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f,
+                            src: proj_addr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f,
+                            src: dst_f,
+                        });
+                    }
                 }
             }
         }
 
-        // params: callee._i ⊇ arg_i, plus field-wise expansion for aggregate params.
-        for i in 1..=arg_count {
+        // Closure/coroutine environment binding (`_1` / `_1.0`) directly from
+        // the call site's receiver `pc.args[0]`, preserving k-CFA call-site
+        // sensitivity instead of merging all construction-site `closure_envs`.
+        let mut start_param = 1usize;
+        if Self::is_closure(self.tcx, callee) && arg_count >= 1 {
+            start_param = 2;
+            if let Some(Some(arg0)) = pc.args.first().copied() {
+                self.call_bound_closures.insert((callee_ctx_id, callee_func));
+                if self.tcx.is_coroutine(callee.def_id()) {
+                    let state_ptr_path = self.arena.extend_path(empty, ProjElem::Field(0));
+                    let state_ptr =
+                        self.arena
+                            .var_ctx_id(callee_ctx_id, callee_func, 1, state_ptr_path);
+                    if pc.args.len() == 1 {
+                        // Coroutine passed by value (e.g. `tokio::spawn(async move { .. })`
+                        // or `Runtime::block_on(async { .. })`): `arg0` already points
+                        // directly to the coroutine state heap `H_coro`.
+                        self.constraints.add(Constraint::Copy {
+                            dst: state_ptr,
+                            src: arg0,
+                        });
+                    } else {
+                        // `Future::poll(self: Pin<&mut Self>, cx)`: peel the outer
+                        // `&mut Self` (1 Load) plus any boxed/pinned `dyn Future`
+                        // indirection layers (`pc.future_extra_derefs` Loads).
+                        let mut cur = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Copy { dst: cur, src: arg0 });
+                        if matches!(*self.arena.loc(arg0), AbstractLoc::Var { .. })
+                            && let Some(arg0_f0) = self.arena.project(arg0, state_ptr_path)
+                        {
+                            self.constraints.add(Constraint::Copy {
+                                dst: cur,
+                                src: arg0_f0,
+                            });
+                        }
+                        let total_loads = 1 + pc.future_extra_derefs as usize;
+                        for step in 0..total_loads {
+                            let dst = if step + 1 == total_loads {
+                                state_ptr
+                            } else {
+                                self.fresh_temp_loc()
+                            };
+                            self.constraints.add(Constraint::Load { dst, src: cur });
+                            cur = dst;
+                        }
+                    }
+                } else {
+                    // Regular closure (`Fn`/`FnMut`/`FnOnce`): `arg0` holds either
+                    // `H_clo` directly (`FnOnce` / `ClosureOnce` / `thread::spawn`)
+                    // or `&clo` -> `V_clo` -> `H_clo` (`Fn::call` / `FnMut::call_mut`
+                    // / `Box<dyn Fn>`). Both flow cleanly into `env_ptr`.
+                    let param1 = self
+                        .arena
+                        .var_ctx_id(callee_ctx_id, callee_func, 1, empty);
+                    let env_ptr = self.fresh_temp_loc();
+                    self.constraints.add(Constraint::Copy {
+                        dst: env_ptr,
+                        src: arg0,
+                    });
+                    self.constraints.add(Constraint::Load {
+                        dst: env_ptr,
+                        src: arg0,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: param1,
+                        src: env_ptr,
+                    });
+                    let param_ty = body.local_decls[rustc_middle::mir::Local::from_usize(1)].ty;
+                    let param_ty = crate::util::safe_instantiate_mir_ty(
+                        self.tcx,
+                        callee,
+                        typing_env,
+                        param_ty,
+                    );
+                    let paths = leaf_field_paths_cached(
+                        self.tcx,
+                        typing_env,
+                        param_ty,
+                        &mut self.arena,
+                        &self.expansion_policy,
+                        &mut self.leaf_cache,
+                    );
+                    let mut env_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
+                    for p in paths {
+                        let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                        let mut prefix = empty;
+                        for e in elems {
+                            prefix = self.arena.extend_path(prefix, e);
+                            if !env_prefixes.insert(prefix) {
+                                continue;
+                            }
+                            if let Some(pj) = self.arena.project(param1, prefix) {
+                                let temp = self.fresh_temp_loc();
+                                self.constraints.add(Constraint::Offset {
+                                    dst: temp,
+                                    src: env_ptr,
+                                    suffix: prefix,
+                                });
+                                self.constraints.add(Constraint::Load {
+                                    dst: pj,
+                                    src: temp,
+                                });
+                                if matches!(*self.arena.loc(arg0), AbstractLoc::Var { .. })
+                                    && let Some(arg_field) = self.arena.project(arg0, prefix)
+                                {
+                                    self.constraints.add(Constraint::Copy {
+                                        dst: pj,
+                                        src: arg_field,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // params: callee._i ⊇ arg_i, plus prefix-inclusive field-wise expansion
+        // for aggregate params (including non-empty-path args unpacked from `Fn*`
+        // call tuples and intermediate wrapper fields such as `Holder.lock`).
+        for i in start_param..=arg_count {
             let Some(Some(arg)) = pc.args.get(i - 1).copied() else {
                 continue;
             };
@@ -575,14 +852,6 @@ impl<'tcx> PointerAnalysis<'tcx> {
             self.constraints
                 .add(Constraint::Copy { dst: param, src: arg });
 
-            // Field expansion: for each leaf field path p of the param's type,
-            // `param·p ⊇ value-at(arg·p)`. We must project the arg's *pointees*
-            // by p and then read the value there (Offset then Load); a plain
-            // `Copy` from `arg·p` only reads the arg's own (usually empty) field
-            // slot and silently drops by-value aggregate params (e.g. a
-            // `SharedPtr(*mut i32)` passed by value into `as_ptr`). For a
-            // reference-to-local arg the two readings coincide, so this stays
-            // sound for the shared-struct-field patterns too.
             let param_ty = body.local_decls[rustc_middle::mir::Local::from_usize(i)].ty;
             let param_ty =
                 crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, param_ty);
@@ -594,35 +863,33 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &self.expansion_policy,
                 &mut self.leaf_cache,
             );
+            let mut param_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
             for p in paths {
-                if self.arena.path(p).is_empty() {
-                    continue;
-                }
-                if let Some(pj) = self.arena.project(param, p) {
-                    // Pointer/ref arg: the struct is the arg's pointee, so
-                    // project the pointees by p and read the value there.
-                    let temp = self.fresh_temp_loc();
-                    self.constraints.add(Constraint::Offset {
-                        dst: temp,
-                        src: arg,
-                        suffix: p,
-                    });
-                    self.constraints.add(Constraint::Load {
-                        dst: pj,
-                        src: temp,
-                    });
-                    // By-value aggregate arg: the struct *is* the arg value, so
-                    // its fields live in the arg's own field slots (`arg·p`).
-                    // Copy those directly (a no-op when the arg is a reference).
-                    if let AbstractLoc::Var {
-                        ctx: actx,
-                        func: afunc,
-                        base: abase,
-                        path: apath,
-                    } = *self.arena.loc(arg)
-                    {
-                        if self.arena.path(apath).is_empty() {
-                            let arg_field = self.arena.var_ctx_id(actx, afunc, abase, p);
+                let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                let mut prefix = empty;
+                for e in elems {
+                    prefix = self.arena.extend_path(prefix, e);
+                    if !param_prefixes.insert(prefix) {
+                        continue;
+                    }
+                    if let Some(pj) = self.arena.project(param, prefix) {
+                        // Pointer/ref arg: project pointees by `prefix` and load.
+                        let temp = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: temp,
+                            src: arg,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load {
+                            dst: pj,
+                            src: temp,
+                        });
+                        // By-value aggregate arg (both empty-path locals and
+                        // non-empty-path tuple elements `tuple.j`): copy
+                        // `arg·prefix` directly into `param·prefix`.
+                        if matches!(*self.arena.loc(arg), AbstractLoc::Var { .. })
+                            && let Some(arg_field) = self.arena.project(arg, prefix)
+                        {
                             self.constraints.add(Constraint::Copy {
                                 dst: pj,
                                 src: arg_field,
@@ -632,6 +899,16 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 }
             }
         }
+    }
+
+    fn is_future_poll_def_id(&self, def_id: DefId) -> bool {
+        if self.tcx.trait_of_assoc(def_id).is_none() {
+            return false;
+        }
+        let path = self.tcx.def_path_str(def_id);
+        path == "core::future::future::Future::poll"
+            || path == "std::future::Future::poll"
+            || (path.starts_with("core::future::") && path.ends_with("::poll"))
     }
 
     fn apply_external_future_model(&mut self, def_id: DefId, pc: &PendingCall<'tcx>) -> bool {
@@ -663,6 +940,52 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 });
                 let empty = self.arena.empty_path();
                 let f0 = self.arena.extend_path(empty, ProjElem::Field(0));
+                let f0_0 = self.arena.extend_path(f0, ProjElem::Field(0));
+                let idx = self.arena.extend_path(empty, ProjElem::Index);
+
+                // `Load(arg0)` peels `Pin<&mut Fut>` -> `{ V_fut }` / `{ H_join }` / `{ H_chan[*] }`;
+                // a second `Load` reads the inner payload stored by `SpawnHandleModel`
+                // (`JoinHandle::await` -> `Poll::Ready(Ok(T))`) or `ChannelRecvAsyncModel`
+                // (`mpsc::Receiver::recv().await` -> `Poll::Ready(Some(T))`).
+                // `Offset(Load(arg0), [Index])` + `Load` reads `H_oneshot[*]` for
+                // `oneshot::Receiver::await` (`Poll::Ready(Ok(T))`).
+                let fut_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: fut_val,
+                    src: arg0,
+                });
+                let fut_inner = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: fut_inner,
+                    src: fut_val,
+                });
+                let chan_slot = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Offset {
+                    dst: chan_slot,
+                    src: fut_val,
+                    suffix: idx,
+                });
+                let chan_slot_inner = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Offset {
+                    dst: chan_slot_inner,
+                    src: fut_inner,
+                    suffix: idx,
+                });
+                let chan_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: chan_val,
+                    src: chan_slot,
+                });
+                self.constraints.add(Constraint::Load {
+                    dst: chan_val,
+                    src: chan_slot_inner,
+                });
+                let payload_val = self.fresh_temp_loc();
+                self.constraints.add(Constraint::Load {
+                    dst: payload_val,
+                    src: fut_inner,
+                });
+
                 if let Some(dest_f0) = self.arena.project(pc.dest, f0) {
                     self.constraints.add(Constraint::Copy {
                         dst: dest_f0,
@@ -672,6 +995,48 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         dst: dest_f0,
                         src: arg0,
                     });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0,
+                        src: fut_inner,
+                    });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f0 = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f0,
+                            src: proj_addr,
+                            suffix: f0,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0,
+                            src: dest_f0,
+                        });
+                    }
+                }
+                if let Some(dest_f0_0) = self.arena.project(pc.dest, f0_0) {
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: fut_inner,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: payload_val,
+                    });
+                    self.constraints.add(Constraint::Copy {
+                        dst: dest_f0_0,
+                        src: chan_val,
+                    });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f0_0 = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f0_0,
+                            src: proj_addr,
+                            suffix: f0_0,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0_0,
+                            src: dest_f0_0,
+                        });
+                    }
                 }
             }
             return true;
@@ -688,10 +1053,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let nodes = CallNodes {
             dest: pc.dest,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: pc.args,
             mut_ref_args: pc.mut_ref_args,
             fresh_heap: pc.fresh_heap,
@@ -705,28 +1072,28 @@ impl<'tcx> PointerAnalysis<'tcx> {
         self.solver.add_constraints(new_cs, self.arena.loc_count());
         self.synced_constraints = self.constraints.len();
         self.solver.solve(&mut self.arena);
+        self.value_flow_succ.take();
     }
 
-    /// Solve the accumulated constraints and return a query facade.
-    ///
-    /// Resolves indirect (`fn` ptr / closure) and virtual (`&dyn Trait` / `Box<dyn Trait>`)
-    /// call targets iteratively up to fixed point using the persistent incremental
-    /// [`SolverState`]. Callers running an outer CallGraph+PTA expansion loop should
-    /// invoke [`Self::finalize_unresolved_virtual_fallbacks`] once expansion converges
-    /// so unresolved virtual sites receive sound `UnknownModel` fallback without
-    /// prematurely polluting later expansion rounds.
-    pub fn solve(&mut self) -> PointsToResult {
+    /// Solve the accumulated constraints in place up to indirect/virtual-call
+    /// fixed point without cloning the solved [`PointsTo`] tables.
+    pub fn solve_in_place(&mut self) {
         self.solve_incremental();
 
+        let mut converged = false;
         for _round in 0..16 {
             let mut new_targets: VecDeque<(Instance<'tcx>, Context)> = VecDeque::new();
             let mut any_bound = false;
-            let indirect = self.indirect_calls.clone();
-            for (_caller, caller_func, caller_ctx_id, caller_ctx, pc) in indirect {
-                let Some(cnode) = pc.callee_node else {
-                    continue;
+            let num_indirect = self.indirect_calls.len();
+            for idx in 0..num_indirect {
+                let (caller_func, caller_ctx_id, cnode, bb) = {
+                    let (_, cf, ccid, _, ref pc) = self.indirect_calls[idx];
+                    let Some(cnode) = pc.callee_node else {
+                        continue;
+                    };
+                    (cf, ccid, cnode, pc.bb)
                 };
-                let mut resolved_insts: Vec<Instance<'tcx>> = Vec::new();
+                let mut resolved_insts: SmallVec<[Instance<'tcx>; 4]> = SmallVec::new();
                 for pt in self.solver.points_to(cnode).iter() {
                     if let Some(&inst) = self.fn_targets.get(&self.arena.ci_key(pt)) {
                         resolved_insts.push(inst);
@@ -737,6 +1104,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         }
                     }
                 }
+                if resolved_insts.is_empty() {
+                    continue;
+                }
+                let mut pending_callees: SmallVec<[Instance<'tcx>; 4]> = SmallVec::new();
                 for callee in resolved_insts {
                     if !self
                         .expansion_policy
@@ -746,14 +1117,22 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     {
                         continue;
                     }
-                    self.bound_any_at_site
-                        .insert((caller_ctx_id, caller_func, pc.bb));
-                    if !self
+                    self.bound_any_at_site.insert((caller_ctx_id, caller_func, bb));
+                    if self
                         .bound_indirect
-                        .insert((caller_ctx_id, caller_func, pc.bb, callee))
+                        .insert((caller_ctx_id, caller_func, bb, callee))
                     {
-                        continue;
+                        pending_callees.push(callee);
                     }
+                }
+                if pending_callees.is_empty() {
+                    continue;
+                }
+                let (caller_ctx, pc) = {
+                    let (_, _, _, ref cctx, ref pc) = self.indirect_calls[idx];
+                    (cctx.clone(), pc.clone())
+                };
+                for callee in pending_callees {
                     let body = self.tcx.instance_mir(callee.def);
                     if body.source.promoted.is_some() {
                         continue;
@@ -763,13 +1142,12 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         bb: pc.bb,
                     };
                     let callee_func = self.funcs.intern(callee);
-                    // Do not tunnel single-callsite context at indirect calls: a target
-                    // invoked indirectly may have multiple dynamic call sites not yet
-                    // present as direct CallGraph edges.
-                    let callee_ctx = self.policy.extend_for_callee(
+                    // Do not tunnel single-callsite context at indirect calls.
+                    let callee_ctx = self.select_callee_context(
+                        callee,
+                        callee_func,
                         caller_ctx.clone(),
                         site,
-                        callee_func,
                         false,
                     );
                     self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
@@ -780,38 +1158,75 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 }
             }
 
-            // Virtual dispatch (`&dyn Trait`, `Box<dyn Trait>`, `Arc<dyn Trait>`, etc.):
-            // map `Unsize`-coerced pointee objects to `(concrete_ty, dyn_ty)` pairs,
-            // filter strictly by trait/supertrait compatibility (preventing ill-typed
-            // codegen selection ICEs and cross-trait false dispatch), and resolve
-            // concrete trait `impl` instances.
+            // Virtual dispatch (`&dyn Trait`, `Box<dyn Trait>`, `Arc<dyn Trait>`,
+            // `Pin<Box<dyn Future>>`, custom DSTs): incrementally update
+            // `obj_concrete_tys` only for `unsize_sites` whose pointee set grew.
             if !self.virtual_calls.is_empty() && !self.unsize_sites.is_empty() {
-                let mut obj_concrete_tys: FxHashMap<CiKey, SmallVec<[(Ty<'tcx>, Ty<'tcx>); 2]>> =
-                    FxHashMap::default();
-                for &(src_loc, concrete_ty, dyn_ty) in &self.unsize_sites {
-                    for pt in self.solver.points_to(src_loc).iter() {
+                if self.synced_unsize_pts.len() < self.unsize_sites.len() {
+                    self.synced_unsize_pts.resize(self.unsize_sites.len(), 0);
+                }
+                for ui in 0..self.unsize_sites.len() {
+                    let (src_loc, concrete_ty, dyn_ty, offset) = self.unsize_sites[ui];
+                    let cur_len = self.solver.points_to(src_loc).len();
+                    if cur_len == self.synced_unsize_pts[ui] {
+                        continue;
+                    }
+                    self.synced_unsize_pts[ui] = cur_len;
+                    let has_offset = !self.arena.path(offset).is_empty();
+                    let pts_vec: SmallVec<[LocId; 4]> =
+                        self.solver.points_to(src_loc).iter().collect();
+                    for pt in pts_vec {
                         let ck = self.arena.ci_key(pt);
-                        let entry = obj_concrete_tys.entry(ck).or_default();
+                        let entry = self.obj_concrete_tys.entry(ck).or_default();
                         if !entry.contains(&(concrete_ty, dyn_ty)) {
                             entry.push((concrete_ty, dyn_ty));
+                        }
+                        if has_offset && let Some(sub) = self.arena.project(pt, offset) {
+                            let sub_ck = self.arena.ci_key(sub);
+                            let sub_entry = self.obj_concrete_tys.entry(sub_ck).or_default();
+                            if !sub_entry.contains(&(concrete_ty, dyn_ty)) {
+                                sub_entry.push((concrete_ty, dyn_ty));
+                            }
                         }
                     }
                 }
 
-                let vcalls = self.virtual_calls.clone();
-                for vc in vcalls {
-                    let Some(call_trait_did) = self.tcx.trait_of_assoc(vc.trait_method_did) else {
+                let num_virtual = self.virtual_calls.len();
+                for vi in 0..num_virtual {
+                    let (
+                        caller,
+                        caller_func,
+                        caller_ctx_id,
+                        trait_method_did,
+                        substs,
+                        recv_node,
+                        extra_derefs,
+                        bb,
+                    ) = {
+                        let vc = &self.virtual_calls[vi];
+                        (
+                            vc.caller,
+                            vc.caller_func,
+                            vc.caller_ctx_id,
+                            vc.trait_method_did,
+                            vc.substs,
+                            vc.recv_node,
+                            vc.pc.future_extra_derefs,
+                            vc.pc.bb,
+                        )
+                    };
+                    let Some(call_trait_did) = self.tcx.trait_of_assoc(trait_method_did) else {
                         continue;
                     };
                     let mut candidate_tys: SmallVec<[Ty<'tcx>; 4]> = SmallVec::new();
                     let mut consider_obj = |ck: CiKey| {
-                        if let Some(pairs) = obj_concrete_tys.get(&ck) {
+                        if let Some(pairs) = self.obj_concrete_tys.get(&ck) {
                             for &(concrete_ty, dyn_ty) in pairs {
                                 if dyn_ty_compatible_with_trait(
                                     self.tcx,
                                     dyn_ty,
                                     call_trait_did,
-                                    vc.substs,
+                                    substs,
                                 ) && !candidate_tys.contains(&concrete_ty)
                                 {
                                     candidate_tys.push(concrete_ty);
@@ -819,28 +1234,48 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             }
                         }
                     };
-                    for pt in self.solver.points_to(vc.recv_node).iter() {
+                    let max_hops = 2usize.max(1 + extra_derefs as usize);
+                    let mut frontier: SmallVec<[LocId; 8]> = SmallVec::new();
+                    let mut visited_hops: FxHashSet<LocId> = FxHashSet::default();
+                    for pt in self.solver.points_to(recv_node).iter() {
                         consider_obj(self.arena.ci_key(pt));
-                        for pt2 in self.solver.points_to(pt).iter() {
-                            consider_obj(self.arena.ci_key(pt2));
+                        if max_hops > 1 && visited_hops.insert(pt) {
+                            frontier.push(pt);
                         }
                     }
-                    if candidate_tys.is_empty() || vc.substs.is_empty() {
+                    for _hop in 1..max_hops {
+                        if frontier.is_empty() {
+                            break;
+                        }
+                        let mut next_frontier: SmallVec<[LocId; 8]> = SmallVec::new();
+                        for cur in frontier {
+                            for pt in self.solver.points_to(cur).iter() {
+                                consider_obj(self.arena.ci_key(pt));
+                                if visited_hops.insert(pt) {
+                                    next_frontier.push(pt);
+                                }
+                            }
+                        }
+                        frontier = next_frontier;
+                    }
+                    if candidate_tys.is_empty() || substs.is_empty() {
                         continue;
                     }
                     let typing_env =
-                        TypingEnv::post_analysis_no_rigid_aliases(self.tcx, vc.caller.def_id());
+                        TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
+                    let mut pending_callees: SmallVec<[Instance<'tcx>; 4]> = SmallVec::new();
                     for concrete_ty in candidate_tys {
                         let concrete_args = self.tcx.mk_args_from_iter(
                             std::iter::once(GenericArg::from(concrete_ty))
-                                .chain(vc.substs.iter().skip(1)),
+                                .chain(substs.iter().skip(1)),
                         );
                         let Some(callee) = crate::util::safe_resolve_instance(
                             self.tcx,
                             typing_env,
-                            vc.trait_method_did,
+                            trait_method_did,
                             concrete_args,
-                        ) else {
+                        )
+                        .map(|inst| Self::unwrap_callable_instance(self.tcx, inst)) else {
                             continue;
                         };
                         if !self
@@ -853,38 +1288,46 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         }
                         let r_entry = self
                             .resolved_virtual_targets
-                            .entry((vc.caller, vc.pc.bb))
+                            .entry((caller, bb))
                             .or_default();
                         if !r_entry.contains(&callee) {
                             r_entry.push(callee);
                         }
                         self.bound_any_at_site
-                            .insert((vc.caller_ctx_id, vc.caller_func, vc.pc.bb));
-                        if !self.bound_indirect.insert((
-                            vc.caller_ctx_id,
-                            vc.caller_func,
-                            vc.pc.bb,
-                            callee,
-                        )) {
-                            continue;
+                            .insert((caller_ctx_id, caller_func, bb));
+                        if self
+                            .bound_indirect
+                            .insert((caller_ctx_id, caller_func, bb, callee))
+                        {
+                            pending_callees.push(callee);
                         }
+                    }
+                    if pending_callees.is_empty() {
+                        continue;
+                    }
+                    let (caller_ctx, pc) = {
+                        let vc = &self.virtual_calls[vi];
+                        (vc.caller_ctx.clone(), vc.pc.clone())
+                    };
+                    for callee in pending_callees {
                         let body = self.tcx.instance_mir(callee.def);
                         if body.source.promoted.is_some() {
                             continue;
                         }
                         let site = CallSite {
-                            func: vc.caller_func,
-                            bb: vc.pc.bb,
+                            func: caller_func,
+                            bb: pc.bb,
                         };
                         let callee_func = self.funcs.intern(callee);
                         // Do not tunnel single-callsite context at virtual dispatch sites.
-                        let callee_ctx = self.policy.extend_for_callee(
-                            vc.caller_ctx.clone(),
-                            site,
+                        let callee_ctx = self.select_callee_context(
+                            callee,
                             callee_func,
+                            caller_ctx.clone(),
+                            site,
                             false,
                         );
-                        self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &vc.pc);
+                        self.bind_pending_callee(callee, callee_ctx.clone(), body.arg_count, &pc);
                         any_bound = true;
                         if !self.built.contains(&(callee, callee_ctx.clone())) {
                             new_targets.push_back((callee, callee_ctx));
@@ -894,6 +1337,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
 
             if !any_bound && new_targets.is_empty() {
+                converged = true;
                 break;
             }
             if !new_targets.is_empty() {
@@ -901,38 +1345,71 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
             self.solve_incremental();
         }
-
-        let pts = self.solver.snapshot();
-        self.rebuild_value_flow_succ(&pts);
-        PointsToResult::new(pts)
+        if !converged {
+            log::warn!(
+                "PTA indirect/virtual call fixed-point loop reached 16-round cap without converging"
+            );
+        }
     }
 
-    /// Apply conservative `UnknownModel` fallback to any virtual call site that
-    /// still has zero resolved targets after all CallGraph+PTA expansion rounds
-    /// have converged. Returns `Some(updated_result)` if any fallback constraints
-    /// were added.
-    pub fn finalize_unresolved_virtual_fallbacks(&mut self) -> Option<PointsToResult> {
+    /// Snapshot the live incremental solver state into an immutable [`PointsToResult`].
+    pub fn snapshot_result(&mut self) -> PointsToResult {
+        PointsToResult::new(self.solver.snapshot())
+    }
+
+    /// Solve the accumulated constraints and return an immutable [`PointsToResult`].
+    ///
+    /// Resolves indirect (`fn` ptr / closure) and virtual (`&dyn Trait` / `Box<dyn Trait>` /
+    /// `Pin<Box<dyn Future>>`) call targets iteratively up to fixed point using the
+    /// persistent incremental [`SolverState`]. Callers running an outer CallGraph+PTA
+    /// expansion loop should invoke [`Self::finalize_unresolved_virtual_fallbacks`]
+    /// (or [`Self::finalize_unresolved_virtual_fallbacks_in_place`]) once expansion
+    /// converges.
+    pub fn solve(&mut self) -> PointsToResult {
+        self.solve_in_place();
+        self.snapshot_result()
+    }
+
+    /// Apply conservative fallback (`apply_external_future_model` or `UnknownModel`)
+    /// in place to any virtual or indirect call site that still has zero resolved
+    /// targets after all CallGraph+PTA expansion rounds have converged.
+    /// Returns `true` if any fallback constraints were added.
+    pub fn finalize_unresolved_virtual_fallbacks_in_place(&mut self) -> bool {
         let mut added = false;
         let vcalls_final = self.virtual_calls.clone();
         for vc in vcalls_final {
             let key = (vc.caller_ctx_id, vc.caller_func, vc.pc.bb);
             if !self.bound_any_at_site.contains(&key) && self.virtual_fallback_applied.insert(key) {
-                self.apply_unknown(vc.pc);
+                if !self.apply_external_future_model(vc.trait_method_did, &vc.pc) {
+                    self.apply_unknown(vc.pc);
+                }
                 added = true;
             }
         }
-        if !added {
-            return None;
+        let icalls_final = self.indirect_calls.clone();
+        for (_caller, caller_func, caller_ctx_id, _caller_ctx, pc) in icalls_final {
+            let key = (caller_ctx_id, caller_func, pc.bb);
+            if !self.bound_any_at_site.contains(&key) && self.virtual_fallback_applied.insert(key) {
+                self.apply_unknown(pc);
+                added = true;
+            }
         }
-        self.solve_incremental();
-        let pts = self.solver.snapshot();
-        self.rebuild_value_flow_succ(&pts);
-        Some(PointsToResult::new(pts))
+        if added {
+            self.solve_incremental();
+        }
+        added
     }
 
-    fn rebuild_value_flow_succ(&mut self, pts: &super::solver::PointsTo) {
-        // Build the reverse value-flow graph once from the constraints and the
-        // solved relation:
+    /// Apply conservative fallback to any unresolved virtual/indirect call site
+    /// and return `Some(updated_result)` if any fallback constraints were added.
+    pub fn finalize_unresolved_virtual_fallbacks(&mut self) -> Option<PointsToResult> {
+        self.finalize_unresolved_virtual_fallbacks_in_place()
+            .then(|| self.snapshot_result())
+    }
+
+    fn build_value_flow_succ(&self) -> FxHashMap<LocId, FxHashSet<LocId>> {
+        // Build the reverse value-flow graph lazily from the constraints and the
+        // live solved relation:
         // - `Copy { dst, src }` carries the value at `src` to `dst` (a move is
         //   treated like a copy — the Petri net, not move semantics, drives
         //   control flow, so a moved value keeps flowing).
@@ -945,14 +1422,14 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     value_flow_succ.entry(src).or_default().insert(dst);
                 }
                 Constraint::Store { dst, src } => {
-                    for storage in pts.points_to(dst).iter() {
+                    for storage in self.solver.points_to(dst).iter() {
                         value_flow_succ.entry(src).or_default().insert(storage);
                     }
                 }
                 _ => {}
             }
         }
-        self.value_flow_succ = value_flow_succ;
+        value_flow_succ
     }
 
     /// Existing `func` id for an instance, or `None` if it was never built.
@@ -968,6 +1445,35 @@ impl<'tcx> PointerAnalysis<'tcx> {
             return SmallVec::new();
         };
         SmallVec::from_slice(self.arena.var_empty_locs(func, local))
+    }
+
+    /// Zero-copy indirect callee resolution directly against the live solver state.
+    pub fn resolve_indirect_callees_live(
+        &self,
+        caller: Instance<'tcx>,
+        local: u32,
+    ) -> Vec<Instance<'tcx>> {
+        let mut out: Vec<Instance<'tcx>> = Vec::new();
+        let mut seen: FxHashSet<Instance<'tcx>> = FxHashSet::default();
+        for node in self.var_nodes(caller, local) {
+            for pt in self.solver.points_to(node).iter() {
+                let ck1 = self.arena.ci_key(pt);
+                if let Some(&inst) = self.fn_targets.get(&ck1)
+                    && seen.insert(inst)
+                {
+                    out.push(inst);
+                }
+                for pt2 in self.solver.points_to(pt).iter() {
+                    let ck2 = self.arena.ci_key(pt2);
+                    if let Some(&inst) = self.fn_targets.get(&ck2)
+                        && seen.insert(inst)
+                    {
+                        out.push(inst);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn resolve_indirect_callees(
@@ -1175,7 +1681,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let apply_chunk = |frontier: &[Node],
                            chunk: &[ProjElem],
                            allow_virtual: bool,
-                           chunk_truncated: bool|
+                           _chunk_truncated: bool|
          -> (Vec<Node>, Vec<Node>) {
             let mut out_primary: Vec<Node> = Vec::new();
             let mut seen_primary: FxHashSet<Node> = FxHashSet::default();
@@ -1189,13 +1695,18 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     }
                     continue;
                 }
-                // Match `LocArena::project`: overflow returns the base unprojected.
-                if chunk_truncated || node_depth(start) + chunk.len() > FIELD_DEPTH_CAP {
+                // Match `LocArena::project`: associatively truncate at `FIELD_DEPTH_CAP`
+                // rather than discarding the entire chunk.
+                let take_len = FIELD_DEPTH_CAP
+                    .saturating_sub(node_depth(start))
+                    .min(chunk.len());
+                if take_len == 0 {
                     if seen_primary.insert(start.clone()) {
                         out_primary.push(start.clone());
                     }
                     continue;
                 }
+                let eff_chunk = &chunk[..take_len];
 
                 let init = match start {
                     Node::Real(loc) => SubNode::Real(*loc),
@@ -1204,7 +1715,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 let mut sub_primary: Vec<SubNode> = vec![init];
                 let mut sub_wild: Vec<SubNode> = Vec::new();
 
-                for &elem in chunk {
+                for &elem in eff_chunk {
                     let mut next_primary: Vec<SubNode> = Vec::new();
                     let mut seen_sp: FxHashSet<SubNode> = FxHashSet::default();
                     let mut next_wild: Vec<SubNode> = Vec::new();
@@ -1621,15 +2132,18 @@ impl<'tcx> PointerAnalysis<'tcx> {
     }
 
     /// Locations a value at `start` (transitively, through copies/moves) is
-    /// stored into, collapsed to context-insensitive keys. Backed by
-    /// [`Self::value_flow_succ`]; ownership-insensitive (moves == copies).
+    /// stored into, collapsed to context-insensitive keys. Backed by lazily
+    /// constructed [`Self::value_flow_succ`]; ownership-insensitive (moves == copies).
     fn stored_into(&self, start: LocId) -> FxHashSet<CiKey> {
+        let succ_map = self
+            .value_flow_succ
+            .get_or_init(|| self.build_value_flow_succ());
         let mut keys = FxHashSet::default();
         let mut visited = FxHashSet::default();
         let mut stack = vec![start];
         visited.insert(start);
         while let Some(n) = stack.pop() {
-            if let Some(succs) = self.value_flow_succ.get(&n) {
+            if let Some(succs) = succ_map.get(&n) {
                 for &s in succs {
                     if visited.insert(s) {
                         keys.insert(self.arena.ci_key(s));
@@ -1664,17 +2178,28 @@ impl<'tcx> PointerAnalysis<'tcx> {
         &self.constraints
     }
 
+    /// Render the live solved points-to relation directly from the incremental
+    /// solver without snapshotting/cloning `Vec<PtsSet>`.
+    pub fn format_report_live(&self) -> String {
+        let entries: Vec<(LocId, &super::solver::PtsSet)> =
+            self.solver.iter_non_empty().collect();
+        self.format_report_entries(&entries)
+    }
+
     /// Render the solved points-to relation as a deterministic, human-readable
     /// report. Used for differential comparison against the legacy engine.
     pub fn format_report(&self, result: &PointsToResult) -> String {
         let entries: Vec<(LocId, &super::solver::PtsSet)> =
             result.raw().iter_non_empty().collect();
+        self.format_report_entries(&entries)
+    }
 
+    fn format_report_entries(&self, entries: &[(LocId, &super::solver::PtsSet)]) -> String {
         let mut out = String::from("=== PTA Points-To Report (new engine) ===\n");
         out.push_str(&format!("total-locs: {}\n", self.arena.loc_count()));
         out.push_str(&format!("total-constraints: {}\n", self.constraints.len()));
         out.push_str(&format!("nodes-with-pointees: {}\n", entries.len()));
-        for (node, pointees) in &entries {
+        for (node, pointees) in entries {
             let lhs = self.fmt_loc(*node);
             let rhs: Vec<String> = pointees.iter().map(|p| self.fmt_loc(p)).collect();
             out.push_str(&format!("  {} -> {{ {} }}\n", lhs, rhs.join(", ")));
@@ -1743,6 +2268,42 @@ impl<'tcx> PointerAnalysis<'tcx> {
         }
         s
     }
+}
+
+/// Peel wrapper layers around a `Future::poll` receiver `Self` type to check
+/// whether it wraps a type-erased `dyn Future` (e.g. `Pin<Box<dyn Future>>`,
+/// `Box<dyn Future>`, `Pin<&mut dyn Future>`, `&mut dyn Future`).
+///
+/// Returns `(erased_dyn_ty, extra_derefs)` where `extra_derefs` counts pointer/box
+/// indirections inside `Self` (excluding zero-deref `Pin` wrappers).
+fn peel_future_self_to_dyn<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Option<(Ty<'tcx>, u8)> {
+    let mut extra_derefs = 0u8;
+    for _ in 0..8 {
+        match *ty.kind() {
+            rustc_middle::ty::TyKind::Dynamic(..) => {
+                return Some((tcx.erase_and_anonymize_regions(ty), extra_derefs));
+            }
+            rustc_middle::ty::TyKind::Ref(_, inner, _)
+            | rustc_middle::ty::TyKind::RawPtr(inner, _) => {
+                extra_derefs = extra_derefs.saturating_add(1);
+                ty = inner;
+            }
+            rustc_middle::ty::TyKind::Adt(adt, args) => {
+                let p = tcx.def_path_str(adt.did());
+                let inner = args.types().next()?;
+                if p == "core::pin::Pin" || p == "std::pin::Pin" {
+                    ty = inner;
+                } else if p == "alloc::boxed::Box" || p == "std::boxed::Box" {
+                    extra_derefs = extra_derefs.saturating_add(1);
+                    ty = inner;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Checks whether a coerced trait-object type (`dyn Principal`) is compatible

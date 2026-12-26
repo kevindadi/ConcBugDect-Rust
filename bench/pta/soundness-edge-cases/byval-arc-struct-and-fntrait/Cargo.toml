@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-byval-arc-struct-and-fntrait"
+version = "0.1.0"
+edition = "2021"

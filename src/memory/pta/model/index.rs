@@ -9,8 +9,18 @@
 //!   marking the destination as a summary node.
 
 use super::{CallModel, CallNodes, CallSig};
-use crate::memory::ownership;
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
+
+#[inline]
+fn is_index_trait_path(path: &str) -> bool {
+    matches!(
+        path,
+        "core::ops::index::Index::index"
+            | "std::ops::Index::index"
+            | "core::ops::index::IndexMut::index_mut"
+            | "std::ops::IndexMut::index_mut"
+    )
+}
 
 fn is_range_index_path(path: &str) -> bool {
     matches!(
@@ -48,7 +58,7 @@ pub struct RangeIndexModel;
 
 impl CallModel for RangeIndexModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 2 && ownership::is_index(sig.def_id, sig.tcx) && is_range_index_call(sig)
+        sig.n_args == 2 && is_index_trait_path(sig.path) && is_range_index_call(sig)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -75,7 +85,7 @@ pub struct IndexModel;
 
 impl CallModel for IndexModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 2 && ownership::is_index(sig.def_id, sig.tcx) && !is_range_index_call(sig)
+        sig.n_args == 2 && is_index_trait_path(sig.path) && !is_range_index_call(sig)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -113,10 +123,12 @@ mod tests {
         let nodes = CallNodes {
             dest: 5,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: Some(11),
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: smallvec![Some(2u32), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap: 9,
@@ -138,10 +150,12 @@ mod tests {
         let nodes = CallNodes {
             dest: 5,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: Some(11),
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: smallvec![Some(2u32), None],
             mut_ref_args: smallvec![false, false],
             fresh_heap: 9,

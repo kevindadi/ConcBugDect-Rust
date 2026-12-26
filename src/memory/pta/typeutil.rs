@@ -151,9 +151,64 @@ fn count_type_leaves<'tcx>(
             }
             if has_fields { total } else { 1 }
         }
+        TyKind::Adt(def, args) if def.is_union() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                return 1;
+            }
+            let mut total = 1usize;
+            for f in &def.non_enum_variant().fields {
+                let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    fty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
         TyKind::Closure(_, args) => {
             let mut total = 1usize;
             for uty in args.as_closure().upvar_tys() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    uty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::Coroutine(_, args) => {
+            let mut total = 1usize;
+            for uty in args.as_coroutine().upvar_tys() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    uty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::CoroutineClosure(_, args) => {
+            let mut total = 1usize;
+            for uty in args.as_coroutine_closure().upvar_tys() {
                 total = total.saturating_add(count_type_leaves(
                     tcx,
                     env,
@@ -271,7 +326,7 @@ pub fn leaf_field_paths_cached<'tcx>(
 /// are deliberately excluded so `struct SendPtr(usize)` keeps its pointer flow)
 /// or synchronization identities when nested inside aggregates.
 #[inline]
-fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
+pub(crate) fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
     match ty.kind() {
         TyKind::Bool
         | TyKind::Char
@@ -291,6 +346,26 @@ fn is_pure_scalar_ty(ty: Ty<'_>) -> bool {
 /// rather than MIR expansion. Respects `expansion_policy`: if a crate is
 /// explicitly expanded into MIR (`--expand-crates` / `-l`), its ADTs are NOT
 /// treated as opaque leaves.
+/// Returns `true` for `#[repr(transparent)]` single-field stdlib wrapper ADTs
+/// whose inner value shares the exact base path (`ManuallyDrop<T>` and
+/// `std::pin::PinMacroHelper<T>`). Shared across `typeutil`, `builder`, and `mir_utils`.
+#[inline]
+pub fn is_transparent_wrapper_adt_path(path: &str) -> bool {
+    matches!(
+        path,
+        "core::mem::manually_drop::ManuallyDrop"
+            | "std::mem::ManuallyDrop"
+            | "core::mem::ManuallyDrop"
+            | "core::pin::PinMacroHelper"
+            | "std::pin::PinMacroHelper"
+    )
+}
+
+#[inline]
+fn is_transparent_wrapper_adt(tcx: TyCtxt<'_>, def: AdtDef<'_>) -> bool {
+    is_transparent_wrapper_adt_path(&tcx.def_path_str(def.did()))
+}
+
 fn is_opaque_stdlib_leaf_adt<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: AdtDef<'tcx>,
@@ -316,7 +391,11 @@ fn is_opaque_stdlib_leaf_adt<'tcx>(
     let name = path.rsplit("::").next().unwrap_or("");
     matches!(
         name,
-        "Mutex"
+        "Arc"
+            | "Rc"
+            | "Weak"
+            | "Box"
+            | "Mutex"
             | "RwLock"
             | "Condvar"
             | "Barrier"
@@ -339,6 +418,7 @@ fn is_opaque_stdlib_leaf_adt<'tcx>(
             | "AtomicU64"
             | "AtomicUsize"
             | "AtomicPtr"
+            | "Atomic"
             | "Vec"
             | "VecDeque"
             | "HashMap"
@@ -390,6 +470,18 @@ fn flatten<'tcx>(
                 out.push(path);
                 return;
             }
+            // `ManuallyDrop<T>` and `PinMacroHelper<T>` are `#[repr(transparent)]`;
+            // flatten `T` directly at `path` (matching `place_proj_kinds` and
+            // `TransparentWrapperCopyModel`).
+            if is_transparent_wrapper_adt(tcx, *def) {
+                if let Some(f) = def.non_enum_variant().fields.iter().next() {
+                    let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                    flatten(tcx, env, fty, path, depth + 1, arena, expansion_policy, out);
+                } else {
+                    out.push(path);
+                }
+                return;
+            }
             let variant = def.non_enum_variant();
             for (i, f) in variant.fields.iter().enumerate() {
                 let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
@@ -415,12 +507,40 @@ fn flatten<'tcx>(
                 out.push(path);
             }
         }
+        TyKind::Adt(def, args) if def.is_union() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                out.push(path);
+                return;
+            }
+            // Union fields occupy overlapping storage at the union's base path,
+            // so emit `path` itself and flatten each variant field directly at `path`
+            // without introducing disjoint `ProjElem::Field(i)` segments.
+            out.push(path);
+            for f in &def.non_enum_variant().fields {
+                let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                flatten(tcx, env, fty, path, depth + 1, arena, expansion_policy, out);
+            }
+        }
         TyKind::Closure(_, args) => {
             // Always preserve the closure slot itself so `AddressOf { dst, obj: clo_heap }`
             // (used for indirect-call target resolution) survives even when upvars are empty
             // or pure-scalar.
             out.push(path);
             for (i, uty) in args.as_closure().upvar_tys().iter().enumerate() {
+                let p = arena.extend_path(path, ProjElem::Field(i as u32));
+                flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
+            }
+        }
+        TyKind::Coroutine(_, args) => {
+            out.push(path);
+            for (i, uty) in args.as_coroutine().upvar_tys().iter().enumerate() {
+                let p = arena.extend_path(path, ProjElem::Field(i as u32));
+                flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
+            }
+        }
+        TyKind::CoroutineClosure(_, args) => {
+            out.push(path);
+            for (i, uty) in args.as_coroutine_closure().upvar_tys().iter().enumerate() {
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
             }

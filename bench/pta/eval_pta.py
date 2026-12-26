@@ -188,8 +188,9 @@ def def_path_matches(def_path: str, probe_name: str) -> bool:
         return True
     if def_path.endswith(f"::{probe_name}"):
         return True
-    # Strip generic suffix if any, e.g. `foo::bar::<T>`
-    clean = re.sub(r"::<[^>]*>$", "", def_path)
+    # Strip trailing coroutine/async-fn body suffix (`::{closure#0}`) and generic suffix (`::<T>`).
+    clean = re.sub(r"::\{closure#0\}$", "", def_path)
+    clean = re.sub(r"::<[^>]*>$", "", clean)
     return clean == probe_name or clean.endswith(f"::{probe_name}")
 
 

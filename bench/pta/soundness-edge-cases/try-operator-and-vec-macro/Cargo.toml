@@ -1,0 +1,6 @@
+[workspace]
+
+[package]
+name = "pta-try-operator-and-vec-macro"
+version = "0.1.0"
+edition = "2021"

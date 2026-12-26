@@ -87,7 +87,12 @@ pub enum CiKey {
 #[derive(Default)]
 pub struct LocArena {
     paths: Interner<Vec<ProjElem>>,
+    /// O(1) prefix-trie extension cache `(base_path, elem) -> extended_path`,
+    /// eliminating per-extension `Vec` clones and hashes on repeated field walks.
+    path_ext: FxHashMap<(FieldPath, ProjElem), FieldPath>,
+    empty_path_cache: Option<FieldPath>,
     contexts: Interner<Context>,
+    empty_ctx_cache: Option<ContextId>,
     locs: Interner<AbstractLoc>,
     var_empty_index: FxHashMap<(u32, u32), SmallVec<[LocId; 4]>>,
     /// Maps a base `LocId` (e.g. `V_arr`) to all `ConstIndex(k)` child `LocId`s
@@ -100,35 +105,63 @@ pub struct LocArena {
 }
 
 impl LocArena {
+    #[inline]
     pub fn empty_path(&mut self) -> FieldPath {
-        self.paths.intern(Vec::new())
+        if let Some(id) = self.empty_path_cache {
+            return id;
+        }
+        let id = self.paths.intern(Vec::new());
+        self.empty_path_cache = Some(id);
+        id
     }
 
+    #[inline]
     pub fn extend_path(&mut self, base: FieldPath, elem: ProjElem) -> FieldPath {
+        if let Some(&next) = self.path_ext.get(&(base, elem)) {
+            return next;
+        }
         let mut v = self.paths.get(base).clone();
         v.push(elem);
-        self.paths.intern(v)
+        let next = self.paths.intern(v);
+        self.path_ext.insert((base, elem), next);
+        next
     }
 
+    #[inline]
     pub fn intern_path_slice(&mut self, elems: &[ProjElem]) -> FieldPath {
-        self.paths.intern(elems.to_vec())
+        let mut cur = self.empty_path();
+        for &e in elems {
+            cur = self.extend_path(cur, e);
+        }
+        cur
     }
 
+    #[inline]
     pub fn path(&self, id: FieldPath) -> &[ProjElem] {
         self.paths.get(id)
     }
 
     /// Id of the already-interned empty path, if any path was interned.
+    #[inline]
     pub fn empty_path_id(&self) -> Option<FieldPath> {
-        self.paths.get_id(&Vec::new())
+        self.empty_path_cache.or_else(|| self.paths.get_id(&Vec::new()))
     }
 
     pub fn intern_context(&mut self, ctx: Context) -> ContextId {
+        if ctx.is_empty() {
+            return self.empty_context_id();
+        }
         self.contexts.intern(ctx)
     }
 
+    #[inline]
     pub fn empty_context_id(&mut self) -> ContextId {
-        self.contexts.intern(Context::empty())
+        if let Some(id) = self.empty_ctx_cache {
+            return id;
+        }
+        let id = self.contexts.intern(Context::empty());
+        self.empty_ctx_cache = Some(id);
+        id
     }
 
     /// Centralized location interning: keeps `var_empty_index` and
@@ -161,13 +194,14 @@ impl LocArena {
     }
 
     fn register_const_index_links(&mut self, loc: AbstractLoc, path: FieldPath) {
-        let elems = self.paths.get(path).clone();
+        let elems: SmallVec<[ProjElem; FIELD_DEPTH_CAP]> =
+            SmallVec::from_slice(self.paths.get(path));
         for (i, elem) in elems.iter().enumerate() {
             if !matches!(elem, ProjElem::ConstIndex(_)) {
                 continue;
             }
-            let parent_path = self.paths.intern(elems[..i].to_vec());
-            let child_path = self.paths.intern(elems[..=i].to_vec());
+            let parent_path = self.intern_path_slice(&elems[..i]);
+            let child_path = self.extend_path(parent_path, *elem);
             let with_path = |p: FieldPath| match loc {
                 AbstractLoc::Var {
                     ctx, func, base, ..
@@ -264,11 +298,12 @@ impl LocArena {
     }
 
     /// Append `suffix` (Field/Index/ConstIndex elems only) to the access path of
-    /// object `loc`. Returns the interned projected location. Over-approximates by
-    /// returning `loc` unchanged when the result would exceed `FIELD_DEPTH_CAP`.
+    /// object `loc`. Returns the interned projected location. When the combined
+    /// path would exceed `FIELD_DEPTH_CAP`, truncates associatively to the
+    /// `FIELD_DEPTH_CAP`-length prefix so `project(project(o, a), b) == project(o, a ++ b)`.
     pub fn project(&mut self, loc: LocId, suffix: FieldPath) -> Option<LocId> {
-        let suffix_elems = self.paths.get(suffix).clone();
-        if suffix_elems.is_empty() {
+        let suffix_slice = self.paths.get(suffix);
+        if suffix_slice.is_empty() {
             return Some(loc);
         }
         let base_loc = *self.locs.get(loc);
@@ -277,11 +312,17 @@ impl LocArena {
             | AbstractLoc::Heap { path, .. }
             | AbstractLoc::Global { path, .. } => path,
         };
-        if self.paths.get(base_path).len() + suffix_elems.len() > FIELD_DEPTH_CAP {
+        let base_len = self.paths.get(base_path).len();
+        let take_len = FIELD_DEPTH_CAP
+            .saturating_sub(base_len)
+            .min(suffix_slice.len());
+        if take_len == 0 {
             return Some(loc);
         }
+        let suffix_buf: SmallVec<[ProjElem; FIELD_DEPTH_CAP]> =
+            SmallVec::from_slice(&suffix_slice[..take_len]);
         let mut new_path = base_path;
-        for e in suffix_elems {
+        for &e in &suffix_buf {
             new_path = self.extend_path(new_path, e);
         }
         let projected = match base_loc {
@@ -307,7 +348,8 @@ impl LocArena {
     }
 
     /// Read-only projection lookup: returns the already-interned `LocId` for
-    /// `loc` extended by `suffix`, without creating or interning new locations.
+    /// `loc` extended by `suffix` (associatively prefix-truncated at
+    /// `FIELD_DEPTH_CAP`), without creating or interning new locations.
     pub fn get_projected(&self, loc: LocId, suffix: &[ProjElem]) -> Option<LocId> {
         if suffix.is_empty() {
             return Some(loc);
@@ -318,14 +360,17 @@ impl LocArena {
             | AbstractLoc::Heap { path, .. }
             | AbstractLoc::Global { path, .. } => path,
         };
-        let base_elems = self.paths.get(base_path);
-        if base_elems.len() + suffix.len() > FIELD_DEPTH_CAP {
+        let base_len = self.paths.get(base_path).len();
+        let take_len = FIELD_DEPTH_CAP
+            .saturating_sub(base_len)
+            .min(suffix.len());
+        if take_len == 0 {
             return Some(loc);
         }
-        let mut full = Vec::with_capacity(base_elems.len() + suffix.len());
-        full.extend_from_slice(base_elems);
-        full.extend_from_slice(suffix);
-        let new_path = self.paths.get_id(&full)?;
+        let mut new_path = base_path;
+        for &e in &suffix[..take_len] {
+            new_path = *self.path_ext.get(&(new_path, e))?;
+        }
         let projected = match base_loc {
             AbstractLoc::Var {
                 ctx, func, base, ..
@@ -442,6 +487,67 @@ mod tests {
             arena.extend_path(e, ProjElem::Field(1))
         };
         assert_eq!(arena.project(v, one_more), Some(v));
+        assert_eq!(arena.get_projected(v, &[ProjElem::Field(1)]), Some(v));
+    }
+
+    #[test]
+    fn path_trie_get_projected_matches_project_for_multi_step_suffix() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let v = arena.var(1, 2, empty);
+        let suffix = arena.intern_path_slice(&[
+            ProjElem::Field(0),
+            ProjElem::ConstIndex(2),
+            ProjElem::Field(3),
+        ]);
+        let projected = arena.project(v, suffix).unwrap();
+        assert_eq!(
+            arena.get_projected(
+                v,
+                &[ProjElem::Field(0), ProjElem::ConstIndex(2), ProjElem::Field(3)]
+            ),
+            Some(projected)
+        );
+        // Uninterned sibling returns None without mutating arena.
+        let before = arena.loc_count();
+        assert_eq!(
+            arena.get_projected(
+                v,
+                &[ProjElem::Field(0), ProjElem::ConstIndex(2), ProjElem::Field(99)]
+            ),
+            None
+        );
+        assert_eq!(arena.loc_count(), before);
+    }
+
+    #[test]
+    fn project_depth_cap_is_associative_across_single_and_stepwise_offsets() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let root = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let mut p15 = empty;
+        for _ in 0..(FIELD_DEPTH_CAP - 1) {
+            p15 = arena.extend_path(p15, ProjElem::Field(0));
+        }
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let f1 = arena.extend_path(empty, ProjElem::Field(1));
+        let f0_f1 = arena.extend_path(f0, ProjElem::Field(1));
+        let mut p17 = p15;
+        p17 = arena.extend_path(p17, ProjElem::Field(0));
+        p17 = arena.extend_path(p17, ProjElem::Field(1));
+
+        let mid15 = arena.project(root, p15).unwrap();
+        let step16 = arena.project(mid15, f0).unwrap();
+        let step17 = arena.project(step16, f1).unwrap();
+        let combined_from_15 = arena.project(mid15, f0_f1).unwrap();
+        let oneshot_17 = arena.project(root, p17).unwrap();
+
+        assert_eq!(step17, combined_from_15);
+        assert_eq!(step17, oneshot_17);
+        assert_eq!(
+            arena.get_projected(mid15, &[ProjElem::Field(0), ProjElem::Field(1)]),
+            Some(step17)
+        );
     }
 
     #[test]

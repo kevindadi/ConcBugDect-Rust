@@ -118,10 +118,12 @@ mod tests {
         let nodes = CallNodes {
             dest,
             dest_field0: None,
+            dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
             deref_arg0: None,
             closure_arg_ret: None,
+            closure_arg_ret_f0: None,
             args: SmallVec::from_vec(vec![Some(arg_ptr)]),
             mut_ref_args: SmallVec::from_vec(vec![false]),
             fresh_heap: heap,
