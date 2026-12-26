@@ -408,7 +408,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
             // so we resolve them in the caller's environment.
             let typing_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, caller.def_id());
             let resolved =
-                crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs);
+                crate::util::safe_resolve_instance(self.tcx, typing_env, def_id, substs)
+                    .map(|inst| Self::unwrap_callable_instance(self.tcx, inst));
             if let Some(callee) = resolved {
                 if matches!(callee.def, InstanceKind::Virtual(..))
                     && let Some(Some(recv_node)) = pc.args.first().copied()
@@ -481,6 +482,19 @@ impl<'tcx> PointerAnalysis<'tcx> {
         matches!(inst.def, InstanceKind::Item(_)) && tcx.is_mir_available(inst.def_id())
     }
 
+    /// Unwrap `InstanceKind::Shim(ShimKind::ClosureOnce { closure, .. })`
+    /// (produced when a `Fn`/`FnMut` closure is invoked through `FnOnce::call_once`)
+    /// to its underlying `InstanceKind::Item(closure)` MIR body.
+    fn unwrap_callable_instance(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Instance<'tcx> {
+        if let InstanceKind::Shim(rustc_middle::ty::ShimKind::ClosureOnce { closure, .. }) =
+            inst.def
+            && tcx.is_mir_available(closure)
+        {
+            return Instance::new_raw(closure, inst.args);
+        }
+        inst
+    }
+
     fn bind_pending_callee(
         &mut self,
         callee: Instance<'tcx>,
@@ -489,15 +503,21 @@ impl<'tcx> PointerAnalysis<'tcx> {
         pc: &PendingCall<'tcx>,
     ) {
         if pc.is_fn_trait_call
-            && Self::is_closure(self.tcx, callee)
             && self
                 .expansion_policy
                 .allows_closure_or_fn_target(self.tcx, callee.def_id())
         {
             let mut unpacked: SmallVec<[Option<LocId>; 4]> = SmallVec::new();
-            unpacked.push(pc.args.first().copied().flatten());
+            let is_clo = Self::is_closure(self.tcx, callee);
+            if is_clo {
+                unpacked.push(pc.args.first().copied().flatten());
+            }
             let tuple_arg = pc.args.get(1).copied().flatten();
-            let user_arity = arg_count.saturating_sub(1);
+            let user_arity = if is_clo {
+                arg_count.saturating_sub(1)
+            } else {
+                arg_count
+            };
             let empty = self.arena.empty_path();
             for j in 0..user_arity {
                 let elem_loc = tuple_arg.and_then(|tl| {
@@ -560,11 +580,25 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         dst: dst_f,
                         src: ret_f,
                     });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f,
+                            src: proj_addr,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f,
+                            src: dst_f,
+                        });
+                    }
                 }
             }
         }
 
-        // params: callee._i ⊇ arg_i, plus field-wise expansion for aggregate params.
+        // params: callee._i ⊇ arg_i, plus prefix-inclusive field-wise expansion
+        // for aggregate params (including non-empty-path args unpacked from `Fn*`
+        // call tuples and intermediate wrapper fields such as `Holder.lock`).
         for i in 1..=arg_count {
             let Some(Some(arg)) = pc.args.get(i - 1).copied() else {
                 continue;
@@ -575,14 +609,6 @@ impl<'tcx> PointerAnalysis<'tcx> {
             self.constraints
                 .add(Constraint::Copy { dst: param, src: arg });
 
-            // Field expansion: for each leaf field path p of the param's type,
-            // `param·p ⊇ value-at(arg·p)`. We must project the arg's *pointees*
-            // by p and then read the value there (Offset then Load); a plain
-            // `Copy` from `arg·p` only reads the arg's own (usually empty) field
-            // slot and silently drops by-value aggregate params (e.g. a
-            // `SharedPtr(*mut i32)` passed by value into `as_ptr`). For a
-            // reference-to-local arg the two readings coincide, so this stays
-            // sound for the shared-struct-field patterns too.
             let param_ty = body.local_decls[rustc_middle::mir::Local::from_usize(i)].ty;
             let param_ty =
                 crate::util::safe_instantiate_mir_ty(self.tcx, callee, typing_env, param_ty);
@@ -594,35 +620,33 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &self.expansion_policy,
                 &mut self.leaf_cache,
             );
+            let mut param_prefixes: FxHashSet<FieldPath> = FxHashSet::default();
             for p in paths {
-                if self.arena.path(p).is_empty() {
-                    continue;
-                }
-                if let Some(pj) = self.arena.project(param, p) {
-                    // Pointer/ref arg: the struct is the arg's pointee, so
-                    // project the pointees by p and read the value there.
-                    let temp = self.fresh_temp_loc();
-                    self.constraints.add(Constraint::Offset {
-                        dst: temp,
-                        src: arg,
-                        suffix: p,
-                    });
-                    self.constraints.add(Constraint::Load {
-                        dst: pj,
-                        src: temp,
-                    });
-                    // By-value aggregate arg: the struct *is* the arg value, so
-                    // its fields live in the arg's own field slots (`arg·p`).
-                    // Copy those directly (a no-op when the arg is a reference).
-                    if let AbstractLoc::Var {
-                        ctx: actx,
-                        func: afunc,
-                        base: abase,
-                        path: apath,
-                    } = *self.arena.loc(arg)
-                    {
-                        if self.arena.path(apath).is_empty() {
-                            let arg_field = self.arena.var_ctx_id(actx, afunc, abase, p);
+                let elems: Vec<ProjElem> = self.arena.path(p).to_vec();
+                let mut prefix = empty;
+                for e in elems {
+                    prefix = self.arena.extend_path(prefix, e);
+                    if !param_prefixes.insert(prefix) {
+                        continue;
+                    }
+                    if let Some(pj) = self.arena.project(param, prefix) {
+                        // Pointer/ref arg: project pointees by `prefix` and load.
+                        let temp = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: temp,
+                            src: arg,
+                            suffix: prefix,
+                        });
+                        self.constraints.add(Constraint::Load {
+                            dst: pj,
+                            src: temp,
+                        });
+                        // By-value aggregate arg (both empty-path locals and
+                        // non-empty-path tuple elements `tuple.j`): copy
+                        // `arg·prefix` directly into `param·prefix`.
+                        if matches!(*self.arena.loc(arg), AbstractLoc::Var { .. })
+                            && let Some(arg_field) = self.arena.project(arg, prefix)
+                        {
                             self.constraints.add(Constraint::Copy {
                                 dst: pj,
                                 src: arg_field,
@@ -672,6 +696,18 @@ impl<'tcx> PointerAnalysis<'tcx> {
                         dst: dest_f0,
                         src: arg0,
                     });
+                    if let Some(proj_addr) = pc.dest_proj_addr {
+                        let addr_f0 = self.fresh_temp_loc();
+                        self.constraints.add(Constraint::Offset {
+                            dst: addr_f0,
+                            src: proj_addr,
+                            suffix: f0,
+                        });
+                        self.constraints.add(Constraint::Store {
+                            dst: addr_f0,
+                            src: dest_f0,
+                        });
+                    }
                 }
             }
             return true;
@@ -840,7 +876,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
                             typing_env,
                             vc.trait_method_did,
                             concrete_args,
-                        ) else {
+                        )
+                        .map(|inst| Self::unwrap_callable_instance(self.tcx, inst)) else {
                             continue;
                         };
                         if !self
@@ -1175,7 +1212,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
         let apply_chunk = |frontier: &[Node],
                            chunk: &[ProjElem],
                            allow_virtual: bool,
-                           chunk_truncated: bool|
+                           _chunk_truncated: bool|
          -> (Vec<Node>, Vec<Node>) {
             let mut out_primary: Vec<Node> = Vec::new();
             let mut seen_primary: FxHashSet<Node> = FxHashSet::default();
@@ -1189,13 +1226,18 @@ impl<'tcx> PointerAnalysis<'tcx> {
                     }
                     continue;
                 }
-                // Match `LocArena::project`: overflow returns the base unprojected.
-                if chunk_truncated || node_depth(start) + chunk.len() > FIELD_DEPTH_CAP {
+                // Match `LocArena::project`: associatively truncate at `FIELD_DEPTH_CAP`
+                // rather than discarding the entire chunk.
+                let take_len = FIELD_DEPTH_CAP
+                    .saturating_sub(node_depth(start))
+                    .min(chunk.len());
+                if take_len == 0 {
                     if seen_primary.insert(start.clone()) {
                         out_primary.push(start.clone());
                     }
                     continue;
                 }
+                let eff_chunk = &chunk[..take_len];
 
                 let init = match start {
                     Node::Real(loc) => SubNode::Real(*loc),
@@ -1204,7 +1246,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 let mut sub_primary: Vec<SubNode> = vec![init];
                 let mut sub_wild: Vec<SubNode> = Vec::new();
 
-                for &elem in chunk {
+                for &elem in eff_chunk {
                     let mut next_primary: Vec<SubNode> = Vec::new();
                     let mut seen_sp: FxHashSet<SubNode> = FxHashSet::default();
                     let mut next_wild: Vec<SubNode> = Vec::new();

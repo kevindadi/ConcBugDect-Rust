@@ -146,7 +146,17 @@ fn place_projections_to_alias_path<'tcx>(
         match elem {
             ProjectionElem::Field(f, _) => {
                 seen_non_deref = true;
-                path.push(AliasProj::Field(f.as_u32()));
+                let base_ty = crate::util::safe_instantiate_mir_ty(
+                    tcx,
+                    instance,
+                    typing_env,
+                    base.ty(body, tcx).ty,
+                );
+                // Union fields share overlapping storage at the union's base slot
+                // (matching PTA's `place_proj_kinds`).
+                if !base_ty.ty_adt_def().is_some_and(|d| d.is_union()) {
+                    path.push(AliasProj::Field(f.as_u32()));
+                }
             }
             ProjectionElem::Index(idx_local) => {
                 seen_non_deref = true;

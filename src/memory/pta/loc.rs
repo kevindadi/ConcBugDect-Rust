@@ -264,8 +264,9 @@ impl LocArena {
     }
 
     /// Append `suffix` (Field/Index/ConstIndex elems only) to the access path of
-    /// object `loc`. Returns the interned projected location. Over-approximates by
-    /// returning `loc` unchanged when the result would exceed `FIELD_DEPTH_CAP`.
+    /// object `loc`. Returns the interned projected location. When the combined
+    /// path would exceed `FIELD_DEPTH_CAP`, truncates associatively to the
+    /// `FIELD_DEPTH_CAP`-length prefix so `project(project(o, a), b) == project(o, a ++ b)`.
     pub fn project(&mut self, loc: LocId, suffix: FieldPath) -> Option<LocId> {
         let suffix_elems = self.paths.get(suffix).clone();
         if suffix_elems.is_empty() {
@@ -277,11 +278,15 @@ impl LocArena {
             | AbstractLoc::Heap { path, .. }
             | AbstractLoc::Global { path, .. } => path,
         };
-        if self.paths.get(base_path).len() + suffix_elems.len() > FIELD_DEPTH_CAP {
+        let base_len = self.paths.get(base_path).len();
+        let take_len = FIELD_DEPTH_CAP
+            .saturating_sub(base_len)
+            .min(suffix_elems.len());
+        if take_len == 0 {
             return Some(loc);
         }
         let mut new_path = base_path;
-        for e in suffix_elems {
+        for &e in &suffix_elems[..take_len] {
             new_path = self.extend_path(new_path, e);
         }
         let projected = match base_loc {
@@ -307,7 +312,8 @@ impl LocArena {
     }
 
     /// Read-only projection lookup: returns the already-interned `LocId` for
-    /// `loc` extended by `suffix`, without creating or interning new locations.
+    /// `loc` extended by `suffix` (associatively prefix-truncated at
+    /// `FIELD_DEPTH_CAP`), without creating or interning new locations.
     pub fn get_projected(&self, loc: LocId, suffix: &[ProjElem]) -> Option<LocId> {
         if suffix.is_empty() {
             return Some(loc);
@@ -319,12 +325,15 @@ impl LocArena {
             | AbstractLoc::Global { path, .. } => path,
         };
         let base_elems = self.paths.get(base_path);
-        if base_elems.len() + suffix.len() > FIELD_DEPTH_CAP {
+        let take_len = FIELD_DEPTH_CAP
+            .saturating_sub(base_elems.len())
+            .min(suffix.len());
+        if take_len == 0 {
             return Some(loc);
         }
-        let mut full = Vec::with_capacity(base_elems.len() + suffix.len());
+        let mut full = Vec::with_capacity(base_elems.len() + take_len);
         full.extend_from_slice(base_elems);
-        full.extend_from_slice(suffix);
+        full.extend_from_slice(&suffix[..take_len]);
         let new_path = self.paths.get_id(&full)?;
         let projected = match base_loc {
             AbstractLoc::Var {
@@ -442,6 +451,36 @@ mod tests {
             arena.extend_path(e, ProjElem::Field(1))
         };
         assert_eq!(arena.project(v, one_more), Some(v));
+    }
+
+    #[test]
+    fn project_depth_cap_is_associative_across_single_and_stepwise_offsets() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let root = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let mut p15 = empty;
+        for _ in 0..(FIELD_DEPTH_CAP - 1) {
+            p15 = arena.extend_path(p15, ProjElem::Field(0));
+        }
+        let f0 = arena.extend_path(empty, ProjElem::Field(0));
+        let f1 = arena.extend_path(empty, ProjElem::Field(1));
+        let f0_f1 = arena.extend_path(f0, ProjElem::Field(1));
+        let mut p17 = p15;
+        p17 = arena.extend_path(p17, ProjElem::Field(0));
+        p17 = arena.extend_path(p17, ProjElem::Field(1));
+
+        let mid15 = arena.project(root, p15).unwrap();
+        let step16 = arena.project(mid15, f0).unwrap();
+        let step17 = arena.project(step16, f1).unwrap();
+        let combined_from_15 = arena.project(mid15, f0_f1).unwrap();
+        let oneshot_17 = arena.project(root, p17).unwrap();
+
+        assert_eq!(step17, combined_from_15);
+        assert_eq!(step17, oneshot_17);
+        assert_eq!(
+            arena.get_projected(mid15, &[ProjElem::Field(0), ProjElem::Field(1)]),
+            Some(step17)
+        );
     }
 
     #[test]

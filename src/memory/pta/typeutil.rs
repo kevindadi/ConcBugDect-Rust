@@ -151,9 +151,64 @@ fn count_type_leaves<'tcx>(
             }
             if has_fields { total } else { 1 }
         }
+        TyKind::Adt(def, args) if def.is_union() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                return 1;
+            }
+            let mut total = 1usize;
+            for f in &def.non_enum_variant().fields {
+                let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    fty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
         TyKind::Closure(_, args) => {
             let mut total = 1usize;
             for uty in args.as_closure().upvar_tys() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    uty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::Coroutine(_, args) => {
+            let mut total = 1usize;
+            for uty in args.as_coroutine().upvar_tys() {
+                total = total.saturating_add(count_type_leaves(
+                    tcx,
+                    env,
+                    uty,
+                    depth + 1,
+                    expansion_policy,
+                    limit.saturating_sub(total),
+                ));
+                if total >= limit {
+                    return limit;
+                }
+            }
+            total
+        }
+        TyKind::CoroutineClosure(_, args) => {
+            let mut total = 1usize;
+            for uty in args.as_coroutine_closure().upvar_tys() {
                 total = total.saturating_add(count_type_leaves(
                     tcx,
                     env,
@@ -316,7 +371,11 @@ fn is_opaque_stdlib_leaf_adt<'tcx>(
     let name = path.rsplit("::").next().unwrap_or("");
     matches!(
         name,
-        "Mutex"
+        "Arc"
+            | "Rc"
+            | "Weak"
+            | "Box"
+            | "Mutex"
             | "RwLock"
             | "Condvar"
             | "Barrier"
@@ -415,12 +474,40 @@ fn flatten<'tcx>(
                 out.push(path);
             }
         }
+        TyKind::Adt(def, args) if def.is_union() => {
+            if is_opaque_stdlib_leaf_adt(tcx, *def, expansion_policy) {
+                out.push(path);
+                return;
+            }
+            // Union fields occupy overlapping storage at the union's base path,
+            // so emit `path` itself and flatten each variant field directly at `path`
+            // without introducing disjoint `ProjElem::Field(i)` segments.
+            out.push(path);
+            for f in &def.non_enum_variant().fields {
+                let fty = crate::util::safe_normalize_ty(tcx, env, f.ty(tcx, *args));
+                flatten(tcx, env, fty, path, depth + 1, arena, expansion_policy, out);
+            }
+        }
         TyKind::Closure(_, args) => {
             // Always preserve the closure slot itself so `AddressOf { dst, obj: clo_heap }`
             // (used for indirect-call target resolution) survives even when upvars are empty
             // or pure-scalar.
             out.push(path);
             for (i, uty) in args.as_closure().upvar_tys().iter().enumerate() {
+                let p = arena.extend_path(path, ProjElem::Field(i as u32));
+                flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
+            }
+        }
+        TyKind::Coroutine(_, args) => {
+            out.push(path);
+            for (i, uty) in args.as_coroutine().upvar_tys().iter().enumerate() {
+                let p = arena.extend_path(path, ProjElem::Field(i as u32));
+                flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
+            }
+        }
+        TyKind::CoroutineClosure(_, args) => {
+            out.push(path);
+            for (i, uty) in args.as_coroutine_closure().upvar_tys().iter().enumerate() {
                 let p = arena.extend_path(path, ProjElem::Field(i as u32));
                 flatten(tcx, env, uty, p, depth + 1, arena, expansion_policy, out);
             }
