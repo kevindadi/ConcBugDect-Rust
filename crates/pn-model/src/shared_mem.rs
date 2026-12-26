@@ -1,3 +1,9 @@
+//! Modeling plugin for shared-memory accesses (`unsafe` raw pointers, `static mut`, and
+//! cross-thread interior mutability) feeding `PN010` (`DataRace`) and `PN021` checks.
+//!
+//! Unifies shared memory locations non-transitively via [`resolve_alloc_resources`] and
+//! coalesces per-basic-block reads/writes (write wins per resource) via [`flush_block_shared_ops`].
+
 use pn_ir::{
     AliasKey, CirProgram, CirStmtOp, CirTerminator, DiagnosticDb, NetBuilder, PlaceId,
     PrimitiveLocalTag, ResourceId, ResourceKind, SemanticAction, SharedAccessEvent, SourceAnchorId,
@@ -112,7 +118,7 @@ impl PrimitiveModel for SharedMemModel {
                 .map(|&idx| shared_vars[idx].0)
                 .collect();
             res.shared_mem_lookup
-                .insert_resource(&resolved.alloc_ids, &member_aks, res_id, &prog.pts);
+                .insert_resolved_resource(resolved, &member_aks, res_id, &prog.pts);
         }
     }
 

@@ -1,3 +1,18 @@
+//! Modeling plugin for synchronous locks (`std::sync`, `parking_lot`, and `spin` `Mutex`/`RwLock`).
+//!
+//! # Key Invariants
+//! - **Type-sound partitioning**: `Mutex` guards and `RwLock` guards are resolved in separate
+//!   [`resolve_alloc_resources`] calls so conservative unknown-alias merging never collapses a
+//!   `Mutex` and an `RwLock` into a hybrid resource.
+//! - **Write-preferring `RwLock`**: `ResourcePool(C, C)` paired with `WriterWaiting(0, 16)`;
+//!   writers consume weight `C` and queue on `WriterWaiting`, while readers carry `Inhibitor(1)`
+//!   on `WriterWaiting`.
+//! - **Two-step acquisition**: `AcquireTry -> ContendWait -> AcquireEnter` distinguishes lock
+//!   contention from lock ownership for deadlock (`PN001`/`PN002`) and starvation (`PN003`).
+//! - **Unwind modeling**: When `LowerOptions::model_unwind_cleanup` (`--unwind`) is enabled,
+//!   `LockAcquire::unwind` wires an `UnwindPanic` edge from `bb_last` to the cleanup block
+//!   before acquiring the pool or incrementing `WriterWaiting`.
+
 use pn_ir::{
     AliasKey, CirProgram, CirTerminator, DiagnosticDb, LockKind, NetArcKind, NetBuilder, PlaceId,
     PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
@@ -8,6 +23,116 @@ use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{LowerOptions, LoweringCtx, PendingContendYield, PrimitiveModel, ResourceTable};
 
 pub struct SyncLockModel;
+
+type SyncGuardEntry = (
+    AliasKey,
+    AliasKey,
+    LockKind,
+    Option<pn_ir::Spur>,
+    pn_ir::SourceAnchorId,
+);
+
+/// Resolves and registers a homogeneous partition of sync lock guards (either all `Mutex`
+/// or all `RwLock`) so `Mutex` and `RwLock` receivers are never merged across lock kinds.
+fn register_sync_lock_partition(
+    guards: &[SyncGuardEntry],
+    is_rw: bool,
+    prog: &CirProgram,
+    db: &mut DiagnosticDb,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    opts: &LowerOptions,
+) {
+    if guards.is_empty() {
+        return;
+    }
+    let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
+    let plan = resolve_alloc_resources(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
+    if plan.conservative_merges > 0 {
+        let family = if is_rw { "SyncRwLock" } else { "SyncMutex" };
+        db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+            detail: format!(
+                "{family}: {} conservative cross-function unknown alias merge(s)",
+                plan.conservative_merges
+            ),
+        });
+    }
+
+    for (res_idx, resolved) in plan.resources.iter().enumerate() {
+        let first_idx = resolved.members[0];
+        let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
+        let is_summary = resolved.is_summary;
+        let (kind, cap, prefix) = if is_rw {
+            (
+                ResourceKind::SyncRwLock {
+                    max_readers: opts.rwlock_capacity,
+                },
+                opts.rwlock_capacity,
+                "RwLock",
+            )
+        } else {
+            (
+                ResourceKind::SyncMutex,
+                if is_summary { 2 } else { 1 },
+                "Mutex",
+            )
+        };
+        let var_sym = resolved
+            .members
+            .iter()
+            .find_map(|&idx| guards[idx].3)
+            .or(first_sym);
+        let display_name = match var_sym {
+            Some(sym) => format!("{}#{}", db.resolve(sym), res_idx),
+            None => format!("{prefix}_{res_idx}"),
+        };
+        let res_id = db.add_resource(
+            display_name.clone(),
+            var_sym,
+            kind,
+            first_anchor,
+            cap,
+            cap,
+        );
+        if is_summary {
+            db.mark_summary_resource(res_id);
+        }
+        let pool_place = net.add_place(
+            display_name.clone(),
+            PlaceRoleKind::ResourcePool(res_id),
+            cap,
+            Some(cap),
+            first_anchor,
+        );
+        if is_rw {
+            let ww_place = net.add_place(
+                format!("{display_name}_writer_waiting"),
+                PlaceRoleKind::WriterWaiting(res_id),
+                0,
+                Some(16),
+                first_anchor,
+            );
+            res.rwlock_writer_waiting.insert(res_id, ww_place);
+        }
+        let mut member_rks: Vec<AliasKey> = Vec::with_capacity(resolved.members.len());
+        for &idx in &resolved.members {
+            let (gk, rk, gkind, _, _) = guards[idx];
+            member_rks.push(rk);
+            // Populate single-target `lock_guard_to_resource` only when this guard
+            // resolves uniquely; multi-target guards route through `multi_guard_held`.
+            if plan.candidate_resources[idx].len() == 1 {
+                res.lock_guard_to_resource
+                    .insert(gk, (res_id, pool_place, gkind));
+            }
+        }
+        res.lock_receiver_lookup.insert_resolved_resource(
+            resolved,
+            &member_rks,
+            (res_id, pool_place, first_kind),
+            &prog.pts,
+        );
+    }
+}
 
 impl PrimitiveModel for SyncLockModel {
     fn name(&self) -> &'static str {
@@ -22,8 +147,8 @@ impl PrimitiveModel for SyncLockModel {
         res: &mut ResourceTable,
         opts: &LowerOptions,
     ) {
-        let mut guards: Vec<(AliasKey, AliasKey, LockKind, Option<pn_ir::Spur>, pn_ir::SourceAnchorId)> =
-            Vec::new();
+        let mut mutex_guards: Vec<SyncGuardEntry> = Vec::new();
+        let mut rwlock_guards: Vec<SyncGuardEntry> = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
 
         for func in &prog.funcs {
@@ -42,114 +167,18 @@ impl PrimitiveModel for SyncLockModel {
                         continue;
                     }
                     let recv_key = receiver.unwrap_or(guard_key);
-                    guards.push((guard_key, recv_key, *kind, local.var_name, local.anchor));
+                    let entry = (guard_key, recv_key, *kind, local.var_name, local.anchor);
+                    if kind.is_rwlock() {
+                        rwlock_guards.push(entry);
+                    } else {
+                        mutex_guards.push(entry);
+                    }
                 }
             }
         }
 
-        if guards.is_empty() {
-            return;
-        }
-
-        let recv_keys: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-        let plan = resolve_alloc_resources(&recv_keys, &prog.pts, opts.conservative_unknown_alias);
-        if plan.conservative_merges > 0 {
-            db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
-                detail: format!(
-                    "SyncLock: {} conservative cross-function unknown alias merge(s)",
-                    plan.conservative_merges
-                ),
-            });
-        }
-
-        for (res_idx, resolved) in plan.resources.iter().enumerate() {
-            let first_idx = resolved.members[0];
-            let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
-            let is_rw = resolved
-                .members
-                .iter()
-                .any(|&idx| guards[idx].2.is_rwlock());
-            let is_summary = resolved.is_summary;
-            let (kind, cap, prefix) = if is_rw {
-                (
-                    ResourceKind::SyncRwLock {
-                        max_readers: opts.rwlock_capacity,
-                    },
-                    opts.rwlock_capacity,
-                    "RwLock",
-                )
-            } else {
-                (
-                    ResourceKind::SyncMutex,
-                    if is_summary { 2 } else { 1 },
-                    "Mutex",
-                )
-            };
-            let var_sym = resolved
-                .members
-                .iter()
-                .find_map(|&idx| guards[idx].3)
-                .or(first_sym);
-            let display_name = match var_sym {
-                Some(sym) => format!("{}#{}", db.resolve(sym), res_idx),
-                None => format!("{prefix}_{res_idx}"),
-            };
-            let res_id = db.add_resource(
-                display_name.clone(),
-                var_sym,
-                kind,
-                first_anchor,
-                cap,
-                cap,
-            );
-            if is_summary {
-                db.mark_summary_resource(res_id);
-            }
-            let pool_place = net.add_place(
-                display_name.clone(),
-                PlaceRoleKind::ResourcePool(res_id),
-                cap,
-                Some(cap),
-                first_anchor,
-            );
-            if is_rw {
-                let ww_place = net.add_place(
-                    format!("{display_name}_writer_waiting"),
-                    PlaceRoleKind::WriterWaiting(res_id),
-                    0,
-                    Some(16),
-                    first_anchor,
-                );
-                res.rwlock_writer_waiting.insert(res_id, ww_place);
-            }
-            let rep_kind = if is_rw && !first_kind.is_rwlock() {
-                resolved
-                    .members
-                    .iter()
-                    .map(|&idx| guards[idx].2)
-                    .find(|k| k.is_rwlock())
-                    .unwrap_or(first_kind)
-            } else {
-                first_kind
-            };
-            let mut member_rks: Vec<AliasKey> = Vec::with_capacity(resolved.members.len());
-            for &idx in &resolved.members {
-                let (gk, rk, gkind, _, _) = guards[idx];
-                member_rks.push(rk);
-                // Populate single-target `lock_guard_to_resource` only when this guard
-                // resolves uniquely; multi-target guards route through `multi_guard_held`.
-                if plan.candidate_resources[idx].len() == 1 {
-                    res.lock_guard_to_resource
-                        .insert(gk, (res_id, pool_place, gkind));
-                }
-            }
-            res.lock_receiver_lookup.insert_resource(
-                &resolved.alloc_ids,
-                &member_rks,
-                (res_id, pool_place, rep_kind),
-                &prog.pts,
-            );
-        }
+        register_sync_lock_partition(&mutex_guards, false, prog, db, net, res, opts);
+        register_sync_lock_partition(&rwlock_guards, true, prog, db, net, res, opts);
     }
 
     fn lower_term(
@@ -166,8 +195,8 @@ impl PrimitiveModel for SyncLockModel {
                 guard_key,
                 receiver_key,
                 target,
+                unwind,
                 anchor,
-                ..
             } if !kind.is_async() => {
                 let candidates: Vec<(pn_ir::ResourceId, PlaceId, LockKind)> =
                     if let Some(entry) = ctx.res.lock_guard_to_resource.get(guard_key).copied() {
@@ -180,7 +209,10 @@ impl PrimitiveModel for SyncLockModel {
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
                         {
-                            if !m.2.is_async() && seen_res.insert(m.0) {
+                            if !m.2.is_async()
+                                && m.2.is_rwlock() == kind.is_rwlock()
+                                && seen_res.insert(m.0)
+                            {
                                 out.push(m);
                                 if out.len() >= 8 {
                                     break;
@@ -233,12 +265,20 @@ impl PrimitiveModel for SyncLockModel {
                     ctx.net.add_input(pool_place, enter_t, weight);
                     let mut writer_waiting_in = None;
                     let mut writer_waiting_inhibitor = None;
+                    let mut parked_waiter_in = None;
                     if effective_kind.is_rwlock()
                         && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
                     {
                         if is_write {
                             ctx.net.add_output(try_t, ww_p, 1);
                             ctx.net.add_input(ww_p, enter_t, 1);
+                            if let Some(pw) =
+                                ctx.res.parked_waiter_places.get(&(ctx.func.id, bb, res_id))
+                            {
+                                ctx.net.add_output(try_t, pw.place, 1);
+                                ctx.net.add_input(pw.place, enter_t, 1);
+                                parked_waiter_in = Some(pw.place);
+                            }
                             writer_waiting_in = Some(ww_p);
                         } else {
                             ctx.net.add_arc(ww_p, enter_t, NetArcKind::Inhibitor(1));
@@ -273,9 +313,22 @@ impl PrimitiveModel for SyncLockModel {
                             label,
                             writer_waiting_in,
                             writer_waiting_inhibitor,
+                            parked_waiter_in,
                         });
                     }
                     ctx.connect_to_target(enter_t, *target);
+                }
+                if ctx.opts.model_unwind_cleanup
+                    && let Some(udst) = unwind.and_then(|ub| ctx.bb_start_of(ub))
+                {
+                    let ut = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_lock_unwind"),
+                        Some(ctx.unit),
+                        SemanticAction::UnwindPanic { unit: ctx.unit },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, ut, 1);
+                    ctx.net.add_output(ut, udst, 1);
                 }
                 true
             }
@@ -324,7 +377,8 @@ impl PrimitiveModel for SyncLockModel {
                     for (ci, &(res_id, pool_place, held_p, resolved_kind)) in
                         entries.iter().enumerate()
                     {
-                        if resolved_kind.is_async() {
+                        if resolved_kind.is_async() || resolved_kind.is_rwlock() != kind.is_rwlock()
+                        {
                             continue;
                         }
                         let effective_kind = if resolved_kind.is_rwlock() {

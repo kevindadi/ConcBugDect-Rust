@@ -1,8 +1,31 @@
+//! Modeling plugin for Tokio async primitives, timers, timeouts, and `select!`/`join!` combinators.
+//!
+//! # Key Modeling Rules
+//! - **Async `Mutex` / `RwLock`**: Partitioned by `is_rwlock()` before calling
+//!   [`resolve_alloc_resources`] so `tokio::sync::Mutex` and `tokio::sync::RwLock` never merge
+//!   under conservative unknown aliasing. Write-preferring `RwLock` writers track per-candidate
+//!   `ParkedWaiter` tokens in cancellable branches so `select!` cancellation drains `WriterWaiting`.
+//! - **`tokio::sync::Notify`**: Models `notify_one()` with two mutually-exclusive guarded
+//!   transitions (`waiters_p >= 1` moves 1 token `waiters_p -> woke_all_p`; `waiters_p == 0`
+//!   stores 1 saturating permit in 1-safe `permit_p`) and `notify_waiters()` via `BroadcastTo`.
+//!   Waiter conservation `sum(wait_p) == waiters_p + woke_all_p` holds across wakes and cancellations.
+//! - **`tokio::sync::Semaphore`**: Pool capacity is sized to cover `max(initial_permits,
+//!   max_op_permits, 16)` with permit counts clamped `>= 1` so `NET003`/`NET005` hold.
+//! - **Timers (`--timer-order`)**: Pre-armed leading timers emit a `Read(1)` fast path paired
+//!   with a mutually-exclusive `Inhibitor(1) + Output(1)` arming transition covering `main`,
+//!   `Call`, loops, and post-yield re-entry without overflowing 1-safe `TimerEpoch`.
+//! - **`tokio::select!` / `join!` / `timeout`**: Deduplicate duplicate coroutine branches before
+//!   forking `FuncStart(1)` and before calling `merge_normal_and_unwind_end` (ensuring panicking
+//!   branches never hang `combinator_wait` / `timeout_wait` and synthetic merge places are reset
+//!   on sibling wins). Note: `CirTerminator::{AsyncCombinator, AsyncTimeout}` currently lack an
+//!   `unwind` CFG edge in CIR, so unwinding branches merge into the post-combinator continuation.
+
 use pn_ir::{
     AliasKey, CirDropRelease, CirProgram, CirSelectBranch, CirTerminator, DiagnosticDb,
-    ExecUnitKind, NetArcKind, NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind,
-    SemanticAction,
+    ExecUnitKind, LockKind, NetArcKind, NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag,
+    ResourceKind, SemanticAction,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alias_unifier::resolve_alloc_resources;
 use crate::plugin::{
@@ -11,6 +34,106 @@ use crate::plugin::{
 };
 
 pub struct TokioAsyncModel;
+
+type AsyncGuardEntry = (
+    AliasKey,
+    AliasKey,
+    LockKind,
+    Option<pn_ir::Spur>,
+    pn_ir::SourceAnchorId,
+);
+
+/// Resolves and registers a homogeneous partition of async lock guards (either all `TokioMutex`
+/// or all `TokioRwLock`) so `Mutex` and `RwLock` receivers are never merged across lock kinds.
+fn register_async_lock_partition(
+    guards: &[AsyncGuardEntry],
+    is_rw: bool,
+    prog: &CirProgram,
+    db: &mut DiagnosticDb,
+    net: &mut NetBuilder,
+    res: &mut ResourceTable,
+    opts: &LowerOptions,
+) {
+    if guards.is_empty() {
+        return;
+    }
+    let rks: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
+    let plan = resolve_alloc_resources(&rks, &prog.pts, opts.conservative_unknown_alias);
+    if plan.conservative_merges > 0 {
+        let family = if is_rw { "TokioRwLock" } else { "TokioMutex" };
+        db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
+            detail: format!(
+                "{family}: {} conservative cross-function unknown alias merge(s)",
+                plan.conservative_merges
+            ),
+        });
+    }
+    for (gi, resolved) in plan.resources.iter().enumerate() {
+        let first_idx = resolved.members[0];
+        let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
+        let is_summary = resolved.is_summary;
+        let (kind, cap, prefix) = if is_rw {
+            (
+                ResourceKind::AsyncRwLock {
+                    max_readers: opts.rwlock_capacity,
+                },
+                opts.rwlock_capacity,
+                "TokioRwLock",
+            )
+        } else {
+            (
+                ResourceKind::AsyncMutex,
+                if is_summary { 2 } else { 1 },
+                "TokioMutex",
+            )
+        };
+        let var_sym = resolved
+            .members
+            .iter()
+            .find_map(|&i| guards[i].3)
+            .or(first_sym);
+        let name = match var_sym {
+            Some(sym) => format!("{}#{}", db.resolve(sym), gi),
+            None => format!("{prefix}_{gi}"),
+        };
+        let res_id = db.add_resource(name.clone(), var_sym, kind, first_anchor, cap, cap);
+        if is_summary {
+            db.mark_summary_resource(res_id);
+        }
+        let pool = net.add_place(
+            name.clone(),
+            PlaceRoleKind::ResourcePool(res_id),
+            cap,
+            Some(cap),
+            first_anchor,
+        );
+        if is_rw {
+            let ww_place = net.add_place(
+                format!("{name}_writer_waiting"),
+                PlaceRoleKind::WriterWaiting(res_id),
+                0,
+                Some(16),
+                first_anchor,
+            );
+            res.rwlock_writer_waiting.insert(res_id, ww_place);
+        }
+        let mut member_rks = Vec::with_capacity(resolved.members.len());
+        for &idx in &resolved.members {
+            let (gk, rk, gkind, _, _) = guards[idx];
+            member_rks.push(rk);
+            if plan.candidate_resources[idx].len() == 1 {
+                res.lock_guard_to_resource
+                    .insert(gk, (res_id, pool, gkind));
+            }
+        }
+        res.lock_receiver_lookup.insert_resolved_resource(
+            resolved,
+            &member_rks,
+            (res_id, pool, first_kind),
+            &prog.pts,
+        );
+    }
+}
 
 impl PrimitiveModel for TokioAsyncModel {
     fn name(&self) -> &'static str {
@@ -25,14 +148,51 @@ impl PrimitiveModel for TokioAsyncModel {
         res: &mut ResourceTable,
         opts: &LowerOptions,
     ) {
-        // 1. Async Mutex / RwLock guards
-        let mut guards = Vec::new();
-        let mut seen_guards = rustc_hash::FxHashSet::default();
+        // 1. Async Mutex / RwLock guards (partitioned by `is_rwlock`)
+        let mut mutex_guards: Vec<AsyncGuardEntry> = Vec::new();
+        let mut rwlock_guards: Vec<AsyncGuardEntry> = Vec::new();
+        let mut seen_guards = FxHashSet::default();
         let mut notifies = Vec::new();
-        let mut seen_notifies = rustc_hash::FxHashSet::default();
-        let mut sems = Vec::new();
-        let mut seen_sems = rustc_hash::FxHashSet::default();
+        let mut seen_notifies = FxHashSet::default();
+        // (sem_key, var_name, anchor, initial_permits, max_op_permits)
+        let mut sems: Vec<(
+            AliasKey,
+            Option<pn_ir::Spur>,
+            pn_ir::SourceAnchorId,
+            Option<u16>,
+            u16,
+        )> = Vec::new();
+        let mut seen_sem_idx: FxHashMap<AliasKey, usize> = FxHashMap::default();
+        let mut permit_to_sem: FxHashMap<AliasKey, AliasKey> = FxHashMap::default();
         let mut permits = Vec::new();
+
+        let record_sem = |sems: &mut Vec<(
+            AliasKey,
+            Option<pn_ir::Spur>,
+            pn_ir::SourceAnchorId,
+            Option<u16>,
+            u16,
+        )>,
+                          seen_sem_idx: &mut FxHashMap<AliasKey, usize>,
+                          sk: AliasKey,
+                          var_name: Option<pn_ir::Spur>,
+                          anchor: pn_ir::SourceAnchorId,
+                          init_p: Option<u16>,
+                          op_p: u16| {
+            if let Some(&idx) = seen_sem_idx.get(&sk) {
+                if let Some(ip) = init_p {
+                    sems[idx].3 = Some(sems[idx].3.map_or(ip, |prev| prev.max(ip)));
+                }
+                sems[idx].4 = sems[idx].4.max(op_p.max(1));
+                if sems[idx].1.is_none() {
+                    sems[idx].1 = var_name;
+                }
+            } else {
+                let idx = sems.len();
+                seen_sem_idx.insert(sk, idx);
+                sems.push((sk, var_name, anchor, init_p, op_p.max(1)));
+            }
+        };
 
         for func in &prog.funcs {
             for local in func.locals.iter().chain(func.projected_guards.iter()) {
@@ -47,7 +207,12 @@ impl PrimitiveModel for TokioAsyncModel {
                             continue;
                         }
                         let rk = receiver.unwrap_or(gk);
-                        guards.push((gk, rk, *kind, local.var_name, local.anchor));
+                        let entry = (gk, rk, *kind, local.var_name, local.anchor);
+                        if kind.is_rwlock() {
+                            rwlock_guards.push(entry);
+                        } else {
+                            mutex_guards.push(entry);
+                        }
                     }
                     Some(PrimitiveLocalTag::TokioNotify) => {
                         let nk = AliasKey::new(func.id, local.idx);
@@ -57,9 +222,15 @@ impl PrimitiveModel for TokioAsyncModel {
                     }
                     Some(PrimitiveLocalTag::Semaphore { initial_permits }) => {
                         let sk = AliasKey::new(func.id, local.idx);
-                        if seen_sems.insert(sk) {
-                            sems.push((sk, local.var_name, local.anchor, *initial_permits));
-                        }
+                        record_sem(
+                            &mut sems,
+                            &mut seen_sem_idx,
+                            sk,
+                            local.var_name,
+                            local.anchor,
+                            *initial_permits,
+                            1,
+                        );
                     }
                     Some(PrimitiveLocalTag::SemaphorePermit {
                         permits: count,
@@ -68,10 +239,18 @@ impl PrimitiveModel for TokioAsyncModel {
                     }) => {
                         let pk = AliasKey::with_field(func.id, local.idx, *field);
                         let sk = receiver.unwrap_or(pk);
-                        permits.push((pk, sk, *count, local.var_name, local.anchor));
-                        if seen_sems.insert(sk) {
-                            sems.push((sk, local.var_name, local.anchor, None));
-                        }
+                        let clamped = (*count).max(1);
+                        permits.push((pk, sk, clamped, local.var_name, local.anchor));
+                        permit_to_sem.entry(pk).or_insert(sk);
+                        record_sem(
+                            &mut sems,
+                            &mut seen_sem_idx,
+                            sk,
+                            local.var_name,
+                            local.anchor,
+                            None,
+                            clamped,
+                        );
                     }
                     _ => {}
                 }
@@ -93,14 +272,43 @@ impl PrimitiveModel for TokioAsyncModel {
                         }
                     }
                     CirTerminator::SemaphoreAcquire {
-                        sem_key, anchor, ..
+                        sem_key,
+                        permit_key,
+                        permits: count,
+                        anchor,
+                        ..
                     } => {
-                        if seen_sems.insert(*sem_key) {
-                            let var_name = func
-                                .locals
-                                .get(sem_key.local as usize)
-                                .and_then(|l| l.var_name);
-                            sems.push((*sem_key, var_name, *anchor, None));
+                        let var_name = func
+                            .locals
+                            .get(sem_key.local as usize)
+                            .and_then(|l| l.var_name);
+                        permit_to_sem.entry(*permit_key).or_insert(*sem_key);
+                        record_sem(
+                            &mut sems,
+                            &mut seen_sem_idx,
+                            *sem_key,
+                            var_name,
+                            *anchor,
+                            None,
+                            (*count).max(1),
+                        );
+                    }
+                    CirTerminator::SemaphoreRelease {
+                        permit_key,
+                        permits: count,
+                        anchor,
+                        ..
+                    } => {
+                        if let Some(&sk) = permit_to_sem.get(permit_key) {
+                            record_sem(
+                                &mut sems,
+                                &mut seen_sem_idx,
+                                sk,
+                                None,
+                                *anchor,
+                                None,
+                                (*count).max(1),
+                            );
                         }
                     }
                     _ => {}
@@ -108,97 +316,8 @@ impl PrimitiveModel for TokioAsyncModel {
             }
         }
 
-        if !guards.is_empty() {
-            let rks: Vec<AliasKey> = guards.iter().map(|g| g.1).collect();
-            let plan = resolve_alloc_resources(&rks, &prog.pts, opts.conservative_unknown_alias);
-            if plan.conservative_merges > 0 {
-                db.push_warning(pn_ir::ApproximationWarning::UnknownAliasConservative {
-                    detail: format!(
-                        "TokioLock: {} conservative cross-function unknown alias merge(s)",
-                        plan.conservative_merges
-                    ),
-                });
-            }
-            for (gi, resolved) in plan.resources.iter().enumerate() {
-                let first_idx = resolved.members[0];
-                let (_, _, first_kind, first_sym, first_anchor) = guards[first_idx];
-                let is_rw = resolved
-                    .members
-                    .iter()
-                    .any(|&i| guards[i].2.is_rwlock());
-                let is_summary = resolved.is_summary;
-                let (kind, cap, prefix) = if is_rw {
-                    (
-                        ResourceKind::AsyncRwLock {
-                            max_readers: opts.rwlock_capacity,
-                        },
-                        opts.rwlock_capacity,
-                        "TokioRwLock",
-                    )
-                } else {
-                    (
-                        ResourceKind::AsyncMutex,
-                        if is_summary { 2 } else { 1 },
-                        "TokioMutex",
-                    )
-                };
-                let var_sym = resolved
-                    .members
-                    .iter()
-                    .find_map(|&i| guards[i].3)
-                    .or(first_sym);
-                let name = match var_sym {
-                    Some(sym) => format!("{}#{}", db.resolve(sym), gi),
-                    None => format!("{prefix}_{gi}"),
-                };
-                let res_id = db.add_resource(name.clone(), var_sym, kind, first_anchor, cap, cap);
-                if is_summary {
-                    db.mark_summary_resource(res_id);
-                }
-                let pool = net.add_place(
-                    name.clone(),
-                    PlaceRoleKind::ResourcePool(res_id),
-                    cap,
-                    Some(cap),
-                    first_anchor,
-                );
-                if is_rw {
-                    let ww_place = net.add_place(
-                        format!("{name}_writer_waiting"),
-                        PlaceRoleKind::WriterWaiting(res_id),
-                        0,
-                        Some(16),
-                        first_anchor,
-                    );
-                    res.rwlock_writer_waiting.insert(res_id, ww_place);
-                }
-                let rep_kind = if is_rw && !first_kind.is_rwlock() {
-                    resolved
-                        .members
-                        .iter()
-                        .map(|&i| guards[i].2)
-                        .find(|k| k.is_rwlock())
-                        .unwrap_or(first_kind)
-                } else {
-                    first_kind
-                };
-                let mut member_rks = Vec::with_capacity(resolved.members.len());
-                for &idx in &resolved.members {
-                    let (gk, rk, gkind, _, _) = guards[idx];
-                    member_rks.push(rk);
-                    if plan.candidate_resources[idx].len() == 1 {
-                        res.lock_guard_to_resource
-                            .insert(gk, (res_id, pool, gkind));
-                    }
-                }
-                res.lock_receiver_lookup.insert_resource(
-                    &resolved.alloc_ids,
-                    &member_rks,
-                    (res_id, pool, rep_kind),
-                    &prog.pts,
-                );
-            }
-        }
+        register_async_lock_partition(&mutex_guards, false, prog, db, net, res, opts);
+        register_async_lock_partition(&rwlock_guards, true, prog, db, net, res, opts);
 
         if !notifies.is_empty() {
             let nks: Vec<AliasKey> = notifies.iter().map(|n| n.0).collect();
@@ -260,8 +379,8 @@ impl PrimitiveModel for TokioAsyncModel {
                             .insert(nk, (res_id, waiters_p, permit_p, woke_all_p));
                     }
                 }
-                res.notify_lookup.insert_resource(
-                    &resolved.alloc_ids,
+                res.notify_lookup.insert_resolved_resource(
+                    resolved,
                     &member_nks,
                     (res_id, waiters_p, permit_p, woke_all_p),
                     &prog.pts,
@@ -281,7 +400,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 });
             }
             for (si, resolved) in plan.resources.iter().enumerate() {
-                let (_, first_sym, first_anchor, _) = sems[resolved.members[0]];
+                let (_, first_sym, first_anchor, _, _) = sems[resolved.members[0]];
                 let init_permits = resolved
                     .members
                     .iter()
@@ -289,7 +408,14 @@ impl PrimitiveModel for TokioAsyncModel {
                     .max()
                     .unwrap_or(1)
                     .max(1);
-                let cap = init_permits.max(16);
+                let max_op_permits = resolved
+                    .members
+                    .iter()
+                    .map(|&i| sems[i].4)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let cap = init_permits.max(max_op_permits).max(16);
                 let var_sym = resolved
                     .members
                     .iter()
@@ -321,8 +447,8 @@ impl PrimitiveModel for TokioAsyncModel {
                         res.semaphore_to_resource.insert(sk, (res_id, pool));
                     }
                 }
-                res.semaphore_lookup.insert_resource(
-                    &resolved.alloc_ids,
+                res.semaphore_lookup.insert_resolved_resource(
+                    resolved,
                     &member_sks,
                     (res_id, pool),
                     &prog.pts,
@@ -358,21 +484,24 @@ impl PrimitiveModel for TokioAsyncModel {
                 guard_key,
                 receiver_key,
                 target,
+                unwind,
                 anchor,
-                ..
             } if kind.is_async() => {
                 let candidates: Vec<(pn_ir::ResourceId, PlaceId, pn_ir::LockKind)> =
                     if let Some(entry) = ctx.res.lock_guard_to_resource.get(guard_key).copied() {
                         vec![entry]
                     } else {
-                        let mut seen_res = rustc_hash::FxHashSet::default();
+                        let mut seen_res = FxHashSet::default();
                         let mut out = Vec::new();
                         for m in ctx
                             .res
                             .lock_receiver_lookup
                             .find_matches(receiver_key, &ctx.prog.pts)
                         {
-                            if m.2.is_async() && seen_res.insert(m.0) {
+                            if m.2.is_async()
+                                && m.2.is_rwlock() == kind.is_rwlock()
+                                && seen_res.insert(m.0)
+                            {
                                 out.push(m);
                                 if out.len() >= 8 {
                                     break;
@@ -423,15 +552,19 @@ impl PrimitiveModel for TokioAsyncModel {
                     ctx.net.add_input(pool_place, enter_t, weight);
                     let mut writer_waiting_in = None;
                     let mut writer_waiting_inhibitor = None;
+                    let mut parked_waiter_in = None;
                     if effective_kind.is_rwlock()
                         && let Some(&ww_p) = ctx.res.rwlock_writer_waiting.get(&res_id)
                     {
                         if is_write {
                             ctx.net.add_output(try_t, ww_p, 1);
                             ctx.net.add_input(ww_p, enter_t, 1);
-                            if let Some(pw) = ctx.res.parked_waiter_places.get(&(ctx.func.id, bb)) {
+                            if let Some(pw) =
+                                ctx.res.parked_waiter_places.get(&(ctx.func.id, bb, res_id))
+                            {
                                 ctx.net.add_output(try_t, pw.place, 1);
                                 ctx.net.add_input(pw.place, enter_t, 1);
+                                parked_waiter_in = Some(pw.place);
                             }
                             writer_waiting_in = Some(ww_p);
                         } else {
@@ -467,9 +600,22 @@ impl PrimitiveModel for TokioAsyncModel {
                             label,
                             writer_waiting_in,
                             writer_waiting_inhibitor,
+                            parked_waiter_in,
                         });
                     }
                     ctx.connect_to_target(enter_t, *target);
+                }
+                if ctx.opts.model_unwind_cleanup
+                    && let Some(udst) = unwind.and_then(|ub| ctx.bb_start_of(ub))
+                {
+                    let ut = ctx.net.add_transition(
+                        format!("{fn_name}_bb{bb}_async_lock_unwind"),
+                        Some(ctx.unit),
+                        SemanticAction::UnwindPanic { unit: ctx.unit },
+                        *anchor,
+                    );
+                    ctx.net.add_input(bb_last, ut, 1);
+                    ctx.net.add_output(ut, udst, 1);
                 }
                 true
             }
@@ -518,7 +664,9 @@ impl PrimitiveModel for TokioAsyncModel {
                     for (ci, &(res_id, pool_place, held_p, resolved_kind)) in
                         entries.iter().enumerate()
                     {
-                        if !resolved_kind.is_async() {
+                        if !resolved_kind.is_async()
+                            || resolved_kind.is_rwlock() != kind.is_rwlock()
+                        {
                             continue;
                         }
                         let effective_kind = if resolved_kind.is_rwlock() {
@@ -639,7 +787,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, ak)) {
                         ctx.net.add_input(hg.place, t, 1);
                     }
-                    ctx.net.add_output(t, pool_place, count);
+                    ctx.net.add_output(t, pool_place, count.max(1));
                     ctx.connect_to_target(t, *target);
                     return true;
                 } else if let Some(entries) = ctx.res.multi_permit_held.get(&(ctx.func.id, ak)) {
@@ -657,7 +805,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         );
                         ctx.net.add_input(bb_last, t, 1);
                         ctx.net.add_input(held_p, t, 1);
-                        ctx.net.add_output(t, pool_place, count);
+                        ctx.net.add_output(t, pool_place, count.max(1));
                         ctx.connect_to_target(t, *target);
                     }
                     return true;
@@ -695,6 +843,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 if candidates.is_empty() {
                     return false;
                 }
+                let clamped_permits = (*permits).max(1);
                 let multi = candidates.len() > 1;
                 for (ci, (res_id, pool)) in candidates.into_iter().enumerate() {
                     let label = if multi {
@@ -720,7 +869,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         None,
                         Some(res_id),
                     );
-                    ctx.net.add_input(pool, enter_t, *permits);
+                    ctx.net.add_input(pool, enter_t, clamped_permits);
                     let held_guard = ctx
                         .res
                         .held_guard_places
@@ -741,7 +890,7 @@ impl PrimitiveModel for TokioAsyncModel {
                             res: res_id,
                             wait_p,
                             pool_place: pool,
-                            weight: *permits,
+                            weight: clamped_permits,
                             enter_action,
                             held_guard,
                             target_bb_start: target.and_then(|t| ctx.bb_start_of(t)),
@@ -749,6 +898,7 @@ impl PrimitiveModel for TokioAsyncModel {
                             label,
                             writer_waiting_in: None,
                             writer_waiting_inhibitor: None,
+                            parked_waiter_in: None,
                         });
                     }
                     ctx.connect_to_target(enter_t, *target);
@@ -762,6 +912,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 is_cleanup,
                 anchor,
             } => {
+                let clamped_permits = (*permits).max(1);
                 if let Some((res_id, pool, _)) =
                     ctx.res.semaphore_permit_to_resource.get(permit_key).copied()
                 {
@@ -780,7 +931,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     if let Some(hg) = ctx.res.held_guard_places.get(&(ctx.func.id, *permit_key)) {
                         ctx.net.add_input(hg.place, t, 1);
                     }
-                    ctx.net.add_output(t, pool, *permits);
+                    ctx.net.add_output(t, pool, clamped_permits);
                     ctx.connect_to_target(t, *target);
                     true
                 } else if let Some(entries) =
@@ -800,7 +951,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         );
                         ctx.net.add_input(bb_last, t, 1);
                         ctx.net.add_input(held_p, t, 1);
-                        ctx.net.add_output(t, pool, p_count);
+                        ctx.net.add_output(t, pool, p_count.max(1));
                         ctx.connect_to_target(t, *target);
                     }
                     true
@@ -864,7 +1015,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     let pw_place = ctx
                         .res
                         .parked_waiter_places
-                        .get(&(ctx.func.id, bb))
+                        .get(&(ctx.func.id, bb, res_id))
                         .map(|pw| pw.place);
                     if let Some(pwp) = pw_place {
                         ctx.net.add_output(park_t, pwp, 1);
@@ -949,9 +1100,16 @@ impl PrimitiveModel for TokioAsyncModel {
                             .add_arc(waiters_p, t_bcast, NetArcKind::BroadcastTo(woke_all_p));
                         ctx.connect_to_target(t_bcast, *target);
                     } else {
-                        // `notify_one()` stores 1 permit in `permit_p` (saturating at 1).
-                        let t = ctx.net.add_transition(
-                            format!("{fn_name}_bb{bb}_notify_one{suffix}"),
+                        // `tokio::sync::Notify::notify_one()` has two mutually-exclusive cases:
+                        // 1. If at least one waiter is currently parked (`waiters_p >= 1`), wake
+                        //    one parked waiter directly by moving 1 token `waiters_p -> woke_all_p`
+                        //    so consecutive `notify_one()` calls wake distinct parked waiters without
+                        //    saturating 1-safe `permit_p` (and `SelectWinCancel`'s `unpark_alt_t`
+                        //    still drains `woke_all_p` cleanly if cancelled before wake).
+                        // 2. If no waiter is parked (`waiters_p == 0`), store 1 permit in 1-safe
+                        //    `permit_p` (saturating at 1, matching Tokio's single stored permit).
+                        let t_hit = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_one_hit{suffix}"),
                             Some(ctx.unit),
                             SemanticAction::Notify {
                                 unit: ctx.unit,
@@ -960,9 +1118,25 @@ impl PrimitiveModel for TokioAsyncModel {
                             },
                             *anchor,
                         );
-                        ctx.net.add_input(bb_last, t, 1);
-                        ctx.net.add_output(t, permit_p, 1);
-                        ctx.connect_to_target(t, *target);
+                        ctx.net.add_input(bb_last, t_hit, 1);
+                        ctx.net.add_input(waiters_p, t_hit, 1);
+                        ctx.net.add_output(t_hit, woke_all_p, 1);
+                        ctx.connect_to_target(t_hit, *target);
+
+                        let t_permit = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_notify_one_permit{suffix}"),
+                            Some(ctx.unit),
+                            SemanticAction::Notify {
+                                unit: ctx.unit,
+                                res: res_id,
+                                notify_all: false,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, t_permit, 1);
+                        ctx.net.add_arc(waiters_p, t_permit, NetArcKind::Inhibitor(1));
+                        ctx.net.add_output(t_permit, permit_p, 1);
+                        ctx.connect_to_target(t_permit, *target);
                     }
                 }
                 true
@@ -973,7 +1147,7 @@ impl PrimitiveModel for TokioAsyncModel {
                 target,
                 anchor,
             } => {
-                let (wait_t, _, wake_t) = ctx.add_wait_ret_subnet(
+                let (wait_t, wait_p, wake_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_timer"),
                     bb_last,
                     SemanticAction::TimerWait {
@@ -999,13 +1173,36 @@ impl PrimitiveModel for TokioAsyncModel {
                         .unit_leading_timer
                         .get(&ctx.unit)
                         .is_some_and(|&(lbb, _, _)| lbb == bb);
-                    if !pre_armed {
+                    let wait_arm_t = if pre_armed {
+                        // Already pre-armed at Spawn/fork: guard `wait_t` with `Read(1)` so
+                        // we never overflow 1-safe `site.place`, and pair it with a mutually
+                        // exclusive `Inhibitor(1)` transition that arms `site.place` when
+                        // entered via `main`, `Call`, loops, or after a prior urgency yield.
+                        ctx.net.add_arc(site.place, wait_t, NetArcKind::Read(1));
+                        let arm_t = ctx.net.add_transition(
+                            format!("{fn_name}_bb{bb}_timer_enter_arm"),
+                            Some(ctx.unit),
+                            SemanticAction::TimerWait {
+                                unit: ctx.unit,
+                                duration_ns: *duration_ns,
+                                is_periodic: *is_periodic,
+                            },
+                            *anchor,
+                        );
+                        ctx.net.add_input(bb_last, arm_t, 1);
+                        ctx.net.add_arc(site.place, arm_t, NetArcKind::Inhibitor(1));
+                        ctx.net.add_output(arm_t, site.place, 1);
+                        ctx.net.add_output(arm_t, wait_p, 1);
+                        Some(arm_t)
+                    } else {
                         ctx.net.add_output(wait_t, site.place, 1);
-                    }
+                        None
+                    };
                     ctx.pending_timer_waits.push(PendingTimerWait {
                         unit: ctx.unit,
                         epoch_ns,
                         wait_t,
+                        wait_arm_t,
                         wake_t,
                         site_place: site.place,
                     });
@@ -1084,8 +1281,24 @@ impl PrimitiveModel for TokioAsyncModel {
                     ctx.net.add_output(wake_t, timer_end, 1);
 
                     let target_bb_start = target.and_then(|t| ctx.bb_start_of(t));
+                    if ctx.opts.timer_ordering {
+                        ctx.pending_timer_urgency_resets.push((ctx.unit, fork_t));
+                    }
+                    // Merge inner normal + clean panic unwind ends guarded by `wait_p` so a
+                    // panicking inner future never hangs `timeout_wait` and inactive sites
+                    // cannot steal tokens from a shared callee.
+                    let c_done = ctx.merge_normal_and_unwind_end_guarded(
+                        &format!("{fn_name}_bb{bb}_timeout_inner"),
+                        c_end,
+                        wait_p,
+                        *anchor,
+                    );
+                    let mut err_cancelled_synthetic = Vec::new();
+                    if c_done != c_end {
+                        err_cancelled_synthetic.push(c_done);
+                    }
 
-                    // Outcome 1: inner future finishes before timeout elapses.
+                    // Outcome 1: inner future finishes (normally or via clean unwind) before timeout elapses.
                     let ok_label = format!("{fn_name}_bb{bb}_timeout_ok");
                     let win_ok_t = ctx.net.add_transition(
                         ok_label.clone(),
@@ -1097,7 +1310,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         *anchor,
                     );
                     ctx.net.add_input(wait_p, win_ok_t, 1);
-                    ctx.net.add_input(c_end, win_ok_t, 1);
+                    ctx.net.add_input(c_done, win_ok_t, 1);
                     ctx.pending_select_cancels.push(PendingSelectCancel {
                         parent_unit: ctx.unit,
                         win_t: win_ok_t,
@@ -1131,7 +1344,7 @@ impl PrimitiveModel for TokioAsyncModel {
                         cancelled_funcs: vec![*fid],
                         cancelled_extra_units: Vec::new(),
                         cancelled_extra_parked: Vec::new(),
-                        cancelled_synthetic_places: Vec::new(),
+                        cancelled_synthetic_places: err_cancelled_synthetic,
                         target_bb_start,
                         anchor: *anchor,
                         label: err_label,
@@ -1193,14 +1406,22 @@ impl PrimitiveModel for TokioAsyncModel {
                 }
 
                 let mut branch_wires: Vec<BranchWire> = Vec::new();
+                let mut seen_coro_starts: FxHashSet<PlaceId> = FxHashSet::default();
+                let mut seen_lead_timers: FxHashSet<PlaceId> = FxHashSet::default();
                 for (bi, br) in effective_branches.iter().enumerate() {
                     match br {
                         CirSelectBranch::Coroutine(bf) => {
                             if let Some(&(bs, be, bu)) = ctx.res.func_places.get(bf) {
+                                // Deduplicate duplicate coroutine branches so single-instance
+                                // 1-safe `FuncStart(1)` never receives `Output(2)`.
+                                if !seen_coro_starts.insert(bs) {
+                                    continue;
+                                }
                                 ctx.net.add_output(fork_t, bs, 1);
                                 if ctx.opts.timer_ordering
                                     && let Some(&(_, _, lead_place)) =
                                         ctx.res.unit_leading_timer.get(&bu)
+                                    && seen_lead_timers.insert(lead_place)
                                 {
                                     ctx.net.add_output(fork_t, lead_place, 1);
                                 }
@@ -1263,6 +1484,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                     unit: ctx.unit,
                                     epoch_ns,
                                     wait_t,
+                                    wait_arm_t: None,
                                     wake_t,
                                     site_place: site.place,
                                 });
@@ -1494,9 +1716,27 @@ impl PrimitiveModel for TokioAsyncModel {
                 ctx.net.add_output(fork_t, wait_p, 1);
 
                 if *is_select {
+                    // Merge normal + clean panic unwind ends per branch (guarded by `wait_p` so
+                    // inactive sites never steal tokens from a shared callee) before creating
+                    // `SelectWinCancel` win transitions so a panicking branch never hangs
+                    // `combinator_wait` forever. Record any fresh merge place in that
+                    // branch's `synthetic_places` so sibling wins cleanly reset it.
+                    for (bi, bw) in branch_wires.iter_mut().enumerate() {
+                        let done_p = ctx.merge_normal_and_unwind_end_guarded(
+                            &format!("{fn_name}_bb{bb}_select_b{bi}"),
+                            bw.end_p,
+                            wait_p,
+                            *anchor,
+                        );
+                        if done_p != bw.end_p {
+                            bw.synthetic_places.push(done_p);
+                            bw.end_p = done_p;
+                        }
+                    }
+
                     let target_bb_start = target.and_then(|t| ctx.bb_start_of(t));
                     // First branch reaching end wins; sibling branches are reset & deterministically
-                    // release any HeldGuard / ParkedWaiter tokens in Pass 4 (`finalize_select_cancellations`).
+                    // release any HeldGuard / ParkedWaiter tokens in Pass 4b (`finalize_select_cancellations`).
                     for (i, bw) in branch_wires.iter().enumerate() {
                         let cancelled_units: Vec<_> = branch_wires
                             .iter()
@@ -1551,14 +1791,24 @@ impl PrimitiveModel for TokioAsyncModel {
                         });
                     }
                 } else {
+                    if ctx.opts.timer_ordering {
+                        ctx.pending_timer_urgency_resets.push((ctx.unit, fork_t));
+                    }
                     // join!: wait for every branch end (normal or clean panic unwind) to finish,
-                    // deduplicating identical end places so `join!(f(), f())` does not synthesize Input(2)
-                    // on a 1-safe place.
+                    // deduplicating by raw `bw.end_p` BEFORE `merge_normal_and_unwind_end_guarded`
+                    // so duplicate unwindable branches never synthesize two distinct `done_p` places
+                    // demanding 2 tokens from a single 1-safe callee.
+                    let mut seen_raw_ends: Vec<PlaceId> = Vec::with_capacity(branch_wires.len());
                     let mut done_ends: Vec<PlaceId> = Vec::with_capacity(branch_wires.len());
                     for (bi, bw) in branch_wires.iter().enumerate() {
-                        let done_p = ctx.merge_normal_and_unwind_end(
+                        if seen_raw_ends.contains(&bw.end_p) {
+                            continue;
+                        }
+                        seen_raw_ends.push(bw.end_p);
+                        let done_p = ctx.merge_normal_and_unwind_end_guarded(
                             &format!("{fn_name}_bb{bb}_join_b{bi}"),
                             bw.end_p,
+                            wait_p,
                             *anchor,
                         );
                         if !done_ends.contains(&done_p) {
@@ -1738,6 +1988,7 @@ impl PrimitiveModel for TokioAsyncModel {
                             permit_key,
                             permits,
                         } => {
+                            let clamped_permits = (*permits).max(1);
                             if let Some((res_id, pool_place, _)) =
                                 ctx.res.semaphore_permit_to_resource.get(permit_key).copied()
                             {
@@ -1770,7 +2021,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                         ctx.net.add_output(skip_t, np, 1);
                                     }
                                 }
-                                ctx.net.add_output(rel_t, pool_place, *permits);
+                                ctx.net.add_output(rel_t, pool_place, clamped_permits);
                                 if let Some(np) = next_p {
                                     ctx.net.add_output(rel_t, np, 1);
                                     cur_p = np;
@@ -1804,7 +2055,7 @@ impl PrimitiveModel for TokioAsyncModel {
                                     );
                                     ctx.net.add_input(step_p, rel_t, 1);
                                     ctx.net.add_input(held_p, rel_t, 1);
-                                    ctx.net.add_output(rel_t, pool_place, *permits);
+                                    ctx.net.add_output(rel_t, pool_place, clamped_permits);
 
                                     let skip_t = ctx.net.add_transition(
                                         format!("{fn_name}_bb{bb}_coro_drop_sem_{ri}_c{ci}_skip"),

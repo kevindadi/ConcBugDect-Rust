@@ -1,3 +1,9 @@
+//! Modeling plugin for Rust atomic operations (`core::sync::atomic::*`) under SC interleaving.
+//!
+//! Unifies atomic cells non-transitively via [`resolve_alloc_resources`] and lowers each
+//! `CirTerminator::AtomicAccess` into an observable `AtomicLoad`, `AtomicStore`, or
+//! `AtomicRmw` transition preserving the source [`AtomicOrd`] for `PN020` / `PN021` checks.
+
 use pn_ir::{
     AliasKey, AtomicOpKind, AtomicOrd, CirProgram, CirTerminator, DiagnosticDb,
     NetBuilder, PlaceId, PlaceRoleKind, PrimitiveLocalTag, ResourceKind, SemanticAction,
@@ -90,8 +96,8 @@ impl PrimitiveModel for AtomicModel {
             );
             let member_aks: Vec<AliasKey> =
                 resolved.members.iter().map(|&idx| atomics[idx].0).collect();
-            res.atomic_lookup.insert_resource(
-                &resolved.alloc_ids,
+            res.atomic_lookup.insert_resolved_resource(
+                resolved,
                 &member_aks,
                 (res_id, pool, AtomicOrd::SeqCst),
                 &prog.pts,

@@ -1,3 +1,18 @@
+//! Compiler-independent Concurrency Intermediate Representation (CIR).
+//!
+//! This module defines the serializable boundary between the `rustc_private` MIR frontend
+//! (`src/`) and the pure-Rust formal analysis backend (`crates/*`). All compiler-specific
+//! information is lowered into:
+//! - [`CirProgram`] / [`CirFunc`] / [`CirBlock`]: per-function control-flow graphs with
+//!   explicit concurrency-primitive terminators ([`CirTerminator`]), shared-memory /
+//!   predicate statements ([`CirStmtOp`]), and typed local declarations ([`CirLocal`]).
+//! - [`AliasKey`] / [`AliasPath`] / [`AliasProj`]: inline, copyable access-path keys
+//!   carrying field, array-index, dereference, coroutine-slot, and flow-sensitive SSA
+//!   basic-block disambiguation.
+//! - [`PointsToIndex`]: pre-solved whole-program k-CFA points-to bitmaps, summary
+//!   allocation tags, and type-parameter fallback equivalence groups consumed by
+//!   `pn-model`'s non-transitive resource unifier.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -341,6 +356,22 @@ impl PointsToIndex {
             .is_some_and(|pa| !pa.is_disjoint(&self.summary_allocs))
     }
 
+    /// Returns `true` if `a` and `b` may refer to the same abstract memory object.
+    ///
+    /// Resolution hierarchy:
+    /// 1. If both keys have solved, non-empty PTA points-to bitmaps:
+    ///    - Overlapping bitmaps immediately alias (`true`).
+    ///    - Disjoint bitmaps on the same `(func_id, local)` stay separated for distinct
+    ///      SSA use sites with identical projections, while overlapping projections
+    ///      (e.g., whole-object `[]` vs `[Field(0)]`) still alias.
+    ///    - Disjoint bitmaps across distinct locals/functions return `false` without
+    ///      falling through to the coarse `type_param_groups` fallback.
+    /// 2. Same `(func_id, local)` with at least one unresolved bitmap falls back to
+    ///    access-path overlap ([`AliasPath::may_overlap`]).
+    /// 3. Same `type_param_groups` equivalence class with overlapping projections aliases.
+    /// 4. When `conservative_on_empty` is enabled and at least one bitmap is absent,
+    ///    non-coroutine-slot keys conservatively alias (`CoroutineSlot` keys represent
+    ///    function-local coroutine state slots and never alias across functions).
     pub fn may_alias(&self, a: &AliasKey, b: &AliasKey, conservative_on_empty: bool) -> bool {
         let pa = self.points_to.get(a);
         let pb = self.points_to.get(b);
@@ -348,20 +379,24 @@ impl PointsToIndex {
             if !pa.is_disjoint(pb) {
                 return true;
             }
-            // Two distinct SSA use sites of the same reassigned local with
-            // identical access paths and disjoint solved points-to bitmaps must
-            // stay separated. Requiring `a.proj == b.proj` ensures whole-object
-            // vs field accesses (`{O}` vs `{O.0}`) at different basic blocks are
-            // never unsoundly treated as disjoint SSA versions.
-            if a.func_id == b.func_id
-                && a.local == b.local
-                && a.proj == b.proj
-                && a.site_bb.is_some()
-                && b.site_bb.is_some()
-                && a.site_bb != b.site_bb
-            {
-                return false;
+            if a.func_id == b.func_id && a.local == b.local {
+                // Two distinct SSA use sites of the same reassigned local with
+                // identical access paths and disjoint solved points-to bitmaps must
+                // stay separated. Requiring `a.proj == b.proj` ensures whole-object
+                // vs field accesses (`{O}` vs `{O.0}`) at different basic blocks are
+                // never unsoundly treated as disjoint SSA versions.
+                if a.proj == b.proj
+                    && a.site_bb.is_some()
+                    && b.site_bb.is_some()
+                    && a.site_bb != b.site_bb
+                {
+                    return false;
+                }
+                return a.proj.may_overlap(&b.proj);
             }
+            // Disjoint solved points-to sets on distinct locals/functions prove
+            // non-aliasing and must not fall through to `type_param_groups`.
+            return false;
         }
 
         if a.func_id == b.func_id && a.local == b.local {
@@ -377,7 +412,11 @@ impl PointsToIndex {
             return true;
         }
 
-        if conservative_on_empty && (pa.is_none() || pb.is_none()) {
+        if conservative_on_empty
+            && (pa.is_none() || pb.is_none())
+            && !a.has_coroutine_slot()
+            && !b.has_coroutine_slot()
+        {
             return true;
         }
         false
@@ -817,5 +856,45 @@ pub struct CirProgram {
 impl CirProgram {
     pub fn func(&self, id: u32) -> Option<&CirFunc> {
         self.funcs.iter().find(|f| f.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn may_alias_disjoint_pts_ignores_type_param_group_and_guards_coroutine_slots() {
+        let mut pts = PointsToIndex::default();
+        let a = AliasKey::new(0, 1);
+        let b = AliasKey::new(1, 1);
+        let mut bm_a = RoaringBitmap::new();
+        bm_a.insert(10);
+        let mut bm_b = RoaringBitmap::new();
+        bm_b.insert(20);
+        pts.insert_points_to(a, bm_a);
+        pts.insert_points_to(b, bm_b);
+        // Even if both parameters share a type_param_group, disjoint solved bitmaps prove non-alias.
+        pts.insert_type_param_group(a, 7);
+        pts.insert_type_param_group(b, 7);
+        assert!(
+            !pts.may_alias(&a, &b, true),
+            "disjoint solved points-to bitmaps must not fall through to type_param_groups"
+        );
+
+        // Coroutine-local saved slots must never conservatively alias across functions when empty.
+        let coro_a = AliasKey::with_field(0, 2, Some(COROUTINE_SAVED_FIELD_TAG | 1));
+        let plain_b = AliasKey::new(1, 3);
+        let coro_b = AliasKey::with_field(1, 2, Some(COROUTINE_SAVED_FIELD_TAG | 1));
+        assert!(
+            !pts.may_alias(&coro_a, &plain_b, true),
+            "conservative_on_empty must not alias a CoroutineSlot key with another function's key"
+        );
+        assert!(
+            !pts.may_alias(&coro_a, &coro_b, true),
+            "conservative_on_empty must not alias two CoroutineSlot keys from different functions"
+        );
+        // Same-local identical CoroutineSlot still aliases itself.
+        assert!(pts.may_alias(&coro_a, &coro_a, true));
     }
 }
