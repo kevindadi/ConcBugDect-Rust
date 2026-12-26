@@ -1,6 +1,36 @@
+//! Structural deadlock verification via minimal Siphon/Trap enumeration and P/T
+//! state-equation LP feasibility checking.
+//!
+//! # Soundness Foundation
+//! In an ordinary Place/Transition net (all `Input`/`Read` weights equal to 1, no
+//! `Inhibitor`, `Reset`, or `BroadcastTo` arcs), every dead marking induces an empty
+//! siphon (`S` with `•S ⊆ S•`). Consequently, if every minimal siphon either contains an
+//! initially marked trap (`T ⊆ S`, `T• ⊆ •T`, `M_0(T) > 0`) or cannot be emptied under
+//! the P/T state equation (including bounded capacity-clamping drain slack), then the net
+//! has no reachable dead markings.
+//!
+//! # Cyclic Completion Closure (`N*`) & Restart-Exclusivity Guard
+//! Acyclic fork-join programs terminate cleanly at `entry_end` (and any unjoined
+//! `FuncEnd` places). To avoid flagging clean termination as an empty siphon,
+//! [`analyze_deadlock_structurally`] forms the cyclic closure `N*` by adding a synthetic
+//! `restart_transition` consuming `restart_inputs = {entry_end} ∪ {unjoined FuncEnd}` and
+//! refilling `entry_start`.
+//!
+//! **Crucial soundness invariant**: `N*` being deadlock-free proves `N` is deadlock-free
+//! ONLY when every reachable marking of `N` that enables `restart_transition` is guaranteed
+//! to be a clean termination (no active non-resource, non-terminal place `q` can be
+//! co-marked with `restart_inputs`). Before returning [`SymbolicDeadlockVerdict::ProvenDeadlockFree`],
+//! [`verify_restart_excludes_active_places`] verifies via [`StateEquationPruner`] on the
+//! original net `N` (without `restart_transition`) that `M[restart_inputs] >= 1 ∧ M[q] >= 1`
+//! is linearly infeasible for every non-resource, non-terminal place `q`. If any partial or
+//! early-return deadlock could co-mark `q` with `restart_inputs`, the analysis returns
+//! [`SymbolicDeadlockVerdict::Inconclusive`] instead of an unsound proof.
+
 use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
-use pn_ir::{CompiledNet, DiagnosticDb, NetArcKind, PlaceRoleKind};
+use pn_ir::{CompiledNet, DiagnosticDb, NetArcKind, PlaceId, PlaceRoleKind};
 use serde::{Deserialize, Serialize};
+
+use crate::algebraic::{PruneVerdict, StateEquationPruner};
 
 const MAX_STRUCTURAL_PLACES: usize = 256;
 const MAX_SIPHONS: usize = 512;
@@ -35,6 +65,7 @@ impl SymbolicDeadlockVerdict {
     }
 }
 
+/// Compact 256-place bitset used by the minimal siphon/trap branch-and-bound solver.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct BitSet256([u64; 4]);
 
@@ -85,6 +116,8 @@ impl BitSet256 {
     }
 }
 
+/// Precomputed incidence masks of the ordinary net (or its cyclic closure `N*`)
+/// used to compute maximal siphons and traps in `O(|P| * |T|)` bitset operations.
 struct SiphonStructure {
     n_places: usize,
     in_trans: Vec<Vec<usize>>,
@@ -147,6 +180,8 @@ struct SearchState {
     nodes: usize,
 }
 
+/// Branch-and-bound enumeration of all minimal siphons in `st`, pruning branches
+/// subsumed by already-discovered minimal siphons and bounding search cost.
 fn enumerate_minimal_siphons(
     st: &SiphonStructure,
     mut must_include: BitSet256,
@@ -222,6 +257,9 @@ fn enumerate_minimal_siphons(
     }
 }
 
+/// Checks whether the P/T state equation of `N*` (with nonnegative capacity-clamping
+/// drain slack bounded by raw output inflow inside `siphon`) admits a solution that
+/// empties every place in `siphon` simultaneously.
 fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet256) -> bool {
     let n_real_trans = net.transitions.len();
     let n_total_trans = n_real_trans + usize::from(st.restart_transition.is_some());
@@ -345,11 +383,53 @@ fn can_empty_siphon_lp(net: &CompiledNet, st: &SiphonStructure, siphon: BitSet25
     !matches!(problem.solve(), Err(LpError::Infeasible))
 }
 
+/// Verifies on the original net `net` (without `restart_transition`) that whenever every
+/// place in `restart_inputs` holds at least 1 token, NO non-resource, non-terminal place
+/// `q` outside `restart_inputs` can simultaneously hold a token (`M[q] >= 1`).
+///
+/// This rules out partial/early-return deadlocks where `restart_transition` would be
+/// enabled in `N*` while another unit (e.g., an unjoined worker whose `FuncEnd` has an
+/// outgoing `join` transition on another branch) is permanently stuck in `N`.
+fn verify_restart_excludes_active_places(
+    net: &CompiledNet,
+    restart_inputs: &[usize],
+) -> Result<(), String> {
+    let pruner = StateEquationPruner::new(net);
+    let mut targets: Vec<(PlaceId, u16)> = Vec::with_capacity(restart_inputs.len() + 1);
+    for &inp in restart_inputs {
+        targets.push((PlaceId(inp as u32), 1));
+    }
+
+    for p in &net.places {
+        if p.role.is_resource()
+            || p.role.is_terminal()
+            || restart_inputs.contains(&p.id.index())
+        {
+            continue;
+        }
+        targets.push((p.id, 1));
+        let verdict = pruner.check_places_ge(&targets);
+        targets.pop();
+
+        if !matches!(verdict, PruneVerdict::VerifiedUnreachable { .. }) {
+            return Err(format!(
+                "cyclic closure restart transition may be enabled while non-terminal place '{}' is still marked",
+                p.name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Runs Siphon/Trap structural deadlock verification on an ordinary P/T net.
 ///
 /// Ordinary acyclic fork-join programs are analyzed over their cyclic completion `N*`
 /// where normal termination (`entry_end` and any unjoined `FuncEnd` places) loops back
-/// to `entry_start` so normal termination does not induce a false empty siphon.
+/// to `entry_start` so normal termination does not induce a false empty siphon. Before
+/// certifying [`SymbolicDeadlockVerdict::ProvenDeadlockFree`], any active cyclic closure
+/// is checked via [`verify_restart_excludes_active_places`] so partial/early-return
+/// deadlocks masked by `restart_transition` never yield an unsound proof.
 pub fn analyze_deadlock_structurally(
     net: &CompiledNet,
     _db: &DiagnosticDb,
@@ -538,6 +618,12 @@ pub fn analyze_deadlock_structurally(
                 detail,
             };
         }
+    }
+
+    if let Some((ref restart_inputs, _)) = st.restart_transition
+        && let Err(reason) = verify_restart_excludes_active_places(net, restart_inputs)
+    {
+        return SymbolicDeadlockVerdict::Inconclusive { reason };
     }
 
     SymbolicDeadlockVerdict::ProvenDeadlockFree {
@@ -771,6 +857,67 @@ mod tests {
         assert!(
             !matches!(verdict, SymbolicDeadlockVerdict::ProvenDeadlockFree { .. }),
             "deadlocking net with capacity clamping must NOT be proven deadlock-free, got {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn siphon_trap_rejects_unsound_restart_proof_on_early_return_deadlock() {
+        // 6-place counterexample where `t_branch1` spawns `w1` and early-returns to `ee`
+        // without joining, causing a 1-step global deadlock at `{ee=1, w1_s=1}` because
+        // `w1` needs `m_wait` (or `gate`) to progress, yet `w1_e` has an outgoing `t_join`
+        // on the other branch so `restart_transition` only consumes `ee` and stays enabled
+        // in `N*`, making every minimal siphon in `N*` contain a marked trap.
+        let db = DiagnosticDb::new();
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let u1 = ExecUnitId(1);
+        let r0 = ResourceId(0);
+
+        let es = b.add_place("es".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let ee = b.add_place("ee".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let m_wait = b.add_place("m_wait".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let w1_s = b.add_place("w1_s".into(), PlaceRoleKind::FuncStart(u1), 0, Some(1), SourceAnchorId::NONE);
+        let w1_e = b.add_place("w1_e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+        let gate = b.add_place("gate".into(), PlaceRoleKind::ResourcePool(r0), 0, Some(1), SourceAnchorId::NONE);
+        b.entry_start = Some(es);
+        b.entry_end = Some(ee);
+
+        // Early-return branch: leaves `ee=1, w1_s=1, gate=0` -> immediate 1-step global deadlock!
+        let t_branch1 = b.add_transition("t_branch1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(es, t_branch1, 1);
+        b.add_output(t_branch1, ee, 1);
+        b.add_output(t_branch1, w1_s, 1);
+
+        // Normal fork-join branch: produces `m_wait`, `w1_s`, and `gate` so `w1` can finish and join.
+        let t_branch2 = b.add_transition("t_branch2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(es, t_branch2, 1);
+        b.add_output(t_branch2, m_wait, 1);
+        b.add_output(t_branch2, w1_s, 1);
+        b.add_output(t_branch2, gate, 1);
+
+        let t_w1 = b.add_transition("t_w1".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(w1_s, t_w1, 1);
+        b.add_input(gate, t_w1, 1);
+        b.add_output(t_w1, w1_e, 1);
+
+        let t_join = b.add_transition("t_join".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(m_wait, t_join, 1);
+        b.add_input(w1_e, t_join, 1);
+        b.add_output(t_join, ee, 1);
+
+        let net = b.build();
+
+        // Confirm the net genuinely reaches a 1-step global deadlock.
+        let graph = pn_engine::explore(&net, &pn_engine::ExploreConfig::default(), &[]);
+        assert!(
+            !graph.deadlock_states.is_empty(),
+            "6-place counterexample must exhibit a genuine reachable global deadlock"
+        );
+
+        let verdict = analyze_deadlock_structurally(&net, &db);
+        assert!(
+            !matches!(verdict, SymbolicDeadlockVerdict::ProvenDeadlockFree { .. }),
+            "1-step deadlocking net masked by restart_transition MUST NOT be certified ProvenDeadlockFree, got {verdict:?}"
         );
     }
 }

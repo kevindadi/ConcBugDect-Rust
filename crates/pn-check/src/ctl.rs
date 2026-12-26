@@ -1,3 +1,22 @@
+//! Branching-time Computation Tree Logic (CTL) and Fair-CTL model checker.
+//!
+//! # Semantics & Algorithms
+//! Evaluates CTL formulas (`EX`, `AX`, `EF`, `AF`, `EG`, `AG`, `E[phi U psi]`, `A[phi U psi]`)
+//! over a finite [`pn_engine::CsrStateGraph`] with optional state-propositional weak fairness
+//! (Justice `GF(p)`) and strong fairness (Compassion `GF(trigger) -> GF(response)`):
+//! - Non-truncated sink states (`out_degree(s) == 0 && !is_truncated_frontier(s)`) are given
+//!   an implicit stuttering self-loop so infinite-path quantifiers remain consistent with
+//!   SE-LTL ([`crate::ltl`]).
+//! - `EG_fair(phi)` computes verified fair SCCs via iterative Tarjan decomposition +
+//!   Compassion trigger pruning (`compute_fair_sccs`), followed by backward reachability
+//!   `E[phi U fair_seeds]` so valid prefixes through pruned trigger states are preserved.
+//! - Defensive fairness validation in [`resolve_fairness_state_sets`] and [`try_check_ctl`]
+//!   rejects edge predicates (`fired`/`stepped`) and temporal/past operators inside CTL
+//!   fairness rather than collapsing them to empty sets.
+//! - Counterexample synthesis builds true shortest paths for `AG`/`AX`/`AU` (finite) and
+//!   verified fair lassos visiting every Justice set (and triggered Compassion response)
+//!   inside a fair SCC for `AF`/`AU` (infinite).
+
 use std::collections::VecDeque;
 
 use fixedbitset::FixedBitSet;
@@ -14,28 +33,60 @@ pub struct CtlCheckResult {
     /// States where the formula holds (`sat_states[s]` is true iff `s |= formula`).
     pub sat_states: FixedBitSet,
     /// Optional witness (when checking `EF` / `EG` that holds) or counterexample
-    /// (when checking `AG` / `AF` that fails).
+    /// (when checking `AG` / `AF` / `AX` / `AU` that fails).
     pub witness: Option<WitnessTrace>,
     /// Vacuity warning: e.g. checking `AG(p -> AF q)` where `p` never held anywhere.
     pub vacuous: bool,
 }
 
+/// Evaluates a CTL formula with optional weak/strong state fairness constraints, returning
+/// `Err` if any fairness constraint uses unsupported edge predicates (`fired`/`stepped`) or
+/// temporal/past operators.
+pub fn try_check_ctl(
+    ctx: &EvalContext<'_>,
+    formula: &CtlFormula,
+    fairness: &[FairnessConstraint],
+) -> Result<CtlCheckResult, String> {
+    let fair_sets = resolve_fairness_state_sets(ctx, fairness)?;
+    Ok(check_ctl_with_fair_specs(ctx, formula, &fair_sets))
+}
+
 /// Evaluates a CTL formula with optional weak/strong fairness constraints over `EvalContext`.
 /// Uses `FixedBitSet` fixpoint iteration and iterative Tarjan SCC for `EG` / `EG_fair`.
+///
+/// Any invalid edge/temporal fairness constraint passed programmatically is skipped with a
+/// warning rather than silently collapsing to an always-false `Justice(empty)` set; callers
+/// wanting a strict `Result` should use [`try_check_ctl`].
 pub fn check_ctl(
     ctx: &EvalContext<'_>,
     formula: &CtlFormula,
     fairness: &[FairnessConstraint],
 ) -> CtlCheckResult {
-    let fair_sets = resolve_fairness_state_sets(ctx, fairness);
-    let sat_states = eval_ctl_rec(ctx, formula, &fair_sets);
+    let mut fair_sets = Vec::with_capacity(fairness.len());
+    for fc in fairness {
+        match resolve_single_fairness(ctx, fc) {
+            Ok(spec) => fair_sets.push(spec),
+            Err(msg) => {
+                log::warn!("Ignoring unsupported CTL fairness constraint: {msg}");
+            }
+        }
+    }
+    check_ctl_with_fair_specs(ctx, formula, &fair_sets)
+}
+
+fn check_ctl_with_fair_specs(
+    ctx: &EvalContext<'_>,
+    formula: &CtlFormula,
+    fair_sets: &[FairSpec],
+) -> CtlCheckResult {
+    let sat_states = eval_ctl_rec(ctx, formula, fair_sets);
     let init = ctx.graph.initial as usize;
     let holds = init < ctx.num_states && sat_states.contains(init);
 
-    let vacuous = check_implication_vacuity(ctx, formula, &fair_sets);
+    let vacuous = check_implication_vacuity(ctx, formula, fair_sets);
 
     let witness = if !holds {
-        build_counterexample(ctx, formula, &sat_states, &fair_sets)
+        build_counterexample(ctx, formula, &sat_states, fair_sets)
     } else {
         None
     };
@@ -56,46 +107,61 @@ enum FairSpec {
     },
 }
 
+fn resolve_single_fairness(
+    ctx: &EvalContext<'_>,
+    fc: &FairnessConstraint,
+) -> Result<FairSpec, String> {
+    match fc {
+        FairnessConstraint::Justice(ltl) => {
+            let ctl = ltl_to_state_pred(ltl)?;
+            Ok(FairSpec::Justice(eval_ctl_rec(ctx, &ctl, &[])))
+        }
+        FairnessConstraint::Compassion { trigger, response } => {
+            let t = ltl_to_state_pred(trigger)?;
+            let r = ltl_to_state_pred(response)?;
+            Ok(FairSpec::Compassion {
+                trigger: eval_ctl_rec(ctx, &t, &[]),
+                response: eval_ctl_rec(ctx, &r, &[]),
+            })
+        }
+    }
+}
+
 fn resolve_fairness_state_sets(
     ctx: &EvalContext<'_>,
     fairness: &[FairnessConstraint],
-) -> Vec<FairSpec> {
+) -> Result<Vec<FairSpec>, String> {
     fairness
         .iter()
-        .filter_map(|fc| match fc {
-            FairnessConstraint::Justice(ltl) => {
-                ltl_to_state_pred(ltl).map(|ctl| FairSpec::Justice(eval_ctl_rec(ctx, &ctl, &[])))
-            }
-            FairnessConstraint::Compassion { trigger, response } => {
-                let t = ltl_to_state_pred(trigger)?;
-                let r = ltl_to_state_pred(response)?;
-                Some(FairSpec::Compassion {
-                    trigger: eval_ctl_rec(ctx, &t, &[]),
-                    response: eval_ctl_rec(ctx, &r, &[]),
-                })
-            }
-        })
+        .map(|fc| resolve_single_fairness(ctx, fc))
         .collect()
 }
 
-fn ltl_to_state_pred(ltl: &crate::ast::LtlFormula) -> Option<CtlFormula> {
+fn ltl_to_state_pred(ltl: &crate::ast::LtlFormula) -> Result<CtlFormula, String> {
     use crate::ast::LtlFormula;
     match ltl {
-        LtlFormula::Atom(a) => Some(CtlFormula::Atom(a.clone())),
-        LtlFormula::Not(x) => Some(CtlFormula::Not(Box::new(ltl_to_state_pred(x)?))),
-        LtlFormula::And(a, b) => Some(CtlFormula::And(
+        LtlFormula::Atom(AtomPred::Fired(_) | AtomPred::Stepped(_)) => Err(
+            "edge predicates fired(...)/stepped(...) are not supported in CTL fairness; use LTL:"
+                .to_string(),
+        ),
+        LtlFormula::Atom(a) => Ok(CtlFormula::Atom(a.clone())),
+        LtlFormula::Not(x) => Ok(CtlFormula::Not(Box::new(ltl_to_state_pred(x)?))),
+        LtlFormula::And(a, b) => Ok(CtlFormula::And(
             Box::new(ltl_to_state_pred(a)?),
             Box::new(ltl_to_state_pred(b)?),
         )),
-        LtlFormula::Or(a, b) => Some(CtlFormula::Or(
+        LtlFormula::Or(a, b) => Ok(CtlFormula::Or(
             Box::new(ltl_to_state_pred(a)?),
             Box::new(ltl_to_state_pred(b)?),
         )),
-        LtlFormula::Implies(a, b) => Some(CtlFormula::Implies(
+        LtlFormula::Implies(a, b) => Ok(CtlFormula::Implies(
             Box::new(ltl_to_state_pred(a)?),
             Box::new(ltl_to_state_pred(b)?),
         )),
-        _ => None,
+        _ => Err(
+            "temporal or past operators are not supported in CTL fairness; use state propositions only"
+                .to_string(),
+        ),
     }
 }
 
@@ -262,25 +328,33 @@ fn eval_eu(ctx: &EvalContext<'_>, phi: &FixedBitSet, psi: &FixedBitSet) -> Fixed
     sat
 }
 
-/// Greatest fixpoint `EG_fair(phi)` computed via iterative Tarjan SCC over the subgraph
-/// induced by `phi` (including stuttering self-loops on sink states), keeping all states
-/// that can reach a fair nontrivial SCC (or a fair sink state).
-fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> FixedBitSet {
+struct FairSccInfo {
+    fair_seeds: FixedBitSet,
+    fair_sccs: Vec<Vec<usize>>,
+}
+
+/// Computes all verified fair nontrivial SCCs (and fair non-truncated stuttering sinks)
+/// inside `phi` using iterative Tarjan SCC decomposition with Compassion trigger pruning.
+fn compute_fair_sccs(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> FairSccInfo {
     let n = ctx.num_states;
     if n == 0 || phi.count_ones(..) == 0 {
-        return FixedBitSet::with_capacity(n);
+        return FairSccInfo {
+            fair_seeds: FixedBitSet::with_capacity(n),
+            fair_sccs: Vec::new(),
+        };
     }
 
     // Iterative Tarjan SCC on subgraph induced by `phi`.
-    // For Compassion constraints `GF(trigger) -> GF(response)`, we prune violating states inside
-    // candidate SCCs iteratively until all remaining SCCs satisfy every Justice + Compassion.
+    // For Compassion constraints `GF(trigger) -> GF(response)`, prune violating trigger states
+    // inside candidate SCCs until every remaining nontrivial SCC satisfies all Justice + Compassion.
     let mut active = phi.clone();
     loop {
         let sccs = tarjan_scc_induced(ctx, &active);
-        let mut fair_sccs_seeds = FixedBitSet::with_capacity(n);
+        let mut fair_seeds = FixedBitSet::with_capacity(n);
+        let mut fair_sccs = Vec::new();
         let mut removed_for_compassion = false;
 
-        for scc in &sccs {
+        for scc in sccs {
             let is_nontrivial = if scc.len() > 1 {
                 true
             } else {
@@ -318,7 +392,7 @@ fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> 
                     let hits_trig = scc.iter().any(|&s| trigger.contains(s));
                     let hits_resp = scc.iter().any(|&s| response.contains(s));
                     if hits_trig && !hits_resp {
-                        for &s in scc {
+                        for &s in &scc {
                             if trigger.contains(s) {
                                 active.set(s, false);
                             }
@@ -332,15 +406,31 @@ fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> 
                 continue;
             }
 
-            for &s in scc {
-                fair_sccs_seeds.insert(s);
+            for &s in &scc {
+                fair_seeds.insert(s);
             }
+            fair_sccs.push(scc);
         }
 
         if !removed_for_compassion {
-            return eval_eu(ctx, phi, &fair_sccs_seeds);
+            return FairSccInfo {
+                fair_seeds,
+                fair_sccs,
+            };
         }
     }
+}
+
+/// Greatest fixpoint `EG_fair(phi)` computed via iterative Tarjan SCC over the subgraph
+/// induced by `phi` (including stuttering self-loops on sink states), keeping all states
+/// that can reach a fair nontrivial SCC (or a fair sink state).
+fn eval_eg_fair(ctx: &EvalContext<'_>, phi: &FixedBitSet, fair: &[FairSpec]) -> FixedBitSet {
+    let n = ctx.num_states;
+    if n == 0 || phi.count_ones(..) == 0 {
+        return FixedBitSet::with_capacity(n);
+    }
+    let info = compute_fair_sccs(ctx, phi, fair);
+    eval_eu(ctx, phi, &info.fair_seeds)
 }
 
 fn tarjan_scc_induced(ctx: &EvalContext<'_>, active: &FixedBitSet) -> Vec<Vec<usize>> {
@@ -468,16 +558,28 @@ fn build_counterexample(
             shortest_path_to_any(ctx, init, &bad, "AG(phi) violated")
         }
         CtlFormula::AF(phi) => {
-            // Counterexample to `AF(phi)` is a lasso path staying inside `!phi` forever!
+            // Counterexample to `AF(phi)` is a fair lasso path staying inside `!phi` forever!
             let mut not_phi = eval_ctl_rec(ctx, phi, fair);
             not_phi.toggle_range(..);
             let eg_states = eval_eg_fair(ctx, &not_phi, fair);
-            build_eg_witness_from(ctx, init, &not_phi, &eg_states, fair, "AF(phi) violated (fair non-progress lasso)")
+            build_eg_witness_from(
+                ctx,
+                init,
+                &not_phi,
+                &eg_states,
+                fair,
+                "AF(phi) violated (fair non-progress lasso)",
+            )
         }
         CtlFormula::AX(phi) => {
-            let phi_sat = eval_ctl_rec(ctx, phi, fair);
+            let mut not_phi = eval_ctl_rec(ctx, phi, fair);
+            not_phi.toggle_range(..);
+            if !fair.is_empty() {
+                let fair_states = eval_eg_fair(ctx, &all_states(ctx.num_states), fair);
+                not_phi.intersect_with(&fair_states);
+            }
             for (d, tid) in ctx.graph.out_edges(init) {
-                if !phi_sat.contains(d as usize) {
+                if not_phi.contains(d as usize) {
                     return Some(WitnessTrace::finite(
                         vec![TraceStep {
                             from_state: init,
@@ -489,7 +591,51 @@ fn build_counterexample(
                     ));
                 }
             }
+            // Non-truncated sink states stutter at themselves under `pre_exists`.
+            if ctx.graph.out_degree(init) == 0
+                && !ctx.graph.is_truncated_frontier(init)
+                && not_phi.contains(init as usize)
+            {
+                return Some(WitnessTrace::finite(
+                    Vec::new(),
+                    init,
+                    "AX(phi) violated on stuttering sink state",
+                ));
+            }
             None
+        }
+        CtlFormula::AU(phi, psi) => {
+            // A[phi U psi] = !(E[!psi U (!phi & !psi)] | EG_fair(!psi))
+            let phi_sat = eval_ctl_rec(ctx, phi, fair);
+            let psi_sat = eval_ctl_rec(ctx, psi, fair);
+            let mut not_psi = psi_sat;
+            not_psi.toggle_range(..);
+            let mut both_false = phi_sat;
+            both_false.toggle_range(..);
+            both_false.intersect_with(&not_psi);
+            if !fair.is_empty() {
+                let fair_states = eval_eg_fair(ctx, &all_states(ctx.num_states), fair);
+                both_false.intersect_with(&fair_states);
+            }
+            let eu = eval_eu(ctx, &not_psi, &both_false);
+            if eu.contains(init as usize) {
+                return shortest_restricted_path_to_any(
+                    ctx,
+                    init,
+                    &not_psi,
+                    &both_false,
+                    "A[phi U psi] violated (phi fails before psi)",
+                );
+            }
+            let eg = eval_eg_fair(ctx, &not_psi, fair);
+            build_eg_witness_from(
+                ctx,
+                init,
+                &not_psi,
+                &eg,
+                fair,
+                "A[phi U psi] violated (fair path never satisfies psi)",
+            )
         }
         CtlFormula::Atom(AtomPred::True) => None,
         _ => Some(WitnessTrace::finite(
@@ -510,16 +656,16 @@ pub fn shortest_path_to_any(
     if targets.contains(start as usize) {
         return Some(WitnessTrace::finite(Vec::new(), start, note));
     }
-    if start == ctx.graph.initial {
-        // Fast path: pick the target with shortest BFS depth via precomputed `bfs_parent`!
-        for t in targets.ones() {
-            let tu = t as u32;
-            let raw = ctx.graph.shortest_trace_to(tu);
+    if start == ctx.graph.initial && targets.count_ones(..) == 1 {
+        // Single-target fast path using the exact BFS shortest-path tree rooted at `initial`.
+        if let Some(only) = targets.ones().next() {
+            let raw = ctx.graph.shortest_trace_to(only as u32);
             if !raw.is_empty() {
                 return Some(WitnessTrace::from_path(&raw, note));
             }
         }
     }
+    // General multi-target BFS guarantees a true minimum-hop path regardless of state ID ordering.
     let mut visited = FixedBitSet::with_capacity(ctx.num_states);
     let mut parent: Vec<Option<(u32, TransId)>> = vec![None; ctx.num_states];
     let mut q = VecDeque::new();
@@ -556,47 +702,276 @@ pub fn shortest_path_to_any(
     None
 }
 
+/// Shortest BFS path from `start` to any state in `targets` whose prefix states all satisfy `allowed`.
+fn shortest_restricted_path_to_any(
+    ctx: &EvalContext<'_>,
+    start: u32,
+    allowed: &FixedBitSet,
+    targets: &FixedBitSet,
+    note: &str,
+) -> Option<WitnessTrace> {
+    if targets.contains(start as usize) {
+        return Some(WitnessTrace::finite(Vec::new(), start, note));
+    }
+    if !allowed.contains(start as usize) {
+        return None;
+    }
+    let mut visited = FixedBitSet::with_capacity(ctx.num_states);
+    let mut parent: Vec<Option<(u32, TransId)>> = vec![None; ctx.num_states];
+    let mut q = VecDeque::new();
+    visited.insert(start as usize);
+    q.push_back(start);
+
+    while let Some(u) = q.pop_front() {
+        for (v, tid) in ctx.graph.out_edges(u) {
+            let vu = v as usize;
+            if targets.contains(vu) {
+                let mut steps = vec![TraceStep {
+                    from_state: u,
+                    trans: tid,
+                    to_state: v,
+                }];
+                let mut cur = u;
+                while cur != start {
+                    let Some((p, t)) = parent[cur as usize] else {
+                        break;
+                    };
+                    steps.push(TraceStep {
+                        from_state: p,
+                        trans: t,
+                        to_state: cur,
+                    });
+                    cur = p;
+                }
+                steps.reverse();
+                return Some(WitnessTrace::finite(steps, v, note));
+            }
+            if allowed.contains(vu) && !visited.contains(vu) {
+                visited.insert(vu);
+                parent[vu] = Some((u, tid));
+                q.push_back(v);
+            }
+        }
+    }
+    None
+}
+
+/// Shortest path strictly inside `scc_set` from `start` to any state in `targets`
+/// (optionally requiring at least one edge when `require_nonempty` is true).
+fn shortest_path_inside_scc(
+    ctx: &EvalContext<'_>,
+    start: u32,
+    scc_set: &FixedBitSet,
+    targets: &FixedBitSet,
+    require_nonempty: bool,
+) -> Option<(Vec<TraceStep>, u32)> {
+    if !require_nonempty && targets.contains(start as usize) {
+        return Some((Vec::new(), start));
+    }
+    let mut visited = FixedBitSet::with_capacity(ctx.num_states);
+    let mut parent: Vec<Option<(u32, TransId)>> = vec![None; ctx.num_states];
+    let mut q = VecDeque::new();
+    if !require_nonempty {
+        visited.insert(start as usize);
+    }
+    q.push_back(start);
+
+    while let Some(u) = q.pop_front() {
+        for (v, tid) in ctx.graph.out_edges(u) {
+            let vu = v as usize;
+            if !scc_set.contains(vu) {
+                continue;
+            }
+            if targets.contains(vu) {
+                let mut steps = vec![TraceStep {
+                    from_state: u,
+                    trans: tid,
+                    to_state: v,
+                }];
+                let mut cur = u;
+                while cur != start {
+                    let Some((p, t)) = parent[cur as usize] else {
+                        break;
+                    };
+                    steps.push(TraceStep {
+                        from_state: p,
+                        trans: t,
+                        to_state: cur,
+                    });
+                    cur = p;
+                }
+                steps.reverse();
+                return Some((steps, v));
+            }
+            if !visited.contains(vu) {
+                visited.insert(vu);
+                parent[vu] = Some((u, tid));
+                q.push_back(v);
+            }
+        }
+    }
+    None
+}
+
+/// Constructs a verified fair lasso witness for `EG_fair(allowed)` starting at `start`:
+/// 1. Routes a shortest stem inside `allowed` to a verified fair SCC (`compute_fair_sccs`).
+/// 2. Inside that fair SCC, builds a closed cycle visiting every `Justice` set and responding
+///    to every `Compassion` trigger encountered along the cycle (or stutters cleanly if `entry`
+///    is a fair non-truncated sink).
 fn build_eg_witness_from(
     ctx: &EvalContext<'_>,
     start: u32,
     allowed: &FixedBitSet,
     eg_states: &FixedBitSet,
-    _fair: &[FairSpec],
+    fair: &[FairSpec],
     note: &str,
 ) -> Option<WitnessTrace> {
     if !eg_states.contains(start as usize) {
         return None;
     }
-    // Walk inside `eg_states & allowed` until revisiting a node or hitting a sink state!
-    let mut seen: Vec<u32> = Vec::new();
-    let mut steps: Vec<TraceStep> = Vec::new();
-    let mut cur = start;
-    seen.push(cur);
 
-    for _ in 0..=ctx.num_states {
-        if ctx.graph.out_degree(cur) == 0 {
-            return Some(WitnessTrace::lasso(steps.clone(), steps.len(), cur, note));
+    let info = compute_fair_sccs(ctx, allowed, fair);
+    let stem = shortest_restricted_path_to_any(ctx, start, allowed, &info.fair_seeds, note)?;
+    let entry = stem.terminal_state;
+    let entry_usize = entry as usize;
+    let mut steps = stem.steps;
+    let stem_len = steps.len();
+
+    let scc = info
+        .fair_sccs
+        .iter()
+        .find(|comp| comp.contains(&entry_usize))?;
+
+    let has_explicit_self_loop = ctx
+        .graph
+        .out_edges(entry)
+        .any(|(d, _)| d == entry);
+    if scc.len() == 1 && !has_explicit_self_loop {
+        // Fair non-truncated stuttering sink.
+        return Some(WitnessTrace::lasso(steps, stem_len, entry, note));
+    }
+
+    let mut scc_set = FixedBitSet::with_capacity(ctx.num_states);
+    for &s in scc {
+        scc_set.insert(s);
+    }
+
+    let mut visited_in_cycle = FixedBitSet::with_capacity(ctx.num_states);
+    visited_in_cycle.insert(entry_usize);
+    let mut cycle_steps: Vec<TraceStep> = Vec::new();
+    let mut cur = entry;
+
+    // Phase 1: visit at least one state inside every Justice set.
+    let justice_sets: Vec<&FixedBitSet> = fair
+        .iter()
+        .filter_map(|f| match f {
+            FairSpec::Justice(js) => Some(js),
+            FairSpec::Compassion { .. } => None,
+        })
+        .collect();
+
+    loop {
+        let mut union_missing = FixedBitSet::with_capacity(ctx.num_states);
+        let mut any_missing = false;
+        for &jset in &justice_sets {
+            if visited_in_cycle.is_disjoint(jset) {
+                any_missing = true;
+                let mut in_scc = jset.clone();
+                in_scc.intersect_with(&scc_set);
+                union_missing.union_with(&in_scc);
+            }
         }
-        let next = ctx
-            .graph
-            .out_edges(cur)
-            .find(|&(d, _)| allowed.contains(d as usize) && eg_states.contains(d as usize))
-            .or_else(|| ctx.graph.out_edges(cur).next());
-        let Some((d, tid)) = next else {
+        if !any_missing {
+            break;
+        }
+        let Some((seg, next_cur)) =
+            shortest_path_inside_scc(ctx, cur, &scc_set, &union_missing, false)
+        else {
             break;
         };
-        steps.push(TraceStep {
-            from_state: cur,
-            trans: tid,
-            to_state: d,
-        });
-        if let Some(pos) = seen.iter().position(|&x| x == d) {
-            return Some(WitnessTrace::lasso(steps, pos, d, note));
+        for st in &seg {
+            visited_in_cycle.insert(st.from_state as usize);
+            visited_in_cycle.insert(st.to_state as usize);
         }
-        seen.push(d);
-        cur = d;
+        cycle_steps.extend(seg);
+        cur = next_cur;
     }
-    Some(WitnessTrace::finite(steps, cur, note))
+
+    // Ensure at least one explicit edge in the cycle when `scc` has explicit internal edges.
+    let mut entry_target = FixedBitSet::with_capacity(ctx.num_states);
+    entry_target.insert(entry_usize);
+    if cycle_steps.is_empty()
+        && let Some((seg, _)) =
+            shortest_path_inside_scc(ctx, entry, &scc_set, &entry_target, true)
+    {
+        for st in &seg {
+            visited_in_cycle.insert(st.from_state as usize);
+            visited_in_cycle.insert(st.to_state as usize);
+        }
+        cycle_steps.extend(seg);
+        cur = entry;
+    }
+
+    // Phase 2: satisfy every triggered Compassion response and close back to `entry`.
+    loop {
+        let mut progress = false;
+        loop {
+            let mut missing_resp = FixedBitSet::with_capacity(ctx.num_states);
+            let mut any_missing = false;
+            for f in fair {
+                if let FairSpec::Compassion { trigger, response } = f
+                    && !visited_in_cycle.is_disjoint(trigger)
+                    && visited_in_cycle.is_disjoint(response)
+                {
+                    any_missing = true;
+                    let mut in_scc = response.clone();
+                    in_scc.intersect_with(&scc_set);
+                    missing_resp.union_with(&in_scc);
+                }
+            }
+            if !any_missing {
+                break;
+            }
+            let Some((seg, next_cur)) =
+                shortest_path_inside_scc(ctx, cur, &scc_set, &missing_resp, false)
+            else {
+                break;
+            };
+            progress = true;
+            for st in &seg {
+                visited_in_cycle.insert(st.from_state as usize);
+                visited_in_cycle.insert(st.to_state as usize);
+            }
+            cycle_steps.extend(seg);
+            cur = next_cur;
+        }
+
+        if cur != entry {
+            if let Some((seg, _)) =
+                shortest_path_inside_scc(ctx, cur, &scc_set, &entry_target, false)
+            {
+                for st in &seg {
+                    visited_in_cycle.insert(st.from_state as usize);
+                    visited_in_cycle.insert(st.to_state as usize);
+                }
+                cycle_steps.extend(seg);
+            }
+            cur = entry;
+        }
+
+        let all_compassion_met = fair.iter().all(|f| match f {
+            FairSpec::Justice(_) => true,
+            FairSpec::Compassion { trigger, response } => {
+                visited_in_cycle.is_disjoint(trigger) || !visited_in_cycle.is_disjoint(response)
+            }
+        });
+        if all_compassion_met || !progress {
+            break;
+        }
+    }
+
+    steps.extend(cycle_steps);
+    Some(WitnessTrace::lasso(steps, stem_len, entry, note))
 }
 
 #[cfg(test)]
@@ -734,5 +1109,286 @@ mod tests {
             res.holds,
             "S0 reaches fair SCC S3<->S4 via trigger state S1; Compassion must not drop S1 from prefix"
         );
+    }
+
+    #[test]
+    fn ctl_fairness_defensively_rejects_edge_and_temporal_constraints() {
+        let mut db = DiagnosticDb::new();
+        let f_sym = db.intern("t0");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f_sym, SourceAnchorId::NONE);
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let t0 = b.add_transition("t0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t0, 1);
+        b.add_output(t0, p0, 1);
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let ag_false = CtlFormula::AG(Box::new(CtlFormula::Atom(AtomPred::False)));
+        let edge_fair = [FairnessConstraint::Justice(crate::ast::LtlFormula::Atom(
+            AtomPred::Fired(crate::ast::TransFilter::Any),
+        ))];
+        assert!(try_check_ctl(&ctx, &ag_false, &edge_fair).is_err());
+
+        let temporal_fair = [FairnessConstraint::Justice(crate::ast::LtlFormula::F(
+            Box::new(crate::ast::LtlFormula::Atom(AtomPred::True)),
+        ))];
+        assert!(try_check_ctl(&ctx, &ag_false, &temporal_fair).is_err());
+
+        // Legacy `check_ctl` must NOT collapse `Justice(fired(any))` into `Justice(empty)`
+        // and vacuously prove `AG(false)`.
+        let legacy = check_ctl(&ctx, &ag_false, &edge_fair);
+        assert!(!legacy.holds, "invalid edge fairness must not make AG(false) vacuously hold");
+    }
+
+    #[test]
+    fn build_eg_witness_routes_to_fair_scc_and_visits_all_justice_sets() {
+        let mut db = DiagnosticDb::new();
+        let f_sym = db.intern("t0");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f_sym, SourceAnchorId::NONE);
+
+        // s0 has an UNFAIR self-loop (listed FIRST!) plus an edge to a 3-state fair SCC
+        // `s1 -> s2 -> s3 -> s1` (and a shorter unfair sub-cycle `s1 -> s1` inside the fair SCC!).
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("s0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = b.add_place("s1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = b.add_place("s2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p3 = b.add_place("s3".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        let t00 = b.add_transition("t00".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t00, 1);
+        b.add_output(t00, p0, 1);
+
+        let t01 = b.add_transition("t01".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t01, 1);
+        b.add_output(t01, p1, 1);
+
+        let t11 = b.add_transition("t11".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t11, 1);
+        b.add_output(t11, p1, 1);
+
+        let t12 = b.add_transition("t12".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p1, t12, 1);
+        b.add_output(t12, p2, 1);
+
+        let t23 = b.add_transition("t23".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p2, t23, 1);
+        b.add_output(t23, p3, 1);
+
+        let t31 = b.add_transition("t31".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p3, t31, 1);
+        b.add_output(t31, p1, 1);
+
+        let net = b.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let j_s2 = FairnessConstraint::Justice(crate::ast::LtlFormula::Atom(AtomPred::PlaceCard {
+            place: crate::ast::PlaceRef::Name("s2".into()),
+            op: crate::ast::CmpOp::Eq,
+            value: 1,
+        }));
+        let j_s3 = FairnessConstraint::Justice(crate::ast::LtlFormula::Atom(AtomPred::PlaceCard {
+            place: crate::ast::PlaceRef::Name("s3".into()),
+            op: crate::ast::CmpOp::Eq,
+            value: 1,
+        }));
+        let res = check_ctl(
+            &ctx,
+            &CtlFormula::AF(Box::new(CtlFormula::Atom(AtomPred::False))),
+            &[j_s2, j_s3],
+        );
+        assert!(!res.holds);
+        let wit = res.witness.expect("expected fair lasso counterexample");
+        let crate::ast::TraceKind::Lasso { stem_len } = wit.kind else {
+            panic!("expected lasso witness, got {:?}", wit.kind);
+        };
+        let loop_steps = &wit.steps[stem_len..];
+        assert!(!loop_steps.is_empty());
+        let loop_states: Vec<u32> = loop_steps.iter().map(|s| s.to_state).collect();
+        let hit_s2 = loop_states
+            .iter()
+            .any(|&s| graph.states[s as usize].tokens(&graph.layout, p2) > 0);
+        let hit_s3 = loop_states
+            .iter()
+            .any(|&s| graph.states[s as usize].tokens(&graph.layout, p3) > 0);
+        assert!(
+            hit_s2 && hit_s3,
+            "fair EG witness lasso must enter fair SCC and visit both Justice sets s2 and s3: {loop_steps:?}"
+        );
+    }
+
+    #[test]
+    fn ax_respects_fair_states_and_sink_stuttering_and_au_builds_finite_and_lasso_cex() {
+        let mut db = DiagnosticDb::new();
+        let f_sym = db.intern("t0");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f_sym, SourceAnchorId::NONE);
+
+        // 1. AX on a 1-state stuttering sink: `AX(false)` fails and must emit a witness.
+        let mut b_sink = NetBuilder::new();
+        let _ps = b_sink.add_place("ps".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let net_sink = b_sink.build();
+        let g_sink = explore(&net_sink, &ExploreConfig::default(), &[]);
+        let ctx_sink = EvalContext::new(&net_sink, &db, &g_sink);
+        let r_sink = check_ctl(
+            &ctx_sink,
+            &CtlFormula::AX(Box::new(CtlFormula::Atom(AtomPred::False))),
+            &[],
+        );
+        assert!(!r_sink.holds);
+        assert!(
+            r_sink.witness.is_some(),
+            "AX(false) on a non-truncated stuttering sink must return a counterexample witness"
+        );
+
+        // 2. AX under fairness: s0 -> s_unfair (self-loop, unfair, violates phi) AND
+        //    s0 -> s_fair (self-loop, fair, violates phi). Must witness s_fair, not s_unfair!
+        let mut b_ax = NetBuilder::new();
+        let p0 = b_ax.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_unfair = b_ax.add_place("p_unfair".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_fair = b_ax.add_place("p_fair".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t_to_unfair = b_ax.add_transition("to_unfair".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_loop_unfair = b_ax.add_transition("loop_unfair".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_to_fair = b_ax.add_transition("to_fair".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_loop_fair = b_ax.add_transition("loop_fair".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b_ax.add_input(p0, t_to_unfair, 1);
+        b_ax.add_output(t_to_unfair, p_unfair, 1);
+        b_ax.add_input(p_unfair, t_loop_unfair, 1);
+        b_ax.add_output(t_loop_unfair, p_unfair, 1);
+        b_ax.add_input(p0, t_to_fair, 1);
+        b_ax.add_output(t_to_fair, p_fair, 1);
+        b_ax.add_input(p_fair, t_loop_fair, 1);
+        b_ax.add_output(t_loop_fair, p_fair, 1);
+        let net_ax = b_ax.build();
+        let g_ax = explore(&net_ax, &ExploreConfig::default(), &[]);
+        let ctx_ax = EvalContext::new(&net_ax, &db, &g_ax);
+        let fair_pf = [FairnessConstraint::Justice(crate::ast::LtlFormula::Atom(
+            AtomPred::PlaceCard {
+                place: crate::ast::PlaceRef::Name("p_fair".into()),
+                op: crate::ast::CmpOp::Eq,
+                value: 1,
+            },
+        ))];
+        let r_ax = check_ctl(
+            &ctx_ax,
+            &CtlFormula::AX(Box::new(CtlFormula::Atom(AtomPred::False))),
+            &fair_pf,
+        );
+        assert!(!r_ax.holds);
+        let w_ax = r_ax.witness.expect("expected fair AX counterexample");
+        assert_eq!(w_ax.steps.len(), 1);
+        assert_eq!(
+            w_ax.steps[0].trans, t_to_fair,
+            "AX counterexample must pick the fair violating successor, not the unfair one"
+        );
+
+        // 3. AU finite counterexample (`s0(phi) -> s1(phi) -> s2(!phi & !psi)`)
+        //    and AU lasso counterexample (`s0(phi) -> s1(phi) <-> s1(phi)` never reaching psi).
+        let mut b_au = NetBuilder::new();
+        let a0 = b_au.add_place("a0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let a1 = b_au.add_place("a1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let a_bad = b_au.add_place("a_bad".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let t01 = b_au.add_transition("t01".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t12 = b_au.add_transition("t12".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b_au.add_input(a0, t01, 1);
+        b_au.add_output(t01, a1, 1);
+        b_au.add_input(a1, t12, 1);
+        b_au.add_output(t12, a_bad, 1);
+        let net_au = b_au.build();
+        let g_au = explore(&net_au, &ExploreConfig::default(), &[]);
+        let ctx_au = EvalContext::new(&net_au, &db, &g_au);
+        let not_bad = CtlFormula::Atom(AtomPred::PlaceCard {
+            place: crate::ast::PlaceRef::Name("a_bad".into()),
+            op: crate::ast::CmpOp::Eq,
+            value: 0,
+        });
+        let r_au_fin = check_ctl(
+            &ctx_au,
+            &CtlFormula::AU(Box::new(not_bad), Box::new(CtlFormula::Atom(AtomPred::False))),
+            &[],
+        );
+        assert!(!r_au_fin.holds);
+        let w_fin = r_au_fin.witness.expect("expected finite AU counterexample");
+        assert_eq!(w_fin.steps.len(), 2, "expected 2-step finite AU counterexample to a_bad: {w_fin:?}");
+        assert_eq!(
+            g_au.states[w_fin.terminal_state as usize].tokens(&g_au.layout, a_bad),
+            1
+        );
+
+        let r_au_inf = check_ctl(
+            &ctx_ax,
+            &CtlFormula::AU(
+                Box::new(CtlFormula::Atom(AtomPred::True)),
+                Box::new(CtlFormula::Atom(AtomPred::False)),
+            ),
+            &fair_pf,
+        );
+        assert!(!r_au_inf.holds);
+        let w_inf = r_au_inf.witness.expect("expected infinite AU lasso counterexample");
+        assert!(matches!(w_inf.kind, crate::ast::TraceKind::Lasso { .. }));
+        assert!(
+            w_inf.steps.iter().any(|st| st.trans == t_loop_fair),
+            "infinite AU counterexample must loop in the fair SCC: {w_inf:?}"
+        );
+    }
+
+    #[test]
+    fn shortest_path_to_any_picks_true_minimum_hop_target_under_dfs_state_numbering() {
+        let mut db = DiagnosticDb::new();
+        let f_sym = db.intern("t0");
+        let u0 = db.add_exec_unit(ExecUnitKind::OsThread, "t0".into(), f_sym, SourceAnchorId::NONE);
+
+        // Two branches from p0:
+        // - Short 1-step branch `t_short -> p_near` (listed first so DFS pops long branch first!)
+        // - Long 3-step branch `t_l1 -> p_l1 -> p_l2 -> p_far` (listed second so DFS visits `p_far` BEFORE `p_near`, giving `p_far` a SMALLER state ID!)
+        let mut b = NetBuilder::new();
+        let p0 = b.add_place("p0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_near = b.add_place("p_near".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_l1 = b.add_place("p_l1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_l2 = b.add_place("p_l2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_far = b.add_place("p_far".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+
+        let t_short = b.add_transition("t_short".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t_short, 1);
+        b.add_output(t_short, p_near, 1);
+
+        let t_l1 = b.add_transition("t_l1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_l2 = b.add_transition("t_l2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t_l3 = b.add_transition("t_l3".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p0, t_l1, 1);
+        b.add_output(t_l1, p_l1, 1);
+        b.add_input(p_l1, t_l2, 1);
+        b.add_output(t_l2, p_l2, 1);
+        b.add_input(p_l2, t_l3, 1);
+        b.add_output(t_l3, p_far, 1);
+
+        let net = b.build();
+        let graph = explore(
+            &net,
+            &ExploreConfig {
+                strategy: pn_engine::SearchStrategy::Dfs,
+                ..ExploreConfig::default()
+            },
+            &[],
+        );
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let mut targets = FixedBitSet::with_capacity(ctx.num_states);
+        for s in 0..ctx.num_states {
+            if graph.states[s].tokens(&graph.layout, p_near) > 0
+                || graph.states[s].tokens(&graph.layout, p_far) > 0
+            {
+                targets.insert(s);
+            }
+        }
+        assert_eq!(targets.count_ones(..), 2);
+        let wit = shortest_path_to_any(&ctx, graph.initial, &targets, "min path").unwrap();
+        assert_eq!(
+            wit.steps.len(),
+            1,
+            "shortest_path_to_any must pick true 1-step target p_near even if p_far has smaller state ID: {wit:?}"
+        );
+        assert_eq!(wit.steps[0].trans, t_short);
     }
 }

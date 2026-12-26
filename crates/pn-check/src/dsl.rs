@@ -1,3 +1,23 @@
+//! Specification DSL parser and semantic validator for temporal properties.
+//!
+//! Parses user-supplied and built-in temporal specifications in three top-level modes:
+//! - `INV ["name"]: <state_prop>` (desugared to `AG(<state_prop>)`; forbids `FAIR(...)`)
+//! - `[FAIR(...) =>] CTL ["name"]: <ctl_formula>` (branching-time CTL with state-only fairness)
+//! - `[FAIR(...) =>] LTL ["name"]: <ltl_formula>` (state-event future/past LTL with state/edge fairness)
+//!
+//! # Grammar & Validation Invariants
+//! - **Non-greedy CTL Until (`E[phi U psi]` / `A[phi U psi]`)**: The left operand `phi` is
+//!   parsed with unparenthesized LTL `U` disabled so `expr_bin_temporal` never greedily
+//!   steals the `U psi` delimiter belonging to `E[...]`/`A[...]`.
+//! - **Digit-prefixed identifiers**: Unquoted references (`place_ref`, `unit_ref`, `res_ref`)
+//!   read a full identifier first and treat it as a numeric `Id` only when every character is
+//!   an ASCII digit, so identifiers like `0_start` or `1_mtx` parse cleanly as `Name(...)`.
+//! - **Bare parenthesized fairness**: Explicit `J(...)` and `C(..., ...)` wrappers require
+//!   their leading keyword so bare parenthesized expressions like `FAIR((a || b) -> c)` fall
+//!   through to `expr_iff` without premature `)` termination.
+//! - **Fairness semantic checks**: Rejects `FAIR(...)` on `INV:`, and rejects edge predicates
+//!   (`fired`/`stepped`) as well as temporal/past operators inside `FAIR(...)` on `CTL:`.
+
 use std::fmt;
 
 use miette::{Diagnostic, SourceSpan};
@@ -35,7 +55,7 @@ impl DslParseError {
 }
 
 /// Parses a temporal specification string (`INV: ...`, `CTL: ...`, `LTL: ...`, or
-/// `FAIR(J(...), C(..., ...)) => CTL|LTL: ...`) into a `SpecFormula`.
+/// `FAIR(J(...), C(..., ...)) => CTL|LTL: ...`) into a validated [`SpecFormula`].
 pub fn parse_spec(input: &str) -> Result<SpecFormula, DslParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -44,17 +64,20 @@ pub fn parse_spec(input: &str) -> Result<SpecFormula, DslParseError> {
 
     let mut slice = input;
     match spec_parser.parse_next(&mut slice) {
-        Ok(spec) => {
+        Ok(parsed) => {
             let _ = multispace0::<&str, winnow::error::ContextError>.parse_next(&mut slice);
             if !slice.is_empty() {
                 let offset = input.len() - slice.len();
                 return Err(DslParseError::at(
                     input,
                     offset,
-                    format!("unexpected trailing input near '{}'", slice.chars().take(24).collect::<String>()),
+                    format!(
+                        "unexpected trailing input near '{}'",
+                        slice.chars().take(24).collect::<String>()
+                    ),
                 ));
             }
-            Ok(spec)
+            validate_and_lower_spec(input, parsed)
         }
         Err(_) => {
             let offset = input.len().saturating_sub(slice.len());
@@ -102,8 +125,15 @@ enum ExprNode {
     Or(Box<ExprNode>, Box<ExprNode>),
     Implies(Box<ExprNode>, Box<ExprNode>),
     Iff(Box<ExprNode>, Box<ExprNode>),
-    Unary { op: TemporalUnaryOp, arg: Box<ExprNode> },
-    Binary { op: TemporalBinaryOp, lhs: Box<ExprNode>, rhs: Box<ExprNode> },
+    Unary {
+        op: TemporalUnaryOp,
+        arg: Box<ExprNode>,
+    },
+    Binary {
+        op: TemporalBinaryOp,
+        lhs: Box<ExprNode>,
+        rhs: Box<ExprNode>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +160,21 @@ enum TemporalBinaryOp {
     R,
     W,
     S,
+}
+
+#[derive(Debug, Clone)]
+enum RawFairness {
+    Justice(ExprNode),
+    Compassion {
+        trigger: ExprNode,
+        response: ExprNode,
+    },
+}
+
+struct ParsedSpec {
+    prefix: Option<(SpecKindTag, Option<String>)>,
+    fairness: Vec<RawFairness>,
+    body: ExprNode,
 }
 
 impl ExprNode {
@@ -231,6 +276,41 @@ impl ExprNode {
         })
     }
 
+    /// Lowers a CTL `FAIR(...)` sub-expression into a purely state-propositional [`LtlFormula`],
+    /// rejecting edge predicates (`fired`/`stepped`) and all temporal/past operators.
+    fn into_ctl_fairness_ltl(self) -> Result<LtlFormula, &'static str> {
+        Ok(match self {
+            Self::Atom(AtomPred::Fired(_) | AtomPred::Stepped(_)) => {
+                return Err("edge predicates fired(...)/stepped(...) are not supported inside CTL FAIR(...) constraints; use LTL:");
+            }
+            Self::Atom(a) => LtlFormula::Atom(a),
+            Self::Not(x) => LtlFormula::Not(Box::new(x.into_ctl_fairness_ltl()?)),
+            Self::And(l, r) => LtlFormula::And(
+                Box::new(l.into_ctl_fairness_ltl()?),
+                Box::new(r.into_ctl_fairness_ltl()?),
+            ),
+            Self::Or(l, r) => LtlFormula::Or(
+                Box::new(l.into_ctl_fairness_ltl()?),
+                Box::new(r.into_ctl_fairness_ltl()?),
+            ),
+            Self::Implies(l, r) => LtlFormula::Implies(
+                Box::new(l.into_ctl_fairness_ltl()?),
+                Box::new(r.into_ctl_fairness_ltl()?),
+            ),
+            Self::Iff(l, r) => {
+                let l = l.into_ctl_fairness_ltl()?;
+                let r = r.into_ctl_fairness_ltl()?;
+                LtlFormula::And(
+                    Box::new(LtlFormula::Implies(Box::new(l.clone()), Box::new(r.clone()))),
+                    Box::new(LtlFormula::Implies(Box::new(r), Box::new(l))),
+                )
+            }
+            Self::Unary { .. } | Self::Binary { .. } => {
+                return Err("temporal operators are not supported inside CTL FAIR(...) constraints; use state propositions only");
+            }
+        })
+    }
+
     fn into_ltl(self) -> Result<LtlFormula, &'static str> {
         Ok(match self {
             Self::Atom(a) => LtlFormula::Atom(a),
@@ -275,6 +355,114 @@ impl ExprNode {
     }
 }
 
+fn lower_fairness_ctl(raw: Vec<RawFairness>) -> Result<Vec<FairnessConstraint>, &'static str> {
+    raw.into_iter()
+        .map(|item| match item {
+            RawFairness::Justice(e) => Ok(FairnessConstraint::Justice(e.into_ctl_fairness_ltl()?)),
+            RawFairness::Compassion { trigger, response } => Ok(FairnessConstraint::Compassion {
+                trigger: trigger.into_ctl_fairness_ltl()?,
+                response: response.into_ctl_fairness_ltl()?,
+            }),
+        })
+        .collect()
+}
+
+fn lower_fairness_ltl(raw: Vec<RawFairness>) -> Result<Vec<FairnessConstraint>, &'static str> {
+    raw.into_iter()
+        .map(|item| match item {
+            RawFairness::Justice(e) => Ok(FairnessConstraint::Justice(e.into_ltl()?)),
+            RawFairness::Compassion { trigger, response } => Ok(FairnessConstraint::Compassion {
+                trigger: trigger.into_ltl()?,
+                response: response.into_ltl()?,
+            }),
+        })
+        .collect()
+}
+
+fn validate_and_lower_spec(input: &str, parsed: ParsedSpec) -> Result<SpecFormula, DslParseError> {
+    let ParsedSpec {
+        prefix,
+        fairness,
+        body,
+    } = parsed;
+
+    match prefix {
+        Some((SpecKindTag::Inv, name)) => {
+            if !fairness.is_empty() {
+                return Err(DslParseError::at(
+                    input,
+                    0,
+                    "fairness constraints FAIR(...) are not supported on INV: specifications; use CTL: or LTL:",
+                ));
+            }
+            let pred = body
+                .into_ctl()
+                .map_err(|msg| DslParseError::at(input, 0, msg))?;
+            Ok(SpecFormula::Invariant {
+                name: name.unwrap_or_default(),
+                pred,
+            })
+        }
+        Some((SpecKindTag::Ctl, name)) => {
+            let fairness = lower_fairness_ctl(fairness)
+                .map_err(|msg| DslParseError::at(input, 0, msg))?;
+            let formula = body
+                .into_ctl()
+                .map_err(|msg| DslParseError::at(input, 0, msg))?;
+            Ok(SpecFormula::Ctl {
+                name: name.unwrap_or_default(),
+                fairness,
+                formula,
+            })
+        }
+        Some((SpecKindTag::Ltl, name)) => {
+            let fairness = lower_fairness_ltl(fairness)
+                .map_err(|msg| DslParseError::at(input, 0, msg))?;
+            let formula = body
+                .into_ltl()
+                .map_err(|msg| DslParseError::at(input, 0, msg))?;
+            Ok(SpecFormula::Ltl {
+                name: name.unwrap_or_default(),
+                fairness,
+                formula,
+            })
+        }
+        None => {
+            if body.contains_ctl() && !body.contains_ltl() {
+                let fairness = lower_fairness_ctl(fairness)
+                    .map_err(|msg| DslParseError::at(input, 0, msg))?;
+                let formula = body
+                    .into_ctl()
+                    .map_err(|msg| DslParseError::at(input, 0, msg))?;
+                Ok(SpecFormula::Ctl {
+                    name: String::new(),
+                    fairness,
+                    formula,
+                })
+            } else if body.contains_ltl() || !fairness.is_empty() {
+                let fairness = lower_fairness_ltl(fairness)
+                    .map_err(|msg| DslParseError::at(input, 0, msg))?;
+                let formula = body
+                    .into_ltl()
+                    .map_err(|msg| DslParseError::at(input, 0, msg))?;
+                Ok(SpecFormula::Ltl {
+                    name: String::new(),
+                    fairness,
+                    formula,
+                })
+            } else {
+                let pred = body
+                    .into_ctl()
+                    .map_err(|msg| DslParseError::at(input, 0, msg))?;
+                Ok(SpecFormula::Invariant {
+                    name: String::new(),
+                    pred,
+                })
+            }
+        }
+    }
+}
+
 fn ws<'i, O>(
     mut inner: impl Parser<&'i str, O, winnow::error::ContextError>,
 ) -> impl Parser<&'i str, O, winnow::error::ContextError> {
@@ -295,44 +483,58 @@ fn ident<'i>(input: &mut &'i str) -> winnow::Result<String> {
 }
 
 fn quoted_str<'i>(input: &mut &'i str) -> winnow::Result<String> {
-    delimited(
-        '"',
-        take_while(0.., |c: char| c != '"'),
-        '"',
-    )
-    .map(ToString::to_string)
-    .parse_next(input)
+    delimited('"', take_while(0.., |c: char| c != '"'), '"')
+        .map(ToString::to_string)
+        .parse_next(input)
 }
 
 fn name_or_quoted<'i>(input: &mut &'i str) -> winnow::Result<String> {
     ws(alt((quoted_str, ident))).parse_next(input)
 }
 
-fn unit_ref<'i>(input: &mut &'i str) -> winnow::Result<UnitRef> {
+/// Parses an entity reference as either a quoted name (`Name`), an all-digit numeric `u32`
+/// (`Id`), or an unquoted identifier including digit-prefixed names like `0_start` (`Name`).
+fn id_or_name<'i>(input: &mut &'i str) -> winnow::Result<Result<u32, String>> {
     ws(alt((
-        digit1.try_map(|s: &str| s.parse::<u32>().map(UnitRef::Id)),
-        quoted_str.map(UnitRef::Name),
-        ident.map(UnitRef::Name),
+        quoted_str.map(Err),
+        ident.map(|s| {
+            if s.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(id) = s.parse::<u32>()
+            {
+                Ok(id)
+            } else {
+                Err(s)
+            }
+        }),
     )))
     .parse_next(input)
+}
+
+fn unit_ref<'i>(input: &mut &'i str) -> winnow::Result<UnitRef> {
+    id_or_name
+        .map(|r| match r {
+            Ok(id) => UnitRef::Id(id),
+            Err(name) => UnitRef::Name(name),
+        })
+        .parse_next(input)
 }
 
 fn res_ref<'i>(input: &mut &'i str) -> winnow::Result<ResRef> {
-    ws(alt((
-        digit1.try_map(|s: &str| s.parse::<u32>().map(ResRef::Id)),
-        quoted_str.map(ResRef::Name),
-        ident.map(ResRef::Name),
-    )))
-    .parse_next(input)
+    id_or_name
+        .map(|r| match r {
+            Ok(id) => ResRef::Id(id),
+            Err(name) => ResRef::Name(name),
+        })
+        .parse_next(input)
 }
 
 fn place_ref<'i>(input: &mut &'i str) -> winnow::Result<PlaceRef> {
-    ws(alt((
-        digit1.try_map(|s: &str| s.parse::<u32>().map(PlaceRef::Id)),
-        quoted_str.map(PlaceRef::Name),
-        ident.map(PlaceRef::Name),
-    )))
-    .parse_next(input)
+    id_or_name
+        .map(|r| match r {
+            Ok(id) => PlaceRef::Id(id),
+            Err(name) => PlaceRef::Name(name),
+        })
+        .parse_next(input)
 }
 
 fn cmp_op<'i>(input: &mut &'i str) -> winnow::Result<CmpOp> {
@@ -378,40 +580,24 @@ fn spec_prefix<'i>(input: &mut &'i str) -> winnow::Result<(SpecKindTag, Option<S
     Ok((tag, custom_name))
 }
 
-#[derive(Debug)]
-struct MsgErr(&'static str);
-
-impl fmt::Display for MsgErr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for MsgErr {}
-
-fn fairness_item<'i>(input: &mut &'i str) -> winnow::Result<FairnessConstraint> {
+fn fairness_item<'i>(input: &mut &'i str) -> winnow::Result<RawFairness> {
+    // Explicit `C(trigger, response)` and `J(expr)` require their leading keyword so bare
+    // parenthesized items such as `FAIR((a || b) -> c)` fall through cleanly to `expr_iff`.
     ws(alt((
         delimited(
             (keyword("C"), ws("(")),
             (expr_iff, ws(","), expr_iff),
             ws(")"),
         )
-        .try_map(|(t, _, r)| {
-            Ok::<_, MsgErr>(FairnessConstraint::Compassion {
-                trigger: t.into_ltl().map_err(MsgErr)?,
-                response: r.into_ltl().map_err(MsgErr)?,
-            })
-        }),
-        delimited((opt(keyword("J")), ws("(")), expr_iff, ws(")")).try_map(|f| {
-            Ok::<_, MsgErr>(FairnessConstraint::Justice(f.into_ltl().map_err(MsgErr)?))
-        }),
-        expr_iff.try_map(|f| Ok::<_, MsgErr>(FairnessConstraint::Justice(f.into_ltl().map_err(MsgErr)?))),
+        .map(|(trigger, _, response)| RawFairness::Compassion { trigger, response }),
+        delimited((keyword("J"), ws("(")), expr_iff, ws(")")).map(RawFairness::Justice),
+        expr_iff.map(RawFairness::Justice),
     )))
     .parse_next(input)
 }
 
-fn fairness_clause<'i>(input: &mut &'i str) -> winnow::Result<Vec<FairnessConstraint>> {
-    let items: Vec<FairnessConstraint> = delimited(
+fn fairness_clause<'i>(input: &mut &'i str) -> winnow::Result<Vec<RawFairness>> {
+    let items: Vec<RawFairness> = delimited(
         (keyword("FAIR"), ws("(")),
         separated(1.., fairness_item, ws(",")),
         ws(")"),
@@ -421,7 +607,7 @@ fn fairness_clause<'i>(input: &mut &'i str) -> winnow::Result<Vec<FairnessConstr
     Ok(items)
 }
 
-fn spec_parser<'i>(input: &mut &'i str) -> winnow::Result<SpecFormula> {
+fn spec_parser<'i>(input: &mut &'i str) -> winnow::Result<ParsedSpec> {
     let _ = multispace0.parse_next(input)?;
     let leading_fair = opt(fairness_clause).parse_next(input)?;
     let prefix = opt(spec_prefix).parse_next(input)?;
@@ -433,123 +619,106 @@ fn spec_parser<'i>(input: &mut &'i str) -> winnow::Result<SpecFormula> {
     let fairness = leading_fair.or(trailing_fair).unwrap_or_default();
     let body = expr_iff.parse_next(input)?;
 
-    match prefix {
-        Some((SpecKindTag::Inv, name)) => {
-            let pred = body
-                .into_ctl()
-                .map_err(|_| winnow::error::ContextError::new())?;
-            Ok(SpecFormula::Invariant {
-                name: name.unwrap_or_default(),
-                pred,
-            })
-        }
-        Some((SpecKindTag::Ctl, name)) => {
-            let formula = body
-                .into_ctl()
-                .map_err(|_| winnow::error::ContextError::new())?;
-            Ok(SpecFormula::Ctl {
-                name: name.unwrap_or_default(),
-                fairness,
-                formula,
-            })
-        }
-        Some((SpecKindTag::Ltl, name)) => {
-            let formula = body
-                .into_ltl()
-                .map_err(|_| winnow::error::ContextError::new())?;
-            Ok(SpecFormula::Ltl {
-                name: name.unwrap_or_default(),
-                fairness,
-                formula,
-            })
-        }
-        None => {
-            if body.contains_ctl() && !body.contains_ltl() {
-                let formula = body
-                    .into_ctl()
-                    .map_err(|_| winnow::error::ContextError::new())?;
-                Ok(SpecFormula::Ctl {
-                    name: String::new(),
-                    fairness,
-                    formula,
-                })
-            } else if body.contains_ltl() || !fairness.is_empty() {
-                let formula = body
-                    .into_ltl()
-                    .map_err(|_| winnow::error::ContextError::new())?;
-                Ok(SpecFormula::Ltl {
-                    name: String::new(),
-                    fairness,
-                    formula,
-                })
-            } else {
-                let pred = body
-                    .into_ctl()
-                    .map_err(|_| winnow::error::ContextError::new())?;
-                Ok(SpecFormula::Invariant {
-                    name: String::new(),
-                    pred,
-                })
-            }
-        }
-    }
+    Ok(ParsedSpec {
+        prefix,
+        fairness,
+        body,
+    })
 }
 
 fn expr_iff<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
-    let mut lhs = expr_implies.parse_next(input)?;
-    while opt(ws("<->")).parse_next(input)?.is_some() {
-        let rhs = expr_implies.parse_next(input)?;
-        lhs = ExprNode::Iff(Box::new(lhs), Box::new(rhs));
-    }
-    Ok(lhs)
+    expr_iff_mode(true).parse_next(input)
 }
 
-fn expr_implies<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
-    let lhs = expr_or.parse_next(input)?;
-    if opt(ws("->")).parse_next(input)?.is_some() {
-        let rhs = expr_implies.parse_next(input)?;
-        Ok(ExprNode::Implies(Box::new(lhs), Box::new(rhs)))
-    } else {
+fn expr_iff_mode<'i>(
+    allow_ltl_u: bool,
+) -> impl Parser<&'i str, ExprNode, winnow::error::ContextError> {
+    move |input: &mut &'i str| {
+        let mut lhs = expr_implies_mode(allow_ltl_u).parse_next(input)?;
+        while opt(ws("<->")).parse_next(input)?.is_some() {
+            let rhs = expr_implies_mode(allow_ltl_u).parse_next(input)?;
+            lhs = ExprNode::Iff(Box::new(lhs), Box::new(rhs));
+        }
         Ok(lhs)
     }
 }
 
-fn expr_or<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
-    let mut lhs = expr_and.parse_next(input)?;
-    while opt(ws(alt(("||", "\\/")))).parse_next(input)?.is_some() {
-        let rhs = expr_and.parse_next(input)?;
-        lhs = ExprNode::Or(Box::new(lhs), Box::new(rhs));
+fn expr_implies_mode<'i>(
+    allow_ltl_u: bool,
+) -> impl Parser<&'i str, ExprNode, winnow::error::ContextError> {
+    move |input: &mut &'i str| {
+        let lhs = expr_or_mode(allow_ltl_u).parse_next(input)?;
+        if opt(ws("->")).parse_next(input)?.is_some() {
+            let rhs = expr_implies_mode(allow_ltl_u).parse_next(input)?;
+            Ok(ExprNode::Implies(Box::new(lhs), Box::new(rhs)))
+        } else {
+            Ok(lhs)
+        }
     }
-    Ok(lhs)
 }
 
-fn expr_and<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
-    let mut lhs = expr_bin_temporal.parse_next(input)?;
-    while opt(ws(alt(("&&", "/\\")))).parse_next(input)?.is_some() {
-        let rhs = expr_bin_temporal.parse_next(input)?;
-        lhs = ExprNode::And(Box::new(lhs), Box::new(rhs));
+fn expr_or_mode<'i>(
+    allow_ltl_u: bool,
+) -> impl Parser<&'i str, ExprNode, winnow::error::ContextError> {
+    move |input: &mut &'i str| {
+        let mut lhs = expr_and_mode(allow_ltl_u).parse_next(input)?;
+        while opt(ws(alt(("||", "\\/")))).parse_next(input)?.is_some() {
+            let rhs = expr_and_mode(allow_ltl_u).parse_next(input)?;
+            lhs = ExprNode::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
     }
-    Ok(lhs)
 }
 
-fn expr_bin_temporal<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
-    let mut lhs = expr_unary.parse_next(input)?;
-    while let Some(op) = opt(alt((
-        keyword("U").value(TemporalBinaryOp::U),
-        keyword("R").value(TemporalBinaryOp::R),
-        keyword("W").value(TemporalBinaryOp::W),
-        keyword("S").value(TemporalBinaryOp::S),
-    )))
-    .parse_next(input)?
-    {
-        let rhs = expr_unary.parse_next(input)?;
-        lhs = ExprNode::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        };
+fn expr_and_mode<'i>(
+    allow_ltl_u: bool,
+) -> impl Parser<&'i str, ExprNode, winnow::error::ContextError> {
+    move |input: &mut &'i str| {
+        let mut lhs = expr_bin_temporal_mode(allow_ltl_u).parse_next(input)?;
+        while opt(ws(alt(("&&", "/\\")))).parse_next(input)?.is_some() {
+            let rhs = expr_bin_temporal_mode(allow_ltl_u).parse_next(input)?;
+            lhs = ExprNode::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
     }
-    Ok(lhs)
+}
+
+fn expr_bin_temporal_mode<'i>(
+    allow_ltl_u: bool,
+) -> impl Parser<&'i str, ExprNode, winnow::error::ContextError> {
+    move |input: &mut &'i str| {
+        let mut lhs = expr_unary.parse_next(input)?;
+        loop {
+            let op = if allow_ltl_u {
+                opt(alt((
+                    keyword("U").value(TemporalBinaryOp::U),
+                    keyword("R").value(TemporalBinaryOp::R),
+                    keyword("W").value(TemporalBinaryOp::W),
+                    keyword("S").value(TemporalBinaryOp::S),
+                )))
+                .parse_next(input)?
+            } else {
+                // Inside the left-hand side of CTL `E[lhs U rhs]` / `A[lhs U rhs]`,
+                // stop before `U` so the enclosing bracket parser consumes `U rhs`.
+                opt(alt((
+                    keyword("R").value(TemporalBinaryOp::R),
+                    keyword("W").value(TemporalBinaryOp::W),
+                    keyword("S").value(TemporalBinaryOp::S),
+                )))
+                .parse_next(input)?
+            };
+            let Some(op) = op else {
+                break;
+            };
+            let rhs = expr_unary.parse_next(input)?;
+            lhs = ExprNode::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
 }
 
 fn expr_unary<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
@@ -585,27 +754,24 @@ fn expr_unary<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
 
 fn expr_primary<'i>(input: &mut &'i str) -> winnow::Result<ExprNode> {
     let _ = multispace0.parse_next(input)?;
-    // CTL binary `E[lhs U rhs]` and `A[lhs U rhs]`
-    if opt(keyword("E")).parse_next(input)?.is_some() {
-        let (lhs, _, rhs) = delimited(
-            ws("["),
-            (expr_iff, keyword("U"), expr_iff),
-            ws("]"),
-        )
-        .parse_next(input)?;
+    // CTL binary `E[lhs U rhs]` and `A[lhs U rhs]`.
+    // Parse `lhs` with `allow_ltl_u = false` so infix LTL `U` does not steal the `U rhs` arm.
+    if opt((keyword("E"), ws("["))).parse_next(input)?.is_some() {
+        let lhs = expr_iff_mode(false).parse_next(input)?;
+        let _ = keyword("U").parse_next(input)?;
+        let rhs = expr_iff.parse_next(input)?;
+        let _ = ws("]").parse_next(input)?;
         return Ok(ExprNode::Binary {
             op: TemporalBinaryOp::EU,
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
         });
     }
-    if opt(keyword("A")).parse_next(input)?.is_some() {
-        let (lhs, _, rhs) = delimited(
-            ws("["),
-            (expr_iff, keyword("U"), expr_iff),
-            ws("]"),
-        )
-        .parse_next(input)?;
+    if opt((keyword("A"), ws("["))).parse_next(input)?.is_some() {
+        let lhs = expr_iff_mode(false).parse_next(input)?;
+        let _ = keyword("U").parse_next(input)?;
+        let rhs = expr_iff.parse_next(input)?;
+        let _ = ws("]").parse_next(input)?;
         return Ok(ExprNode::Binary {
             op: TemporalBinaryOp::AU,
             lhs: Box::new(lhs),
@@ -763,5 +929,137 @@ mod tests {
         assert!(matches!(card, SpecFormula::Invariant { .. }));
 
         assert!(parse_spec("CTL: AG(broken ???)").is_err());
+    }
+
+    #[test]
+    fn parses_ctl_eu_au_digit_prefixed_idents_and_parenthesized_fairness() {
+        let eu = parse_spec("CTL: E[!deadlocked U all_finished]").unwrap();
+        assert!(matches!(
+            eu,
+            SpecFormula::Ctl {
+                formula: CtlFormula::EU(_, _),
+                ..
+            }
+        ));
+
+        let au = parse_spec("CTL: A[unit_active(0) && !deadlocked U all_finished || unit_finished(0)]").unwrap();
+        assert!(matches!(
+            au,
+            SpecFormula::Ctl {
+                formula: CtlFormula::AU(_, _),
+                ..
+            }
+        ));
+
+        let nested = parse_spec("CTL: E[E[true U unit_finished(0)] U all_finished]").unwrap();
+        assert!(matches!(
+            nested,
+            SpecFormula::Ctl {
+                formula: CtlFormula::EU(_, _),
+                ..
+            }
+        ));
+
+        // Digit-prefixed unquoted identifiers must parse as Name, not numeric Id + trailing garbage.
+        let card = parse_spec("INV: M[0_start] == 1 && place(1_wait) == 0").unwrap();
+        match card {
+            SpecFormula::Invariant {
+                pred: CtlFormula::And(lhs, rhs),
+                ..
+            } => {
+                assert!(matches!(
+                    *lhs,
+                    CtlFormula::Atom(AtomPred::PlaceCard {
+                        place: PlaceRef::Name(ref s),
+                        op: CmpOp::Eq,
+                        value: 1
+                    }) if s == "0_start"
+                ));
+                assert!(matches!(
+                    *rhs,
+                    CtlFormula::Atom(AtomPred::PlaceCard {
+                        place: PlaceRef::Name(ref s),
+                        op: CmpOp::Eq,
+                        value: 0
+                    }) if s == "1_wait"
+                ));
+            }
+            other => panic!("unexpected parsed AST: {other:?}"),
+        }
+
+        let digit_unit_res = parse_spec("INV: holds(0_worker, 2_mtx)").unwrap();
+        assert!(matches!(
+            digit_unit_res,
+            SpecFormula::Invariant {
+                pred: CtlFormula::Atom(AtomPred::Holds {
+                    unit: UnitRef::Name(ref u),
+                    res: ResRef::Name(ref r),
+                }),
+                ..
+            } if u == "0_worker" && r == "2_mtx"
+        ));
+
+        // Bare parenthesized fairness item `FAIR((a || b) -> c)`.
+        let bare_fair = parse_spec(
+            "FAIR((enabled(any) || deadlocked) -> fired(any)) => LTL: G(!deadlocked)",
+        )
+        .unwrap();
+        match bare_fair {
+            SpecFormula::Ltl { fairness, .. } => {
+                assert_eq!(fairness.len(), 1);
+                assert!(matches!(
+                    &fairness[0],
+                    FairnessConstraint::Justice(LtlFormula::Implies(_, _))
+                ));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_fairness_on_inv_and_ctl() {
+        let err_inv = parse_spec("FAIR(J(!deadlocked)) => INV: !deadlocked").unwrap_err();
+        assert!(
+            err_inv.message.contains("INV"),
+            "expected clear INV fairness error, got: {}",
+            err_inv.message
+        );
+
+        let err_ctl_edge = parse_spec("FAIR(J(fired(any))) => CTL: AG(!deadlocked)").unwrap_err();
+        assert!(
+            err_ctl_edge.message.contains("fired"),
+            "expected clear CTL edge-fairness error, got: {}",
+            err_ctl_edge.message
+        );
+
+        let err_ctl_stepped =
+            parse_spec("FAIR(C(enabled(any), stepped(any))) => CTL: AF(all_finished)").unwrap_err();
+        assert!(
+            err_ctl_stepped.message.contains("stepped"),
+            "expected clear CTL stepped-fairness error, got: {}",
+            err_ctl_stepped.message
+        );
+
+        let err_ctl_temporal =
+            parse_spec("FAIR(J(F(all_finished))) => CTL: AF(all_finished)").unwrap_err();
+        assert!(
+            err_ctl_temporal.message.contains("temporal"),
+            "expected clear CTL temporal-fairness error, got: {}",
+            err_ctl_temporal.message
+        );
+
+        let err_ctl_branching =
+            parse_spec("FAIR(J(AG(!deadlocked))) => CTL: AF(all_finished)").unwrap_err();
+        assert!(
+            err_ctl_branching.message.contains("temporal"),
+            "expected clear CTL branching-fairness error, got: {}",
+            err_ctl_branching.message
+        );
+
+        // State-only propositional fairness on CTL remains accepted.
+        assert!(
+            parse_spec("FAIR((enabled(unit=0) || !deadlocked) -> all_finished) => CTL: AF(all_finished)")
+                .is_ok()
+        );
     }
 }

@@ -1,3 +1,25 @@
+//! Structural Petri-net linear algebra: Farkas P/T-semiflows, token-pump LP, and
+//! relaxed state-equation reachability pruning.
+//!
+//! # Algorithms & Soundness Invariants
+//! - **P-semiflows ([`p_semiflows`])**: Computes minimal-support nonnegative integer
+//!   vectors `y >= 0` satisfying `y^T C = 0` via Farkas / Fourier-Motzkin elimination over
+//!   conservative places (places never mutated by `Reset` or `BroadcastTo` arcs), while
+//!   retaining every transition's linear `Input`/`Output` column on those places. Candidates
+//!   are further filtered by `y^T M_0 <= y[p] * cap(p)` so saturating place capacities can
+//!   never invalidate `y^T M = y^T M_0`.
+//! - **Relaxed State-Equation Pruner ([`StateEquationPruner`])**: Checks feasibility of
+//!   `M_0 + C x - drain = M >= target` (`x >= 0`, `drain >= 0` for capped places) over
+//!   conservative places. Omitting non-conservative place rows is a sound over-approximation
+//!   for unreachability proofs ([`PruneVerdict::VerifiedUnreachable`]).
+//! - **T-semiflows ([`t_semiflows`]) & Token Pumps ([`detect_token_pumps`])**: Dual
+//!   existential analyses claiming that a reproducible cycle (`C x = 0`) or unbounded
+//!   accumulation (`C x >= 0, (C x)_p >= 1`) exists. Because omitting a non-conservative
+//!   place row relaxes the incidence system, any transition with `Input`/`Output` arcs
+//!   incident to a non-conservative place (as well as any transition directly carrying
+//!   `Reset` or `BroadcastTo`) MUST be excluded via [`linear_transitions`] so every retained
+//!   transition has ALL of its `Input`/`Output` balance rows strictly enforced.
+
 use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
 use pn_ir::{CompiledNet, NetArcKind, PlaceId, PlaceRoleKind, TransId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -131,6 +153,34 @@ fn net_place_conservatism(net: &CompiledNet) -> Vec<bool> {
         }
     }
     conservative
+}
+
+/// Identifies transitions whose entire `Input`/`Output` incidence lies strictly inside
+/// conservative places and that carry neither `Reset` nor `BroadcastTo` arcs.
+///
+/// Excluding transitions incident to `!conservative_place[p]` is required for soundness of
+/// existential linear analyses (`t_semiflows`, `detect_token_pumps`): dropping a
+/// non-conservative place row would otherwise leave one-shot transitions consuming from
+/// that place (e.g., `select!` branch control places) unconstrained in `C x = 0` / `C x >= 0`,
+/// creating spurious singleton cycles or false token pumps.
+fn linear_transitions(net: &CompiledNet, conservative_place: &[bool]) -> Vec<bool> {
+    let mut linear = vec![true; net.transitions.len()];
+    for arc in &net.arcs {
+        let non_linear = match arc.kind {
+            NetArcKind::Reset | NetArcKind::BroadcastTo(_) => true,
+            NetArcKind::Input(_) | NetArcKind::Output(_) => !conservative_place
+                .get(arc.place.index())
+                .copied()
+                .unwrap_or(false),
+            NetArcKind::Read(_) | NetArcKind::Inhibitor(_) => false,
+        };
+        if non_linear
+            && let Some(slot) = linear.get_mut(arc.trans.index())
+        {
+            *slot = false;
+        }
+    }
+    linear
 }
 
 fn net_trans_effects(net: &CompiledNet) -> Vec<Vec<(usize, i64)>> {
@@ -406,8 +456,10 @@ pub fn p_semiflows(net: &CompiledNet) -> Vec<PSemiflow> {
 }
 
 /// Computes minimal-support T-semiflows ($C x = 0, x \ge 0$) using dual Farkas /
-/// Fourier-Motzkin elimination over linear transitions (excluding `Reset` / `BroadcastTo`
-/// transitions). Each T-semiflow identifies a minimal reproducible cyclic firing multiset.
+/// Fourier-Motzkin elimination over strictly linear transitions (excluding transitions
+/// carrying `Reset` / `BroadcastTo` arcs or having `Input`/`Output` arcs incident to any
+/// non-conservative place). Each T-semiflow identifies a minimal reproducible cyclic firing
+/// multiset whose balance rows are enforced across all places.
 pub fn t_semiflows(net: &CompiledNet) -> Vec<TSemiflow> {
     let n_places = net.places.len();
     let n_trans = net.transitions.len();
@@ -422,14 +474,7 @@ pub fn t_semiflows(net: &CompiledNet) -> Vec<TSemiflow> {
     }
 
     let conservative_place = net_place_conservatism(net);
-    let mut linear_trans = vec![true; n_trans];
-    for arc in &net.arcs {
-        if matches!(arc.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_))
-            && let Some(slot) = linear_trans.get_mut(arc.trans.index())
-        {
-            *slot = false;
-        }
-    }
+    let linear_trans = linear_transitions(net, &conservative_place);
 
     let trans_effects = net_trans_effects(net);
     let active_places: Vec<usize> = (0..n_places)
@@ -592,8 +637,9 @@ pub fn t_semiflows(net: &CompiledNet) -> Vec<TSemiflow> {
 }
 
 /// Structurally checks whether any conservative resource/channel pool admits a positive
-/// token-pumping firing vector $x \ge 0$ with $(Cx)_q \ge 0$ on all conservative places
-/// and $(Cx)_p \ge 1$ (structural unboundedness / backlog growth witness).
+/// token-pumping firing vector $x \ge 0$ supported strictly on [`linear_transitions`] with
+/// $(Cx)_q \ge 0$ on all conservative places and $(Cx)_p \ge 1$ (structural unboundedness /
+/// backlog growth witness).
 pub fn detect_token_pumps(net: &CompiledNet) -> Vec<TokenPump> {
     let n_places = net.places.len();
     let n_trans = net.transitions.len();
@@ -602,14 +648,7 @@ pub fn detect_token_pumps(net: &CompiledNet) -> Vec<TokenPump> {
     }
 
     let conservative_place = net_place_conservatism(net);
-    let mut linear_trans = vec![true; n_trans];
-    for arc in &net.arcs {
-        if matches!(arc.kind, NetArcKind::Reset | NetArcKind::BroadcastTo(_))
-            && let Some(slot) = linear_trans.get_mut(arc.trans.index())
-        {
-            *slot = false;
-        }
-    }
+    let linear_trans = linear_transitions(net, &conservative_place);
     let trans_effects = net_trans_effects(net);
 
     let mut place_terms_idx: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
@@ -1036,6 +1075,65 @@ mod tests {
         assert!(
             pumps.iter().any(|p| p.place == p_chan),
             "expected token pump on channel pool, got {pumps:?}"
+        );
+    }
+
+    #[test]
+    fn reset_and_broadcast_subnets_do_not_yield_spurious_t_semiflows_or_token_pumps() {
+        let mut b = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let u1 = pn_ir::ExecUnitId(1);
+        let r_chan = pn_ir::ResourceId(0);
+        let r_cv = pn_ir::ResourceId(1);
+
+        // One-shot select! branch control places mutated by a Reset cancellation arc.
+        let p_sel_0 = b.add_place("sel_0".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_sel_1 = b.add_place("sel_1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_sel_end = b.add_place("sel_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_chan = b.add_place("chan".into(), PlaceRoleKind::ResourcePool(r_chan), 0, Some(16), SourceAnchorId::NONE);
+
+        // One-shot step between two resettable places (previously yielded spurious singleton T-semiflow).
+        let t_oneshot_step = b.add_transition("oneshot_step".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_sel_0, t_oneshot_step, 1);
+        b.add_output(t_oneshot_step, p_sel_1, 1);
+
+        // One-shot send from a resettable place into conservative p_chan (previously yielded false TokenPump).
+        let t_oneshot_send = b.add_transition("oneshot_send".into(), Some(u0), SemanticAction::ChannelSend { unit: u0, res: r_chan }, SourceAnchorId::NONE);
+        b.add_input(p_sel_1, t_oneshot_send, 1);
+        b.add_output(t_oneshot_send, p_sel_end, 1);
+        b.add_output(t_oneshot_send, p_chan, 1);
+
+        // Cancellation transition resetting p_sel_0 and p_sel_1.
+        let p_cancel = b.add_place("cancel_trig".into(), PlaceRoleKind::Control(u1), 1, Some(1), SourceAnchorId::NONE);
+        let p_cancel_done = b.add_place("cancel_done".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+        let t_cancel = b.add_transition("cancel".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_cancel, t_cancel, 1);
+        b.add_arc(p_sel_0, t_cancel, NetArcKind::Reset);
+        b.add_arc(p_sel_1, t_cancel, NetArcKind::Reset);
+        b.add_output(t_cancel, p_cancel_done, 1);
+
+        // Also test a BroadcastTo target place feeding a one-shot transition.
+        let p_park = b.add_place("park".into(), PlaceRoleKind::ParkWait { unit: u1, res: r_cv }, 0, Some(1), SourceAnchorId::NONE);
+        let p_woke = b.add_place("woke".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let t_bcast = b.add_transition("bcast".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_cancel_done, t_bcast, 1);
+        b.add_arc(p_park, t_bcast, NetArcKind::BroadcastTo(p_woke));
+        b.add_output(t_bcast, p_cancel_done, 1);
+
+        let t_after_wake = b.add_transition("after_wake".into(), Some(u1), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_woke, t_after_wake, 1);
+        b.add_output(t_after_wake, p_chan, 1);
+
+        let net = b.build();
+        let t_invs = t_semiflows(&net);
+        assert!(
+            t_invs.is_empty(),
+            "one-shot transitions touching Reset/BroadcastTo places must NOT produce spurious T-semiflows: {t_invs:?}"
+        );
+        let pumps = detect_token_pumps(&net);
+        assert!(
+            pumps.is_empty(),
+            "one-shot sends from Reset/BroadcastTo places must NOT produce false TokenPumps: {pumps:?}"
         );
     }
 }

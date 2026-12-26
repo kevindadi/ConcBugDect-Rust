@@ -1,3 +1,24 @@
+//! Formal verification, temporal model checking, structural analysis, and concurrency bug
+//! detection backend (`pn-check`).
+//!
+//! # Module Overview
+//! Pure Rust (zero `rustc_private` dependencies) analysis layer over [`pn_ir::CompiledNet`]
+//! and [`pn_engine::CsrStateGraph`]:
+//! - [`algebraic`]: Farkas P/T-semiflows, structural token-pump LP, and relaxed state-equation
+//!   reachability pruning.
+//! - [`symbolic`]: Ordinary-net minimal Siphon/Trap deadlock verification over cyclic closure
+//!   `N*` with restart-exclusivity soundness checking.
+//! - [`ast`] & [`dsl`]: Unified temporal specification AST and `winnow` parser/validator for
+//!   `INV:`, `CTL:`, `LTL:`, and `FAIR(...)` formulas.
+//! - [`eval_ctx`]: Precomputed state/step atomic-proposition evaluator, multi-path lock
+//!   tracking, exact path lock replay, and custom-spec observable extraction.
+//! - [`ctl`], [`ltl`], & [`ptltl`]: Fair-CTL fixpoint checker, State-Event Fair-LTL GPWV GBA
+//!   checker with edge-level Compassion pruning, and aligned bit-packed past-time monitor.
+//! - [`trace_automata`]: Parametric flat-array DFA detectors for AV1/AV2/AV3, cross-`.await`
+//!   atomicity interruptions, and weak-memory message-passing hazards.
+//! - [`detectors`]: Parallel `PN001`–`PN050` detector suite and custom specification runner.
+//! - [`cegar`]: Lazy-predicate counterexample feasibility replay (finite and lasso traces).
+
 pub mod algebraic;
 pub mod ast;
 pub mod cegar;
@@ -19,8 +40,8 @@ pub use ast::{
     AtomPred, CmpOp, CtlFormula, FairnessConstraint, LtlFormula, PlaceRef, ResRef, SpecFormula,
     TraceKind, TraceStep, TransFilter, UnitRef, WitnessTrace,
 };
-pub use cegar::find_spurious_predicates;
-pub use ctl::{CtlCheckResult, check_ctl};
+pub use cegar::{find_spurious_predicates, find_spurious_predicates_with_initial};
+pub use ctl::{CtlCheckResult, check_ctl, try_check_ctl};
 pub use detectors::{
     BlockedUnitSnapshot, CheckConfig, CheckFinding, CheckMode, CheckReport, CheckStats,
     FindingKind, Severity, SpanLabel, VerificationBasis, run_checks,

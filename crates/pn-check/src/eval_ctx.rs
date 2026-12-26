@@ -1,12 +1,29 @@
+//! Precomputed evaluation context and atomic-proposition oracle over `CsrStateGraph`.
+//!
+//! # Responsibilities
+//! - Precomputes global state bitsets (`deadlocked`, `all_finished`, `co_enabled_race`,
+//!   `sync_lock_at_await`, `double_lock_state`) and event lists (`double_lock_events`,
+//!   `over_release_events`, `race_events`, `sync_lock_await_events`, `cancel_safety_events`,
+//!   `blocking_in_async_events`) in a single pass plus a bounded multi-path `(state, held_locks)`
+//!   BFS over the CSR state graph.
+//! - Provides exact path-faithful lock replay ([`EvalContext::held_locks_along_path`]) so
+//!   diagnostics such as `PN009` (`OrphanedTask`) report locks actually held along their
+//!   emitted witness path rather than over-approximated path-merged `held_locks[s]`.
+//! - Evaluates state and step atomic propositions consistently across CTL (`eval_state_atom`)
+//!   and SE-LTL/ptLTL (`eval_state_atom_single`, `eval_atom_at_step`), including per-unit
+//!   existential `UnitFinished` evaluation over both `FuncEnd(u)` and `UnwindSink`.
+//! - Collects spec-referenced places and transitions ([`collect_spec_observables`]) so
+//!   structural reduction and POR never eliminate custom-spec observables.
+
 use std::collections::VecDeque;
 
 use fixedbitset::FixedBitSet;
 use pn_engine::CsrStateGraph;
 use pn_ir::{
-    CompiledNet, DiagnosticDb, ExecUnitId, PlaceId, PlaceRoleKind, ResourceId, SemanticAction,
-    SharedAccessEvent, Spur, TransId, UncommittedEffectKind,
+    CompiledNet, DiagnosticDb, ExecUnitId, NetArcKind, PlaceId, PlaceRoleKind, ResourceId,
+    SemanticAction, SharedAccessEvent, Spur, TransId, UncommittedEffectKind,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::ast::{
@@ -109,6 +126,9 @@ pub struct EvalContext<'a> {
 
     unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
     unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>>,
+    unwind_places: Vec<PlaceId>,
+    unwound_units: Vec<SmallVec<[ExecUnitId; 2]>>,
+    held_guard_pairs: FxHashSet<(ExecUnitId, ResourceId)>,
     contend_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>>,
     park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>>,
 }
@@ -124,12 +144,12 @@ impl<'a> EvalContext<'a> {
 
         let mut unit_places: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
         let mut unit_terminal_places: FxHashMap<ExecUnitId, Vec<PlaceId>> = FxHashMap::default();
+        let mut unwind_places: Vec<PlaceId> = Vec::new();
         let mut contend_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
             FxHashMap::default();
         let mut park_places: FxHashMap<(ExecUnitId, ResourceId), Vec<PlaceId>> =
             FxHashMap::default();
-        let mut held_guard_pairs: rustc_hash::FxHashSet<(ExecUnitId, ResourceId)> =
-            rustc_hash::FxHashSet::default();
+        let mut held_guard_pairs: FxHashSet<(ExecUnitId, ResourceId)> = FxHashSet::default();
         let mut uncommitted_effects: FxHashMap<
             ExecUnitId,
             Vec<(PlaceId, u32, UncommittedEffectKind)>,
@@ -142,6 +162,9 @@ impl<'a> EvalContext<'a> {
                 }
                 PlaceRoleKind::FuncEnd(u) => {
                     unit_terminal_places.entry(u).or_default().push(p.id);
+                }
+                PlaceRoleKind::UnwindSink => {
+                    unwind_places.push(p.id);
                 }
                 PlaceRoleKind::ContendWait { unit, res } => {
                     unit_places.entry(unit).or_default().push(p.id);
@@ -161,6 +184,70 @@ impl<'a> EvalContext<'a> {
                         .push((p.id, site, kind));
                 }
                 _ => {}
+            }
+        }
+
+        // Propagate per-state `unwound_units` so `UnitFinished(u)` recognizes units that
+        // terminated via `UnwindSink` without misclassifying unspawned sibling units.
+        let mut unwound_units: Vec<SmallVec<[ExecUnitId; 2]>> = vec![SmallVec::new(); num_states];
+        if !unwind_places.is_empty() && num_states > 0 {
+            let unwind_set: FxHashSet<PlaceId> = unwind_places.iter().copied().collect();
+            let mut trans_unwinds: Vec<SmallVec<[ExecUnitId; 2]>> =
+                vec![SmallVec::new(); net.transitions.len()];
+            let mut any_unwind_trans = false;
+            for t in &net.transitions {
+                let outputs_to_unwind = net
+                    .arcs_of_trans(t.id)
+                    .any(|a| matches!(a.kind, NetArcKind::Output(_)) && unwind_set.contains(&a.place));
+                if !outputs_to_unwind {
+                    continue;
+                }
+                let slot = &mut trans_unwinds[t.id.index()];
+                if let Some(u) = t.unit
+                    && !slot.contains(&u)
+                {
+                    slot.push(u);
+                }
+                if let Some(u) = t.action.unit()
+                    && !slot.contains(&u)
+                {
+                    slot.push(u);
+                }
+                for a in net.arcs_of_trans(t.id) {
+                    if matches!(a.kind, NetArcKind::Input(_))
+                        && let Some(u) = net.places[a.place.index()].role.exec_unit()
+                        && !slot.contains(&u)
+                    {
+                        slot.push(u);
+                    }
+                }
+                if !slot.is_empty() {
+                    any_unwind_trans = true;
+                }
+            }
+
+            if any_unwind_trans {
+                let mut uq = VecDeque::new();
+                let mut seen_state = FixedBitSet::with_capacity(num_states);
+                seen_state.insert(graph.initial as usize);
+                uq.push_back(graph.initial);
+                while let Some(s) = uq.pop_front() {
+                    let cur = unwound_units[s as usize].clone();
+                    for (d, tid) in graph.out_edges(s) {
+                        let du = d as usize;
+                        let mut changed = false;
+                        for &u in cur.iter().chain(trans_unwinds[tid.index()].iter()) {
+                            if !unwound_units[du].contains(&u) {
+                                unwound_units[du].push(u);
+                                changed = true;
+                            }
+                        }
+                        if !seen_state.contains(du) || changed {
+                            seen_state.insert(du);
+                            uq.push_back(d);
+                        }
+                    }
+                }
             }
         }
 
@@ -444,9 +531,73 @@ impl<'a> EvalContext<'a> {
             blocking_in_async_events,
             unit_places,
             unit_terminal_places,
+            unwind_places,
+            unwound_units,
+            held_guard_pairs,
             contend_places,
             park_places,
         }
+    }
+
+    /// Replays `apply_lock_action` along an exact execution `path` starting from an empty
+    /// lock set, returning the exact locks held at the end of `path` without path-merging
+    /// across alternative routes reaching the same state.
+    pub fn held_locks_along_path(
+        &self,
+        path: &[(u32, TransId, u32)],
+    ) -> SmallVec<[HeldLockEntry; 4]> {
+        let mut held: SmallVec<[HeldLockEntry; 4]> = SmallVec::new();
+        for &(_, tid, _) in path {
+            if let Some(tm) = self.net.transitions.get(tid.index()) {
+                held = apply_lock_action(&held, &tm.action, &self.held_guard_pairs);
+            }
+        }
+        held
+    }
+
+    /// Returns `true` iff execution unit `unit` has no active control/wait tokens in `buf`
+    /// and holds a terminal token in `FuncEnd(unit)` or unwound into `UnwindSink`.
+    fn is_unit_finished_in_buf(&self, unit: ExecUnitId, state: usize, buf: &[u16]) -> bool {
+        let is_active = self
+            .unit_places
+            .get(&unit)
+            .is_some_and(|ps| ps.iter().any(|&p| buf[p.index()] > 0));
+        if is_active {
+            return false;
+        }
+        let at_func_end = self
+            .unit_terminal_places
+            .get(&unit)
+            .is_some_and(|ps| ps.iter().any(|&p| buf[p.index()] > 0));
+        if at_func_end {
+            return true;
+        }
+        self.unwound_units[state].contains(&unit)
+            && self.unwind_places.iter().any(|&p| buf[p.index()] > 0)
+    }
+
+    /// Single-state equivalent of [`Self::is_unit_finished_in_buf`] without unpacking all places.
+    fn is_unit_finished_at_state(&self, unit: ExecUnitId, state: usize) -> bool {
+        let marking = &self.graph.states[state];
+        let is_active = self.unit_places.get(&unit).is_some_and(|ps| {
+            ps.iter()
+                .any(|&p| marking.tokens(&self.graph.layout, p) > 0)
+        });
+        if is_active {
+            return false;
+        }
+        let at_func_end = self.unit_terminal_places.get(&unit).is_some_and(|ps| {
+            ps.iter()
+                .any(|&p| marking.tokens(&self.graph.layout, p) > 0)
+        });
+        if at_func_end {
+            return true;
+        }
+        self.unwound_units[state].contains(&unit)
+            && self
+                .unwind_places
+                .iter()
+                .any(|&p| marking.tokens(&self.graph.layout, p) > 0)
     }
 
     pub fn resolve_unit(&self, uref: &UnitRef) -> Vec<ExecUnitId> {
@@ -543,24 +694,13 @@ impl<'a> EvalContext<'a> {
                 if units.is_empty() {
                     return bs;
                 }
-                let active: Vec<PlaceId> = units
-                    .iter()
-                    .filter_map(|u| self.unit_places.get(u))
-                    .flatten()
-                    .copied()
-                    .collect();
-                let term: Vec<PlaceId> = units
-                    .iter()
-                    .filter_map(|u| self.unit_terminal_places.get(u))
-                    .flatten()
-                    .copied()
-                    .collect();
                 let mut buf = vec![0u16; self.graph.layout.num_places];
                 for s in 0..n {
                     self.graph.states[s].unpack_into(&self.graph.layout, &mut buf);
-                    let any_active = active.iter().any(|&p| buf[p.index()] > 0);
-                    let any_term = term.iter().any(|&p| buf[p.index()] > 0);
-                    if !any_active && any_term {
+                    if units
+                        .iter()
+                        .any(|&u| self.is_unit_finished_in_buf(u, s, &buf))
+                    {
                         bs.insert(s);
                     }
                 }
@@ -626,22 +766,9 @@ impl<'a> EvalContext<'a> {
             }),
             AtomPred::UnitFinished(uref) => {
                 let units = self.resolve_unit(uref);
-                if units.is_empty() {
-                    return false;
-                }
-                let any_active = units.iter().any(|u| {
-                    self.unit_places.get(u).is_some_and(|ps| {
-                        ps.iter()
-                            .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
-                    })
-                });
-                let any_term = units.iter().any(|u| {
-                    self.unit_terminal_places.get(u).is_some_and(|ps| {
-                        ps.iter()
-                            .any(|&p| self.graph.states[su].tokens(&self.graph.layout, p) > 0)
-                    })
-                });
-                !any_active && any_term
+                units
+                    .iter()
+                    .any(|&u| self.is_unit_finished_at_state(u, su))
             }
             AtomPred::Holds { unit, res } => {
                 let units = self.resolve_unit(unit);
@@ -880,8 +1007,11 @@ fn collect_atom_observables(
         }
         AtomPred::UnitActive(uref) | AtomPred::UnitFinished(uref) => {
             let units = resolve_unit_on_db(db, uref);
+            let is_finished = matches!(atom, AtomPred::UnitFinished(_));
             for p in &net.places {
-                if p.role.exec_unit().is_some_and(|u| units.contains(&u)) {
+                if p.role.exec_unit().is_some_and(|u| units.contains(&u))
+                    || (is_finished && matches!(p.role, PlaceRoleKind::UnwindSink))
+                {
                     places.push(p.id);
                     for a in net.arcs_of_place(p.id) {
                         trans.push(a.trans);
@@ -1264,5 +1394,99 @@ mod tests {
             !bs.contains(graph.initial as usize),
             "unspawned child unit must NOT be considered finished at initial state"
         );
+    }
+
+    #[test]
+    fn unit_finished_name_evaluates_per_unit_and_recognizes_unwind_sink() {
+        use pn_engine::{ExploreConfig, explore};
+        use pn_ir::{ExecUnitKind, NetBuilder};
+
+        let mut db = DiagnosticDb::new();
+        let f1 = db.intern("worker_a");
+        let f2 = db.intern("worker_b");
+        let f3 = db.intern("unspawned");
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "worker_a".into(), f1, SourceAnchorId::NONE);
+        let u2 = db.add_exec_unit(ExecUnitKind::OsThread, "worker_b".into(), f2, SourceAnchorId::NONE);
+        let u3 = db.add_exec_unit(ExecUnitKind::OsThread, "unspawned".into(), f3, SourceAnchorId::NONE);
+
+        let mut nb = NetBuilder::new();
+        let w1_start = nb.add_place("w1_s".into(), PlaceRoleKind::FuncStart(u1), 1, Some(1), SourceAnchorId::NONE);
+        let _w1_end = nb.add_place("w1_e".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+        let w2_start = nb.add_place("w2_s".into(), PlaceRoleKind::FuncStart(u2), 1, Some(1), SourceAnchorId::NONE);
+        let w2_end = nb.add_place("w2_e".into(), PlaceRoleKind::FuncEnd(u2), 0, Some(1), SourceAnchorId::NONE);
+        let _w3_start = nb.add_place("w3_s".into(), PlaceRoleKind::FuncStart(u3), 0, Some(1), SourceAnchorId::NONE);
+        let unwind_sink = nb.add_place("unwind_sink".into(), PlaceRoleKind::UnwindSink, 0, Some(1), SourceAnchorId::NONE);
+        nb.unwind_sink = Some(unwind_sink);
+
+        // worker_a panics to UnwindSink while worker_b remains active!
+        let t_w1_panic = nb.add_transition(
+            "w1_panic".into(),
+            Some(u1),
+            SemanticAction::UnwindPanic { unit: u1 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(w1_start, t_w1_panic, 1);
+        nb.add_output(t_w1_panic, unwind_sink, 1);
+
+        // worker_b finishes normally to FuncEnd.
+        let t_w2_done = nb.add_transition(
+            "w2_done".into(),
+            Some(u2),
+            SemanticAction::FuncReturn { unit: u2 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(w2_start, t_w2_done, 1);
+        nb.add_output(t_w2_done, w2_end, 1);
+
+        let net = nb.build();
+        let graph = explore(&net, &ExploreConfig::default(), &[]);
+        let ctx = EvalContext::new(&net, &db, &graph);
+
+        let by_name = AtomPred::UnitFinished(UnitRef::Name("worker".into()));
+        let by_u1 = AtomPred::UnitFinished(UnitRef::Id(u1.0));
+        let by_u3 = AtomPred::UnitFinished(UnitRef::Id(u3.0));
+
+        let bs_name = ctx.eval_state_atom(&by_name);
+        let bs_u1 = ctx.eval_state_atom(&by_u1);
+        let bs_u3 = ctx.eval_state_atom(&by_u3);
+
+        // Find state where worker_a unwound while worker_b is still active.
+        let s_u1_unwound = (0..graph.state_count())
+            .find(|&s| {
+                graph.states[s].tokens(&graph.layout, unwind_sink) > 0
+                    && graph.states[s].tokens(&graph.layout, w2_start) > 0
+            })
+            .expect("expected state where worker_a unwound while worker_b is active");
+        assert!(bs_u1.contains(s_u1_unwound), "unwound worker_a must satisfy UnitFinished");
+        assert!(
+            bs_name.contains(s_u1_unwound),
+            "UnitFinished(Name(\"worker\")) must evaluate existentially per matched unit even while worker_b is active"
+        );
+        assert!(
+            !bs_u3.contains(s_u1_unwound),
+            "unspawned sibling unit must NOT become finished just because worker_a entered UnwindSink"
+        );
+
+        // Find state where worker_b finished normally while worker_a is still active.
+        let s_u2_done = (0..graph.state_count())
+            .find(|&s| {
+                graph.states[s].tokens(&graph.layout, w2_end) > 0
+                    && graph.states[s].tokens(&graph.layout, w1_start) > 0
+            })
+            .expect("expected state where worker_b finished while worker_a is active");
+        assert!(
+            bs_name.contains(s_u2_done),
+            "UnitFinished(Name(\"worker\")) must be true when worker_b finished even while worker_a is active"
+        );
+
+        // Consistency check across all states between batch and single-state evaluation.
+        for s in 0..graph.state_count() {
+            for atom in [&by_name, &by_u1, &by_u3] {
+                assert_eq!(
+                    ctx.eval_state_atom(atom).contains(s),
+                    ctx.eval_state_atom_single(atom, s as u32)
+                );
+            }
+        }
     }
 }
