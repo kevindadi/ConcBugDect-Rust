@@ -63,7 +63,7 @@ fn make_options_parser() -> clap::Command {
 
     let parser = Command::new("pn")
         .no_binary_name(true)
-        .version("v0.1.0")
+        .version(env!("CARGO_PKG_VERSION"))
         .arg(analysis_arg)
         .arg(
             Arg::new("diagnostics_output")
@@ -414,7 +414,7 @@ impl Options {
         let matches = make_options_parser()
             .try_get_matches_from(pn_args.iter())
             .unwrap_or_else(|e| match e.kind() {
-                ErrorKind::DisplayHelp => {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
                     e.exit();
                 }
                 // Unknown arguments are rustc flags — keep recognized PN flags and their values.

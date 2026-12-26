@@ -34,7 +34,7 @@ pub fn run() -> ExitCode {
         rustc_driver::init_rustc_env_logger(&handler);
     }
     rustc_driver::install_ice_hook(
-        "https://github.com/local/conc-bug-detector/issues/new",
+        "https://github.com/kevindadi/ConcBugDect-Rust/issues/new",
         |_| (),
     );
 

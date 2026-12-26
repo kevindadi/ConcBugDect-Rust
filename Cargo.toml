@@ -53,6 +53,12 @@ insta = { version = "1.42", features = ["yaml", "json"] }
 name = "conc_bug_detector"
 version = "0.3.0"
 edition = "2024"
+license = "MIT"
+description = "Petri-net-based static concurrency bug detector and temporal model checker for Rust (pn / cargo-pn)"
+repository = "https://github.com/kevindadi/ConcBugDect-Rust"
+readme = "README.md"
+keywords = ["rust", "concurrency", "static-analysis", "petri-net", "deadlock"]
+categories = ["development-tools::debugging", "concurrency"]
 
 [lib]
 path = "src/lib.rs"

@@ -2,50 +2,64 @@ use std::env;
 use std::ffi::OsString;
 use std::process::Command;
 
-const CARGO_PN_HELP: &str = r#"Petri Net-based Concurrency Bug Detector & Temporal Model Checker for Rust
+const CARGO_PN_HELP: &str = r#"ConcBugDect-Rust — Petri-net Static Concurrency Bug Detector & Temporal Model Checker for Rust
 
 USAGE:
-    cargo pn [OPTIONS] [-- <cargo-build-args>...]
+    cargo pn -p <CRATE> [OPTIONS] [-- <cargo-build-args>...]
 
-OPTIONS:
-    -h, --help                     Print help information
-    -V, --version                  Print version information
-    -m, --mode <TYPE>              Analysis mode(s) (comma-separated or repeated):
-                                   - deadlock (default), datarace, atomic, async,
-                                     starvation, order, soundness, boundedness,
-                                     check, all, pointsto
-    --spec <FORMULA>               Temporal formula (INV:/CTL:/LTL:/FAIR(...) => ...)
-    --format <FMT>                 Report formats: text, html, sarif, json (default: text,html,sarif)
-    -p, --pn-crate <NAME>          Target crate for analysis
-    --pn-analysis-dir <PATH>       Directory for Petri net analysis outputs
-    --por                          Enable static Ample/Sleep-set partial-order reduction
-    --timer-order                  Enable explicit timer-epoch ordering for sleep/interval
-    --threads <N>                  Parallel state-space exploration worker threads
-    --no-reduce                    Disable property-preserving Petri net reduction
-    --no-state-eq-prune            Disable LP state-equation reachability pruning
-    --full                         Translate all functions (disables entry-reachable filtering)
-    --no-concurrent-roots          Disable translating extra concurrent root functions
-    --expand-scope <SCOPE>         Cross-crate MIR expansion scope: workspace (default) or local
-    --expand-crates <CRATES>       Comma-separated extra crates to expand across crate boundaries
-    -l, --crate-whitelist <CRATES> Analyze only local crate + listed crates (disables auto workspace)
-    -b, --crate-blacklist <CRATES> Exclude listed crates from cross-crate expansion
-    --examples                     Analyze all example binary targets (`cargo build --examples`)
-    --example <NAME>               Analyze a specific example binary target (`cargo build --example <NAME>`)
+CORE OPTIONS:
+    -h, --help                         Print help information
+    -V, --version                      Print version information
+    -p, --pn-crate <NAME>              Target executable crate for analysis (required)
+    -m, --mode <TYPE>                  Analysis mode(s) (comma-separated or repeated):
+                                       deadlock (default), datarace, atomic, async,
+                                       starvation, order, soundness, boundedness,
+                                       check, all, pointsto
+    --spec <FORMULA>                   Temporal formula (INV:/CTL:/LTL:/FAIR(...) => ...)
+    --format <FMT>                     Output formats: text, html, sarif, json (default: text,html,sarif)
+    --pn-analysis-dir <PATH>           Output directory (default: ./tmp; avoid paths with `/build/`)
+    --config <FILE>                    Custom TOML config (default: auto-loads ./pn.toml if present)
+    --examples                         Analyze all example binary targets (`cargo build --examples`)
+    --example <NAME>                   Analyze a specific example binary target (`cargo build --example <NAME>`)
 
-VISUALIZATION OPTIONS:
-        --viz-callgraph            Emit callgraph.dot
-        --viz-petrinet             Emit Petri net DOT stages
-        --viz-stategraph           Emit stategraph.dot
-        --viz-mir                  Emit MIR DOT files under mir/
-        --viz-cir                  Emit cir.txt (Concurrency IR dump)
-        --dump-cir-json            Emit cir.json + diag.json (machine-readable CIR snapshot)
-        --dump-net-json            Emit net_raw.json, net_reduced.json, diag.json (Petri net snapshots)
-        --viz-pointsto             Emit points_to_report.txt
+ANALYSIS & PERFORMANCE OPTIONS:
+    --pta-k <N>                        k-CFA pointer-analysis call-site depth (default: 1, 0 = insensitive)
+    --alias-unknown-policy <POLICY>    Unknown alias fallback: conservative (default) or optimistic
+    --state-limit <N>                  Max reachable states to explore (default: 50000, 0 = unlimited)
+    --threads <N>                      Parallel state-space exploration worker threads (default: 1)
+    --por                              Enable property-tailored static partial-order reduction
+    --timer-order                      Enable explicit timer-epoch ordering for sleep/interval
+    --cegar-iters <N>                  Max lazy-predicate CEGAR iterations (default: 4)
+    --no-cegar                         Disable lazy-predicate CEGAR refinement
+    --no-summaries                     Disable modular Pure/InlineLeaf function summaries
+    --no-reduce                        Disable property-preserving Petri net reduction
+    --no-state-eq-prune                Disable LP state-equation reachability pruning
+    --symbolic-check                   Run structural Siphon/Trap deadlock prover alongside BFS
+    --full                             Translate all functions (disables entry-reachable filtering)
+    --no-concurrent-roots              Disable translating extra concurrent root functions
+
+CROSS-CRATE EXPANSION:
+    --expand-scope <SCOPE>             MIR expansion scope: workspace (default) or local
+    --expand-crates <CRATES>           Comma-separated extra crates to expand across boundaries
+    -l, --crate-whitelist <CRATES>     Analyze only local crate + listed crates (disables auto workspace)
+    -b, --crate-blacklist <CRATES>     Exclude listed crates from cross-crate expansion
+
+DEBUG & VISUALIZATION:
+    --stop-after <STAGE>               Stop after: mir, callgraph, pointsto, petrinet, stategraph
+    --viz-callgraph                    Emit callgraph.dot
+    --viz-petrinet                     Emit Petri net DOT stages
+    --viz-stategraph                   Emit stategraph.dot
+    --viz-mir                          Emit MIR DOT files under mir/
+    --viz-cir                          Emit cir.txt (Concurrency IR dump)
+    --dump-cir-json                    Emit cir.json + diag.json
+    --dump-net-json                    Emit net_raw.json, net_reduced.json, diag.json
+    --viz-pointsto                     Emit points_to_report.txt
 
 EXAMPLES:
-    cargo pn -p my_crate -m all --por --format text,html,sarif
+    cargo pn -p my_crate -m all --por --timer-order --format text,html,sarif
+    cargo pn -p my_crate --example demo -m deadlock,async
     cargo pn -p my_crate -m check --spec 'INV: !deadlocked'
-    cargo pn -p my_crate -m async --pn-analysis-dir tmp/async_out
+    cargo pn -p my_crate -m async --pta-k 2 --pn-analysis-dir tmp/async_out
 "#;
 
 fn show_help() {
@@ -53,7 +67,10 @@ fn show_help() {
 }
 
 fn show_version() {
-    println!("ConcBugDect-Rust (pn / cargo-pn) 0.3.0");
+    println!(
+        "ConcBugDect-Rust (pn / cargo-pn) {}",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 fn cargo() -> Command {
@@ -145,10 +162,25 @@ fn extract_target_mode(raw_flags: &[String]) -> (&'static str, Vec<String>) {
     ("build", Vec::new())
 }
 
+fn resolve_pn_bin() -> OsString {
+    if let Some(explicit) = env::var_os("PN_BIN")
+        && !explicit.is_empty()
+    {
+        return explicit;
+    }
+    let sibling_name = if cfg!(windows) { "pn.exe" } else { "pn" };
+    if let Ok(exe) = env::current_exe() {
+        let sibling = exe.with_file_name(sibling_name);
+        if sibling.is_file() {
+            return sibling.into_os_string();
+        }
+    }
+    OsString::from("pn")
+}
+
 fn in_cargo_pta() {
     let mut cmd = cargo();
-    let pn_bin = env::var_os("PN_BIN").unwrap_or_else(|| OsString::from("pn"));
-    cmd.env("RUSTC_WRAPPER", pn_bin);
+    cmd.env("RUSTC_WRAPPER", resolve_pn_bin());
     cmd.env("RUST_BACKTRACE", env::var("RUST_BACKTRACE").unwrap_or_else(|_| "1".to_string()));
     configure_driver_library_path(&mut cmd);
 
