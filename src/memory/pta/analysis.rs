@@ -1,12 +1,31 @@
-//! Whole-program driver.
+//! Whole-program k-CFA pointer analysis driver.
 //!
-//! [`PointerAnalysis`] builds constraints for all functions reachable (by
-//! direct calls) from a set of roots, performing interprocedural binding for
-//! analyzable callees and falling back to the conservative model otherwise,
-//! then solves to a [`PointsToResult`]. Call-site sensitivity (k-CFA) is
-//! controlled by `k`: each `(instance, context)` pair is built once and its
-//! local/place nodes are tagged with that context. `k = 0` reduces to a single
-//! context-insensitive context.
+//! # Architecture & Key Invariants
+//!
+//! - **Worklist MIR translation ([`PointerAnalysis::build_reachable`])**:
+//!   Translates reachable user `InstanceKind::Item` MIR bodies under selective
+//!   k-CFA calling contexts (skipping pure-scalar signatures and capping
+//!   distinct non-empty contexts at `MAX_CONTEXTS_PER_FUNC`).
+//! - **Incremental indirect & virtual dispatch fixed point
+//!   ([`PointerAnalysis::solve_in_place`])**: Iteratively resolves function
+//!   pointers, closures, and `dyn Trait` / `Pin<Box<dyn Future>>` receivers
+//!   against the persistent incremental [`SolverState`] up to fixed point,
+//!   deferring conservative `UnknownModel` fallbacks until all CallGraph+PTA
+//!   expansion rounds converge.
+//! - **Exact calling conventions for closures & `fn(...)` coercions**:
+//!   [`callee_param_binding_layout`] distinguishes direct/`Fn*` closure calls
+//!   (where `args[0]` carries the closure environment `_1` and `args[1..]`
+//!   bind `_2..`) from non-capturing closures coerced to `fn(...)` pointers
+//!   (where `pc.callee.is_none() && !pc.is_fn_trait_call`, so `args[0..]`
+//!   bind directly to `_2..` without shifting off by one).
+//! - **Read-only, order-independent receiver export
+//!   ([`PointerAnalysis::collapsed_receiver_objects`])**: Resolves arbitrary
+//!   `Field`/`ConstIndex`/`Index`/`Deref` access paths strictly via `&self`
+//!   without mutating `LocArena`. When an `AliasPath` was truncated at depth
+//!   15 (`truncated == true`), [`expand_truncated_arena_descendants`] expands
+//!   each final frontier prefix to every overlapping deeper (e.g. depth-16)
+//!   interned `LocArena` object and its solved pointees so depth-15 truncated
+//!   queries soundly alias depth-16 arena locations.
 
 extern crate rustc_middle;
 
@@ -148,6 +167,9 @@ pub struct PointerAnalysis<'tcx> {
     model_cache: FxHashMap<(DefId, GenericArgs<'tcx>, usize), Option<usize>>,
     /// Cached `tcx.def_path_str(def_id)` strings.
     def_path_cache: FxHashMap<DefId, Rc<str>>,
+    /// Already-seeded `(global_key, erased_pointee_ty)` pairs for 2-hop static
+    /// container seeding across all translated bodies.
+    seeded_globals: FxHashSet<(u64, Ty<'tcx>)>,
     /// Persistent incremental Andersen solver state reused across indirect/virtual
     /// call fixed-point rounds and CallGraph expansion passes.
     solver: SolverState,
@@ -217,6 +239,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
             leaf_cache: FxHashMap::default(),
             model_cache: FxHashMap::default(),
             def_path_cache: FxHashMap::default(),
+            seeded_globals: FxHashSet::default(),
             solver: SolverState::default(),
             synced_constraints: 0,
             single_callsite_instances: FxHashSet::default(),
@@ -310,6 +333,7 @@ impl<'tcx> PointerAnalysis<'tcx> {
                 &mut self.def_path_cache,
                 &mut self.unsize_sites,
                 &mut self.ssa_term_ver,
+                &mut self.seeded_globals,
             );
             if Self::is_closure(self.tcx, inst) && self.built_closures_seen.insert((ctx_id, func)) {
                 self.built_closures.push((inst, ctx_id, func));
@@ -722,15 +746,22 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
 
-        // Closure/coroutine environment binding (`_1` / `_1.0`) directly from
-        // the call site's receiver `pc.args[0]`, preserving k-CFA call-site
-        // sensitivity instead of merging all construction-site `closure_envs`.
-        let mut start_param = 1usize;
-        if Self::is_closure(self.tcx, callee) && arg_count >= 1 {
-            start_param = 2;
+        // Determine parameter binding layout across all three calling conventions:
+        // 1. Non-capturing closure coerced to `fn(...)` (`callee.is_none() && !is_fn_trait_call`):
+        //    no closure-env arg is passed; caller `args[0..]` bind directly to MIR `_2..`.
+        // 2. Direct / `Fn*`-trait / spawn closure or coroutine call:
+        //    `args[0]` binds environment `_1` (or `_1.0` for coroutines), `args[1..]` bind `_2..`.
+        // 3. Ordinary function: `args[0..]` bind `_1..`.
+        let is_clo = Self::is_closure(self.tcx, callee);
+        let is_coro = self.tcx.is_coroutine(callee.def_id());
+        let is_fn_ptr_call = pc.callee.is_none() && !pc.is_fn_trait_call;
+        let (bind_env_from_arg0, start_param, arg_shift) =
+            callee_param_binding_layout(is_clo, is_coro, is_fn_ptr_call, arg_count);
+
+        if bind_env_from_arg0 {
             if let Some(Some(arg0)) = pc.args.first().copied() {
                 self.call_bound_closures.insert((callee_ctx_id, callee_func));
-                if self.tcx.is_coroutine(callee.def_id()) {
+                if is_coro {
                     let state_ptr_path = self.arena.extend_path(empty, ProjElem::Field(0));
                     let state_ptr =
                         self.arena
@@ -839,11 +870,11 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
 
-        // params: callee._i ⊇ arg_i, plus prefix-inclusive field-wise expansion
-        // for aggregate params (including non-empty-path args unpacked from `Fn*`
-        // call tuples and intermediate wrapper fields such as `Holder.lock`).
+        // params: callee._i ⊇ arg_{i - arg_shift}, plus prefix-inclusive field-wise
+        // expansion for aggregate params (including non-empty-path args unpacked
+        // from `Fn*` call tuples and intermediate wrapper fields such as `Holder.lock`).
         for i in start_param..=arg_count {
-            let Some(Some(arg)) = pc.args.get(i - 1).copied() else {
+            let Some(Some(arg)) = pc.args.get(i - arg_shift).copied() else {
                 continue;
             };
             let param = self
@@ -1056,7 +1087,9 @@ impl<'tcx> PointerAnalysis<'tcx> {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: pc.args,
@@ -1677,11 +1710,10 @@ impl<'tcx> PointerAnalysis<'tcx> {
         };
 
         // Advance a frontier across a contiguous non-`Deref` projection chunk,
-        // matching `LocArena::project`'s all-or-nothing `FIELD_DEPTH_CAP` rule.
+        // matching `LocArena::project`'s associative `FIELD_DEPTH_CAP` rule.
         let apply_chunk = |frontier: &[Node],
                            chunk: &[ProjElem],
-                           allow_virtual: bool,
-                           _chunk_truncated: bool|
+                           allow_virtual: bool|
          -> (Vec<Node>, Vec<Node>) {
             let mut out_primary: Vec<Node> = Vec::new();
             let mut seen_primary: FxHashSet<Node> = FxHashSet::default();
@@ -2050,9 +2082,8 @@ impl<'tcx> PointerAnalysis<'tcx> {
 
         for (ci, &chunk) in chunks.iter().enumerate() {
             let is_last = ci + 1 == chunks.len();
-            let (next_d, wc_d) =
-                apply_chunk(&direct_frontier, chunk, allow_direct_virtual, truncated && is_last);
-            let (next_p, wc_p) = apply_chunk(&deref_frontier, chunk, true, truncated && is_last);
+            let (next_d, wc_d) = apply_chunk(&direct_frontier, chunk, allow_direct_virtual);
+            let (next_p, wc_p) = apply_chunk(&deref_frontier, chunk, true);
             if !is_last {
                 // Crossing an explicit `ProjElem::Deref` follows solved pointees
                 // from both primary nodes and wildcard sibling nodes.
@@ -2070,16 +2101,28 @@ impl<'tcx> PointerAnalysis<'tcx> {
             }
         }
 
+        let mut truncated_prefixes: Vec<ExportObjKey> = Vec::new();
         let mut emit_node = |n: Node, emit_self: bool| match n {
             Node::Real(loc) => {
+                let obj = self.export_obj_of_loc(loc);
+                if truncated {
+                    truncated_prefixes.push(obj.clone());
+                }
                 if emit_self {
-                    keys.insert(self.export_obj_of_loc(loc));
+                    keys.insert(obj);
                 }
                 for pt in result.points_to(loc).iter() {
-                    keys.insert(self.export_obj_of_loc(pt));
+                    let pt_obj = self.export_obj_of_loc(pt);
+                    if truncated {
+                        truncated_prefixes.push(pt_obj.clone());
+                    }
+                    keys.insert(pt_obj);
                 }
             }
             Node::Virtual(vk) => {
+                if truncated {
+                    truncated_prefixes.push(vk.clone());
+                }
                 if emit_self {
                     keys.insert(vk);
                 }
@@ -2097,6 +2140,15 @@ impl<'tcx> PointerAnalysis<'tcx> {
         }
         for n in deref_wildcards {
             emit_node(n, false);
+        }
+
+        // Honor `AliasPath` truncation (`ALIAS_PATH_CAP` stores at most 15
+        // concrete projections + `AliasProj::Truncated`, whereas `LocArena`
+        // interns up to `FIELD_DEPTH_CAP = 16` projections): expand every final
+        // frontier prefix to all overlapping deeper/depth-16 `LocArena`
+        // descendants and their solved pointees.
+        if truncated && !truncated_prefixes.is_empty() {
+            expand_truncated_arena_descendants(&self.arena, result, &truncated_prefixes, &mut keys);
         }
 
         keys
@@ -2368,4 +2420,170 @@ fn dyn_ty_compatible_with_trait<'tcx>(
         }
     }
     false
+}
+
+/// Compute `(bind_env_from_arg0, start_param, arg_shift)` for binding caller
+/// `PendingCall::args` to callee MIR locals `_1..=arg_count`:
+///
+/// - **Non-capturing closure coerced to `fn(...)`** (`is_closure && !is_coroutine
+///   && is_fn_ptr_call`): the indirect caller passes only user arguments
+///   `[a0, a1, ...]` with NO closure-env argument, while closure MIR still
+///   reserves `_1` for the zero-sized env and `_2, _3, ...` for user arguments.
+///   Returns `(false, 2, 2)` so `_1` is skipped and `_i` binds to `args[i - 2]`.
+/// - **Direct / `Fn*`-trait / spawn closure or coroutine call** (`is_closure
+///   && arg_count >= 1`): `args[0]` carries the environment for `_1` (or `_1.0`
+///   for coroutines) and `args[1..]` bind `_2..`. Returns `(true, 2, 1)`.
+/// - **Ordinary function**: `args[0..]` bind `_1..`. Returns `(false, 1, 1)`.
+#[inline]
+pub(crate) fn callee_param_binding_layout(
+    is_closure: bool,
+    is_coroutine: bool,
+    is_fn_ptr_call: bool,
+    arg_count: usize,
+) -> (bool, usize, usize) {
+    if is_closure && !is_coroutine && is_fn_ptr_call {
+        (false, 2, 2)
+    } else if is_closure && arg_count >= 1 {
+        (true, 2, 1)
+    } else {
+        (false, 1, 1)
+    }
+}
+
+#[inline]
+fn proj_elem_overlaps(a: ProjElem, b: ProjElem) -> bool {
+    match (a, b) {
+        (x, y) if x == y => true,
+        (ProjElem::Index, ProjElem::ConstIndex(_))
+        | (ProjElem::ConstIndex(_), ProjElem::Index) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn export_obj_from_arena(arena: &LocArena, id: LocId) -> ExportObjKey {
+    match *arena.loc(id) {
+        AbstractLoc::Var {
+            func, base, path, ..
+        } => ExportObjKey {
+            base: CiBase::Var { func, base },
+            path: SmallVec::from_slice(arena.path(path)),
+        },
+        AbstractLoc::Heap { ctx, site, path } => ExportObjKey {
+            base: CiBase::Heap { ctx, site },
+            path: SmallVec::from_slice(arena.path(path)),
+        },
+        AbstractLoc::Global { def_index, path } => ExportObjKey {
+            base: CiBase::Global { def_index },
+            path: SmallVec::from_slice(arena.path(path)),
+        },
+    }
+}
+
+/// Read-only expansion of truncated `AliasPath` frontier prefixes against all
+/// interned `LocArena` locations: any arena location on the same `CiBase` whose
+/// path extends a truncated prefix (matching overlapping `Index`/`ConstIndex`
+/// wildcards) is added to `out_keys` together with all of its solved pointees.
+pub(crate) fn expand_truncated_arena_descendants(
+    arena: &LocArena,
+    result: &PointsToResult,
+    truncated_prefixes: &[ExportObjKey],
+    out_keys: &mut FxHashSet<ExportObjKey>,
+) {
+    let mut by_base: FxHashMap<CiBase, SmallVec<[&[ProjElem]; 4]>> = FxHashMap::default();
+    for obj in truncated_prefixes {
+        by_base
+            .entry(obj.base)
+            .or_default()
+            .push(obj.path.as_slice());
+    }
+    if by_base.is_empty() {
+        return;
+    }
+    for (loc_id, loc) in arena.iter_locs() {
+        let (cand_base, cand_path_id) = match *loc {
+            AbstractLoc::Var {
+                func, base, path, ..
+            } => (CiBase::Var { func, base }, path),
+            AbstractLoc::Heap { ctx, site, path } => (CiBase::Heap { ctx, site }, path),
+            AbstractLoc::Global { def_index, path } => (CiBase::Global { def_index }, path),
+        };
+        let Some(prefixes) = by_base.get(&cand_base) else {
+            continue;
+        };
+        let cand_path = arena.path(cand_path_id);
+        let matches_prefix = prefixes.iter().any(|pre| {
+            cand_path.len() >= pre.len()
+                && pre
+                    .iter()
+                    .zip(cand_path.iter())
+                    .all(|(&a, &b)| proj_elem_overlaps(a, b))
+        });
+        if matches_prefix {
+            out_keys.insert(export_obj_from_arena(arena, loc_id));
+            for pt in result.points_to(loc_id).iter() {
+                out_keys.insert(export_obj_from_arena(arena, pt));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::pta::solver::Solver;
+
+    #[test]
+    fn callee_param_binding_layout_handles_fn_ptr_coerced_closures() {
+        // Ordinary function: _1 <- args[0], _2 <- args[1].
+        assert_eq!(callee_param_binding_layout(false, false, false, 2), (false, 1, 1));
+        assert_eq!(callee_param_binding_layout(false, false, true, 2), (false, 1, 1));
+        // Direct / Fn-trait closure call: _1 <- env (args[0]), _2 <- args[1].
+        assert_eq!(callee_param_binding_layout(true, false, false, 3), (true, 2, 1));
+        // Coroutine poll/spawn: _1.0 <- env (args[0]), _2 <- args[1].
+        assert_eq!(callee_param_binding_layout(true, true, false, 2), (true, 2, 1));
+        // Non-capturing closure coerced to `fn(A, B)`: NO env arg; skip _1,
+        // bind _2 <- args[0] and _3 <- args[1] (`arg_shift = 2`)!
+        assert_eq!(callee_param_binding_layout(true, false, true, 3), (false, 2, 2));
+    }
+
+    #[test]
+    fn truncated_depth15_prefix_expands_to_depth16_arena_descendants_and_pointees() {
+        let mut arena = LocArena::default();
+        let empty = arena.empty_path();
+        let root = arena.heap(AllocSite { func: 0, bb: 0, idx: 1 }, empty);
+        let target_lock = arena.heap(AllocSite { func: 0, bb: 1, idx: 1 }, empty);
+        let other_root = arena.heap(AllocSite { func: 0, bb: 2, idx: 1 }, empty);
+
+        // Depth-15 prefix: 15x Field(0).
+        let mut p15 = empty;
+        for _ in 0..15 {
+            p15 = arena.extend_path(p15, ProjElem::Field(0));
+        }
+        // Depth-16 child under p15: 15x Field(0) + Field(1), pointing to `target_lock`.
+        let p16 = arena.extend_path(p15, ProjElem::Field(1));
+        let loc_p15 = arena.project(root, p15).unwrap();
+        let loc_p16 = arena.project(root, p16).unwrap();
+
+        // Sibling path that diverges at step 0 (`Field(9)`): must NOT match.
+        let sibling_path = arena.extend_path(empty, ProjElem::Field(9));
+        let loc_sibling = arena.project(root, sibling_path).unwrap();
+        let loc_other_base = arena.project(other_root, p16).unwrap();
+
+        let mut cs = ConstraintSet::default();
+        cs.add(Constraint::AddressOf {
+            dst: loc_p16,
+            obj: target_lock,
+        });
+        let result = PointsToResult::new(Solver::new(arena.loc_count()).solve(&cs, &mut arena));
+
+        let pre15 = export_obj_from_arena(&arena, loc_p15);
+        let mut out = FxHashSet::default();
+        expand_truncated_arena_descendants(&arena, &result, &[pre15], &mut out);
+
+        assert!(out.contains(&export_obj_from_arena(&arena, loc_p16)));
+        assert!(out.contains(&export_obj_from_arena(&arena, target_lock)));
+        assert!(!out.contains(&export_obj_from_arena(&arena, loc_sibling)));
+        assert!(!out.contains(&export_obj_from_arena(&arena, loc_other_base)));
+    }
 }

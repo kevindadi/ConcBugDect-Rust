@@ -1,24 +1,80 @@
-//! `Arc`/`Rc`/`Weak`/channel-handle `Clone`, `Arc`/`Rc::deref`, and smart-pointer
-//! weak/raw conversions (`downgrade`, `upgrade`, `get_mut`, `make_mut`, `into_raw`,
-//! `from_raw`). Matches directly against pre-computed [`CallSig::path`] and
-//! [`CallSig::first_subst_arg`] without redundant `tcx.def_path_str` allocations.
+//! Smart-pointer (`Arc`, `Rc`, `Weak`, `Box`) and clonable channel-handle
+//! (`Sender`, `watch::Receiver`, `crossbeam_channel::Receiver`) call models.
+//!
+//! # Responsibilities & Invariants
+//!
+//! - [`CloneModel`] models reference-counted handle cloning (`dest ⊇ *arg`) so
+//!   clones share the exact underlying heap or channel object without cloning
+//!   the inner payload. `Self`-type checks are anchored to the outermost type
+//!   head (before `<`) so wrapper types containing a channel handle are never
+//!   misclassified.
+//! - [`ArcRcDerefModel`] models `<Arc<T>/Rc<T> as Deref/DerefMut>::deref`.
+//! - [`ArcRcWeakRawModel`] preserves heap identity across `downgrade`,
+//!   `upgrade`, `get_mut`, `make_mut`, `into_raw`, `from_raw`, and `as_ptr`.
 
 use super::{CallModel, CallNodes, CallSig};
 use crate::memory::ownership;
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
 
+/// Extract the outermost ADT/type head from a formatted type string by
+/// stripping any leading `&` / `&'a` / `&mut` prefixes and any `<...>` generic
+/// argument list.
+#[inline]
+fn outer_type_head(ty: &str) -> &str {
+    let mut s = ty.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if let Some(after_tick) = s.strip_prefix('\'')
+                && let Some((_, rest2)) = after_tick.split_once(char::is_whitespace)
+            {
+                s = rest2.trim_start();
+            }
+            if let Some(after_mut) = s.strip_prefix("mut ") {
+                s = after_mut.trim_start();
+            }
+        } else {
+            break;
+        }
+    }
+    s.split('<').next().unwrap_or(s).trim()
+}
+
+/// Returns `true` when the *outermost* `Self` type is a reference-counted
+/// smart pointer (`Arc`, `Rc`, `Weak`) or a clonable channel handle (`Sender`,
+/// `SyncSender`, `UnboundedSender`, `tokio::sync::watch::Receiver`, or
+/// `crossbeam_channel::Receiver`).
 #[inline]
 fn is_clone_self_ty_handle(self_ty: &str) -> bool {
-    ownership::is_arc(self_ty)
-        || ownership::is_rc(self_ty)
-        || self_ty.starts_with("std::sync::Weak<")
-        || self_ty.starts_with("alloc::sync::Weak<")
-        || self_ty.starts_with("std::rc::Weak<")
-        || self_ty.starts_with("alloc::rc::Weak<")
-        || ((self_ty.starts_with("std::sync::mpsc::")
-            || self_ty.starts_with("tokio::sync::")
-            || self_ty.starts_with("crossbeam_channel::"))
-            && (self_ty.contains("Sender<") || self_ty.contains("watch::Receiver<")))
+    let head = outer_type_head(self_ty);
+    if matches!(
+        head,
+        "std::sync::Arc"
+            | "alloc::sync::Arc"
+            | "std::rc::Rc"
+            | "alloc::rc::Rc"
+            | "std::sync::Weak"
+            | "alloc::sync::Weak"
+            | "std::rc::Weak"
+            | "alloc::rc::Weak"
+    ) {
+        return true;
+    }
+    let name = head.rsplit("::").next().unwrap_or("");
+    if (head.starts_with("std::sync::mpsc::")
+        || head.starts_with("tokio::sync::")
+        || head.starts_with("crossbeam_channel::"))
+        && matches!(name, "Sender" | "SyncSender" | "UnboundedSender")
+    {
+        return true;
+    }
+    if head.starts_with("tokio::sync::watch::") && name == "Receiver" {
+        return true;
+    }
+    if head.starts_with("crossbeam_channel::") && name == "Receiver" {
+        return true;
+    }
+    false
 }
 
 /// `Arc::clone` / `Rc::clone` / `Weak::clone` / channel-handle `Clone::clone`:
@@ -36,12 +92,14 @@ impl CallModel for CloneModel {
         if !is_clone_path {
             return false;
         }
-        if let Some(self_ty) = sig.first_subst_arg()
+        if let Some(self_ty) = sig
+            .first_subst_outer_adt_path()
+            .or_else(|| sig.first_subst_arg())
             && is_clone_self_ty_handle(self_ty)
         {
             return true;
         }
-        // Inherent `Arc::clone` / `Rc::clone` / `Weak::clone` / `Sender::clone`.
+        // Inherent `Arc::clone` / `Rc::clone` / `Weak::clone` / channel-handle `::clone`.
         (sig.path.starts_with("alloc::sync::Arc::")
             || sig.path.starts_with("std::sync::Arc::")
             || sig.path.starts_with("alloc::rc::Rc::")
@@ -53,7 +111,9 @@ impl CallModel for CloneModel {
             || ((sig.path.starts_with("std::sync::mpsc::")
                 || sig.path.starts_with("tokio::sync::")
                 || sig.path.starts_with("crossbeam_channel::"))
-                && sig.path.contains("Sender::")))
+                && sig.path.contains("Sender::"))
+            || (sig.path.starts_with("crossbeam_channel::") && sig.path.contains("Receiver::"))
+            || (sig.path.starts_with("tokio::sync::watch::") && sig.path.contains("Receiver::")))
             && sig.path.ends_with("::clone")
     }
 
@@ -80,8 +140,14 @@ impl CallModel for ArcRcDerefModel {
         if !ownership::is_deref_method_name(method) {
             return false;
         }
-        sig.first_subst_arg()
-            .is_some_and(|t| ownership::is_arc(t) || ownership::is_rc(t))
+        sig.first_subst_outer_adt_path()
+            .or_else(|| sig.first_subst_arg())
+            .is_some_and(|t| {
+                matches!(
+                    outer_type_head(t),
+                    "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc"
+                )
+            })
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -177,7 +243,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(1u32)],
@@ -202,7 +270,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![None],
@@ -224,7 +294,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(1u32)],
@@ -252,7 +324,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: None,
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(1u32)],
@@ -266,5 +340,19 @@ mod tests {
             .iter()
             .any(|c| *c == Constraint::Load { dst: 10, src: 1 }));
         assert!(model.needs_dest_fields());
+    }
+
+    #[test]
+    fn clone_handle_matcher_covers_crossbeam_receiver_and_anchors_outer_type() {
+        assert!(is_clone_self_ty_handle("alloc::sync::Arc<i32>"));
+        assert!(is_clone_self_ty_handle("std::sync::mpsc::Sender<i32>"));
+        assert!(is_clone_self_ty_handle("tokio::sync::watch::Receiver<i32>"));
+        assert!(is_clone_self_ty_handle("crossbeam_channel::Receiver<i32>"));
+        assert!(is_clone_self_ty_handle("crossbeam_channel::channel::Receiver<alloc::sync::Arc<i32>>"));
+        assert!(is_clone_self_ty_handle("crossbeam_channel::Sender<i32>"));
+        // Outermost type must be anchored — user wrappers containing Arc/Receiver must NOT match.
+        assert!(!is_clone_self_ty_handle("my_crate::Wrapper<alloc::sync::Arc<i32>>"));
+        assert!(!is_clone_self_ty_handle("my_crate::Wrapper<crossbeam_channel::Receiver<i32>>"));
+        assert!(!is_clone_self_ty_handle("tokio::sync::mpsc::Receiver<i32>"));
     }
 }

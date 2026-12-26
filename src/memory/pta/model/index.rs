@@ -1,12 +1,21 @@
-//! `Index::index` / `IndexMut::index_mut` models for slices, arrays, and `Vec`:
+//! Standard-library `Index::index` and `IndexMut::index_mut` call models.
 //!
+//! # Responsibilities & Invariants
+//!
+//! - **Outermost `Self`-type gating**: Both [`RangeIndexModel`] and
+//!   [`IndexModel`] match *only* when the peeled outermost `Self` type
+//!   (`sig.substs[0]`) is a known standard-library indexable container
+//!   (`[T]`, `[T; N]`, `str`, `Vec`, `VecDeque`, `HashMap`, `BTreeMap`,
+//!   `String`, `OsStr`, `OsString`). User types implementing `Index`/`IndexMut`
+//!   are never hijacked and instead dispatch to their resolved MIR bodies
+//!   (or `UnknownModel` if unexpanded).
 //! - [`RangeIndexModel`] handles range subslicing (`&arr[1..]`, `&vec[..n]`),
-//!   preserving container dimensionality via `Copy { dst, src: arg0 }` (matching
-//!   MIR `ProjectionElem::Subslice`) so subsequent element indexing `sub[0]`
+//!   preserving container dimensionality via `Copy + Load` (matching MIR
+//!   `ProjectionElem::Subslice`) so subsequent element indexing `sub[0]`
 //!   resolves to `H_container[*]` rather than double-indexed `H_container[*][*]`.
-//! - [`IndexModel`] handles scalar element indexing (`&arr[i]`, `&vec[i]`),
-//!   reading the container's indexed element address (`H_container[*]`) and
-//!   marking the destination as a summary node.
+//! - [`IndexModel`] handles scalar/key element indexing (`&arr[i]`, `&vec[i]`,
+//!   `&map[&k]`), reading the container's indexed element address
+//!   (`H_container[*]`) and marking the destination as a summary node.
 
 use super::{CallModel, CallNodes, CallSig};
 use crate::memory::pta::constraint::{Constraint, ConstraintSet};
@@ -20,6 +29,48 @@ fn is_index_trait_path(path: &str) -> bool {
             | "core::ops::index::IndexMut::index_mut"
             | "std::ops::IndexMut::index_mut"
     )
+}
+
+#[inline]
+fn is_stdlib_indexable_adt_path(path: &str) -> bool {
+    matches!(
+        path,
+        "alloc::vec::Vec"
+            | "std::vec::Vec"
+            | "alloc::collections::vec_deque::VecDeque"
+            | "std::collections::vec_deque::VecDeque"
+            | "std::collections::VecDeque"
+            | "std::collections::hash::map::HashMap"
+            | "std::collections::HashMap"
+            | "hashbrown::map::HashMap"
+            | "hashbrown::HashMap"
+            | "alloc::collections::btree::map::BTreeMap"
+            | "std::collections::btree_map::BTreeMap"
+            | "std::collections::BTreeMap"
+            | "alloc::string::String"
+            | "std::string::String"
+            | "std::ffi::os_str::OsString"
+            | "std::ffi::OsString"
+            | "std::ffi::os_str::OsStr"
+            | "std::ffi::OsStr"
+    )
+}
+
+/// Returns `true` strictly when the outermost peeled `Self` type (`substs[0]`)
+/// is a standard-library indexable container rather than a user ADT.
+fn is_stdlib_indexable_self_ty<'tcx>(sig: &CallSig<'_, 'tcx>) -> bool {
+    let Some(self_ty) = sig.first_subst_ty() else {
+        return false;
+    };
+    match self_ty.peel_refs().kind() {
+        rustc_middle::ty::TyKind::Slice(_)
+        | rustc_middle::ty::TyKind::Array(_, _)
+        | rustc_middle::ty::TyKind::Str => true,
+        rustc_middle::ty::TyKind::Adt(_, _) => sig
+            .first_subst_outer_adt_path()
+            .is_some_and(is_stdlib_indexable_adt_path),
+        _ => false,
+    }
 }
 
 fn is_range_index_path(path: &str) -> bool {
@@ -58,7 +109,10 @@ pub struct RangeIndexModel;
 
 impl CallModel for RangeIndexModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 2 && is_index_trait_path(sig.path) && is_range_index_call(sig)
+        sig.n_args == 2
+            && is_index_trait_path(sig.path)
+            && is_stdlib_indexable_self_ty(sig)
+            && is_range_index_call(sig)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -79,13 +133,16 @@ impl CallModel for RangeIndexModel {
     }
 }
 
-/// Element indexing (`Index<usize>` / `IndexMut<usize>`): points into the
-/// container's indexed element storage (`H_container[*]`).
+/// Element indexing (`Index<usize>` / `IndexMut<usize>` / `HashMap::index`):
+/// points into the container's indexed element storage (`H_container[*]`).
 pub struct IndexModel;
 
 impl CallModel for IndexModel {
     fn matches<'tcx>(&self, sig: &CallSig<'_, 'tcx>) -> bool {
-        sig.n_args == 2 && is_index_trait_path(sig.path) && !is_range_index_call(sig)
+        sig.n_args == 2
+            && is_index_trait_path(sig.path)
+            && is_stdlib_indexable_self_ty(sig)
+            && !is_range_index_call(sig)
     }
 
     fn emit(&self, nodes: &CallNodes, out: &mut ConstraintSet) {
@@ -126,7 +183,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: Some(11),
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(2u32), None],
@@ -153,7 +212,9 @@ mod tests {
             dest_field1: None,
             dest_field0_1: None,
             container_elem_addr: Some(11),
+            fresh_heap_elem_addr: None,
             deref_arg0: None,
+            swap_temps: None,
             closure_arg_ret: None,
             closure_arg_ret_f0: None,
             args: smallvec![Some(2u32), None],
@@ -175,5 +236,17 @@ mod tests {
         assert!(is_range_index_path("core::ops::range::RangeFrom"));
         assert!(is_range_index_path("core::ops::range::RangeFull"));
         assert!(!is_range_index_path("core::primitive::usize"));
+    }
+
+    #[test]
+    fn stdlib_indexable_adt_matcher_rejects_user_containers() {
+        assert!(is_stdlib_indexable_adt_path("alloc::vec::Vec"));
+        assert!(is_stdlib_indexable_adt_path("std::collections::hash::map::HashMap"));
+        assert!(is_stdlib_indexable_adt_path("alloc::collections::btree::map::BTreeMap"));
+        assert!(is_stdlib_indexable_adt_path("alloc::collections::vec_deque::VecDeque"));
+        assert!(is_stdlib_indexable_adt_path("alloc::string::String"));
+        assert!(!is_stdlib_indexable_adt_path("my_crate::MyVec"));
+        assert!(!is_stdlib_indexable_adt_path("my_crate::Wrapper"));
+        assert!(!is_stdlib_indexable_adt_path("std::sync::MutexGuard"));
     }
 }
