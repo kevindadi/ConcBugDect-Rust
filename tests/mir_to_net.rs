@@ -270,12 +270,16 @@ fn compile_bench_mir_fixture(
 /// 2. Reduction (`net_raw` vs `net_reduced`) preserves deadlock reachability and detector rule IDs.
 /// 3. Branching POR (`PorMode::Off` vs `PorMode::Branching`) preserves deadlock reachability and
 ///    non-DataRace detector rule IDs.
+/// 4. Safe fixtures (`expected_deadlock == false` with `CheckMode::Deadlock`) emit no spurious
+///    deadlock/lost-wakeup/sync-lock-across-await findings (`PN001`–`PN005`, `PN040`).
+///
+/// Returns the verified rule-code set emitted on `net_reduced`.
 fn assert_differential_invariants(
     label: &str,
     art: &MirNetArtifact,
     check_modes: &[CheckMode],
     expected_deadlock: bool,
-) {
+) -> BTreeSet<String> {
     let db = art.diag.to_diagnostic_db();
     let cfg_off = ExploreConfig {
         state_limit: Some(25_000),
@@ -331,6 +335,22 @@ fn assert_differential_invariants(
         "[{label}] reduction altered finding rule set (raw={codes_raw:?}, red={codes_red:?})"
     );
 
+    if !expected_deadlock
+        && check_modes
+            .iter()
+            .any(|m| m.includes(CheckMode::Deadlock))
+    {
+        let spurious: Vec<&str> = codes_red
+            .iter()
+            .copied()
+            .filter(|c| matches!(*c, "PN001" | "PN002" | "PN003" | "PN004" | "PN005" | "PN040"))
+            .collect();
+        assert!(
+            spurious.is_empty(),
+            "[{label}] safe fixture (expected_deadlock=false) reported spurious deadlock findings: {spurious:?}"
+        );
+    }
+
     // 3. Branching POR equivalence (when DataRace is not in check_modes, as DataRace requires POR=Off).
     let has_data_race = check_modes
         .iter()
@@ -358,6 +378,8 @@ fn assert_differential_invariants(
             "[{label}] Branching POR altered finding rule set (por={codes_por:?}, off={codes_red:?})"
         );
     }
+
+    codes_red.into_iter().map(str::to_string).collect()
 }
 
 // ============================================================================
@@ -862,11 +884,15 @@ fn mir_sync_locks_atomics_and_shared_mem_conformance() {
             .any(|t| matches!(t.action, SemanticAction::SharedMem(_))),
         "expected SharedMem transitions in net_raw"
     );
-    assert_differential_invariants(
+    let race_codes = assert_differential_invariants(
         "mir_shared_mem_raw_ptr",
         &art_race,
         &[CheckMode::DataRace],
         false,
+    );
+    assert!(
+        race_codes.contains("PN010"),
+        "expected PN010 DataRace on mir_shared_mem_raw_ptr, got {race_codes:?}"
     );
 
     // 2.5 Interior mutability (`RefCell::borrow_mut`) & `core::ptr::write_volatile` recognizers
@@ -989,6 +1015,9 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
             .any(|p| matches!(p.role, PlaceRoleKind::ParkWait { .. })),
         "expected ParkWait place for Condvar::wait"
     );
+    // `if !*ready` is an over-approximated mutex-guarded condition so lost-wakeup deadlock
+    // is reachable; verify P-semiflows, reduction, and Branching POR equivalence on BroadcastTo.
+    assert_differential_invariants("mir_std_condvar", &art_cv, &[CheckMode::Deadlock], true);
 
     // 3.2 Barrier::new(3) multi-phase trip transition with Inhibitor guards
     let art_bar = compile_std_mir_fixture(
@@ -1930,9 +1959,9 @@ fn mir_pta_interface_nested_fields_array_ssa_range_and_raw_ptr_fields() {
             ..CheckConfig::default()
         },
     );
-    // Note: `Vec` elements are summary resources (`cap = 2`) so PN001 double-lock is
-    // intentionally suppressed on summary locks; verify directly in `PointsToIndex`
-    // that the two lock receiver keys share a common `AllocId` (sound aliasing!).
+    // `v` stores concrete `Arc::new(Mutex::new(..))` heap allocations (non-summary `cap = 1`),
+    // and `sub[0]` (`&v[1..][0]`) aliases `m_copy` (`Arc::clone(&mut v[1])`). Verify both direct
+    // PTA aliasing in `PointsToIndex` AND end-to-end PN001/PN004 double-lock detection.
     let vec_lock_receivers: Vec<pn_ir::AliasKey> = art_vec_sub
         .all_terms()
         .iter()
@@ -1950,7 +1979,12 @@ fn mir_pta_interface_nested_fields_array_ssa_range_and_raw_ptr_fields() {
         "Vec IndexMut + range subslice `sub[0]` must soundly alias `v[1]` in PointsToIndex, got {:?}",
         art_vec_sub.cir.pts
     );
-    let _ = rep_vs;
+    assert!(
+        rep_vs.findings.iter().any(|f| f.kind.code() == "PN001")
+            && rep_vs.findings.iter().any(|f| f.kind.code() == "PN004"),
+        "locking m_copy (`v[1]`) and `sub[0]` (`&v[1..][0]`) simultaneously must detect PN001/PN004 double-lock, got {:?}",
+        rep_vs.findings
+    );
 
     // 7.7 Double-indirection raw pointer (`(**pp).a` vs `(*p).a` races; `(**pp).a` vs `(*p).b` is race-free).
     let art_dbl_deref = compile_std_mir_fixture(
