@@ -1,5 +1,17 @@
-//! The general rustc plugin framework.
-//! Inspired by <https://github.com/facebookexperimental/MIRAI/blob/9cf3067309d591894e2d0cd9b1ee6e18d0fdd26c/checker/src/main.rs>
+//! Compiler-driver library for ConcBugDect-Rust (`pn`), implementing the
+//! `RUSTC_WRAPPER` entry point that bridges `rustc_private` MIR extraction with
+//! the compiler-independent formal verification backend in `crates/`.
+//!
+//! # Pipeline Responsibilities
+//! 1. Parses analysis options from `PN_FLAGS` ([`options::Options`] + [`config::PnConfig`]).
+//! 2. Strips Cargo's leading `rustc` wrapper token and injects `--sysroot` plus
+//!    `-Zalways-encode-mir` so cross-crate workspace MIR is always available.
+//! 3. Invokes `rustc_driver::compiler_entrypoint` with [`callback::PTACallbacks`],
+//!    which builds the monomorphized [`frontend::CallGraph`], runs whole-program
+//!    k-CFA pointer analysis (`memory::pta`), lowers MIR to `pn_ir::CirProgram`,
+//!    and drives Petri-net compilation, exploration, model checking, and reporting.
+//!
+//! Inspired by <https://github.com/facebookexperimental/MIRAI/blob/9cf3067309d591894e2d0cd9b1ee6e18d0fdd26c/checker/src/main.rs>.
 #![feature(rustc_private)]
 
 pub mod callback;

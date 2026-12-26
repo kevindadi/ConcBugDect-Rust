@@ -1,3 +1,19 @@
+//! Compiler-driver utility helpers for formatting MIR `DefId`s, reading `#[pn::*]`
+//! attributes, and performing panic-free MIR type instantiation/normalization and
+//! instance resolution across monomorphized and polymorphic bodies.
+//!
+//! # Key Invariants
+//! - [`format_name`] / [`format_def_id_debug`] strips only the outer `DefId(k:i ~ ...)`
+//!   wrapper and the leading crate disambiguator hash `[xxxx]`, preserving any
+//!   subsequent brackets (e.g. slice/array impl paths `[T]`, `[u8; 4]`) and tuple
+//!   parentheses.
+//! - [`extract_pn_attr_str`] handles both key-value (`#[pn::spec = "..."]`) and
+//!   parenthesized (`#[pn::spec("...")]`) tool attributes while scoping bare stems
+//!   such as `"spec"` strictly to the `pn::` namespace.
+//! - [`safe_instantiate_mir_ty`], [`safe_normalize_ty`], and [`safe_resolve_instance`]
+//!   fall back gracefully when encountering uninstantiated generic parameters instead
+//!   of triggering rustc normalization ICEs.
+
 pub mod mem_watcher;
 pub mod mir_dot;
 
@@ -23,13 +39,25 @@ fn crate_name(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     tcx.crate_name(def_id.krate).as_str().to_string()
 }
 
+/// Strip the `DefId(k:i ~ ...)` wrapper and leading crate disambiguator `[hash]`
+/// from a `DefId` debug string without truncating later `[T]` / `[T; N]` brackets
+/// or stripping tuple closing parentheses.
+pub fn format_def_id_debug(raw: &str) -> String {
+    let inner = raw.split_once("~ ").map(|(_, rest)| rest).unwrap_or(raw);
+    let trimmed = inner.strip_suffix(')').unwrap_or(inner);
+    if let Some((lhs, after_open)) = trimmed.split_once('[')
+        && let Some((_, rhs)) = after_open.split_once(']')
+    {
+        format!("{lhs}{rhs}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format a `DefId` as a disambiguator-free crate-qualified path string
+/// (e.g. `std::thread::{impl#2}::join`).
 pub fn format_name(def_id: DefId) -> String {
-    let tmp1 = format!("{def_id:?}");
-    let tmp2: &str = tmp1.split("~ ").collect::<Vec<&str>>()[1];
-    let tmp3 = tmp2.replace(')', "");
-    let lhs = tmp3.split('[').collect::<Vec<&str>>()[0];
-    let rhs = tmp3.split(']').collect::<Vec<&str>>()[1];
-    format!("{lhs}{rhs}").to_string()
+    format_def_id_debug(&format!("{def_id:?}"))
 }
 
 pub fn def_id_as_qualified_name_str(tcx: TyCtxt<'_>, def_id: DefId) -> Rc<str> {
@@ -60,32 +88,68 @@ pub fn def_id_as_qualified_name_str(tcx: TyCtxt<'_>, def_id: DefId) -> Rc<str> {
     Rc::from(name.as_str())
 }
 
+/// Check whether `def_id` carries a `pn` tool or derive-helper attribute matching
+/// `attr_stem` (e.g. `#[pn::pn_spawn]`, `#[pn::spec]`).
 pub fn has_pn_attribute(tcx: TyCtxt<'_>, def_id: DefId, attr_stem: &str) -> bool {
     let name = rustc_span::symbol::Symbol::intern(attr_stem);
+    let pn_sym = rustc_span::symbol::Symbol::intern("pn");
     def_id.get_attrs(&tcx).iter().any(|attr| match attr {
         rustc_attr_ir::Attribute::Tool { item, .. }
         | rustc_attr_ir::Attribute::DeriveHelper(item) => {
-            item.path.segments.last().is_some_and(|s| *s == name)
+            let segs = &item.path.segments;
+            if attr_stem.starts_with("pn_") {
+                segs.last().is_some_and(|s| *s == name)
+            } else {
+                segs.len() >= 2 && segs[segs.len() - 2] == pn_sym && segs[segs.len() - 1] == name
+            }
         }
         _ => false,
     })
 }
 
+/// Extract string literal arguments from `#[pn::<attr_stem>("...")]` or
+/// `#[pn::<attr_stem> = "..."]` attributes on `def_id`.
+///
+/// Bare stems without a `pn_` prefix (such as `"spec"`) require an immediately
+/// preceding `pn` path segment (`#[pn::spec(...)]`) so unrelated tool attributes
+/// are never misinterpreted.
 pub fn extract_pn_attr_str(tcx: TyCtxt<'_>, def_id: DefId, attr_stem: &str) -> Vec<String> {
     let name = rustc_span::symbol::Symbol::intern(attr_stem);
+    let pn_sym = rustc_span::symbol::Symbol::intern("pn");
     let mut out = Vec::new();
     for attr in def_id.get_attrs(&tcx) {
-        let matched = match attr {
+        let item = match attr {
             rustc_attr_ir::Attribute::Tool { item, .. }
-            | rustc_attr_ir::Attribute::DeriveHelper(item) => {
-                item.path.segments.last().is_some_and(|s| *s == name)
-            }
-            _ => false,
+            | rustc_attr_ir::Attribute::DeriveHelper(item) => item,
+            _ => continue,
         };
-        if matched && let Some(lit) = attr.value_lit() {
-            if let Some(sym) = lit.kind.str() {
-                out.push(sym.as_str().to_string());
+        let segs = &item.path.segments;
+        let matched = if attr_stem.starts_with("pn_") {
+            segs.last().is_some_and(|s| *s == name)
+        } else {
+            segs.len() >= 2 && segs[segs.len() - 2] == pn_sym && segs[segs.len() - 1] == name
+        };
+        if !matched {
+            continue;
+        }
+        match &item.args {
+            rustc_attr_ir::AttrArgs::Eq { expr, .. } => {
+                if let Some(sym) = expr.kind.str() {
+                    out.push(sym.as_str().to_string());
+                }
             }
+            rustc_attr_ir::AttrArgs::Delimited(delim) => {
+                for tt in delim.tokens.iter() {
+                    if let rustc_ast::tokenstream::TokenTree::Token(tok, _) = tt
+                        && let rustc_ast::token::TokenKind::Literal(lit) = tok.kind
+                        && let Ok(lit_kind) = rustc_ast::ast::LitKind::from_token_lit(lit)
+                        && let Some(sym) = lit_kind.str()
+                    {
+                        out.push(sym.as_str().to_string());
+                    }
+                }
+            }
+            rustc_attr_ir::AttrArgs::Empty => {}
         }
     }
     out
@@ -180,4 +244,30 @@ pub fn safe_resolve_instance<'tcx>(
         def_id,
         ty::GenericArgs::identity_for_item(tcx, def_id),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_def_id_debug;
+
+    #[test]
+    fn format_def_id_debug_strips_crate_hash_without_truncating_slice_or_tuple_paths() {
+        assert_eq!(
+            format_def_id_debug("DefId(0:42 ~ my_crate[1a2b]::foo)"),
+            "my_crate::foo"
+        );
+        assert_eq!(
+            format_def_id_debug("DefId(2:99 ~ core[abcd]::slice::<impl [T]>::iter)"),
+            "core::slice::<impl [T]>::iter"
+        );
+        assert_eq!(
+            format_def_id_debug("DefId(0:7 ~ demo[ffff]::arr::<[u8; 4]>::new)"),
+            "demo::arr::<[u8; 4]>::new"
+        );
+        assert_eq!(
+            format_def_id_debug("DefId(0:9 ~ demo[0011]::pair::<(i32, u32)>::get)"),
+            "demo::pair::<(i32, u32)>::get"
+        );
+        assert_eq!(format_def_id_debug("plain::path"), "plain::path");
+    }
 }

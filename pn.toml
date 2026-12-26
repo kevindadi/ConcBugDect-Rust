@@ -90,8 +90,14 @@ condvar_wait = [
 ]
 
 # Sync channel send/receive operations and atomic load/store boundaries.
-channel_send = ['mpsc[:a-zA-Z0-9_#\{\}]*::send']
-channel_recv = ['mpsc[:a-zA-Z0-9_#\{\}]*::recv']
+channel_send = [
+    'mpsc[:a-zA-Z0-9_#\{\}]*::(?:try_|blocking_)?send\b',
+    'crossbeam(?:_channel|::channel)[:a-zA-Z0-9_#\{\}]*::(?:try_)?send\b',
+]
+channel_recv = [
+    'mpsc[:a-zA-Z0-9_#\{\}]*::(?:try_|blocking_)?recv(?:_timeout|_deadline)?\b',
+    'crossbeam(?:_channel|::channel)[:a-zA-Z0-9_#\{\}]*::(?:try_)?recv(?:_timeout|_deadline)?\b',
+]
 atomic_load  = ['atomic[:a-zA-Z0-9]*::load']
 atomic_store = ['atomic[:a-zA-Z0-9]*::store']
 
@@ -251,7 +257,7 @@ barrier_wait = [
     'tokio::sync::(?:barrier::)?Barrier.*::wait$',
 ]
 mpsc_send = [
-    'tokio::sync::mpsc.*::send$',
+    'tokio::sync::mpsc::(?:bounded::)?Sender.*::send$',
 ]
 mpsc_recv = [
     'tokio::sync::mpsc.*::recv$',

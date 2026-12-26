@@ -1,3 +1,17 @@
+//! Command-line option parsing, target-crate selection, and output directory
+//! resolution for the `pn` compiler wrapper.
+//!
+//! # Key Invariants
+//! - Executable-only analysis: [`Options::targets_invocation`] rejects `--test`
+//!   harnesses and crates without an entry function (`fn main`).
+//! - `-f <FILE>` crate-name fallback: omitting `-p`/`--pn-crate` derives
+//!   `crate_name` from the file stem of `-f` before defaulting to `"main"`.
+//! - Workspace `--example <NAME>` isolation: when `-p`/`--pn-crate` is explicitly
+//!   provided alongside `--example <NAME>`, [`Options::targets_invocation`] checks
+//!   both the example binary name and the owning package (`CARGO_PKG_NAME`).
+//! - Multi-target `--examples` isolation: [`Options::analysis_output_dir_for`]
+//!   assigns each compiled example binary its own subdirectory under `--pn-analysis-dir`.
+
 use std::path::PathBuf;
 
 use clap::error::ErrorKind;
@@ -82,8 +96,7 @@ fn make_options_parser() -> clap::Command {
             Arg::new("target_crate")
                 .short('p')
                 .long("pn-crate")
-                .help("Target crate for analysis (required for cargo; optional for single file)")
-                .default_value("main"),
+                .help("Target crate for analysis (required for cargo; optional for single file; default: main)"),
         )
         .arg(
             Arg::new("input_file")
@@ -327,6 +340,8 @@ pub struct Options {
     pub report_formats: Vec<String>,
     pub output: Option<PathBuf>,
     pub crate_name: String,
+    /// `true` when `-p` / `--pn-crate` was explicitly supplied on the CLI.
+    pub crate_name_explicit: bool,
     /// Single-file analysis path (`-f`), used for CIR / filtering when set.
     pub input_file: Option<PathBuf>,
     pub target_kind: TargetKindFilter,
@@ -345,6 +360,7 @@ impl Default for Options {
             report_formats: vec!["text".to_string(), "html".to_string(), "sarif".to_string()],
             output: Option::default(),
             crate_name: String::new(),
+            crate_name_explicit: false,
             input_file: None,
             target_kind: TargetKindFilter::default(),
             crate_filter: CrateNameList::default(),
@@ -470,9 +486,9 @@ impl Options {
         }
 
         self.input_file = matches.get_one::<String>("input_file").map(PathBuf::from);
-        self.crate_name = matches
-            .get_one::<String>("target_crate")
-            .cloned()
+        let explicit_crate = matches.get_one::<String>("target_crate").cloned();
+        self.crate_name_explicit = explicit_crate.is_some();
+        self.crate_name = explicit_crate
             .or_else(|| {
                 matches.get_one::<String>("input_file").map(|f| {
                     std::path::Path::new(f)
@@ -621,7 +637,16 @@ impl Options {
         match &self.target_kind {
             TargetKindFilter::Default => self.targets_current_crate(current_crate_name),
             TargetKindFilter::Examples => pkg_matches,
-            TargetKindFilter::Example(name) => normalize(name) == normalize(current_crate_name),
+            TargetKindFilter::Example(name) => {
+                if normalize(name) != normalize(current_crate_name) {
+                    return false;
+                }
+                if self.crate_name_explicit {
+                    pkg_matches
+                } else {
+                    true
+                }
+            }
         }
     }
 
@@ -811,9 +836,22 @@ mod tests {
             TargetKindFilter::Example("demo-deadlock".to_string())
         );
         assert!(opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), false, true));
+        assert!(
+            !opts_ex.targets_invocation("demo_deadlock", Some("other-pkg"), false, true),
+            "explicit -p package filter must isolate same-named examples across workspace crates"
+        );
         assert!(!opts_ex.targets_invocation("other_ex", Some("my-pkg"), false, true));
         assert!(!opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), true, true));
         assert!(!opts_ex.targets_invocation("demo_deadlock", Some("my-pkg"), false, false));
+
+        // When -p is omitted, `--example` still matches the example crate by name.
+        let mut opts_ex_no_pkg = Options::default();
+        opts_ex_no_pkg.parse_from_args(&[
+            "--example".to_string(),
+            "demo-deadlock".to_string(),
+        ]);
+        assert!(!opts_ex_no_pkg.crate_name_explicit);
+        assert!(opts_ex_no_pkg.targets_invocation("demo_deadlock", Some("any-pkg"), false, true));
 
         let mut opts_exs = Options::default();
         opts_exs.parse_from_args(&[
@@ -824,5 +862,30 @@ mod tests {
         assert_eq!(opts_exs.target_kind, TargetKindFilter::Examples);
         assert!(opts_exs.targets_invocation("demo_deadlock", Some("my-pkg"), false, true));
         assert!(!opts_exs.targets_invocation("my_pkg", Some("my-pkg"), false, false));
+    }
+
+    #[test]
+    fn single_file_flag_derives_crate_name_when_target_crate_omitted() {
+        let mut opts = Options::default();
+        opts.parse_from_args(&["-f".to_string(), "examples/my_prog.rs".to_string()]);
+        assert!(!opts.crate_name_explicit);
+        assert_eq!(opts.crate_name, "my_prog");
+
+        // Explicit `-p` overrides the `-f` file-stem fallback.
+        let mut opts_explicit = Options::default();
+        opts_explicit.parse_from_args(&[
+            "-p".to_string(),
+            "custom_name".to_string(),
+            "-f".to_string(),
+            "examples/my_prog.rs".to_string(),
+        ]);
+        assert!(opts_explicit.crate_name_explicit);
+        assert_eq!(opts_explicit.crate_name, "custom_name");
+
+        // Omitting both `-p` and `-f` defaults cleanly to `"main"`.
+        let mut opts_default = Options::default();
+        opts_default.parse_from_args(&[]);
+        assert!(!opts_default.crate_name_explicit);
+        assert_eq!(opts_default.crate_name, "main");
     }
 }

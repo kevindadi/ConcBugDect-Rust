@@ -1,3 +1,19 @@
+//! Configuration schema and TOML loader (`pn.toml`) for ConcBugDect-Rust.
+//!
+//! # Responsibilities
+//! - Defines [`PnConfig`] controlling exploration limits, Petri-net reduction,
+//!   POR, k-CFA pointer-analysis depth (`pta_k`), CEGAR iterations, modular
+//!   function summaries, cross-crate MIR expansion scope, and user temporal specs.
+//! - Centralizes all MIR `def_path_str` / type-path regex patterns under
+//!   [`ApiPatternsConfig`] so primitive recognition is auditable and user-extensible.
+//!
+//! # Key Invariants
+//! - `state_limit = 0` in TOML deserializes to `None` (unbounded exploration),
+//!   matching `--state-limit 0` on the CLI.
+//! - Async Tokio MPSC send patterns (`api_patterns.async_primitives.mpsc_send`)
+//!   match only `async fn` bounded `Sender::send`, never synchronous
+//!   `UnboundedSender::send` / `try_send` / `blocking_send`.
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,8 +22,11 @@ use std::path::Path;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PnConfig {
-    /// State-space exploration cap. `None` means unbounded (risk of OOM on large crates).
-    #[serde(default = "default_state_limit")]
+    /// State-space exploration cap. `None` (or `0` in TOML) means unbounded (risk of OOM on large crates).
+    #[serde(
+        default = "default_state_limit",
+        deserialize_with = "deserialize_state_limit"
+    )]
     pub state_limit: Option<usize>,
     /// Translate only functions reachable from the entry point (entry-directed mode); shrinks nets on large crates.
     #[serde(default = "default_true")]
@@ -422,6 +441,19 @@ fn default_state_limit() -> Option<usize> {
     Some(50_000)
 }
 
+/// Normalize `state_limit = 0` in TOML to `None` (unlimited), consistent with
+/// `--state-limit 0` and the documented `pn.toml` contract.
+fn deserialize_state_limit<'de, D>(deserializer: D) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<usize>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(0) => None,
+        other => other,
+    })
+}
+
 fn default_true() -> bool {
     true
 }
@@ -505,11 +537,18 @@ fn default_condvar_wait() -> Vec<String> {
 }
 
 fn default_channel_send() -> Vec<String> {
-    vec![r"mpsc[:a-zA-Z0-9_#\{\}]*::send".to_string()]
+    vec![
+        r"mpsc[:a-zA-Z0-9_#\{\}]*::(?:try_|blocking_)?send\b".to_string(),
+        r"crossbeam(?:_channel|::channel)[:a-zA-Z0-9_#\{\}]*::(?:try_)?send\b".to_string(),
+    ]
 }
 
 fn default_channel_recv() -> Vec<String> {
-    vec![r"mpsc[:a-zA-Z0-9_#\{\}]*::recv".to_string()]
+    vec![
+        r"mpsc[:a-zA-Z0-9_#\{\}]*::(?:try_|blocking_)?recv(?:_timeout|_deadline)?\b".to_string(),
+        r"crossbeam(?:_channel|::channel)[:a-zA-Z0-9_#\{\}]*::(?:try_)?recv(?:_timeout|_deadline)?\b"
+            .to_string(),
+    ]
 }
 
 fn default_atomic_load() -> Vec<String> {
@@ -706,7 +745,9 @@ fn default_tokio_barrier_wait() -> Vec<String> {
 }
 
 fn default_tokio_mpsc_send() -> Vec<String> {
-    vec![r"tokio::sync::mpsc.*::send$".to_string()]
+    // Only bounded `Sender::send` is an `async fn` returning a `Future`;
+    // `UnboundedSender::send`, `try_send`, and `blocking_send` are synchronous.
+    vec![r"tokio::sync::mpsc::(?:bounded::)?Sender.*::send$".to_string()]
 }
 
 fn default_tokio_mpsc_recv() -> Vec<String> {
@@ -980,5 +1021,101 @@ condvar_types = ['^my_sync::CustomCondvar$']
         // Omitted fields keep built-in defaults.
         assert!(regex.is_barrier_type("std::sync::Barrier"));
         assert!(regex.is_concurrent_root_type("tokio::sync::Mutex<u32>"));
+    }
+
+    #[test]
+    fn state_limit_zero_deserializes_to_unlimited_none() {
+        let cfg_zero: PnConfig =
+            toml::from_str("state_limit = 0\n").expect("state_limit = 0 should parse");
+        assert_eq!(cfg_zero.state_limit, None);
+
+        let cfg_nonzero: PnConfig =
+            toml::from_str("state_limit = 1234\n").expect("state_limit = 1234 should parse");
+        assert_eq!(cfg_nonzero.state_limit, Some(1234));
+
+        let cfg_default: PnConfig = toml::from_str("").expect("empty config should parse");
+        assert_eq!(cfg_default.state_limit, Some(50_000));
+    }
+
+    #[test]
+    fn async_mpsc_send_excludes_sync_unbounded_try_and_blocking_variants() {
+        let toml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pn.toml");
+        let cfg = PnConfig::load_from_file(&toml_path).expect("root pn.toml should parse");
+        for regex in [
+            crate::frontend::KeyApiRegex::new(&cfg),
+            crate::frontend::KeyApiRegex::new(&PnConfig::default()),
+        ] {
+            // Async bounded send/recv and unbounded recv are 2-hop Future constructors.
+            assert_eq!(
+                regex.classify_tokio_future_create("tokio::sync::mpsc::bounded::Sender::<u8>::send"),
+                Some((pn_ir::FutureAcquireKind::TokioMpscSend, 0))
+            );
+            assert_eq!(
+                regex.classify_tokio_future_create("tokio::sync::mpsc::bounded::Receiver::<u8>::recv"),
+                Some((pn_ir::FutureAcquireKind::TokioMpscRecv, 0))
+            );
+            assert_eq!(
+                regex.classify_tokio_future_create(
+                    "tokio::sync::mpsc::unbounded::UnboundedReceiver::<u8>::recv"
+                ),
+                Some((pn_ir::FutureAcquireKind::TokioMpscRecv, 0))
+            );
+            // Synchronous sends/recvs must NOT be classified as async Future constructors.
+            assert_eq!(
+                regex.classify_tokio_future_create(
+                    "tokio::sync::mpsc::unbounded::UnboundedSender::<u8>::send"
+                ),
+                None
+            );
+            assert_eq!(
+                regex.classify_tokio_future_create(
+                    "tokio::sync::mpsc::bounded::Sender::<u8>::try_send"
+                ),
+                None
+            );
+            assert_eq!(
+                regex.classify_tokio_future_create(
+                    "tokio::sync::mpsc::bounded::Sender::<u8>::blocking_send"
+                ),
+                None
+            );
+            assert_eq!(
+                regex.classify_tokio_future_create(
+                    "tokio::sync::mpsc::bounded::Receiver::<u8>::blocking_recv"
+                ),
+                None
+            );
+            // Synchronous channel APIs still match `channel_send` / `channel_recv`.
+            assert!(
+                regex
+                    .channel_send
+                    .is_match("tokio::sync::mpsc::unbounded::{impl#0}::send")
+            );
+            assert!(
+                regex
+                    .channel_send
+                    .is_match("tokio::sync::mpsc::bounded::{impl#0}::try_send")
+            );
+            assert!(
+                regex
+                    .channel_send
+                    .is_match("tokio::sync::mpsc::bounded::{impl#0}::blocking_send")
+            );
+            assert!(
+                regex
+                    .channel_recv
+                    .is_match("tokio::sync::mpsc::bounded::{impl#0}::blocking_recv")
+            );
+            assert!(
+                regex
+                    .channel_send
+                    .is_match("crossbeam_channel::channel::Sender::send")
+            );
+            assert!(
+                regex
+                    .channel_recv
+                    .is_match("crossbeam_channel::channel::Receiver::recv")
+            );
+        }
     }
 }

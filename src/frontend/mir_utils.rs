@@ -1,3 +1,21 @@
+//! Low-level MIR inspection utilities shared across the frontend (`mir_to_cir`,
+//! `blocking`, and `shared_mem`).
+//!
+//! # Responsibilities
+//! - Classifies atomic operation names ([`atomic_api_from_name`]) and extracts
+//!   read `Place`s from MIR `Operand`s and `Rvalue`s.
+//! - Lowers MIR `Place` projection chains into compiler-independent [`AliasPath`]s
+//!   ([`place_to_alias_path`] / [`place_to_post_deref_alias_path`]) using PTA's exact
+//!   `const_indexable_array_len` and transparent-wrapper skipping rules so frontend
+//!   `AliasKey` queries agree 100% with `src/memory/pta/`.
+//!
+//! # Key Invariants
+//! - Transparent wrapper fields (`Box<T>.0`, `ManuallyDrop<T>`, `PinMacroHelper<T>`,
+//!   union fields) are elided *without* setting `seen_non_deref = true` so a following
+//!   `ProjectionElem::Deref` (such as rustc's `BoxDerefTransmute` `[Field(0), Deref]`)
+//!   is still treated as the absorbed leading deref rather than injecting a spurious
+//!   leading `AliasProj::Deref`.
+
 use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue};
 use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
@@ -146,7 +164,6 @@ fn place_projections_to_alias_path<'tcx>(
         }
         match elem {
             ProjectionElem::Field(f, _) => {
-                seen_non_deref = true;
                 let base_place_ty = base.ty(body, tcx);
                 let base_ty = crate::util::safe_instantiate_mir_ty(
                     tcx,
@@ -157,6 +174,7 @@ fn place_projections_to_alias_path<'tcx>(
                 if let Some(v_idx) = base_place_ty.variant_index
                     && let rustc_middle::ty::TyKind::Coroutine(cid, coro_args) = *base_ty.kind()
                 {
+                    seen_non_deref = true;
                     if let Some(encoded) =
                         resolve_coroutine_saved_field(tcx, cid, coro_args, v_idx, f)
                     {
@@ -180,7 +198,11 @@ fn place_projections_to_alias_path<'tcx>(
                         || (f.as_u32() == 0
                             && (p == "alloc::boxed::Box" || p == "std::boxed::Box"))
                 });
+                // Only mark `seen_non_deref` when a real field step was emitted;
+                // transparent wrapper fields (e.g. `Box.0` before `Deref`) must not
+                // force the immediately following leading `Deref` into `AliasProj::Deref`.
                 if !skip_field {
+                    seen_non_deref = true;
                     path.push(AliasProj::Field(f.as_u32()));
                 }
             }
@@ -242,4 +264,33 @@ fn place_projections_to_alias_path<'tcx>(
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_api_classification_covers_read_write_and_rmw() {
+        assert_eq!(
+            atomic_api_from_name("core::sync::atomic::AtomicBool::load"),
+            Some(AtomicApi::Read)
+        );
+        assert_eq!(
+            atomic_api_from_name("core::sync::atomic::AtomicUsize::store"),
+            Some(AtomicApi::Write)
+        );
+        assert_eq!(
+            atomic_api_from_name("core::sync::atomic::AtomicUsize::fetch_update"),
+            Some(AtomicApi::ReadWrite)
+        );
+        assert_eq!(
+            atomic_api_from_name("core::sync::atomic::AtomicUsize::compare_exchange"),
+            Some(AtomicApi::ReadWrite)
+        );
+        assert_eq!(
+            atomic_api_from_name("core::sync::atomic::AtomicUsize::new"),
+            None
+        );
+    }
 }

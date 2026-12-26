@@ -1,3 +1,17 @@
+//! `rustc_driver::Callbacks` orchestration for the full ConcBugDect-Rust
+//! verification pipeline.
+//!
+//! # Responsibilities
+//! - Configures rustc (`OptLevel::No`, `DebugInfo::None`) and filters invocations
+//!   to executable entry targets (`tcx.entry_fn(()).is_some() && !opts.test`),
+//!   skipping Cargo build scripts (`/build/`) and library/test targets.
+//! - Seeds [`CallGraph`] strictly from policy-allowed CGU `MonoItem::Fn` entries,
+//!   handles `--stop-after mir` after target filtering and MIR DOT dumping, and
+//!   runs bounded CallGraph + PTA fixed-point indirect/virtual callee expansion.
+//! - Drives MIR -> CIR lowering, CEGAR lazy-predicate refinement, Petri-net
+//!   reduction, POR state-space exploration, property checks, and multi-format
+//!   report emission (using the active example crate name for `--examples`).
+
 extern crate rustc_driver;
 extern crate rustc_hir;
 
@@ -147,11 +161,6 @@ impl rustc_driver::Callbacks for PTACallbacks {
             return Compilation::Continue;
         }
 
-        if self.options.stop_after == StopAfter::AfterMir {
-            log::info!("Stopping analysis after MIR output");
-            return Compilation::Stop;
-        }
-
         let analyzed = self.analyze_with_pta(compiler, tcx);
 
         if analyzed && self.options.stop_after != StopAfter::None {
@@ -164,9 +173,6 @@ impl rustc_driver::Callbacks for PTACallbacks {
 
 impl PTACallbacks {
     fn analyze_with_pta<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> bool {
-        let mut mem_watcher = MemoryWatcher::new();
-        mem_watcher.start();
-
         if tcx.sess.opts.unstable_opts.no_codegen || !tcx.sess.opts.output_types.should_codegen() {
             return false;
         }
@@ -212,22 +218,19 @@ impl PTACallbacks {
             return false;
         }
 
+        let report_crate_name = if self.options.targets_current_crate(&current_crate_name) {
+            self.options.crate_name.clone()
+        } else {
+            current_crate_name.clone()
+        };
+
         self.output_directory = self.options.analysis_output_dir_for(&current_crate_name);
         self.ensure_output_directory();
 
-        let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
-        let instances: Vec<Instance<'tcx>> = cgus
-            .iter()
-            .flat_map(|cgu| {
-                cgu.items().iter().filter_map(|(mono_item, _)| {
-                    if let MonoItem::Fn(instance) = mono_item {
-                        Some(*instance)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
+        // Start memory profiling only after confirming this invocation targets an
+        // analyzed executable crate so skipped dependencies never spawn watcher threads.
+        let mut mem_watcher = MemoryWatcher::new();
+        mem_watcher.start();
 
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
@@ -256,18 +259,60 @@ impl PTACallbacks {
             }
         }
 
-        let mut callgraph = CallGraph::new();
         let key_api_regex = KeyApiRegex::new(&self.options.config);
+        let entry_def_id = tcx.entry_fn(()).map(|(id, _)| id);
+        let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+        let mut instances: Vec<Instance<'tcx>> = cgus
+            .iter()
+            .flat_map(|cgu| {
+                cgu.items().iter().filter_map(|(mono_item, _)| {
+                    if let MonoItem::Fn(instance) = mono_item {
+                        let def_id = instance.def_id();
+                        let keep = entry_def_id == Some(def_id)
+                            || (matches!(
+                                instance.def,
+                                rustc_middle::ty::InstanceKind::Item(_)
+                            ) && !rustc_middle::ty::TypeVisitableExt::has_non_region_param(
+                                &instance.args,
+                            ) && (def_id.is_local()
+                                || expansion_policy.should_expand_def(
+                                    tcx,
+                                    def_id,
+                                    &key_api_regex,
+                                )));
+                        keep.then_some(*instance)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        if let Some(entry_did) = entry_def_id
+            && tcx.is_mir_available(entry_did)
+        {
+            let entry_inst = Instance::mono(tcx, entry_did);
+            if !instances.contains(&entry_inst) {
+                instances.push(entry_inst);
+            }
+        }
+
+        if self.options.dump_options.dump_mir {
+            self.dump_mir_dots(tcx, &instances);
+        }
+
+        if self.options.stop_after == StopAfter::AfterMir {
+            log::info!("Stopping analysis after MIR output");
+            mem_watcher.stop();
+            return true;
+        }
+
+        let mut callgraph = CallGraph::new();
         callgraph.analyze(
             instances.clone(),
             tcx,
             &key_api_regex,
             &expansion_policy,
         );
-
-        if self.options.dump_options.dump_mir {
-            self.dump_mir_dots(tcx, &instances);
-        }
 
         if self.options.dump_options.dump_call_graph {
             if let Err(err) = callgraph.write_dot(self.output_directory.join("callgraph.dot")) {
@@ -279,6 +324,7 @@ impl PTACallbacks {
 
         if self.options.stop_after == StopAfter::AfterCallGraph {
             log::info!("Stopping analysis after call graph construction");
+            mem_watcher.stop();
             return true;
         }
 
@@ -355,9 +401,16 @@ impl PTACallbacks {
             }
         }
 
-        if self.options.dump_options.dump_points_to
-            || matches!(self.options.detector_kind, DetectorKind::PointsTo)
-        {
+        let wants_points_to = self.options.modes.contains(&DetectorKind::PointsTo)
+            || matches!(self.options.detector_kind, DetectorKind::PointsTo);
+        let points_to_only = !self.options.modes.is_empty()
+            && self
+                .options
+                .modes
+                .iter()
+                .all(|m| matches!(m, DetectorKind::PointsTo));
+
+        if self.options.dump_options.dump_points_to || wants_points_to {
             let report = alias_engine.format_points_to_report();
             let path = self.output_directory.join("points_to_report.txt");
             if let Err(err) = std::fs::write(&path, report) {
@@ -367,10 +420,9 @@ impl PTACallbacks {
             }
         }
 
-        if self.options.stop_after == StopAfter::AfterPointsTo
-            || matches!(self.options.detector_kind, DetectorKind::PointsTo)
-        {
+        if self.options.stop_after == StopAfter::AfterPointsTo || points_to_only {
             log::info!("Stopping analysis after pointer analysis");
+            mem_watcher.stop();
             return true;
         }
 
@@ -445,6 +497,7 @@ impl PTACallbacks {
         };
 
         let Some(bundle) = self.verify_cir_with_cegar(
+            &report_crate_name,
             &callgraph,
             cir_prog,
             &mut db,
@@ -466,6 +519,7 @@ impl PTACallbacks {
         }
 
         self.write_summary_metrics(
+            &report_crate_name,
             &callgraph,
             &db,
             bundle.net.places.len(),
@@ -483,7 +537,7 @@ impl PTACallbacks {
         );
 
         let por = StaticPor::build(&bundle.net, &bundle.spec_trans_post);
-        let emit_cfg = self.emit_cfg();
+        let emit_cfg = self.emit_cfg(&report_crate_name);
         if let Err(err) = emit_all_outputs(
             &bundle.net,
             &db,
@@ -499,10 +553,10 @@ impl PTACallbacks {
         true
     }
 
-    fn emit_cfg(&self) -> ReportEmitConfig {
+    fn emit_cfg(&self, crate_name: &str) -> ReportEmitConfig {
         ReportEmitConfig {
             output_dir: self.output_directory.clone(),
-            crate_name: self.options.crate_name.clone(),
+            crate_name: crate_name.to_string(),
             modes_label: self.modes_label(),
             formats: self.report_formats(),
             emit_stdout_color: true,
@@ -513,6 +567,7 @@ impl PTACallbacks {
     #[allow(clippy::too_many_arguments)]
     fn verify_cir_with_cegar<'tcx>(
         &self,
+        report_crate_name: &str,
         callgraph: &CallGraph<'tcx>,
         cir: &CirProgram,
         db: &mut DiagnosticDb,
@@ -704,6 +759,7 @@ impl PTACallbacks {
 
             if emit_debug_artifacts && self.options.stop_after == StopAfter::AfterStateGraph {
                 self.write_summary_metrics(
+                    report_crate_name,
                     callgraph,
                     db,
                     net.places.len(),
@@ -725,10 +781,30 @@ impl PTACallbacks {
 
             let check_report = run_checks(&net, db, &csr_graph, check_cfg);
             if iter < max_iters {
-                let spurious = pn_check::find_spurious_predicates(&net, &check_report);
+                // Collect declared lazy predicates and their optional function-entry
+                // initial variants so CEGAR detects immediate initial-value conflicts
+                // and never wastes a pass re-refining already-eager predicates.
+                let mut lazy_pred_ids: FxHashSet<(u32, u32)> = FxHashSet::default();
+                let mut initial_variants: rustc_data_structures::fx::FxHashMap<(u32, u32), u8> =
+                    rustc_data_structures::fx::FxHashMap::default();
+                for func in &cir.funcs {
+                    for pred in &func.predicates {
+                        if pred.lazy {
+                            lazy_pred_ids.insert((func.id, pred.id));
+                            if let Some(init_v) = pred.initial_variant {
+                                initial_variants.insert((func.id, pred.id), init_v);
+                            }
+                        }
+                    }
+                }
+                let spurious = pn_check::find_spurious_predicates_with_initial(
+                    &net,
+                    &check_report,
+                    &initial_variants,
+                );
                 let new_preds: Vec<(u32, u32)> = spurious
                     .into_iter()
-                    .filter(|p| !active_lazy_predicates.contains(p))
+                    .filter(|p| lazy_pred_ids.contains(p) && !active_lazy_predicates.contains(p))
                     .collect();
                 if !new_preds.is_empty() {
                     cegar_iterations = iter + 1;
@@ -795,6 +871,7 @@ impl PTACallbacks {
     #[allow(clippy::too_many_arguments)]
     fn write_summary_metrics<'tcx>(
         &self,
+        crate_name: &str,
         callgraph: &CallGraph<'tcx>,
         db: &DiagnosticDb,
         places: usize,
@@ -866,7 +943,7 @@ impl PTACallbacks {
         }
 
         let summary = Summary {
-            crate_name: self.options.crate_name.clone(),
+            crate_name: crate_name.to_string(),
             mode: self.modes_label(),
             reduced: self.options.config.reduce_net,
             metrics: SummaryMetrics {

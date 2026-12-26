@@ -1,3 +1,13 @@
+//! `cargo pn` Cargo subcommand launcher for ConcBugDect-Rust.
+//!
+//! # Responsibilities
+//! - Resolves the sibling `pn` compiler wrapper binary and sets `RUSTC_WRAPPER`.
+//! - Prepends the active `rustc` sysroot shared-library directory onto
+//!   `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` so `rustc_private` DLLs load.
+//! - Serializes `PN_FLAGS` (normalizing Windows `--pn-analysis-dir` separators),
+//!   forwards `-p <CRATE>` and `--example` / `--examples` target selectors to
+//!   `cargo build`, and passes through any trailing `-- <cargo-args>`.
+
 use std::env;
 use std::ffi::OsString;
 use std::process::Command;
@@ -137,9 +147,40 @@ fn normalize_pn_flags(raw_args: &[String]) -> Vec<String> {
     normalized
 }
 
-fn has_target_crate_flag(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a == "-p" || a == "--pn-crate" || a.starts_with("--pn-crate=") || a.starts_with("-p="))
+fn extract_target_crate(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(name) = a
+            .strip_prefix("--pn-crate=")
+            .or_else(|| a.strip_prefix("-p="))
+        {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        } else if (a == "-p" || a == "--pn-crate")
+            && let Some(name) = args.get(i + 1)
+            && !name.is_empty()
+        {
+            return Some(name.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` if trailing `-- <cargo-args>` already specify a package or
+/// workspace selector (`-p`, `--package`, `--workspace`, `--all`) so `cargo-pn`
+/// does not duplicate `-p` on the `cargo build` command line.
+fn has_cargo_package_selector(cargo_args: &[String]) -> bool {
+    cargo_args.iter().any(|a| {
+        a == "-p"
+            || a == "--package"
+            || a == "--workspace"
+            || a == "--all"
+            || a.starts_with("-p=")
+            || a.starts_with("--package=")
+    })
 }
 
 fn extract_target_mode(raw_flags: &[String]) -> (&'static str, Vec<String>) {
@@ -190,13 +231,17 @@ fn in_cargo_pta() {
 
     let mut args = std::env::args().skip(2);
     let raw_flags: Vec<String> = args.by_ref().take_while(|arg| arg != "--").collect();
-    if !has_target_crate_flag(&raw_flags) {
+    let trailing_cargo_args: Vec<String> = args.collect();
+    let Some(target_crate) = extract_target_crate(&raw_flags) else {
         eprintln!("Target crate is required (`-p <crate>` or `--pn-crate <crate>`).");
         std::process::exit(1);
-    }
+    };
 
     let (cargo_subcmd, extra_cargo_args) = extract_target_mode(&raw_flags);
     cmd.arg(cargo_subcmd);
+    if !has_cargo_package_selector(&trailing_cargo_args) {
+        cmd.args(["-p", &target_crate]);
+    }
     cmd.args(extra_cargo_args);
 
     let normalized = normalize_pn_flags(&raw_flags);
@@ -204,7 +249,7 @@ fn in_cargo_pta() {
     cmd.env("PN_FLAGS", shellwords::join(&refs));
 
     let exit_status = cmd
-        .args(args)
+        .args(&trailing_cargo_args)
         .spawn()
         .expect("could not run cargo")
         .wait()
@@ -229,5 +274,35 @@ fn main() {
         in_cargo_pta();
     } else {
         show_help();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_target_crate_across_all_flag_forms() {
+        assert_eq!(
+            extract_target_crate(&["-p".into(), "demo_bin".into()]),
+            Some("demo_bin".into())
+        );
+        assert_eq!(
+            extract_target_crate(&["--pn-crate=my-crate".into()]),
+            Some("my-crate".into())
+        );
+        assert_eq!(
+            extract_target_crate(&["-p=short_pkg".into()]),
+            Some("short_pkg".into())
+        );
+        assert_eq!(extract_target_crate(&["-m".into(), "all".into()]), None);
+    }
+
+    #[test]
+    fn detects_existing_cargo_package_or_workspace_selector() {
+        assert!(has_cargo_package_selector(&["-p".into(), "foo".into()]));
+        assert!(has_cargo_package_selector(&["--package=foo".into()]));
+        assert!(has_cargo_package_selector(&["--workspace".into()]));
+        assert!(!has_cargo_package_selector(&["--release".into()]));
     }
 }
