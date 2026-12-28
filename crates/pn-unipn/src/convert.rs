@@ -9,8 +9,8 @@ use pn_ir::{
 };
 use thiserror::Error;
 use unipn::{
-    ApproximationKind, BoolExpr, CapacityPolicy, CmpOp, ControlSub, DataStoreSpec, DataVal, Expr,
-    IdMap, PlaceRoleTag, ProfileFlag, TransitionDataSpec, TransitionRoleFlags, UniversalBuilder,
+    BoolExpr, CapacityPolicy, CmpOp, ControlSub, DataStoreSpec, DataVal, Expr, IdMap,
+    PlaceRoleTag, ProfileFlag, TransitionDataSpec, TransitionRoleFlags, UniversalBuilder,
     UniversalModel, UniversalPlace, UniversalTransition, Val, ValidationError, VarUpdate,
 };
 
@@ -645,12 +645,6 @@ pub fn compiled_net_to_unipn(
         data_store.domains.insert(var, (0, max_v.max(1)));
     }
 
-    // Track per-transition Reset and Broadcast endpoints to flag any firing-order
-    // mismatch (`pn-engine` runs Reset before Broadcast; UniPN captures Broadcast
-    // before Reset and delivers after Output).
-    let mut reset_places_by_t: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); num_transitions];
-    let mut bcast_endpoints_by_t: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); num_transitions];
-
     for arc in &net.arcs {
         let p_idx = arc.place.index();
         let t_idx = arc.trans.index();
@@ -671,10 +665,7 @@ pub fn compiled_net_to_unipn(
             NetArcKind::Output(w) => builder.add_output(ut_id, up_id, usize::from(w)),
             NetArcKind::Read(w) => builder.add_read(up_id, ut_id, usize::from(w)),
             NetArcKind::Inhibitor(w) => builder.add_inhibitor(up_id, ut_id, usize::from(w)),
-            NetArcKind::Reset => {
-                reset_places_by_t[t_idx].insert(p_idx);
-                builder.add_reset(up_id, ut_id);
-            }
+            NetArcKind::Reset => builder.add_reset(up_id, ut_id),
             NetArcKind::BroadcastTo(dst) => {
                 let dst_idx = dst.index();
                 let Some(&udst_id) = place_map.get(dst_idx) else {
@@ -683,8 +674,6 @@ pub fn compiled_net_to_unipn(
                         num_places,
                     });
                 };
-                bcast_endpoints_by_t[t_idx].insert(p_idx);
-                bcast_endpoints_by_t[t_idx].insert(dst_idx);
                 builder.add_broadcast(up_id, ut_id, udst_id);
             }
         }
@@ -693,29 +682,6 @@ pub fn compiled_net_to_unipn(
     let mut model = builder.build_model();
     if opts.profile == UnipnProfileMode::Data && !data_store.is_empty() {
         model = model.with_data_store(data_store);
-    }
-
-    // Explicitly record any Reset/BroadcastTo collision on the same transition & place.
-    for t_idx in 0..num_transitions {
-        if reset_places_by_t[t_idx].is_empty() || bcast_endpoints_by_t[t_idx].is_empty() {
-            continue;
-        }
-        let collisions: Vec<String> = reset_places_by_t[t_idx]
-            .intersection(&bcast_endpoints_by_t[t_idx])
-            .map(|&pi| net.places[pi].name.clone())
-            .collect();
-        if !collisions.is_empty() {
-            model.degradations.record(
-                "pn-unipn::convert",
-                Some(ProfileFlag::ExtendedArcs),
-                ApproximationKind::Incomplete,
-                format!(
-                    "transition '{}' combines Reset and BroadcastTo on place(s) [{}]; pn-engine applies Reset before Broadcast while UniPN captures Broadcast before Reset",
-                    net.transitions[t_idx].name,
-                    collisions.join(", ")
-                ),
-            );
-        }
     }
 
     // Enforce project scope invariant: only LPN (+ optional Data) flags may appear.

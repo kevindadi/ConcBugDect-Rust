@@ -14,8 +14,8 @@ use pn_unipn::{
     write_unipn_exports,
 };
 use unipn::{
-    AnalysisConfig, ApproximationKind, BackendVerdict, ExternalCodec, HigherOrderConfig, JsonCodec,
-    ProfileFlag, QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
+    AnalysisConfig, BackendVerdict, ExternalCodec, HigherOrderConfig, JsonCodec, ProfileFlag,
+    QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
 };
 
 fn make_anchor(db: &mut DiagnosticDb, file: FileId, line: u32, fn_name: &str) -> SourceAnchorId {
@@ -295,34 +295,55 @@ fn extended_arcs_clamp_func_end_and_explicit_control_sink_align() {
 }
 
 #[test]
-fn reset_and_broadcast_collision_records_explicit_incomplete_degradation() {
-    let mut b = NetBuilder::new();
-    let u0 = ExecUnitId(0);
-    let p_ctrl = b.add_place("c".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
-    let p_end = b.add_place("e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
-    let p_src = b.add_place("src".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 1, Some(2), SourceAnchorId::NONE);
-    let p_dst = b.add_place("dst".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 0, Some(2), SourceAnchorId::NONE);
-    let t = b.add_transition("collide".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
-    b.add_input(p_ctrl, t, 1);
-    b.add_arc(p_src, t, NetArcKind::Reset);
-    b.add_arc(p_src, t, NetArcKind::BroadcastTo(p_dst));
-    b.add_output(t, p_end, 1);
+fn reset_and_broadcast_on_same_place_align_exactly_with_unipn() {
+    for reset_dst in [false, true] {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let p_ctrl = b.add_place("c".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_end = b.add_place("e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_src = b.add_place("src".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 2, Some(4), SourceAnchorId::NONE);
+        let p_dst = b.add_place("dst".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 1, Some(4), SourceAnchorId::NONE);
+        let t = b.add_transition("collide".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_ctrl, t, 1);
+        b.add_arc(if reset_dst { p_dst } else { p_src }, t, NetArcKind::Reset);
+        b.add_arc(p_src, t, NetArcKind::BroadcastTo(p_dst));
+        b.add_output(t, p_end, 1);
 
-    let net = b.build();
-    let (res, converted) = verify_with_builtin_lpn(
-        &net,
-        None,
-        &UnipnExportOptions::lpn(),
-        &QuerySpec::DeadlockFreedom,
-        AnalysisConfig::default(),
-    )
-    .expect("convert colliding reset+broadcast");
+        let net = b.build();
+        let pn_graph = explore(&net, &ExploreConfig::default(), &[]);
+        let (res, converted) = verify_with_builtin_lpn(
+            &net,
+            None,
+            &UnipnExportOptions::lpn(),
+            &QuerySpec::DeadlockFreedom,
+            AnalysisConfig::default(),
+        )
+        .expect("convert aligned reset+broadcast net");
 
-    assert_eq!(
-        converted.model.degradations.overall_kind(),
-        ApproximationKind::Incomplete
-    );
-    assert_eq!(res.verdict, BackendVerdict::Unknown);
+        assert!(converted.model.degradations.is_exact());
+        assert_eq!(res.verdict, BackendVerdict::Satisfied);
+
+        let unipn_graph = converted.model.explore_lpn(&AnalysisConfig::default());
+        assert_eq!(unipn_graph.state_count(), pn_graph.state_count());
+        assert_eq!(pn_graph.state_count(), 2);
+
+        // Compare exact post-marking token counts between pn-engine and UniPN.
+        let mut pn_post = vec![0u16; net.places.len()];
+        pn_graph.states[1].unpack_into(&pn_graph.layout, &mut pn_post);
+        let unipn_post = &unipn_graph.states[1];
+        for p in &net.places {
+            let expected = unipn_post.tokens(converted.place_map[p.id.index()]);
+            assert_eq!(
+                usize::from(pn_post[p.id.index()]),
+                expected,
+                "post-marking mismatch on place {} (reset_dst={reset_dst})",
+                p.name
+            );
+        }
+        // reset_src: src(2)->0, dst(1)+2=3; reset_dst: dst(1)->0, then +2=2.
+        assert_eq!(pn_post[p_src.index()], 0);
+        assert_eq!(pn_post[p_dst.index()], if reset_dst { 2 } else { 3 });
+    }
 }
 
 #[test]

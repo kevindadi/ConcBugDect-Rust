@@ -6,17 +6,19 @@
 //! 2. `Inhibitor(w)`: `M[p] < w`.
 //! Output place capacities do **not** block enabling (weak / saturating capacity semantics).
 //!
-//! When enabled, [`CompiledEngineNet::fire_enabled_checked`] updates `M -> M'` in three
-//! strictly ordered phases:
-//! 1. **Consume inputs**: subtract `Input(w)` from 1-safe bitwords and multi-token slots.
-//! 2. **Apply non-linear arcs** on the post-input, pre-output marking:
-//!    - `Reset`: set `M[p] = 0`.
-//!    - `BroadcastTo(dst)`: atomically move `k = M[src]` into `dst` (clamped at `cap(dst)`).
-//! 3. **Produce outputs**: add `Output(w)` clamped to `cap(p)`. Whenever `pre + added > cap(p)`
-//!    — including both `weight == 1` contact on already-marked 1-safe places and `weight >= 2`
-//!    outputs onto empty or marked 1-safe places (`onesafe_heavy_out`) — a
-//!    [`CapacityOverflowEvent`] with the exact `(pre_tokens, added, capacity)` is recorded
-//!    into `CsrStateGraph::capacity_overflows`.
+//! When enabled, [`CompiledEngineNet::fire_enabled_checked`] updates `M -> M'` in two
+//! strictly ordered atomic phases matching UniPN's canonical LPN firing rule:
+//! 1. **Pre-removals**:
+//!    - Subtract `Input(w)` from 1-safe bitwords and multi-token slots.
+//!    - Capture and zero each `BroadcastTo(dst)` source (`k = M[src]`, `M[src] = 0`).
+//!    - Apply `Reset` (`M[p] = 0`).
+//! 2. **Post-productions**:
+//!    - Add `Output(w)` clamped to `cap(p)`. Whenever `pre + added > cap(p)` — including both
+//!      `weight == 1` contact on already-marked 1-safe places and `weight >= 2` outputs onto
+//!      empty or marked 1-safe places (`onesafe_heavy_out`) — record a [`CapacityOverflowEvent`]
+//!      with the exact `(pre_tokens, added, capacity)` into `CsrStateGraph::capacity_overflows`.
+//!    - Deliver each captured `BroadcastTo(dst)` token count `k` into `dst` (clamped at
+//!      `cap(dst)`, recording a [`CapacityOverflowEvent`] if `cur_dst + k > cap(dst)`).
 //!
 //! # Exploration Modes & Soundness Invariants
 //! - **Sequential (`explore_sequential`)**: Supports BFS/DFS, watcher-driven incremental
@@ -400,44 +402,28 @@ impl CompiledEngineNet {
     ) -> CompactMarking {
         let ft = &self.transitions[tid.index()];
         let mut next = m.clone();
-        // 1. Consume inputs.
+        // Phase 1a: Consume inputs.
         for i in 0..self.layout.num_words {
             next.bits[i] &= !ft.clr_words[i];
         }
         for op in &ft.multi_in {
             next.counts[op.slot] -= op.weight;
         }
-        // 2. Apply resets and broadcasts to pre-output tokens.
-        for &p in &ft.resets {
-            next.set_tokens(&self.layout, p, 0);
-        }
+        // Phase 1b: Capture and clear BroadcastTo sources before Reset (matching UniPN's
+        // canonical two-phase firing semantics).
+        let mut broadcast_moves: SmallVec<[(PlaceId, u16, Option<u16>); 2]> = SmallVec::new();
         for b in &ft.broadcasts {
             let moved = next.tokens(&self.layout, b.src);
             if moved > 0 {
                 next.set_tokens(&self.layout, b.src, 0);
-                let cur_dst = next.tokens(&self.layout, b.dst);
-                let raw_sum = cur_dst.saturating_add(moved);
-                let next_val = if let Some(cap) = b.dst_cap {
-                    if raw_sum > cap
-                        && let Some(sink) = overflow_sink.as_deref_mut()
-                    {
-                        sink.push(CapacityOverflowEvent {
-                            state: src_state,
-                            trans: tid,
-                            place: b.dst,
-                            pre_tokens: cur_dst,
-                            added: moved,
-                            capacity: cap,
-                        });
-                    }
-                    raw_sum.min(cap)
-                } else {
-                    raw_sum
-                };
-                next.set_tokens(&self.layout, b.dst, next_val);
+                broadcast_moves.push((b.dst, moved, b.dst_cap));
             }
         }
-        // 3a. Produce 1-safe outputs with weight == 1 (overflows iff pre_tokens == 1).
+        // Phase 1c: Apply resets.
+        for &p in &ft.resets {
+            next.set_tokens(&self.layout, p, 0);
+        }
+        // Phase 2a: Produce 1-safe outputs with weight == 1 (overflows iff pre_tokens == 1).
         for i in 0..self.layout.num_words {
             let overlap = next.bits[i] & ft.set_words[i];
             if overlap != 0
@@ -460,7 +446,7 @@ impl CompiledEngineNet {
             }
             next.bits[i] |= ft.set_words[i];
         }
-        // 3b. Produce 1-safe outputs with total weight >= 2 (always overflows capacity == 1).
+        // Phase 2b: Produce 1-safe outputs with total weight >= 2 (always overflows capacity == 1).
         for &(bit_idx, weight) in &ft.onesafe_heavy_out {
             let wi = bit_idx >> 6;
             let bi = 1u64 << (bit_idx & 63);
@@ -477,7 +463,7 @@ impl CompiledEngineNet {
             }
             next.bits[wi] |= bi;
         }
-        // 3c. Produce multi-token outputs (clamped to place capacity if finite).
+        // Phase 2c: Produce multi-token outputs (clamped to place capacity if finite).
         for op in &ft.multi_out {
             let pre = next.counts[op.slot];
             let sum = pre.saturating_add(op.weight);
@@ -499,6 +485,29 @@ impl CompiledEngineNet {
                 }
                 None => sum,
             };
+        }
+        // Phase 2d: Deliver captured BroadcastTo moves (clamped to dst capacity if finite).
+        for (dst, moved, dst_cap) in broadcast_moves {
+            let cur_dst = next.tokens(&self.layout, dst);
+            let raw_sum = cur_dst.saturating_add(moved);
+            let next_val = if let Some(cap) = dst_cap {
+                if raw_sum > cap
+                    && let Some(sink) = overflow_sink.as_deref_mut()
+                {
+                    sink.push(CapacityOverflowEvent {
+                        state: src_state,
+                        trans: tid,
+                        place: dst,
+                        pre_tokens: cur_dst,
+                        added: moved,
+                        capacity: cap,
+                    });
+                }
+                raw_sum.min(cap)
+            } else {
+                raw_sum
+            };
+            next.set_tokens(&self.layout, dst, next_val);
         }
         next
     }
