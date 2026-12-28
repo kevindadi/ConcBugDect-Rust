@@ -92,6 +92,26 @@ cargo test --test regression -- --nocapture
 - Linux/macOS/Git-Bash: `./detect.sh bench/tokio-async -m all --pn-analysis-dir=tmp/tokio`
 - Windows PowerShell: `.\detect.ps1 bench\tokio-async -m all --pn-analysis-dir tmp\tokio`
 
+### Remote Build & Test Offload (`kevin@192.168.188.1`, Mutagen + SSH)
+- **Division of labor**: Keep editing, `cargo check`, quick `cargo test -p pn-backend`, and fast iteration local. Offload heavy `rustc_private` builds (`cargo build --release --bin pn`), full integration/regression suites (`--lib`, `mir_to_net`, `regression`), `bench/real-bugs/` (39 crates), 47-crate core sweeps, and `bench/pta/` (105 runs) to the remote 64-core / 125 GiB Linux host (`kevin@192.168.188.1`). **Agents decide autonomously** whether to run locally or offload remotely based on expected build/test duration.
+- **Prerequisites**: Native Windows `mutagen` (`scoop install mutagen`, or via Kiri/Docker) and passwordless OpenSSH access to `kevin@192.168.188.1`.
+- **Sync model**: Top-level [`remote-run.ps1`](remote-run.ps1) (local/untracked via `.gitignore`) manages a Mutagen `one-way-replica` session (`concbugdect-remote`, local repo root → `~/ConcBugDect-Rust`, ignoring `.git`, `target/`, and `tmp/`), flushing automatically before each remote execution (pass `-NoSync` to skip flush).
+- **Commands**:
+  ```powershell
+  .\remote-run.ps1 setup
+  .\remote-run.ps1 sync
+  .\remote-run.ps1 status
+  .\remote-run.ps1 test-backend
+  .\remote-run.ps1 test-all
+  .\remote-run.ps1 real-bugs --tier core
+  .\remote-run.ps1 pta --k 0,1,2 --strict-soundness
+  .\remote-run.ps1 exec "cargo test --test mir_to_net -- --nocapture"
+  .\remote-run.ps1 exec "rustc --version" -NoSync
+  .\remote-run.ps1 stop
+  ```
+- **Environment overrides**: `PN_REMOTE_HOST` (default `kevin@192.168.188.1`), `PN_REMOTE_DIR` (default `~/ConcBugDect-Rust`), `PN_MUTAGEN_SESSION` (default `concbugdect-remote`).
+- **Environment note**: The wrapper automatically exports `$HOME/.cargo/bin` and `LD_LIBRARY_PATH="$(rustc --print sysroot)/lib:$LD_LIBRARY_PATH"` on remote. Never pass `/build/` inside `--pn-analysis-dir` or `--out-dir`.
+
 ---
 
 ## 5. Critical Repository Invariants & Pitfalls
