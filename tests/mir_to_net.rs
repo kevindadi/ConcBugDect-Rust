@@ -604,27 +604,29 @@ fn mir_cfg_and_interproc_conformance() {
         false,
     );
     assert!(
-        art_unwind
+        !art_unwind
             .all_terms()
             .iter()
-            .any(|t| matches!(t, CirTerminator::Panic { .. })),
-        "expected CirTerminator::Panic for explicit panic!"
+            .any(|t| matches!(t, CirTerminator::Panic { .. } | CirTerminator::Unwind { .. })),
+        "expected MIR panic/unwind blocks to be filtered out during MIR->CIR lowering"
+    );
+    assert!(
+        art_unwind
+            .cir
+            .funcs
+            .iter()
+            .all(|f| f.blocks.iter().all(|b| !b.is_cleanup)),
+        "expected MIR cleanup blocks to be filtered out during MIR->CIR lowering"
     );
     assert!(
         art_unwind
             .all_terms()
             .iter()
             .any(|t| matches!(t, CirTerminator::DropGlueCall { .. })),
-        "expected CirTerminator::DropGlueCall for CustomHolder::drop"
+        "expected normal-path CirTerminator::DropGlueCall for CustomHolder::drop"
     );
-    assert!(
-        art_unwind
-            .net_raw
-            .transitions
-            .iter()
-            .any(|t| matches!(t.action, SemanticAction::UnwindPanic { .. })),
-        "expected UnwindPanic transition in net_raw"
-    );
+    // CustomHolder::drop runs on the normal scope-exit path while `_g` is still held,
+    // so the self-deadlock on the normal path is still detected cleanly without unwind modeling.
     assert_differential_invariants(
         "mir_panic_drop_glue",
         &art_unwind,

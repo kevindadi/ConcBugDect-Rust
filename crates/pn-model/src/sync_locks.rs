@@ -9,9 +9,6 @@
 //!   on `WriterWaiting`.
 //! - **Two-step acquisition**: `AcquireTry -> ContendWait -> AcquireEnter` distinguishes lock
 //!   contention from lock ownership for deadlock (`PN001`/`PN002`) and starvation (`PN003`).
-//! - **Unwind modeling**: When `LowerOptions::model_unwind_cleanup` (`--unwind`) is enabled,
-//!   `LockAcquire::unwind` wires an `UnwindPanic` edge from `bb_last` to the cleanup block
-//!   before acquiring the pool or incrementing `WriterWaiting`.
 
 use pn_ir::{
     AliasKey, CirProgram, CirTerminator, DiagnosticDb, LockKind, NetArcKind, NetBuilder, PlaceId,
@@ -318,18 +315,7 @@ impl PrimitiveModel for SyncLockModel {
                     }
                     ctx.connect_to_target(enter_t, *target);
                 }
-                if ctx.opts.model_unwind_cleanup
-                    && let Some(udst) = unwind.and_then(|ub| ctx.bb_start_of(ub))
-                {
-                    let ut = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_lock_unwind"),
-                        Some(ctx.unit),
-                        SemanticAction::UnwindPanic { unit: ctx.unit },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, ut, 1);
-                    ctx.net.add_output(ut, udst, 1);
-                }
+                let _ = unwind;
                 true
             }
             CirTerminator::LockRelease {

@@ -724,7 +724,7 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                     if let Some(fid) = *init_func
                         && let Some(&(c_start, c_end, _)) = ctx.res.func_places.get(&fid)
                     {
-                        let (enter_t, wait_p, finish_t) = ctx.add_wait_ret_subnet(
+                        let (enter_t, _wait_p, finish_t) = ctx.add_wait_ret_subnet(
                             &format!("{fn_name}_bb{bb}_once_init{suffix}"),
                             bb_last,
                             SemanticAction::OnceRun {
@@ -741,30 +741,6 @@ impl PrimitiveModel for CondvarBarrierOnceModel {
                         ctx.net.add_input(c_end, finish_t, 1);
                         ctx.net.add_output(finish_t, done_p, 1);
                         ctx.connect_to_target(finish_t, *target);
-                        if let Some(&c_unwind_end) = ctx.res.func_unwind_ends.get(&fid)
-                            && let Some(udst) = ctx
-                                .res
-                                .func_unwind_ends
-                                .get(&ctx.func.id)
-                                .copied()
-                                .or(ctx.res.unwind_sink)
-                        {
-                            let ut = ctx.net.add_transition(
-                                format!("{fn_name}_bb{bb}_once_init{suffix}_unwind"),
-                                Some(ctx.unit),
-                                SemanticAction::UnwindPanic { unit: ctx.unit },
-                                *anchor,
-                            );
-                            // Restore `idle_p` on initializer unwind so subsequent callers do not
-                            // deadlock waiting forever on `done_p` while `idle_p == 0`. This matches
-                            // `OnceLock::get_or_init` / `Once::call_once_force` retry semantics
-                            // (note: `std::sync::Once::call_once` poisons instead of retrying, which
-                            // also never deadlocks; CIR currently merges both under `OnceCell`).
-                            ctx.net.add_input(wait_p, ut, 1);
-                            ctx.net.add_input(c_unwind_end, ut, 1);
-                            ctx.net.add_output(ut, idle_p, 1);
-                            ctx.net.add_output(ut, udst, 1);
-                        }
                     } else {
                         let init_t = ctx.net.add_transition(
                             format!("{fn_name}_bb{bb}_once_init{suffix}"),

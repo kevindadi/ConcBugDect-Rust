@@ -21,7 +21,7 @@
 //! - **C2 (Invisibility)**: Every transition in a proper subset `ample(s) != enabled(s)` MUST
 //!   be invisible: neither `SemanticAction::is_observable()`, nor in `extra_visible`, nor
 //!   mutating (`Input`/`Output`/`Reset`/`BroadcastTo`) any observable place role
-//!   (`FuncEnd`, `UnwindSink`, `ContendWait`, `ParkWait`, or `PlaceRoleKind::is_resource()`),
+//!   (`FuncEnd`, `ContendWait`, `ParkWait`, or `PlaceRoleKind::is_resource()`),
 //!   nor mutating another unit's `Control`/`FuncStart`, nor altering its own unit's active
 //!   control-token presence. `FuncEnd` is excluded from `place_sole_unit` so entering a
 //!   terminal state is never treated as a private invisible step (preserving `PN009`
@@ -76,7 +76,6 @@ fn is_observable_place_role(role: PlaceRoleKind) -> bool {
         || matches!(
             role,
             PlaceRoleKind::FuncEnd(_)
-                | PlaceRoleKind::UnwindSink
                 | PlaceRoleKind::ContendWait { .. }
                 | PlaceRoleKind::ParkWait { .. }
         )
@@ -815,7 +814,6 @@ mod tests {
         let p_res = b.add_place("res".into(), PlaceRoleKind::ResourcePool(r0), 0, Some(1), SourceAnchorId::NONE);
         let p_wait = b.add_place("wait".into(), PlaceRoleKind::ContendWait { unit: u_bg, res: r0 }, 0, Some(1), SourceAnchorId::NONE);
         let p_park = b.add_place("park".into(), PlaceRoleKind::ParkWait { unit: u_bg, res: r0 }, 0, Some(1), SourceAnchorId::NONE);
-        let p_unwind = b.add_place("unwind".into(), PlaceRoleKind::UnwindSink, 0, Some(1), SourceAnchorId::NONE);
 
         // All transitions use `NoopControl` intentionally to test place-role-based C2 visibility.
         let tm0 = b.add_transition("tm0".into(), Some(u_main), SemanticAction::NoopControl, SourceAnchorId::NONE);
@@ -848,10 +846,6 @@ mod tests {
         b.add_input(p_dead, t_park, 1);
         b.add_output(t_park, p_park, 1);
 
-        let t_unwind = b.add_transition("t_unwind".into(), Some(u_bg), SemanticAction::NoopControl, SourceAnchorId::NONE);
-        b.add_input(p_dead, t_unwind, 1);
-        b.add_output(t_unwind, p_unwind, 1);
-
         let net = b.build();
         let por = StaticPor::build(&net, &[]);
         assert!(!por.is_visible(tm0));
@@ -861,7 +855,6 @@ mod tests {
         assert!(por.is_visible(t_res), "mutating ResourcePool must be visible under C2");
         assert!(por.is_visible(t_wait), "mutating ContendWait must be visible under C2");
         assert!(por.is_visible(t_park), "mutating ParkWait must be visible under C2");
-        assert!(por.is_visible(t_unwind), "mutating UnwindSink must be visible under C2");
 
         // Under Branching POR, both `(m_end == 1, w_end == 0)` (PN009 OrphanedTask!)
         // and `(m_end == 0, w_end == 1)` MUST remain reachable, while private steps still reduce.

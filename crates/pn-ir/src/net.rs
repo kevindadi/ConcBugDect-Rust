@@ -64,7 +64,6 @@ pub enum UncommittedEffectKind {
 pub enum PlaceRoleKind {
     FuncStart(ExecUnitId),
     FuncEnd(ExecUnitId),
-    UnwindSink,
     Control(ExecUnitId),
     /// Task/thread waiting to acquire a lock or semaphore permit (used for starvation/deadlock).
     ContendWait {
@@ -133,7 +132,7 @@ impl PlaceRoleKind {
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::FuncEnd(_) | Self::UnwindSink)
+        matches!(self, Self::FuncEnd(_))
     }
 
     pub fn resource_id(self) -> Option<ResourceId> {
@@ -223,7 +222,6 @@ pub enum SemanticAction {
     AtomicRmw { unit: ExecUnitId, res: ResourceId, ord: AtomicOrd },
     BlockingSyscall { unit: ExecUnitId, api_name: Spur },
     SharedMem(Vec<SharedAccessEvent>),
-    UnwindPanic { unit: ExecUnitId },
 }
 
 impl SemanticAction {
@@ -258,8 +256,7 @@ impl SemanticAction {
             | Self::AtomicLoad { unit, .. }
             | Self::AtomicStore { unit, .. }
             | Self::AtomicRmw { unit, .. }
-            | Self::BlockingSyscall { unit, .. }
-            | Self::UnwindPanic { unit } => Some(*unit),
+            | Self::BlockingSyscall { unit, .. } => Some(*unit),
         }
     }
 
@@ -315,7 +312,6 @@ impl SemanticAction {
             Self::AtomicRmw { .. } => "atomic_rmw",
             Self::BlockingSyscall { .. } => "blocking_syscall",
             Self::SharedMem(_) => "shared_mem",
-            Self::UnwindPanic { .. } => "panic_unwind",
         }
     }
 }
@@ -375,7 +371,6 @@ pub struct CompiledNet {
     arcs_by_place: Vec<Vec<usize>>,
     pub entry_start: Option<PlaceId>,
     pub entry_end: Option<PlaceId>,
-    pub unwind_sink: Option<PlaceId>,
 }
 
 impl CompiledNet {
@@ -385,7 +380,6 @@ impl CompiledNet {
         arcs: Vec<NetArc>,
         entry_start: Option<PlaceId>,
         entry_end: Option<PlaceId>,
-        unwind_sink: Option<PlaceId>,
     ) -> Self {
         let mut arcs_by_trans = vec![Vec::new(); transitions.len()];
         let mut arcs_by_place = vec![Vec::new(); places.len()];
@@ -405,7 +399,6 @@ impl CompiledNet {
             arcs_by_place,
             entry_start,
             entry_end,
-            unwind_sink,
         }
     }
 
@@ -463,7 +456,7 @@ impl CompiledNet {
         false
     }
 
-    /// True when every non-resource token sits only on terminal (`FuncEnd`/`UnwindSink`) places.
+    /// True when every non-resource token sits only on terminal (`FuncEnd`) places.
     pub fn all_units_finished(&self, tokens: &[u16]) -> bool {
         let mut saw_control = false;
         for (idx, &count) in tokens.iter().enumerate() {
@@ -577,7 +570,6 @@ pub struct NetBuilder {
     arcs: Vec<NetArc>,
     pub entry_start: Option<PlaceId>,
     pub entry_end: Option<PlaceId>,
-    pub unwind_sink: Option<PlaceId>,
 }
 
 impl NetBuilder {
@@ -689,7 +681,6 @@ impl NetBuilder {
             self.arcs,
             self.entry_start,
             self.entry_end,
-            self.unwind_sink,
         )
     }
 }

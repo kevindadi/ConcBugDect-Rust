@@ -297,7 +297,7 @@ fn cir_term_referenced_funcs(term: &CirTerminator) -> Vec<u32> {
 ///
 /// Checks:
 /// - `NET001`: Dense canonical `PlaceId(idx)` and `TransId(idx)` indices.
-/// - `NET002`: `entry_start`, `entry_end`, and `unwind_sink` (when `Some`) are valid place IDs.
+/// - `NET002`: `entry_start` and `entry_end` (when `Some`) are valid place IDs.
 /// - `NET003`: Every `NetArc` references valid place/transition (and `BroadcastTo` target) with strictly positive weights.
 /// - `NET004`: Every capped place has `cap > 0` and `initial <= cap`.
 /// - `NET005`: Every `Input(w)` / `Read(w)` arc on a capped place satisfies `w <= cap`.
@@ -454,7 +454,6 @@ pub fn validate_net(net: &CompiledNet, db: Option<&DiagnosticDb>) -> Vec<Validat
     for (label, opt_p) in [
         ("entry_start", net.entry_start),
         ("entry_end", net.entry_end),
-        ("unwind_sink", net.unwind_sink),
     ] {
         if let Some(p) = opt_p
             && p.index() >= n_places

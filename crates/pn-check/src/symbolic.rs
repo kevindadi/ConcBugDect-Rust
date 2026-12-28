@@ -454,15 +454,6 @@ pub fn analyze_deadlock_structurally(
                 reason: format!("place '{}' has zero capacity", p.name),
             };
         }
-        if matches!(p.role, PlaceRoleKind::UnwindSink)
-            && net
-                .arcs_of_place(p.id)
-                .any(|a| matches!(a.kind, NetArcKind::Output(_)))
-        {
-            return SymbolicDeadlockVerdict::Inconclusive {
-                reason: "net contains unwind sink".to_string(),
-            };
-        }
     }
 
     for arc in &net.arcs {

@@ -14,9 +14,7 @@
 //!   reach `Return` (dead `unreachable` arms are pruned via backward reachability, while
 //!   `cycle_cut` terminals and effectful dead branches are rejected).
 //!
-//! Functions that can unwind (`Panic` or unwinding callees), contain cleanup `DropGlueCall`/
-//! `LockAcquire` pads, or (when `model_unwind_cleanup` / `--unwind` is enabled) contain any
-//! cleanup blocks or `unwind: Some(_)` edges are never summarized.
+//! Cleanup, unwind, and panic paths are filtered out during lowering and are not modeled.
 
 use std::collections::VecDeque;
 
@@ -113,21 +111,9 @@ pub struct FuncSummaryTable;
 impl FuncSummaryTable {
     /// Bottom-up fixed-point classification of eligible non-coroutine helper functions into
     /// `Pure`, `OpaqueWrapper`, `InlineLeaf`, or `InlineGraph` summaries so concurrent call sites
-    /// do not share a bottleneck `FuncStart(1)` (assumes `model_unwind_cleanup = false`).
+    /// do not share a bottleneck `FuncStart(1)`.
     pub fn compute(prog: &CirProgram, db: &DiagnosticDb) -> FxHashMap<u32, FuncSummary> {
-        Self::compute_with_unwind(prog, db, false)
-    }
-
-    /// Bottom-up fixed-point helper classification honoring `model_unwind_cleanup` (`--unwind`).
-    ///
-    /// When `model_unwind_cleanup` is `true`, any function with cleanup blocks or `unwind: Some(_)`
-    /// edges is excluded from summarization so its unwind/cleanup CFG is modeled explicitly.
-    pub fn compute_with_unwind(
-        prog: &CirProgram,
-        db: &DiagnosticDb,
-        model_unwind_cleanup: bool,
-    ) -> FxHashMap<u32, FuncSummary> {
-        let non_summarizable = collect_non_summarizable(prog, model_unwind_cleanup);
+        let non_summarizable = collect_non_summarizable(prog);
         let known_funcs: FxHashSet<u32> = prog.funcs.iter().map(|f| f.id).collect();
 
         let mut summaries: FxHashMap<u32, FuncSummary> = FxHashMap::default();
@@ -220,7 +206,7 @@ fn is_safe_opaque_callee(name: &str) -> bool {
         || name.starts_with("std::ops::DerefMut")
 }
 
-fn collect_non_summarizable(prog: &CirProgram, model_unwind_cleanup: bool) -> FxHashSet<u32> {
+fn collect_non_summarizable(prog: &CirProgram) -> FxHashSet<u32> {
     let mut non_sum: FxHashSet<u32> = FxHashSet::default();
     if let Some(entry) = prog.entry_func {
         non_sum.insert(entry);
@@ -228,7 +214,6 @@ fn collect_non_summarizable(prog: &CirProgram, model_unwind_cleanup: bool) -> Fx
 
     let mut select_roots: FxHashSet<u32> = FxHashSet::default();
     let mut call_edges: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut can_unwind: FxHashSet<u32> = FxHashSet::default();
 
     for func in &prog.funcs {
         if func.is_coroutine
@@ -239,65 +224,10 @@ fn collect_non_summarizable(prog: &CirProgram, model_unwind_cleanup: bool) -> Fx
             non_sum.insert(func.id);
         }
 
-        let cleanup_bb_ids: FxHashSet<u32> = func
-            .blocks
-            .iter()
-            .filter(|b| b.is_cleanup)
-            .map(|b| b.id)
-            .collect();
-
         let mut callees = Vec::new();
         for blk in &func.blocks {
             if blk.is_cleanup {
-                // Under `--unwind` (`model_unwind_cleanup`), keep any function with cleanup blocks
-                // unsummarized. Even without `--unwind`, cleanup blocks with `DropGlueCall` or
-                // `LockAcquire` must remain unsummarized (note that unreachable compiler-generated
-                // `LockRelease` pads on non-unwinding helpers stay summarizable when `--unwind`
-                // is off; reachable cleanup `LockRelease` pads are excluded via `can_unwind` below).
-                if model_unwind_cleanup
-                    || matches!(
-                        blk.term,
-                        CirTerminator::DropGlueCall { .. } | CirTerminator::LockAcquire { .. }
-                    )
-                {
-                    non_sum.insert(func.id);
-                }
-            }
-
-            if model_unwind_cleanup {
-                let has_unwind_edge = matches!(
-                    blk.term,
-                    CirTerminator::Panic { unwind: Some(_), .. }
-                        | CirTerminator::LockAcquire { unwind: Some(_), .. }
-                        | CirTerminator::Call { unwind: Some(_), .. }
-                        | CirTerminator::DropGlueCall { unwind: Some(_), .. }
-                        | CirTerminator::Unwind { .. }
-                );
-                if has_unwind_edge {
-                    non_sum.insert(func.id);
-                }
-            } else if !blk.is_cleanup && !cleanup_bb_ids.is_empty() {
-                // If a non-cleanup block directly branches into a cleanup block along a normal
-                // CFG edge, keep the function unsummarized so the cleanup path is never dropped.
-                let jumps_to_cleanup = match &blk.term {
-                    CirTerminator::Goto { target } => cleanup_bb_ids.contains(target),
-                    CirTerminator::Switch { targets, .. } => {
-                        targets.iter().any(|t| cleanup_bb_ids.contains(t))
-                    }
-                    CirTerminator::Unwind { .. } => true,
-                    CirTerminator::LockAcquire { target, .. }
-                    | CirTerminator::LockRelease { target, .. }
-                    | CirTerminator::AtomicAccess { target, .. }
-                    | CirTerminator::Call { target, .. }
-                    | CirTerminator::Drop { target, .. }
-                    | CirTerminator::Fallthrough { target, .. } => {
-                        target.is_some_and(|t| cleanup_bb_ids.contains(&t))
-                    }
-                    _ => false,
-                };
-                if jumps_to_cleanup {
-                    non_sum.insert(func.id);
-                }
+                continue;
             }
 
             match &blk.term {
@@ -364,10 +294,6 @@ fn collect_non_summarizable(prog: &CirProgram, model_unwind_cleanup: bool) -> Fx
                         }
                     }
                 }
-                CirTerminator::Panic { .. } => {
-                    non_sum.insert(func.id);
-                    can_unwind.insert(func.id);
-                }
                 CirTerminator::Call { callee_funcs, .. } => {
                     if callee_funcs.len() > 1 {
                         for &c in callee_funcs {
@@ -381,25 +307,6 @@ fn collect_non_summarizable(prog: &CirProgram, model_unwind_cleanup: bool) -> Fx
         }
         if !callees.is_empty() {
             call_edges.insert(func.id, callees);
-        }
-    }
-
-    // Transitively propagate unwind capability upward so callers of unwinding callees
-    // (including any cleanup `LockRelease` pads reached on unwind) are never summarized.
-    loop {
-        let mut changed = false;
-        for (&caller, cs) in &call_edges {
-            if can_unwind.contains(&caller) {
-                continue;
-            }
-            if cs.iter().any(|c| can_unwind.contains(c)) {
-                can_unwind.insert(caller);
-                non_sum.insert(caller);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
 

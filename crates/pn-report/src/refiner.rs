@@ -471,7 +471,6 @@ fn describe_action(db: &DiagnosticDb, action: &SemanticAction) -> String {
                 .collect();
             names.join(", ")
         }
-        SemanticAction::UnwindPanic { .. } => "panic unwind".to_string(),
     }
 }
 

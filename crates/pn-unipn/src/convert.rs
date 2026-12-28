@@ -142,9 +142,7 @@ pub struct ConvertedUnipn {
 fn map_place_role(role: PlaceRoleKind) -> PlaceRoleTag {
     match role {
         PlaceRoleKind::FuncStart(_) => PlaceRoleTag::Control(ControlSub::FunctionStart),
-        PlaceRoleKind::FuncEnd(_) | PlaceRoleKind::UnwindSink => {
-            PlaceRoleTag::Control(ControlSub::FunctionEnd)
-        }
+        PlaceRoleKind::FuncEnd(_) => PlaceRoleTag::Control(ControlSub::FunctionEnd),
         PlaceRoleKind::Control(_)
         | PlaceRoleKind::ContendWait { .. }
         | PlaceRoleKind::ParkWait { .. } => PlaceRoleTag::Control(ControlSub::BasicBlock),
@@ -157,7 +155,6 @@ fn place_role_variant_name(role: PlaceRoleKind) -> &'static str {
     match role {
         PlaceRoleKind::FuncStart(_) => "FuncStart",
         PlaceRoleKind::FuncEnd(_) => "FuncEnd",
-        PlaceRoleKind::UnwindSink => "UnwindSink",
         PlaceRoleKind::Control(_) => "Control",
         PlaceRoleKind::ContendWait { .. } => "ContendWait",
         PlaceRoleKind::ParkWait { .. } => "ParkWait",
@@ -302,9 +299,6 @@ fn build_place_metadata(
     }
     if net.entry_end == Some(p.id) {
         meta.insert("pn.entry_end".into(), "true".into());
-    }
-    if net.unwind_sink == Some(p.id) {
-        meta.insert("pn.unwind_sink".into(), "true".into());
     }
     if p.anchor.is_valid() {
         meta.insert("pn.anchor_id".into(), p.anchor.0.to_string());

@@ -34,9 +34,9 @@
 //! - Sequentially consistent (SC) interleavings only (no hardware weak-memory store buffers).
 //! - Non-predicate `SwitchInt` branches and loop counts are abstracted non-deterministically;
 //!   pure arithmetic loops are cut under default `CycleRetentionPolicy::ResourceTouching`.
-//! - Cleanup/unwind blocks are included automatically for explicit `Panic`, unwinding callees,
-//!   and cleanup blocks containing `DropGlueCall`/`LockAcquire`/`LockRelease`; remaining omitted
-//!   cleanup edges emit `ApproximationWarning::CleanupPathSimplified`.
+//! - MIR `unwind`, `panic`, and `cleanup` blocks are filtered out strictly during MIR -> CIR
+//!   lowering (preserving original MIR `bb_id`s on surviving blocks so PTA and CIR share the
+//!   exact same unmodified MIR without pre-optimization).
 //! - Structural well-formedness is verified by `pn_ir::validate_cir` (`CIR001`–`CIR006`) and
 //!   white-box MIR conformance tests in `tests/mir_to_net.rs`.
 
@@ -1544,6 +1544,23 @@ fn extract_single_func<'tcx>(
         let bb_span = bb.terminator.source_info.span;
         let bb_anchor = intern_span(tcx, db, def_id, bb_span, None);
 
+        // Do not model MIR cleanup/unwind blocks: keep a dense placeholder during
+        // intra-procedural passes so `bb_id` indexing stays aligned with unmodified
+        // PTA MIR, then prune all cleanup/unwind/panic blocks cleanly before CFG cycles.
+        if bb.is_cleanup {
+            blocks.push(CirBlock {
+                id: bb_id,
+                is_cleanup: true,
+                ops: Vec::new(),
+                term: CirTerminator::Unwind {
+                    cleanup_target: None,
+                    anchor: bb_anchor,
+                },
+                anchor: bb_anchor,
+            });
+            continue;
+        }
+
         let mut ops = Vec::new();
         for stmt in &bb.statements {
             if let StatementKind::Assign(assign) = &stmt.kind {
@@ -1780,6 +1797,8 @@ fn extract_single_func<'tcx>(
     );
 
     materialize_assign_lock_acquires(&mut blocks, pending_assign_acquires, &pred_front_inserts);
+
+    prune_unwind_panic_and_cleanup_blocks(&mut blocks);
 
     apply_cfg_cycle_policy(&mut blocks, cycle_policy);
 
@@ -2277,16 +2296,7 @@ fn populate_bool_predicates<'tcx>(
         }
     }
 
-    let include_cleanup_bool_preds = blocks.iter().any(|b| {
-        matches!(b.term, CirTerminator::Panic { unwind: Some(_), .. })
-            || (b.is_cleanup
-                && matches!(
-                    b.term,
-                    CirTerminator::DropGlueCall { .. }
-                        | CirTerminator::LockAcquire { .. }
-                        | CirTerminator::LockRelease { .. }
-                ))
-    });
+    let include_cleanup_bool_preds = false;
 
     let mut switch_counts: FxHashMap<Local, usize> = FxHashMap::default();
     let mut lazy_switch_counts: FxHashMap<(Local, Option<u32>), (usize, u8)> = FxHashMap::default();
@@ -3020,6 +3030,191 @@ fn collect_predicate_decls<'tcx>(
         .collect()
 }
 
+/// Filters out MIR `cleanup`, `unwind`, and `panic` basic blocks (along with
+/// pure non-concurrent predecessor blocks whose only paths lead into them)
+/// strictly during MIR-to-CIR lowering, without mutating the underlying MIR
+/// shared with PTA.
+///
+/// Surviving blocks retain their original MIR `CirBlock::id` so PTA `site_bb`
+/// keys stay 100% aligned, and every CFG edge targeting a pruned block is
+/// stripped cleanly (in lockstep with `Switch::predicate_guard`).
+fn prune_unwind_panic_and_cleanup_blocks(blocks: &mut Vec<CirBlock>) {
+    let mut pruned: FxHashSet<u32> = FxHashSet::default();
+    for b in blocks.iter() {
+        if b.is_cleanup || matches!(b.term, CirTerminator::Unwind { .. } | CirTerminator::Panic { .. }) {
+            pruned.insert(b.id);
+        }
+    }
+    if pruned.is_empty() {
+        return;
+    }
+
+    // Backward fixed point: any non-entry block that does not touch concurrency
+    // resources and whose non-empty CFG successors all lie in `pruned` (e.g.,
+    // panic argument formatting blocks leading directly into `core::panicking::panic`)
+    // is also error-only and pruned cleanly.
+    loop {
+        let mut changed = false;
+        for b in blocks.iter() {
+            if b.id == 0 || pruned.contains(&b.id) || cir_block_touches_resources(b) {
+                continue;
+            }
+            let targets = cir_term_cfg_targets(&b.term);
+            if !targets.is_empty() && targets.iter().all(|t| pruned.contains(t)) {
+                pruned.insert(b.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Never prune entry block `bb0` (`CIR003`): if `bb0` itself is error-only,
+    // convert it into a clean no-op return.
+    if pruned.remove(&0)
+        && let Some(entry) = blocks.iter_mut().find(|b| b.id == 0)
+    {
+        entry.is_cleanup = false;
+        entry.ops.clear();
+        entry.term = CirTerminator::Return {
+            is_poll_pending: false,
+            suspend_resume_bb: None,
+            anchor: entry.anchor,
+        };
+    }
+
+    blocks.retain(|b| !pruned.contains(&b.id));
+
+    let ret_bb_id = blocks
+        .iter()
+        .map(|b| b.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut needs_ret_bb = false;
+
+    let strip_opt = |opt: &mut Option<u32>| {
+        if opt.is_some_and(|t| pruned.contains(&t)) {
+            *opt = None;
+        }
+    };
+    let mut redirect_to_ret = |opt: &mut Option<u32>| {
+        if opt.is_some_and(|t| pruned.contains(&t)) {
+            *opt = Some(ret_bb_id);
+            needs_ret_bb = true;
+        }
+    };
+
+    for b in blocks.iter_mut() {
+        let anchor = b.anchor;
+        match &mut b.term {
+            CirTerminator::Goto { target } => {
+                if pruned.contains(target) {
+                    b.term = CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor,
+                    };
+                }
+            }
+            CirTerminator::Switch {
+                targets,
+                predicate_guard,
+                ..
+            } => {
+                if targets.iter().any(|t| pruned.contains(t)) {
+                    if let Some((_, guards)) = predicate_guard {
+                        let mut new_targets = Vec::with_capacity(targets.len());
+                        let mut new_guards = Vec::with_capacity(guards.len());
+                        for (idx, &t) in targets.iter().enumerate() {
+                            if !pruned.contains(&t) {
+                                new_targets.push(t);
+                                if let Some(g) = guards.get(idx).copied() {
+                                    new_guards.push(g);
+                                }
+                            }
+                        }
+                        *targets = new_targets;
+                        *guards = new_guards;
+                    } else {
+                        targets.retain(|t| !pruned.contains(t));
+                    }
+                }
+                if targets.is_empty() {
+                    b.term = CirTerminator::Return {
+                        is_poll_pending: false,
+                        suspend_resume_bb: None,
+                        anchor,
+                    };
+                }
+            }
+            CirTerminator::Return {
+                suspend_resume_bb, ..
+            } => strip_opt(suspend_resume_bb),
+            CirTerminator::LockAcquire { target, unwind, .. }
+            | CirTerminator::Call { target, unwind, .. }
+            | CirTerminator::DropGlueCall { target, unwind, .. } => {
+                redirect_to_ret(target);
+                *unwind = None;
+            }
+            CirTerminator::ChannelRecv {
+                target, eof_target, ..
+            } => {
+                redirect_to_ret(target);
+                strip_opt(eof_target);
+            }
+            CirTerminator::LockRelease { target, .. }
+            | CirTerminator::SemaphoreAcquire { target, .. }
+            | CirTerminator::SemaphoreRelease { target, .. }
+            | CirTerminator::CondvarWait { target, .. }
+            | CirTerminator::CondvarNotify { target, .. }
+            | CirTerminator::TokioNotifyWait { target, .. }
+            | CirTerminator::TokioNotifySignal { target, .. }
+            | CirTerminator::ChannelSend { target, .. }
+            | CirTerminator::ChannelClose { target, .. }
+            | CirTerminator::ChannelClone { target, .. }
+            | CirTerminator::BarrierWait { target, .. }
+            | CirTerminator::OnceCall { target, .. }
+            | CirTerminator::AtomicAccess { target, .. }
+            | CirTerminator::Spawn { target, .. }
+            | CirTerminator::Join { target, .. }
+            | CirTerminator::RayonJoin { target, .. }
+            | CirTerminator::AsyncCombinator { target, .. }
+            | CirTerminator::AsyncTimerWait { target, .. }
+            | CirTerminator::AsyncTimeout { target, .. }
+            | CirTerminator::CancelUnsafeOp { target, .. }
+            | CirTerminator::BlockingSyscall { target, .. }
+            | CirTerminator::Drop { target, .. }
+            | CirTerminator::Fallthrough { target, .. } => {
+                redirect_to_ret(target);
+            }
+            CirTerminator::Unwind { .. } | CirTerminator::Panic { .. } => {
+                b.term = CirTerminator::Return {
+                    is_poll_pending: false,
+                    suspend_resume_bb: None,
+                    anchor,
+                };
+            }
+            CirTerminator::CoroutineDrop { .. } | CirTerminator::Terminal { .. } => {}
+        }
+    }
+
+    if needs_ret_bb {
+        blocks.push(CirBlock {
+            id: ret_bb_id,
+            is_cleanup: false,
+            ops: Vec::new(),
+            term: CirTerminator::Return {
+                is_poll_pending: false,
+                suspend_resume_bb: None,
+                anchor: SourceAnchorId::NONE,
+            },
+            anchor: SourceAnchorId::NONE,
+        });
+    }
+}
+
 fn cir_term_cfg_targets(term: &CirTerminator) -> Vec<u32> {
     match term {
         CirTerminator::Goto { target } => vec![*target],
@@ -3395,12 +3590,9 @@ fn lower_mir_terminator<'tcx>(
                 }
             }
         }
-        TerminatorKind::Assert { target, unwind, .. } => CirTerminator::Fallthrough {
+        TerminatorKind::Assert { target, .. } => CirTerminator::Fallthrough {
             target: Some(target.as_u32()),
-            label: match unwind {
-                rustc_middle::mir::UnwindAction::Cleanup(_) => "assert_unwind".to_string(),
-                _ => "assert".to_string(),
-            },
+            label: "assert".to_string(),
         },
         TerminatorKind::FalseEdge { real_target, .. } => CirTerminator::Fallthrough {
             target: Some(real_target.as_u32()),
@@ -3450,13 +3642,9 @@ fn lower_mir_terminator<'tcx>(
         TerminatorKind::Drop {
             place,
             target,
-            unwind,
             ..
         } => {
-            let unwind_bb = match unwind {
-                rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
-                _ => None,
-            };
+            let unwind_bb: Option<u32> = None;
             let field = canonical_place_field(coro_layout, body, place);
             let drop_ty = match coro_layout.and_then(|cl| cl.resolve_place(body, place)) {
                 Some(CoroutinePlaceSlot::SavedLocal { ty, .. }) => ty,
@@ -3592,14 +3780,10 @@ fn lower_mir_terminator<'tcx>(
             args,
             destination,
             target,
-            unwind,
             ..
         } => {
             let target_bb = target.map(|b| b.as_u32());
-            let unwind_bb = match unwind {
-                rustc_middle::mir::UnwindAction::Cleanup(b) => Some(b.as_u32()),
-                _ => None,
-            };
+            let unwind_bb: Option<u32> = None;
             let call_typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
             let callee_ty = crate::util::safe_instantiate_mir_ty(tcx, *instance, call_typing_env, func.ty(body, tcx));
             let (callee_def_id, resolved_callee_def_id, callee_substs) = match callee_ty.kind() {

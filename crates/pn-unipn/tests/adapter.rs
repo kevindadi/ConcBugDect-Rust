@@ -203,7 +203,7 @@ fn lpn_deadlock_parity_and_witness_resolution_match_pn_engine() {
 }
 
 #[test]
-fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
+fn extended_arcs_clamp_func_end_and_explicit_control_sink_align() {
     let mut db = DiagnosticDb::new();
     let f = db.intern("async_demo");
     let u0 = db.add_exec_unit(ExecUnitKind::AsyncTask, "task0".into(), f, SourceAnchorId::NONE);
@@ -215,7 +215,7 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     let p_woke = b.add_place("woke".into(), PlaceRoleKind::ResourcePool(res_n), 0, Some(1), SourceAnchorId::NONE);
     let p_flag = b.add_place("flag".into(), PlaceRoleKind::ResourcePool(res_n), 1, Some(1), SourceAnchorId::NONE);
     let p_inh = b.add_place("inhibit".into(), PlaceRoleKind::ResourcePool(res_n), 0, Some(1), SourceAnchorId::NONE);
-    let p_unwind = b.add_place("unwind_sink".into(), PlaceRoleKind::UnwindSink, 0, Some(1), SourceAnchorId::NONE);
+    let p_end = b.add_place("task0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
 
     let t_bcast = b.add_transition(
         "notify_waiters".into(),
@@ -232,9 +232,9 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     b.add_arc(p_inh, t_bcast, NetArcKind::Inhibitor(1));
     b.add_arc(p_flag, t_bcast, NetArcKind::Reset);
     b.add_arc(p_waiters, t_bcast, NetArcKind::BroadcastTo(p_woke));
-    b.add_output(t_bcast, p_unwind, 1);
+    b.add_output(t_bcast, p_end, 1);
     b.entry_start = Some(p_start);
-    b.unwind_sink = Some(p_unwind);
+    b.entry_end = Some(p_end);
 
     let net = b.build();
     let converted = compiled_net_to_unipn(&net, Some(&db), &UnipnExportOptions::lpn())
@@ -243,16 +243,16 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     assert!(converted.model.profiles.contains(ProfileFlag::ExtendedArcs));
     assert!(converted.model.degradations.is_exact());
     assert_eq!(
-        converted.model.net.places[p_unwind.index()]
+        converted.model.net.places[p_end.index()]
             .kind
             .metadata
             .get("pn.role")
             .map(String::as_str),
-        Some("UnwindSink")
+        Some("FuncEnd")
     );
 
     // Broadcast moves 2 tokens into p_woke (capacity 1, Clamp) -> saturates to 1 without blocking,
-    // and UnwindSink is terminal so no deadlock is reported.
+    // and FuncEnd is terminal so no deadlock is reported.
     let pn_graph = explore(&net, &ExploreConfig::default(), &[]);
     let (res, _) = verify_with_builtin_lpn(
         &net,

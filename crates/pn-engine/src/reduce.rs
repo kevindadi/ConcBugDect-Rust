@@ -749,7 +749,6 @@ impl PropertyPreservingReducer {
 
         let entry_start = net.entry_start.and_then(|p| p_map.get(&p).copied());
         let entry_end = net.entry_end.and_then(|p| p_map.get(&p).copied());
-        let unwind_sink = net.unwind_sink.and_then(|p| p_map.get(&p).copied());
 
         (
             CompiledNet::from_parts(
@@ -758,7 +757,6 @@ impl PropertyPreservingReducer {
                 new_arcs,
                 entry_start,
                 entry_end,
-                unwind_sink,
             ),
             new_vis,
         )
