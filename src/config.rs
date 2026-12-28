@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn root_pn_toml_and_default_api_patterns_match_primitives() {
         use crate::frontend::api_regex::{ChannelCtorKind, ChannelEndpointFamily, KeyApiRegex};
-        use pn_ir::{ChannelEndpoint, FutureAcquireKind};
+        use pn_backend::ir::{ChannelEndpoint, FutureAcquireKind};
 
         let toml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pn.toml");
         let cfg = PnConfig::load_from_file(&toml_path).expect("root pn.toml should parse");
@@ -1048,17 +1048,17 @@ condvar_types = ['^my_sync::CustomCondvar$']
             // Async bounded send/recv and unbounded recv are 2-hop Future constructors.
             assert_eq!(
                 regex.classify_tokio_future_create("tokio::sync::mpsc::bounded::Sender::<u8>::send"),
-                Some((pn_ir::FutureAcquireKind::TokioMpscSend, 0))
+                Some((pn_backend::ir::FutureAcquireKind::TokioMpscSend, 0))
             );
             assert_eq!(
                 regex.classify_tokio_future_create("tokio::sync::mpsc::bounded::Receiver::<u8>::recv"),
-                Some((pn_ir::FutureAcquireKind::TokioMpscRecv, 0))
+                Some((pn_backend::ir::FutureAcquireKind::TokioMpscRecv, 0))
             );
             assert_eq!(
                 regex.classify_tokio_future_create(
                     "tokio::sync::mpsc::unbounded::UnboundedReceiver::<u8>::recv"
                 ),
-                Some((pn_ir::FutureAcquireKind::TokioMpscRecv, 0))
+                Some((pn_backend::ir::FutureAcquireKind::TokioMpscRecv, 0))
             );
             // Synchronous sends/recvs must NOT be classified as async Future constructors.
             assert_eq!(

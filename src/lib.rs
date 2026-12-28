@@ -8,7 +8,7 @@
 //!    `-Zalways-encode-mir` so cross-crate workspace MIR is always available.
 //! 3. Invokes `rustc_driver::compiler_entrypoint` with [`callback::PTACallbacks`],
 //!    which builds the monomorphized [`frontend::CallGraph`], runs whole-program
-//!    k-CFA pointer analysis (`memory::pta`), lowers MIR to `pn_ir::CirProgram`,
+//!    k-CFA pointer analysis (`memory::pta`), lowers MIR to `pn_backend::ir::CirProgram`,
 //!    and drives Petri-net compilation, exploration, model checking, and reporting.
 //!
 //! Inspired by <https://github.com/facebookexperimental/MIRAI/blob/9cf3067309d591894e2d0cd9b1ee6e18d0fdd26c/checker/src/main.rs>.

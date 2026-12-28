@@ -18,9 +18,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pn_check::{CheckConfig, CheckMode, p_semiflows, run_checks};
-use pn_engine::{ExploreConfig, PorMode, explore};
-use pn_ir::{
+use pn_backend::check::{CheckConfig, CheckMode, p_semiflows, run_checks};
+use pn_backend::engine::{ExploreConfig, PorMode, explore};
+use pn_backend::ir::{
     ApproximationWarning, AtomicOpKind, AtomicOrd, ChannelKind, CirProgram, CirStmtOp,
     CirTerminator, CompiledNet, DiagnosticSnapshot, ExecUnitKind, LockKind, NetArcKind,
     PlaceRoleKind, ResourceKind, SemanticAction, SpawnKind, validate_cir, validate_net,
@@ -309,7 +309,7 @@ fn assert_differential_invariants(
 
     // 1. P-semiflow conservation holds on EVERY reachable marking of net_reduced.
     let invs = p_semiflows(&art.net_reduced);
-    let mut buf = vec![0u16; art.net_reduced.places.len()];
+    let mut buf = vec![0u16; art.net_reduced.num_places()];
     for (si, m) in g_red.states.iter().enumerate() {
         m.unpack_into(&g_red.layout, &mut buf);
         for inv in &invs {
@@ -423,16 +423,15 @@ fn mir_cfg_and_interproc_conformance() {
     assert!(
         art_bool
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::PredicateFlag { .. })),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::PredicateFlag { .. })),
         "expected complementary 1-safe PredicateFlag places in net_raw"
     );
     assert!(
         art_bool
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::Read(1))),
         "expected Read(1) guard arc on PredicateFlag"
     );
@@ -701,25 +700,26 @@ fn mir_sync_locks_atomics_and_shared_mem_conformance() {
     );
     let mtx_pools: Vec<_> = art_abba
         .net_raw
-        .places
+        .places()
         .iter()
         .filter(|p| {
-            matches!(p.role, PlaceRoleKind::ResourcePool(rid)
+            matches!(p.label.role, PlaceRoleKind::ResourcePool(rid)
                 if art_abba.diag.resource(rid).is_some_and(|r| r.kind == ResourceKind::SyncMutex))
         })
         .collect();
     assert_eq!(mtx_pools.len(), 2, "expected exactly 2 unified SyncMutex pools");
     for p in &mtx_pools {
-        assert_eq!(p.initial, 1);
-        assert_eq!(p.capacity, Some(1));
+        let pid = pn_backend::ir::PlaceId(p.id.index() as u32);
+        assert_eq!(art_abba.net_raw.place_initial(pid), 1);
+        assert_eq!(p.capacity.limit, Some(1));
         let in_acquires = art_abba
             .net_raw
-            .arcs_of_place(p.id)
+            .arcs_of_place(pid)
             .filter(|a| matches!(a.kind, NetArcKind::Input(1)))
             .count();
         let out_releases = art_abba
             .net_raw
-            .arcs_of_place(p.id)
+            .arcs_of_place(pid)
             .filter(|a| matches!(a.kind, NetArcKind::Output(1)))
             .count();
         assert!(
@@ -730,9 +730,9 @@ fn mir_sync_locks_atomics_and_shared_mem_conformance() {
     assert!(
         art_abba
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::ContendWait { .. })),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::ContendWait { .. })),
         "expected ContendWait places for Mutex::lock"
     );
     assert_differential_invariants("mir_std_mutex_abba", &art_abba, &[CheckMode::Deadlock], true);
@@ -774,22 +774,21 @@ fn mir_sync_locks_atomics_and_shared_mem_conformance() {
     );
     let ww_place = art_rw
         .net_raw
-        .places
+        .places()
         .iter()
-        .find(|p| matches!(p.role, PlaceRoleKind::WriterWaiting(_)))
+        .find(|p| matches!(p.label.role, PlaceRoleKind::WriterWaiting(_)))
         .expect("expected WriterWaiting place for RwLock");
     assert!(
         art_rw
             .net_raw
-            .arcs_of_place(ww_place.id)
+            .arcs_of_place(pn_backend::ir::PlaceId(ww_place.id.index() as u32))
             .any(|a| matches!(a.kind, NetArcKind::Inhibitor(1))),
         "expected Inhibitor(1) arc from WriterWaiting blocking new readers"
     );
     assert!(
         art_rw
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::Input(10))),
         "expected full-capacity Input(10) write arc on RwLock pool"
     );
@@ -881,9 +880,9 @@ fn mir_sync_locks_atomics_and_shared_mem_conformance() {
     assert!(
         art_race
             .net_raw
-            .transitions
+            .transitions()
             .iter()
-            .any(|t| matches!(t.action, SemanticAction::SharedMem(_))),
+            .any(|t| matches!(t.label.action, SemanticAction::SharedMem(_))),
         "expected SharedMem transitions in net_raw"
     );
     let race_codes = assert_differential_invariants(
@@ -1004,17 +1003,16 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
     assert!(
         art_cv
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::BroadcastTo(_))),
         "expected BroadcastTo transfer arc for Condvar::notify_all"
     );
     assert!(
         art_cv
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::ParkWait { .. })),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::ParkWait { .. })),
         "expected ParkWait place for Condvar::wait"
     );
     // `if !*ready` is an over-approximated mutex-guarded condition so lost-wakeup deadlock
@@ -1053,13 +1051,11 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
     assert!(
         art_bar
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::Input(3)))
             && art_bar
                 .net_raw
-                .arcs
-                .iter()
+                .all_arcs()
                 .any(|a| matches!(a.kind, NetArcKind::Output(3))),
         "expected Barrier trip transition with Input(3) and Output(3)"
     );
@@ -1097,8 +1093,7 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
     assert!(
         art_once
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::Read(1))),
         "expected Read(1) fast-path arc on OnceCell done place"
     );
@@ -1151,9 +1146,9 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
     assert!(
         art_mpsc
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::ChannelLiveSenders(_))),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::ChannelLiveSenders(_))),
         "expected ChannelLiveSenders place"
     );
     assert_differential_invariants(
@@ -1193,10 +1188,11 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
         art_bounded.diag.resources
     );
     assert!(
-        art_bounded.net_raw.places.iter().any(|p| {
-            matches!(p.role, PlaceRoleKind::ChannelSlotsFree(_))
-                && p.initial == 2
-                && p.capacity == Some(2)
+        art_bounded.net_raw.places().iter().any(|p| {
+            let pid = pn_backend::ir::PlaceId(p.id.index() as u32);
+            matches!(p.label.role, PlaceRoleKind::ChannelSlotsFree(_))
+                && art_bounded.net_raw.place_initial(pid) == 2
+                && p.capacity.limit == Some(2)
         }),
         "expected ChannelSlotsFree place with initial=2, capacity=2"
     );
@@ -1225,7 +1221,7 @@ fn mir_condvar_barrier_once_and_channels_conformance() {
             f.locals.iter().any(|l| {
                 matches!(
                     l.tag,
-                    Some(pn_ir::PrimitiveLocalTag::ChannelEndpoint {
+                    Some(pn_backend::ir::PrimitiveLocalTag::ChannelEndpoint {
                         channel_kind: ChannelKind::StdSyncChannel { bound: 0 },
                         ..
                     })
@@ -1269,9 +1265,9 @@ fn mir_tokio_async_conformance() {
     assert!(
         art_tmtx
             .net_raw
-            .transitions
+            .transitions()
             .iter()
-            .any(|t| matches!(t.action, SemanticAction::SuspendAwait { .. })),
+            .any(|t| matches!(t.label.action, SemanticAction::SuspendAwait { .. })),
         "expected SuspendAwait transition for async coroutine"
     );
     assert_differential_invariants(
@@ -1299,9 +1295,9 @@ fn mir_tokio_async_conformance() {
     assert!(
         art_trw
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::WriterWaiting(_))),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::WriterWaiting(_))),
         "expected WriterWaiting place on AsyncRwLock"
     );
     assert_differential_invariants(
@@ -1328,25 +1324,24 @@ fn mir_tokio_async_conformance() {
     assert!(
         art_sel
             .net_raw
-            .transitions
+            .transitions()
             .iter()
-            .any(|t| matches!(t.action, SemanticAction::SelectWinCancel { .. })),
+            .any(|t| matches!(t.label.action, SemanticAction::SelectWinCancel { .. })),
         "expected SelectWinCancel transition"
     );
     assert!(
         art_sel
             .net_raw
-            .arcs
-            .iter()
+            .all_arcs()
             .any(|a| matches!(a.kind, NetArcKind::Reset)),
         "expected Reset cancellation arcs on select! winning transition"
     );
     assert!(
         art_sel
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::HeldGuard { .. })),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::HeldGuard { .. })),
         "expected HeldGuard place tracking guard across suspend for cancellation release"
     );
     assert_differential_invariants(
@@ -1374,9 +1369,9 @@ fn mir_tokio_async_conformance() {
     assert!(
         art_notify
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::ParkWait { .. })),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::ParkWait { .. })),
         "expected ParkWait place for Notify::notified().await"
     );
     assert_differential_invariants(
@@ -1403,9 +1398,9 @@ fn mir_tokio_async_conformance() {
     assert!(
         art_timer
             .net_raw
-            .places
+            .places()
             .iter()
-            .any(|p| matches!(p.role, PlaceRoleKind::TimerEpoch(_))),
+            .any(|p| matches!(p.label.role, PlaceRoleKind::TimerEpoch(_))),
         "expected TimerEpoch places when --timer-order is active"
     );
     assert_differential_invariants(
@@ -1482,10 +1477,10 @@ fn mir_degradation_and_single_instance_invariant_conformance() {
     );
     let rec_starts: Vec<_> = art_single
         .net_raw
-        .places
+        .places()
         .iter()
         .filter(|p| {
-            matches!(p.role, PlaceRoleKind::FuncStart(_)) && p.name.contains("recursive_work")
+            matches!(p.label.role, PlaceRoleKind::FuncStart(_)) && p.name.contains("recursive_work")
         })
         .collect();
     assert_eq!(
@@ -1494,7 +1489,7 @@ fn mir_degradation_and_single_instance_invariant_conformance() {
         "MIR-faithful topology invariant: recursive_work must have exactly 1 static FuncStart(1) place, got {:?}",
         rec_starts
     );
-    assert_eq!(rec_starts[0].capacity, Some(1));
+    assert_eq!(rec_starts[0].capacity.limit, Some(1));
 }
 
 // ============================================================================
@@ -1964,7 +1959,7 @@ fn mir_pta_interface_nested_fields_array_ssa_range_and_raw_ptr_fields() {
     // `v` stores concrete `Arc::new(Mutex::new(..))` heap allocations (non-summary `cap = 1`),
     // and `sub[0]` (`&v[1..][0]`) aliases `m_copy` (`Arc::clone(&mut v[1])`). Verify both direct
     // PTA aliasing in `PointsToIndex` AND end-to-end PN001/PN004 double-lock detection.
-    let vec_lock_receivers: Vec<pn_ir::AliasKey> = art_vec_sub
+    let vec_lock_receivers: Vec<pn_backend::ir::AliasKey> = art_vec_sub
         .all_terms()
         .iter()
         .filter_map(|t| match t {
@@ -2280,7 +2275,7 @@ fn mir_pta_async_coroutines_and_soundness_edge_cases() {
         "",
         false,
     );
-    let find_lock_key = |art: &MirNetArtifact, fn_substr: &str| -> pn_ir::AliasKey {
+    let find_lock_key = |art: &MirNetArtifact, fn_substr: &str| -> pn_backend::ir::AliasKey {
         let f = art
             .cir
             .funcs

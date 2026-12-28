@@ -13,7 +13,7 @@
 //!   `UnboundedSender::send` so `mir_to_cir.rs` emits `ChannelSend` once in Step 7
 //!   rather than deferring to a non-existent `Future::poll`.
 
-use pn_ir::{ChannelEndpoint, FutureAcquireKind};
+use pn_backend::ir::{ChannelEndpoint, FutureAcquireKind};
 use regex::Regex;
 
 use crate::config::PnConfig;

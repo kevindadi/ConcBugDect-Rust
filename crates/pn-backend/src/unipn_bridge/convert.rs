@@ -1,0 +1,721 @@
+//! Lossless/explicit-degradation lifting from [`crate::ir::CompiledNet`]
+//! (`unipn::Net<ConcBugSchema>`) to UniPN's [`unipn::UniversalModel`] in LPN or
+//! Data profile mode via [`unipn::LiftToUniversal`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use thiserror::Error;
+use unipn::{
+    BoolExpr, BoundedCapacity, CmpOp, DataStoreSpec, DataVal, Expr, IdMap, LiftToUniversal, Place,
+    ProfileFlag, Transition, TransitionDataSpec, UniversalModel, UniversalPlaceExt,
+    UniversalTransitionExt, Val, ValidationError, VarUpdate,
+};
+
+use crate::ir::{
+    CirProgram, CirTraceTag, CompiledNet, ConcBugSchema, DiagnosticDb, ExecUnitId, NetArcKind,
+    PlaceId, PlaceLabel, PlaceRoleKind, ResourceId, SemanticAction, TransLabel, TypedUnipnModel,
+    render_transition_display_label,
+};
+
+/// Target UniPN profile subset produced by [`compiled_net_to_unipn`].
+///
+/// ConcBugDect-Rust targets discrete Labeled Petri Nets (`Lpn`) and, at most,
+/// Data Petri Nets (`Data`). Timed, stochastic, colored/multi-instance, and
+/// parametric UniPN profiles are intentionally out of scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnipnProfileMode {
+    /// Discrete Labeled Petri Net (`Pt | Labeled` [+ `ExtendedArcs`]).
+    #[default]
+    Lpn,
+    /// Data Petri Net (`Lpn | Data`): additionally lifts lazy [`CirTraceTag`]
+    /// predicates into [`DataStoreSpec`] + [`TransitionDataSpec`] guards/updates
+    /// and populates `reads_vars` / `writes_vars` for shared-memory and atomic
+    /// transitions.
+    Data,
+}
+
+impl UnipnProfileMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lpn => "lpn",
+            Self::Data => "data",
+        }
+    }
+}
+
+impl std::str::FromStr for UnipnProfileMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lpn" => Ok(Self::Lpn),
+            "data" | "dpn" => Ok(Self::Data),
+            other => Err(format!(
+                "unsupported UniPN profile '{other}' (expected 'lpn' or 'data')"
+            )),
+        }
+    }
+}
+
+/// Configuration for converting a [`CompiledNet`] into a [`UniversalModel`].
+#[derive(Debug, Clone)]
+pub struct UnipnExportOptions {
+    /// Target UniPN profile (`Lpn` by default; at most `Data`).
+    pub profile: UnipnProfileMode,
+    /// Attach structured `pn.*` provenance entries inside UniPN `metadata` maps
+    /// so `unipn-model/3` JSON preserves rich `CompiledNet` roles and actions.
+    pub include_metadata: bool,
+    /// Optional function-entry initial predicate variants `(func_id, pred_id) -> variant`
+    /// used in [`UnipnProfileMode::Data`] to seed predicate variables in [`DataStoreSpec`].
+    pub initial_predicate_variants: BTreeMap<(u32, u32), u8>,
+}
+
+impl Default for UnipnExportOptions {
+    fn default() -> Self {
+        Self {
+            profile: UnipnProfileMode::Lpn,
+            include_metadata: true,
+            initial_predicate_variants: BTreeMap::new(),
+        }
+    }
+}
+
+impl UnipnExportOptions {
+    /// Preset for discrete Labeled Petri Net (`Pt | Labeled | ExtendedArcs`).
+    pub fn lpn() -> Self {
+        Self::default()
+    }
+
+    /// Preset for Data Petri Net (`Lpn | Data`).
+    pub fn data() -> Self {
+        Self {
+            profile: UnipnProfileMode::Data,
+            ..Self::default()
+        }
+    }
+
+    /// Populate `initial_predicate_variants` from declared predicates in `cir`.
+    pub fn with_cir_initial_predicates(mut self, cir: &CirProgram) -> Self {
+        self.initial_predicate_variants = initial_predicate_variants_from_cir(cir);
+        self
+    }
+}
+
+/// Extracts all declared `(func_id, pred_id) -> initial_variant` bindings from a [`CirProgram`].
+pub fn initial_predicate_variants_from_cir(cir: &CirProgram) -> BTreeMap<(u32, u32), u8> {
+    let mut out = BTreeMap::new();
+    for func in &cir.funcs {
+        for pred in &func.predicates {
+            if let Some(init_v) = pred.initial_variant {
+                out.insert((func.id, pred.id), init_v);
+            }
+        }
+    }
+    out
+}
+
+/// Errors produced while lowering [`CompiledNet`] into [`UniversalModel`].
+#[derive(Debug, Error)]
+pub enum ConvertError {
+    #[error("compiled net contains out-of-bounds place index {index} (num_places={num_places})")]
+    PlaceOutOfBounds { index: usize, num_places: usize },
+    #[error(
+        "compiled net contains out-of-bounds transition index {index} (num_transitions={num_transitions})"
+    )]
+    TransitionOutOfBounds {
+        index: usize,
+        num_transitions: usize,
+    },
+    #[error("converted UniPN model failed validation: {0}")]
+    Validation(#[from] ValidationError),
+}
+
+/// Result of converting a [`CompiledNet`] into a strongly-typed
+/// [`TypedUnipnModel`] (`UniversalModel<PlaceLabel, TransLabel>`).
+#[derive(Debug, Clone)]
+pub struct ConvertedTypedUnipn {
+    pub model: TypedUnipnModel,
+    /// Deterministic external-ID table aligned with `JsonCodec`'s `IdMap` convention.
+    pub id_map: IdMap,
+    /// Dense index map `ir::PlaceId::index() -> unipn::PlaceId`.
+    pub place_map: Vec<unipn::PlaceId>,
+    /// Dense index map `ir::TransId::index() -> unipn::TransitionId`.
+    pub trans_map: Vec<unipn::TransitionId>,
+}
+
+/// Result of converting a [`CompiledNet`] into a validated string-labeled
+/// [`UniversalModel`] ready for cross-tool codecs (JSON/PNML/Tina/LoLA).
+#[derive(Debug, Clone)]
+pub struct ConvertedUnipn {
+    pub model: UniversalModel,
+    /// Deterministic external-ID table aligned with `JsonCodec`'s `IdMap` convention.
+    pub id_map: IdMap,
+    /// Dense index map `ir::PlaceId::index() -> unipn::PlaceId`.
+    pub place_map: Vec<unipn::PlaceId>,
+    /// Dense index map `ir::TransId::index() -> unipn::TransitionId`.
+    pub trans_map: Vec<unipn::TransitionId>,
+}
+
+fn place_role_variant_name(role: PlaceRoleKind) -> &'static str {
+    match role {
+        PlaceRoleKind::FuncStart(_) => "FuncStart",
+        PlaceRoleKind::FuncEnd(_) => "FuncEnd",
+        PlaceRoleKind::Control(_) => "Control",
+        PlaceRoleKind::ContendWait { .. } => "ContendWait",
+        PlaceRoleKind::ParkWait { .. } => "ParkWait",
+        PlaceRoleKind::ResourcePool(_) => "ResourcePool",
+        PlaceRoleKind::ChannelSlotsFree(_) => "ChannelSlotsFree",
+        PlaceRoleKind::ChannelClosed(_) => "ChannelClosed",
+        PlaceRoleKind::ChannelLiveSenders(_) => "ChannelLiveSenders",
+        PlaceRoleKind::BarrierPhase(_) => "BarrierPhase",
+        PlaceRoleKind::HeldGuard { .. } => "HeldGuard",
+        PlaceRoleKind::ParkedWaiter { .. } => "ParkedWaiter",
+        PlaceRoleKind::WriterWaiting(_) => "WriterWaiting",
+        PlaceRoleKind::TimerEpoch(_) => "TimerEpoch",
+        PlaceRoleKind::PredicateFlag { .. } => "PredicateFlag",
+        PlaceRoleKind::UncommittedEffect { .. } => "UncommittedEffect",
+    }
+}
+
+fn resource_var_name(res: ResourceId, db: Option<&DiagnosticDb>) -> String {
+    let raw = db
+        .and_then(|d| d.resource(res))
+        .map(|r| r.display_name.as_str())
+        .unwrap_or("mem");
+    let mut sanitized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.is_empty() {
+        format!("res_r{}", res.0)
+    } else {
+        format!("res_r{}_{sanitized}", res.0)
+    }
+}
+
+fn predicate_var_name(unit: Option<ExecUnitId>, func_id: u32, pred_id: u32) -> String {
+    match unit {
+        Some(u) => format!("pred_u{}_f{func_id}_p{pred_id}", u.0),
+        None => format!("pred_f{func_id}_p{pred_id}"),
+    }
+}
+
+fn build_place_metadata(
+    p: &Place<ConcBugSchema>,
+    db: Option<&DiagnosticDb>,
+    net: &CompiledNet,
+) -> BTreeMap<String, String> {
+    let pid = PlaceId(p.id.index() as u32);
+    let role = p.label.role;
+    let anchor = p.label.anchor;
+    let mut meta = BTreeMap::new();
+    meta.insert("pn.place_id".into(), pid.0.to_string());
+    meta.insert("pn.role".into(), place_role_variant_name(role).into());
+    if let Some(unit) = role.exec_unit() {
+        meta.insert("pn.exec_unit_id".into(), unit.0.to_string());
+        if let Some(decl) = db.and_then(|d| d.exec_unit(unit)) {
+            meta.insert("pn.exec_unit".into(), decl.name.clone());
+        }
+    }
+    if let Some(res) = role.resource_id() {
+        meta.insert("pn.resource_id".into(), res.0.to_string());
+        if let Some(decl) = db.and_then(|d| d.resource(res)) {
+            meta.insert("pn.resource".into(), decl.display_name.clone());
+            meta.insert("pn.resource_kind".into(), decl.kind.short_label().into());
+        }
+    }
+    if let PlaceRoleKind::PredicateFlag { id, variant } = role {
+        meta.insert("pn.predicate_id".into(), id.to_string());
+        meta.insert("pn.predicate_variant".into(), variant.to_string());
+    }
+    if let PlaceRoleKind::UncommittedEffect { site, kind, .. } = role {
+        meta.insert("pn.uncommitted_site".into(), site.to_string());
+        meta.insert("pn.uncommitted_kind".into(), format!("{kind:?}"));
+    }
+    if net.entry_start == Some(pid) {
+        meta.insert("pn.entry_start".into(), "true".into());
+    }
+    if net.entry_end == Some(pid) {
+        meta.insert("pn.entry_end".into(), "true".into());
+    }
+    if anchor.is_valid() {
+        meta.insert("pn.anchor_id".into(), anchor.0.to_string());
+        if let Some(d) = db {
+            let formatted = d.format_anchor(anchor);
+            if !formatted.is_empty() && formatted != "<unknown>" {
+                meta.insert("pn.span".into(), formatted);
+            }
+        }
+    }
+    meta
+}
+
+fn build_trans_metadata(
+    t: &Transition<ConcBugSchema>,
+    db: Option<&DiagnosticDb>,
+) -> BTreeMap<String, String> {
+    let mut meta = BTreeMap::new();
+    meta.insert("pn.trans_id".into(), t.id.index().to_string());
+    meta.insert("pn.action".into(), t.label.action.short_verb().into());
+    if let Some(unit) = t.label.unit {
+        meta.insert("pn.exec_unit_id".into(), unit.0.to_string());
+        if let Some(decl) = db.and_then(|d| d.exec_unit(unit)) {
+            meta.insert("pn.exec_unit".into(), decl.name.clone());
+        }
+    }
+    if let Some(res) = t.label.action.resource() {
+        meta.insert("pn.resource_id".into(), res.0.to_string());
+        if let Some(decl) = db.and_then(|d| d.resource(res)) {
+            meta.insert("pn.resource".into(), decl.display_name.clone());
+        }
+    }
+    if t.label.anchor.is_valid() {
+        meta.insert("pn.anchor_id".into(), t.label.anchor.0.to_string());
+        if let Some(d) = db {
+            let formatted = d.format_anchor(t.label.anchor);
+            if !formatted.is_empty() && formatted != "<unknown>" {
+                meta.insert("pn.span".into(), formatted);
+            }
+        }
+    }
+    if !t.label.cir_trace_tags.is_empty() {
+        let tags: Vec<String> = t
+            .label
+            .cir_trace_tags
+            .iter()
+            .map(|tag| match tag {
+                CirTraceTag::PredAssign {
+                    func_id,
+                    pred_id,
+                    variant: Some(v),
+                } => format!("assign(f{func_id}.p{pred_id}={v})"),
+                CirTraceTag::PredAssign {
+                    func_id,
+                    pred_id,
+                    variant: None,
+                } => format!("assign(f{func_id}.p{pred_id}=?)"),
+                CirTraceTag::PredGuard {
+                    func_id,
+                    pred_id,
+                    variant,
+                } => format!("guard(f{func_id}.p{pred_id}=={variant})"),
+            })
+            .collect();
+        meta.insert("pn.cir_trace_tags".into(), tags.join(";"));
+    }
+    meta
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LocalPredState {
+    Known(u8),
+    Unknown,
+}
+
+fn build_transition_data_spec(
+    t: &Transition<ConcBugSchema>,
+    db: Option<&DiagnosticDb>,
+    unit_pred_keys: &BTreeMap<ExecUnitId, Vec<(u32, u32)>>,
+    opts: &UnipnExportOptions,
+    store: &mut DataStoreSpec,
+    pred_max_variant: &mut BTreeMap<String, i64>,
+) -> Option<TransitionDataSpec> {
+    let mut reads_set: BTreeSet<String> = BTreeSet::new();
+    let mut writes_set: BTreeSet<String> = BTreeSet::new();
+
+    match &t.label.action {
+        SemanticAction::SharedMem(events) => {
+            for ev in events {
+                let var = resource_var_name(ev.res, db);
+                if ev.is_write {
+                    writes_set.insert(var);
+                } else {
+                    reads_set.insert(var);
+                }
+            }
+        }
+        SemanticAction::AtomicLoad { res, .. } => {
+            reads_set.insert(resource_var_name(*res, db));
+        }
+        SemanticAction::AtomicStore { res, .. } => {
+            writes_set.insert(resource_var_name(*res, db));
+        }
+        SemanticAction::AtomicRmw { res, .. } => {
+            let var = resource_var_name(*res, db);
+            reads_set.insert(var.clone());
+            writes_set.insert(var);
+        }
+        _ => {}
+    }
+
+    let mut guards: Vec<BoolExpr> = Vec::new();
+    let mut contradiction = false;
+    let mut updates = VarUpdate::new();
+    let mut local_override: BTreeMap<String, LocalPredState> = BTreeMap::new();
+
+    // Mirror `check::cegar`: on `FuncStart { unit }`, reset this unit's lazy
+    // predicate variables back to their function-entry initial values so loop
+    // re-entries do not carry stale assignments.
+    if let SemanticAction::FuncStart { unit } = t.label.action
+        && let Some(preds) = unit_pred_keys.get(&unit)
+    {
+        for &(func_id, pred_id) in preds {
+            let var = predicate_var_name(Some(unit), func_id, pred_id);
+            let expr = match opts.initial_predicate_variants.get(&(func_id, pred_id)) {
+                Some(&v) => {
+                    local_override.insert(var.clone(), LocalPredState::Known(v));
+                    Expr::const_int(i64::from(v))
+                }
+                None => {
+                    local_override.insert(var.clone(), LocalPredState::Unknown);
+                    Expr::Lit(Val::Unknown)
+                }
+            };
+            updates.insert(var.clone(), expr);
+            writes_set.insert(var);
+        }
+    }
+
+    for &tag in &t.label.cir_trace_tags {
+        match tag {
+            CirTraceTag::PredAssign {
+                func_id,
+                pred_id,
+                variant,
+            } => {
+                let var = predicate_var_name(t.label.unit, func_id, pred_id);
+                register_predicate_var(
+                    &var,
+                    func_id,
+                    pred_id,
+                    variant,
+                    opts,
+                    store,
+                    pred_max_variant,
+                );
+                let expr = match variant {
+                    Some(v) => {
+                        local_override.insert(var.clone(), LocalPredState::Known(v));
+                        Expr::const_int(i64::from(v))
+                    }
+                    None => {
+                        local_override.insert(var.clone(), LocalPredState::Unknown);
+                        Expr::Lit(Val::Unknown)
+                    }
+                };
+                updates.insert(var.clone(), expr);
+                writes_set.insert(var);
+            }
+            CirTraceTag::PredGuard {
+                func_id,
+                pred_id,
+                variant,
+            } => {
+                let var = predicate_var_name(t.label.unit, func_id, pred_id);
+                register_predicate_var(
+                    &var,
+                    func_id,
+                    pred_id,
+                    Some(variant),
+                    opts,
+                    store,
+                    pred_max_variant,
+                );
+                reads_set.insert(var.clone());
+                match local_override.get(&var).copied() {
+                    Some(LocalPredState::Known(prev)) => {
+                        if prev != variant {
+                            contradiction = true;
+                        }
+                    }
+                    Some(LocalPredState::Unknown) => {
+                        local_override.insert(var.clone(), LocalPredState::Known(variant));
+                        updates.insert(var.clone(), Expr::const_int(i64::from(variant)));
+                        writes_set.insert(var);
+                    }
+                    None => {
+                        guards.push(BoolExpr::Cmp {
+                            op: CmpOp::Eq,
+                            lhs: Box::new(Expr::var(var)),
+                            rhs: Box::new(Expr::const_int(i64::from(variant))),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let guard = if contradiction {
+        Some(BoolExpr::Not(Box::new(BoolExpr::True)))
+    } else {
+        guards
+            .into_iter()
+            .reduce(|acc, g| BoolExpr::And(Box::new(acc), Box::new(g)))
+    };
+
+    let spec = TransitionDataSpec {
+        guard,
+        guard_expr: None,
+        update: (!updates.is_empty()).then_some(updates),
+        reads_vars: reads_set.into_iter().collect(),
+        writes_vars: writes_set.into_iter().collect(),
+    };
+
+    (!spec.is_empty()).then_some(spec)
+}
+
+fn register_predicate_var(
+    var: &str,
+    func_id: u32,
+    pred_id: u32,
+    observed_variant: Option<u8>,
+    opts: &UnipnExportOptions,
+    store: &mut DataStoreSpec,
+    pred_max_variant: &mut BTreeMap<String, i64>,
+) {
+    let init_v = opts
+        .initial_predicate_variants
+        .get(&(func_id, pred_id))
+        .copied();
+    store
+        .init_vars
+        .entry(var.to_string())
+        .or_insert_with(|| match init_v {
+            Some(v) => DataVal::int(i64::from(v)),
+            None => DataVal::Unknown,
+        });
+    let entry = pred_max_variant.entry(var.to_string()).or_insert(1);
+    if let Some(v) = observed_variant {
+        *entry = (*entry).max(i64::from(v));
+    }
+    if let Some(v) = init_v {
+        *entry = (*entry).max(i64::from(v));
+    }
+}
+
+/// [`LiftToUniversal`] adapter lifting [`CompiledNet`]'s [`unipn::Net<ConcBugSchema>`]
+/// into [`TypedUnipnModel`] with optional `pn.*` metadata and Data-mode guards/updates.
+pub struct ConcBugExportLifter<'a> {
+    net: &'a CompiledNet,
+    db: Option<&'a DiagnosticDb>,
+    opts: &'a UnipnExportOptions,
+    trans_data: Vec<Option<TransitionDataSpec>>,
+    data_store: DataStoreSpec,
+}
+
+impl LiftToUniversal<ConcBugSchema> for ConcBugExportLifter<'_> {
+    type PlaceLabel = PlaceLabel;
+    type TransitionLabel = TransLabel;
+    type PlaceExt = ();
+    type TransitionExt = ();
+    type ArcExt = ();
+
+    fn place_label(&self, place: &Place<ConcBugSchema>) -> Self::PlaceLabel {
+        place.label.clone()
+    }
+
+    fn transition_label(&self, transition: &Transition<ConcBugSchema>) -> Self::TransitionLabel {
+        let mut label = transition.label.clone();
+        if self.db.is_some() || label.display.is_empty() {
+            label.display = render_transition_display_label(&label.action, self.db);
+        }
+        label
+    }
+
+    fn place_capacity(&self, place: &Place<ConcBugSchema>) -> BoundedCapacity {
+        place.capacity
+    }
+
+    fn place_ext(&self, place: &Place<ConcBugSchema>) -> UniversalPlaceExt<()> {
+        let mut ext = UniversalPlaceExt::default();
+        if self.opts.include_metadata {
+            ext.metadata = build_place_metadata(place, self.db, self.net);
+        } else if place.label.anchor.is_valid()
+            && let Some(d) = self.db
+        {
+            let formatted = d.format_anchor(place.label.anchor);
+            if !formatted.is_empty() && formatted != "<unknown>" {
+                ext.metadata.insert("pn.span".into(), formatted);
+            }
+        }
+        ext
+    }
+
+    fn transition_guard(&self, transition: &Transition<ConcBugSchema>) -> Option<BoolExpr> {
+        self.trans_data
+            .get(transition.id.index())
+            .and_then(|opt| opt.as_ref())
+            .and_then(|d| d.guard.clone())
+    }
+
+    fn transition_update(&self, transition: &Transition<ConcBugSchema>) -> Option<VarUpdate> {
+        self.trans_data
+            .get(transition.id.index())
+            .and_then(|opt| opt.as_ref())
+            .and_then(|d| d.update.clone())
+    }
+
+    fn transition_ext(&self, transition: &Transition<ConcBugSchema>) -> UniversalTransitionExt<()> {
+        let mut ext = UniversalTransitionExt::default();
+        if self.opts.include_metadata {
+            ext.metadata = build_trans_metadata(transition, self.db);
+        }
+        if let Some(Some(data)) = self.trans_data.get(transition.id.index()) {
+            ext.guard_expr = data.guard_expr.clone();
+            ext.reads_vars = data.reads_vars.clone();
+            ext.writes_vars = data.writes_vars.clone();
+        }
+        ext
+    }
+
+    fn data_store(&self) -> DataStoreSpec {
+        self.data_store.clone()
+    }
+}
+
+/// Converts a [`CompiledNet`] into a validated strongly-typed [`TypedUnipnModel`]
+/// (`UniversalModel<PlaceLabel, TransLabel>`) via [`UniversalModel::lift_with`]
+/// strictly within the discrete LPN (`Pt | Labeled | ExtendedArcs`) or Data
+/// (`+ Data`) profile.
+pub fn compiled_net_to_typed_unipn(
+    net: &CompiledNet,
+    db: Option<&DiagnosticDb>,
+    opts: &UnipnExportOptions,
+) -> Result<ConvertedTypedUnipn, ConvertError> {
+    let num_places = net.num_places();
+    let num_transitions = net.num_transitions();
+
+    for arc in net.all_arcs() {
+        let p_idx = arc.place.index();
+        if p_idx >= num_places {
+            return Err(ConvertError::PlaceOutOfBounds {
+                index: p_idx,
+                num_places,
+            });
+        }
+        let t_idx = arc.trans.index();
+        if t_idx >= num_transitions {
+            return Err(ConvertError::TransitionOutOfBounds {
+                index: t_idx,
+                num_transitions,
+            });
+        }
+        if let NetArcKind::BroadcastTo(dst) = arc.kind {
+            let dst_idx = dst.index();
+            if dst_idx >= num_places {
+                return Err(ConvertError::PlaceOutOfBounds {
+                    index: dst_idx,
+                    num_places,
+                });
+            }
+        }
+    }
+
+    let mut data_store = DataStoreSpec::new();
+    let mut trans_data = vec![None; num_transitions];
+    if opts.profile == UnipnProfileMode::Data {
+        let mut by_unit: BTreeMap<ExecUnitId, BTreeSet<(u32, u32)>> = BTreeMap::new();
+        for t in net.transitions() {
+            let Some(u) = t.label.unit else {
+                continue;
+            };
+            for &tag in &t.label.cir_trace_tags {
+                let key = match tag {
+                    CirTraceTag::PredAssign {
+                        func_id, pred_id, ..
+                    }
+                    | CirTraceTag::PredGuard {
+                        func_id, pred_id, ..
+                    } => (func_id, pred_id),
+                };
+                by_unit.entry(u).or_default().insert(key);
+            }
+        }
+        let unit_pred_keys: BTreeMap<ExecUnitId, Vec<(u32, u32)>> = by_unit
+            .into_iter()
+            .map(|(u, keys)| (u, keys.into_iter().collect()))
+            .collect();
+
+        let mut pred_max_variant: BTreeMap<String, i64> = BTreeMap::new();
+        for (idx, t) in net.transitions().iter().enumerate() {
+            trans_data[idx] = build_transition_data_spec(
+                t,
+                db,
+                &unit_pred_keys,
+                opts,
+                &mut data_store,
+                &mut pred_max_variant,
+            );
+        }
+        for (var, max_v) in pred_max_variant {
+            data_store.domains.insert(var, (0, max_v.max(1)));
+        }
+    }
+
+    let lifter = ConcBugExportLifter {
+        net,
+        db,
+        opts,
+        trans_data,
+        data_store,
+    };
+    let model = UniversalModel::lift_with(&net.net, &net.initial, &lifter);
+
+    // Enforce project scope invariant: only LPN (+ optional Data) flags may appear.
+    debug_assert!(
+        !model.profiles.has_timing()
+            && !model.profiles.has_stochastic()
+            && !model.profiles.contains(ProfileFlag::Color)
+            && !model.profiles.has_parametric()
+            && !model.profiles.has_priority(),
+        "unipn_bridge must only emit LPN or Data profiles, got {:?}",
+        model.profiles.flags()
+    );
+
+    model.validate()?;
+
+    let mut id_map = IdMap::new();
+    let mut used_place_ids = BTreeSet::new();
+    let mut used_trans_ids = BTreeSet::new();
+    let mut place_map = Vec::with_capacity(num_places);
+    let mut trans_map = Vec::with_capacity(num_transitions);
+
+    for p in net.places() {
+        let ext = IdMap::sanitize_id("p", &p.name, p.id.index(), &mut used_place_ids);
+        id_map.insert_place(p.id, ext);
+        place_map.push(p.id);
+    }
+    for t in net.transitions() {
+        let ext = IdMap::sanitize_id("t", &t.name, t.id.index(), &mut used_trans_ids);
+        id_map.insert_transition(t.id, ext);
+        trans_map.push(t.id);
+    }
+
+    Ok(ConvertedTypedUnipn {
+        model,
+        id_map,
+        place_map,
+        trans_map,
+    })
+}
+
+/// Converts a [`CompiledNet`] into a validated string-labeled UniPN
+/// [`UniversalModel`] by lifting the strongly-typed [`TypedUnipnModel`] and
+/// erasing node labels via [`unipn::UniversalModel::erase_labels`].
+pub fn compiled_net_to_unipn(
+    net: &CompiledNet,
+    db: Option<&DiagnosticDb>,
+    opts: &UnipnExportOptions,
+) -> Result<ConvertedUnipn, ConvertError> {
+    let typed = compiled_net_to_typed_unipn(net, db, opts)?;
+    Ok(ConvertedUnipn {
+        model: typed.model.erase_labels(),
+        id_map: typed.id_map,
+        place_map: typed.place_map,
+        trans_map: typed.trans_map,
+    })
+}

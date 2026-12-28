@@ -1,4 +1,4 @@
-//! Compiler frontend extracting `pn_ir::CirProgram` and `pn_ir::DiagnosticDb` from `rustc` MIR.
+//! Compiler frontend extracting `pn_backend::ir::CirProgram` and `pn_backend::ir::DiagnosticDb` from `rustc` MIR.
 
 pub mod api_regex;
 pub mod blocking;

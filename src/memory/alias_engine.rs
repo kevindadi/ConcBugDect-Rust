@@ -5,7 +5,7 @@
 //! point (`extend_from_callgraph`, `finalize_virtual_fallbacks`,
 //! `resolve_indirect_callees`, `resolve_virtual_callees`) and on-demand
 //! synchronization-primitive export (`export_points_to_index` ->
-//! `pn_ir::PointsToIndex`).
+//! `pn_backend::ir::PointsToIndex`).
 
 extern crate rustc_middle;
 
@@ -80,17 +80,17 @@ impl<'tcx> AliasEngine<'tcx> {
 
     /// Export solved points-to bitmaps on demand for the collected
     /// synchronization-primitive `AliasKey`s into compiler-independent
-    /// [`pn_ir::PointsToIndex`].
+    /// [`pn_backend::ir::PointsToIndex`].
     ///
     /// `shared_mem_keys` marks the subset of `keys` originating from
     /// `CirStmtOp::SharedMemAccess` so whole-aggregate accesses soundly overlap
     /// descendant field/element accesses without affecting sync-container locks.
     pub fn export_points_to_index(
         &mut self,
-        keys: &[pn_ir::AliasKey],
-        shared_mem_keys: &rustc_data_structures::fx::FxHashSet<pn_ir::AliasKey>,
+        keys: &[pn_backend::ir::AliasKey],
+        shared_mem_keys: &rustc_data_structures::fx::FxHashSet<pn_backend::ir::AliasKey>,
         instance_map: &rustc_data_structures::fx::FxHashMap<u32, Instance<'tcx>>,
-    ) -> pn_ir::PointsToIndex {
+    ) -> pn_backend::ir::PointsToIndex {
         self.pta
             .export_points_to_index(keys, shared_mem_keys, instance_map)
     }

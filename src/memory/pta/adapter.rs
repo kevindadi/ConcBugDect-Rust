@@ -1,5 +1,5 @@
 //! Adapter bridging [`PointerAnalysis`] to the compiler frontend (`CallGraph`
-//! fixed-point expansion and compiler-independent `pn_ir::PointsToIndex` export).
+//! fixed-point expansion and compiler-independent `pn_backend::ir::PointsToIndex` export).
 //!
 //! # Architecture & Key Invariants
 //!
@@ -8,7 +8,7 @@
 //!   strictly under real k-CFA call-site contexts before translating detached
 //!   stragglers under `Context::empty()`.
 //! - **Read-only, order-independent export**: [`PtaAliasAnalysis::export_points_to_index`]
-//!   queries only the synchronization-primitive and shared-memory [`pn_ir::AliasKey`]s
+//!   queries only the synchronization-primitive and shared-memory [`pn_backend::ir::AliasKey`]s
 //!   collected by the frontend without mutating `LocArena`.
 //! - **Symmetric lattice-meet wildcard reconciliation**: Equal-length paths
 //!   containing `ProjElem::Index` are reconciled against overlapping siblings on
@@ -33,7 +33,7 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{Instance, TyKind, TypeVisitableExt, TypingEnv};
 use smallvec::SmallVec;
 
-use pn_ir::{AliasKey, AliasPath, AliasProj};
+use pn_backend::ir::{AliasKey, AliasPath, AliasProj};
 
 use super::analysis::{CiBase, ExportObjKey, PointerAnalysis};
 use super::loc::ProjElem;
@@ -261,7 +261,7 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
     }
 
     /// Export solved points-to sets on demand for the requested synchronization-primitive
-    /// `AliasKey`s into compiler-independent `pn_ir::PointsToIndex` (`RoaringBitmap` of
+    /// `AliasKey`s into compiler-independent `pn_backend::ir::PointsToIndex` (`RoaringBitmap` of
     /// interned abstract allocation IDs + type-param groups).
     ///
     /// - Strictly read-only on `LocArena` (100% independent of key iteration order).
@@ -276,12 +276,12 @@ impl<'tcx> PtaAliasAnalysis<'tcx> {
         keys: &[AliasKey],
         shared_mem_keys: &FxHashSet<AliasKey>,
         instance_map: &FxHashMap<u32, Instance<'tcx>>,
-    ) -> pn_ir::PointsToIndex {
+    ) -> pn_backend::ir::PointsToIndex {
         use std::collections::HashMap;
         use roaring::RoaringBitmap;
 
         let t_export = std::time::Instant::now();
-        let mut out = pn_ir::PointsToIndex::default();
+        let mut out = pn_backend::ir::PointsToIndex::default();
         if self.result.is_none() {
             self.result = Some(self.pta.snapshot_result());
         }
@@ -572,7 +572,7 @@ fn reconcile_wildcard_and_truncated_bitmaps(
     exported_by_base: &FxHashMap<CiBase, Vec<(SmallVec<[ProjElem; 4]>, u32)>>,
     summary_by_base: &FxHashMap<CiBase, Vec<SmallVec<[ProjElem; 4]>>>,
     alloc_intern: &mut std::collections::HashMap<ExportObjKey, u32>,
-    out: &mut pn_ir::PointsToIndex,
+    out: &mut pn_backend::ir::PointsToIndex,
 ) {
     for (ak, objs) in exported_records {
         let mut extra: Vec<(u32, bool)> = Vec::new();
@@ -886,7 +886,7 @@ mod tests {
         alloc_intern.insert(obj_col1.clone(), 2);
         alloc_intern.insert(obj_cell11.clone(), 3);
 
-        let mut out = pn_ir::PointsToIndex::default();
+        let mut out = pn_backend::ir::PointsToIndex::default();
         let bm = |id: u32| {
             let mut b = RoaringBitmap::new();
             b.insert(id);
@@ -971,7 +971,7 @@ mod tests {
         alloc_intern.insert(obj16, 1);
         alloc_intern.insert(obj_other, 2);
 
-        let mut out = pn_ir::PointsToIndex::default();
+        let mut out = pn_backend::ir::PointsToIndex::default();
         let bm = |id: u32| {
             let mut b = RoaringBitmap::new();
             b.insert(id);

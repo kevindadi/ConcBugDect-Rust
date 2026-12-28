@@ -68,7 +68,7 @@ pub enum AbstractLoc {
 pub type LocId = u32;
 
 /// Canonical identity of an abstract location used when exporting points-to
-/// sets to the compiler-independent IR (`pn_ir::PointsToIndex`).
+/// sets to the compiler-independent IR (`pn_backend::ir::PointsToIndex`).
 ///
 /// - `Var` collapses calling contexts so local variables are queried by `(func, base, path)`.
 /// - `Heap` preserves the k-CFA allocation context (`ctx: ContextId`), allowing

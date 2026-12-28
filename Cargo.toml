@@ -1,12 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/pn-ir",
-    "crates/pn-model",
-    "crates/pn-engine",
-    "crates/pn-check",
-    "crates/pn-report",
-    "crates/pn-unipn",
+    "crates/pn-backend",
 ]
 exclude = ["bench", "tmp"]
 
@@ -16,13 +11,8 @@ version = "0.3.0"
 license = "MIT"
 
 [workspace.dependencies]
-pn-ir = { path = "crates/pn-ir" }
-pn-model = { path = "crates/pn-model" }
-pn-engine = { path = "crates/pn-engine" }
-pn-check = { path = "crates/pn-check" }
-pn-report = { path = "crates/pn-report" }
-pn-unipn = { path = "crates/pn-unipn" }
-unipn = { git = "https://github.com/kevindadi/UniPN.git", rev = "049aaa59c44ff115b90e4d114be48faf3cd2c90e", default-features = false, features = ["json"] }
+pn-backend = { path = "crates/pn-backend" }
+unipn = { git = "https://github.com/kevindadi/UniPN.git", rev = "1c238a8ec2fcb80dfce5e01ab1221b6cc5548933", default-features = false, features = ["json"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -75,12 +65,7 @@ name = "cargo-pn"
 path = "src/bin/cargo-pn.rs"
 
 [dependencies]
-pn-ir = { workspace = true }
-pn-model = { workspace = true }
-pn-engine = { workspace = true }
-pn-check = { workspace = true }
-pn-report = { workspace = true }
-pn-unipn = { workspace = true }
+pn-backend = { workspace = true }
 
 env_logger = "0.11.13"
 log = { workspace = true }

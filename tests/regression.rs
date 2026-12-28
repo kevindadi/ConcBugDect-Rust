@@ -1839,7 +1839,7 @@ fn main() {
 
 #[test]
 fn unipn_export_e2e_lpn_and_data_profiles() {
-    use pn_unipn::unipn::{
+    use pn_backend::unipn_bridge::unipn::{
         AnalysisConfig, BackendVerdict, BuiltinLpnBackend, ExternalCodec, JsonCodec, PnBackend,
         ProfileFlag, QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
     };
@@ -1921,13 +1921,13 @@ fn main() {
 
     let manifest_raw = std::fs::read_to_string(lpn_crate_dir.join("unipn_net_manifest.json"))
         .expect("missing unipn_net_manifest.json");
-    let env: UnipnReportEnvelope<pn_unipn::UnipnExportManifest> =
+    let env: UnipnReportEnvelope<pn_backend::unipn_bridge::UnipnExportManifest> =
         serde_json::from_str(&manifest_raw).expect("parse UniPN export manifest");
     assert_eq!(env.schema, UNIPN_REPORT_SCHEMA);
     assert_eq!(env.payload.profile_mode, "lpn");
     assert_eq!(env.payload.exports.len(), 4);
 
-    // Re-import the exported unipn-model/2 JSON and verify AB-BA deadlock directly via UniPN's BuiltinLpnBackend!
+    // Re-import the exported unipn-model/3 JSON and verify AB-BA deadlock directly via UniPN's BuiltinLpnBackend!
     let (model, id_map, import_deg) = JsonCodec
         .import(&json_raw)
         .expect("JsonCodec re-import of exported MIR Petri net");
@@ -1936,8 +1936,35 @@ fn main() {
     assert!(!model.profiles.has_timing());
     assert!(!model.profiles.has_color_or_data());
     assert!(!model.profiles.has_parametric());
-    let mut verdict =
-        BuiltinLpnBackend::new(AnalysisConfig::default()).verify(&model, &QuerySpec::DeadlockFreedom);
+    let allowed_places: std::collections::BTreeSet<_> = model
+        .net
+        .places
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.ext.metadata.get("pn.role").map(String::as_str),
+                Some(
+                    "FuncEnd"
+                        | "ResourcePool"
+                        | "ChannelSlotsFree"
+                        | "ChannelClosed"
+                        | "ChannelLiveSenders"
+                        | "BarrierPhase"
+                        | "HeldGuard"
+                        | "ParkedWaiter"
+                        | "WriterWaiting"
+                        | "TimerEpoch"
+                        | "PredicateFlag"
+                        | "UncommittedEffect"
+                )
+            )
+        })
+        .map(|p| p.id)
+        .collect();
+    let mut verdict = BuiltinLpnBackend::new(AnalysisConfig::default()).verify(
+        &model,
+        &QuerySpec::DeadlockFreedomOutside { allowed_places },
+    );
     verdict.resolve_witness_ids(&id_map);
     assert_eq!(
         verdict.verdict,
