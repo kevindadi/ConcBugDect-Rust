@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pn_ir::{
-    CirProgram, CirTraceTag, CompiledNet, DiagnosticDb, ExecUnitId, NetArcKind, PlaceMeta,
-    PlaceRoleKind, ResourceId, SemanticAction, TransMeta,
+    CirProgram, CirTraceTag, CompiledNet, DiagnosticDb, ExecUnitId, NetArcKind, PlaceLabel,
+    PlaceMeta, PlaceRoleKind, ResourceId, SemanticAction, TransLabel, TransMeta, TypedUnipnModel,
+    map_place_role_tag, map_transition_role_flags, render_transition_display_label,
 };
 use thiserror::Error;
 use unipn::{
-    BoolExpr, CapacityPolicy, CmpOp, ControlSub, DataStoreSpec, DataVal, Expr, IdMap,
-    PlaceRoleTag, ProfileFlag, TransitionDataSpec, TransitionRoleFlags, UniversalBuilder,
-    UniversalModel, UniversalPlace, UniversalTransition, Val, ValidationError, VarUpdate,
+    BoolExpr, CapacityPolicy, CmpOp, DataStoreSpec, DataVal, Expr, GenericUniversalBuilder, IdMap,
+    ProfileFlag, TransitionDataSpec, UniversalModel, UniversalPlace, UniversalTransition, Val,
+    ValidationError, VarUpdate,
 };
 
 /// Target UniPN profile subset produced by [`compiled_net_to_unipn`].
@@ -127,7 +128,23 @@ pub enum ConvertError {
     Validation(#[from] ValidationError),
 }
 
-/// Result of converting a [`CompiledNet`] into a validated [`UniversalModel`].
+/// Result of converting a [`CompiledNet`] into a strongly-typed
+/// [`TypedUnipnModel`] (`UniversalModel<PlaceLabel, TransLabel>`) that merges
+/// all `ConcBugDect-Rust` place/transition metadata directly inside UniPN's
+/// generic node labels.
+#[derive(Debug, Clone)]
+pub struct ConvertedTypedUnipn {
+    pub model: TypedUnipnModel,
+    /// Deterministic external-ID table aligned with `JsonCodec`'s `IdMap` convention.
+    pub id_map: IdMap,
+    /// Dense index map `pn_ir::PlaceId::index() -> unipn::PlaceId`.
+    pub place_map: Vec<unipn::PlaceId>,
+    /// Dense index map `pn_ir::TransId::index() -> unipn::TransitionId`.
+    pub trans_map: Vec<unipn::TransitionId>,
+}
+
+/// Result of converting a [`CompiledNet`] into a validated string-labeled
+/// [`UniversalModel`] ready for cross-tool codecs (JSON/PNML/Tina/LoLA).
 #[derive(Debug, Clone)]
 pub struct ConvertedUnipn {
     pub model: UniversalModel,
@@ -137,18 +154,6 @@ pub struct ConvertedUnipn {
     pub place_map: Vec<unipn::PlaceId>,
     /// Dense index map `pn_ir::TransId::index() -> unipn::TransitionId`.
     pub trans_map: Vec<unipn::TransitionId>,
-}
-
-fn map_place_role(role: PlaceRoleKind) -> PlaceRoleTag {
-    match role {
-        PlaceRoleKind::FuncStart(_) => PlaceRoleTag::Control(ControlSub::FunctionStart),
-        PlaceRoleKind::FuncEnd(_) => PlaceRoleTag::Control(ControlSub::FunctionEnd),
-        PlaceRoleKind::Control(_)
-        | PlaceRoleKind::ContendWait { .. }
-        | PlaceRoleKind::ParkWait { .. } => PlaceRoleTag::Control(ControlSub::BasicBlock),
-        _ if role.is_resource() => PlaceRoleTag::Resource,
-        _ => PlaceRoleTag::Generic,
-    }
 }
 
 fn place_role_variant_name(role: PlaceRoleKind) -> &'static str {
@@ -170,72 +175,6 @@ fn place_role_variant_name(role: PlaceRoleKind) -> &'static str {
         PlaceRoleKind::PredicateFlag { .. } => "PredicateFlag",
         PlaceRoleKind::UncommittedEffect { .. } => "UncommittedEffect",
     }
-}
-
-fn map_transition_role(action: &SemanticAction) -> TransitionRoleFlags {
-    match action {
-        SemanticAction::AcquireTry { .. } | SemanticAction::AcquireEnter { .. } => {
-            TransitionRoleFlags {
-                acquire: true,
-                ..Default::default()
-            }
-        }
-        SemanticAction::Release { .. } => TransitionRoleFlags {
-            release: true,
-            ..Default::default()
-        },
-        SemanticAction::Spawn { .. } => TransitionRoleFlags {
-            thread_spawn: true,
-            ..Default::default()
-        },
-        SemanticAction::Join { .. } => TransitionRoleFlags {
-            thread_join: true,
-            blocking_wait: true,
-            ..Default::default()
-        },
-        SemanticAction::WaitPark { .. } => TransitionRoleFlags {
-            blocking_wait: true,
-            ..Default::default()
-        },
-        SemanticAction::ChannelRecv { .. } | SemanticAction::BarrierArrive { .. } => {
-            TransitionRoleFlags {
-                acquire: true,
-                blocking_wait: true,
-                ..Default::default()
-            }
-        }
-        SemanticAction::AtomicLoad { .. }
-        | SemanticAction::AtomicStore { .. }
-        | SemanticAction::AtomicRmw { .. } => TransitionRoleFlags {
-            atomic: true,
-            ..Default::default()
-        },
-        SemanticAction::SharedMem(_) => TransitionRoleFlags {
-            unsafe_access: true,
-            ..Default::default()
-        },
-        _ => TransitionRoleFlags::default(),
-    }
-}
-
-fn transition_label(t: &TransMeta, db: Option<&DiagnosticDb>) -> String {
-    if !t.action.is_observable() {
-        // UniPN convention: empty label denotes a silent (tau) transition.
-        return String::new();
-    }
-    let verb = t.action.short_verb();
-    if let Some(res_id) = t.action.resource() {
-        if let Some(res) = db.and_then(|d| d.resource(res_id)) {
-            return format!("{verb}:{}", res.display_name);
-        }
-        return format!("{verb}:r{}", res_id.0);
-    }
-    if let SemanticAction::BlockingSyscall { api_name, .. } = &t.action
-        && let Some(d) = db
-    {
-        return format!("{verb}:{}", d.resolve(*api_name));
-    }
-    verb.to_string()
 }
 
 fn resource_var_name(res: ResourceId, db: Option<&DiagnosticDb>) -> String {
@@ -548,14 +487,14 @@ fn register_predicate_var(
     }
 }
 
-/// Converts a [`CompiledNet`] into a validated UniPN [`UniversalModel`] strictly
-/// within the discrete LPN (`Pt | Labeled | ExtendedArcs`) or Data (`+ Data`)
-/// profile.
-pub fn compiled_net_to_unipn(
+/// Converts a [`CompiledNet`] into a validated strongly-typed [`TypedUnipnModel`]
+/// (`UniversalModel<PlaceLabel, TransLabel>`) strictly within the discrete LPN
+/// (`Pt | Labeled | ExtendedArcs`) or Data (`+ Data`) profile.
+pub fn compiled_net_to_typed_unipn(
     net: &CompiledNet,
     db: Option<&DiagnosticDb>,
     opts: &UnipnExportOptions,
-) -> Result<ConvertedUnipn, ConvertError> {
+) -> Result<ConvertedTypedUnipn, ConvertError> {
     let num_places = net.places.len();
     let num_transitions = net.transitions.len();
 
@@ -585,7 +524,7 @@ pub fn compiled_net_to_unipn(
         }
     }
 
-    let mut builder = UniversalBuilder::new();
+    let mut builder = GenericUniversalBuilder::<PlaceLabel, TransLabel>::new();
     let mut place_map = Vec::with_capacity(num_places);
     let mut trans_map = Vec::with_capacity(num_transitions);
     let mut id_map = IdMap::new();
@@ -593,8 +532,15 @@ pub fn compiled_net_to_unipn(
     let mut used_trans_ids = BTreeSet::new();
 
     for p in &net.places {
-        let mut up = UniversalPlace::labeled(&p.name)
-            .with_role(map_place_role(p.role))
+        let label = PlaceLabel {
+            name: p.name.clone(),
+            role: p.role,
+            anchor: p.anchor,
+            is_entry_start: net.entry_start == Some(p.id),
+            is_entry_end: net.entry_end == Some(p.id),
+        };
+        let mut up = UniversalPlace::with_label(label)
+            .with_role(map_place_role_tag(p.role))
             .with_capacity(p.capacity.map(usize::from), CapacityPolicy::Clamp)
             .with_saturate(p.capacity.is_some());
         if p.anchor.is_valid()
@@ -618,8 +564,16 @@ pub fn compiled_net_to_unipn(
     let mut pred_max_variant: BTreeMap<String, i64> = BTreeMap::new();
 
     for t in &net.transitions {
-        let mut ut = UniversalTransition::labeled(transition_label(t, db))
-            .with_role(map_transition_role(&t.action));
+        let label = TransLabel {
+            name: t.name.clone(),
+            display: render_transition_display_label(&t.action, db),
+            unit: t.unit,
+            action: t.action.clone(),
+            anchor: t.anchor,
+            cir_trace_tags: t.cir_trace_tags.clone(),
+        };
+        let mut ut = UniversalTransition::with_label(label)
+            .with_role(map_transition_role_flags(&t.action));
         if opts.include_metadata {
             ut.metadata = build_trans_metadata(t, db);
         }
@@ -697,10 +651,27 @@ pub fn compiled_net_to_unipn(
 
     model.validate()?;
 
-    Ok(ConvertedUnipn {
+    Ok(ConvertedTypedUnipn {
         model,
         id_map,
         place_map,
         trans_map,
+    })
+}
+
+/// Converts a [`CompiledNet`] into a validated string-labeled UniPN
+/// [`UniversalModel`] by building the strongly-typed [`TypedUnipnModel`] and
+/// erasing node labels via [`unipn::UniversalModel::erase_labels`].
+pub fn compiled_net_to_unipn(
+    net: &CompiledNet,
+    db: Option<&DiagnosticDb>,
+    opts: &UnipnExportOptions,
+) -> Result<ConvertedUnipn, ConvertError> {
+    let typed = compiled_net_to_typed_unipn(net, db, opts)?;
+    Ok(ConvertedUnipn {
+        model: typed.model.erase_labels(),
+        id_map: typed.id_map,
+        place_map: typed.place_map,
+        trans_map: typed.trans_map,
     })
 }

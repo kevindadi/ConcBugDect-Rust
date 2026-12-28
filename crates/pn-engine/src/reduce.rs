@@ -44,10 +44,14 @@
 use std::collections::HashSet;
 
 use pn_ir::{
-    CirTraceTag, CompiledNet, ExecUnitId, NetArc, NetArcKind, PlaceId, PlaceMeta, PlaceRoleKind,
-    TransId, TransMeta,
+    CirTraceTag, CompiledNet, ExecUnitId, NetArc, NetArcKind, PlaceId, PlaceLabel, PlaceMeta,
+    PlaceRoleKind, TransId, TransLabel, TransMeta,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use unipn::{
+    Marking, NetReducer, PreservedSet, ReductionOutput, TokenInit, UniversalArc, UniversalPlace,
+    UniversalTransition,
+};
 
 /// Places and transitions that must NOT be eliminated during Petri-net reduction
 /// because active detectors or temporal-logic formulas observe them.
@@ -130,8 +134,32 @@ pub struct ReductionStages {
 pub struct ReductionResult {
     pub net: CompiledNet,
     pub stages: Option<ReductionStages>,
+    /// Index map from each original place index to its reduced [`PlaceId`] (`None` if eliminated).
+    pub place_map: Vec<Option<PlaceId>>,
+    /// Index map from each original transition index to its reduced [`TransId`] (`None` if eliminated).
+    pub trans_map: Vec<Option<TransId>>,
     pub removed_places: usize,
     pub removed_transitions: usize,
+}
+
+fn identity_place_map(n: usize) -> Vec<Option<PlaceId>> {
+    (0..n).map(|i| Some(PlaceId(i as u32))).collect()
+}
+
+fn identity_trans_map(n: usize) -> Vec<Option<TransId>> {
+    (0..n).map(|i| Some(TransId(i as u32))).collect()
+}
+
+fn compose_place_map(prev: &[Option<PlaceId>], step: &[Option<PlaceId>]) -> Vec<Option<PlaceId>> {
+    prev.iter()
+        .map(|opt| opt.and_then(|p| step.get(p.index()).copied().flatten()))
+        .collect()
+}
+
+fn compose_trans_map(prev: &[Option<TransId>], step: &[Option<TransId>]) -> Vec<Option<TransId>> {
+    prev.iter()
+        .map(|opt| opt.and_then(|t| step.get(t.index()).copied().flatten()))
+        .collect()
 }
 
 /// Stateless driver for the three-stage property-preserving Petri-net reducer.
@@ -202,9 +230,12 @@ impl PropertyPreservingReducer {
         let orig_p = net.places.len();
         let orig_t = net.transitions.len();
 
-        let (net1, vis1) = Self::remove_pure_self_loops(net, visible);
-        let (net2, vis2) = Self::fuse_linear_sequences(&net1, &vis1);
-        let (net3, _vis3) = Self::eliminate_intermediate_and_dups(&net2, &vis2);
+        let (net1, vis1, pmap1, tmap1) = Self::remove_pure_self_loops(net, visible);
+        let (net2, vis2, pmap2, tmap2) = Self::fuse_linear_sequences(&net1, &vis1);
+        let (net3, _vis3, pmap3, tmap3) = Self::eliminate_intermediate_and_dups(&net2, &vis2);
+
+        let place_map = compose_place_map(&compose_place_map(&pmap1, &pmap2), &pmap3);
+        let trans_map = compose_trans_map(&compose_trans_map(&tmap1, &tmap2), &tmap3);
 
         let stages = capture_stages.then(|| ReductionStages {
             after_loop: net1,
@@ -215,6 +246,8 @@ impl PropertyPreservingReducer {
         ReductionResult {
             removed_places: orig_p.saturating_sub(net3.places.len()),
             removed_transitions: orig_t.saturating_sub(net3.transitions.len()),
+            place_map,
+            trans_map,
             net: net3,
             stages,
         }
@@ -226,7 +259,10 @@ impl PropertyPreservingReducer {
     /// that shares its input place with an exit transition) is ALWAYS retained because
     /// removing its `M -> M` self-loop edge alters divergence (`EG`, `AF`, LTL liveness,
     /// `PN002`/`PN006` starvation, BSCC `has_self_loop`) and, for 0-arc transitions, deadlocks.
-    fn remove_pure_self_loops(net: &CompiledNet, vis: &VisibleSet) -> (CompiledNet, VisibleSet) {
+    fn remove_pure_self_loops(
+        net: &CompiledNet,
+        vis: &VisibleSet,
+    ) -> (CompiledNet, VisibleSet, Vec<Option<PlaceId>>, Vec<Option<TransId>>) {
         struct PureLoop {
             id: TransId,
             unit: Option<ExecUnitId>,
@@ -288,7 +324,12 @@ impl PropertyPreservingReducer {
         }
 
         if drop_trans.is_empty() {
-            return (net.clone(), vis.clone());
+            return (
+                net.clone(),
+                vis.clone(),
+                identity_place_map(net.places.len()),
+                identity_trans_map(net.transitions.len()),
+            );
         }
         Self::compact_net(
             net,
@@ -301,9 +342,14 @@ impl PropertyPreservingReducer {
     }
 
     /// Stage 2: Iterated sound post-agglomeration of 1-safe intermediate `Control(u)` places.
-    fn fuse_linear_sequences(net: &CompiledNet, vis: &VisibleSet) -> (CompiledNet, VisibleSet) {
+    fn fuse_linear_sequences(
+        net: &CompiledNet,
+        vis: &VisibleSet,
+    ) -> (CompiledNet, VisibleSet, Vec<Option<PlaceId>>, Vec<Option<TransId>>) {
         let mut cur_net = net.clone();
         let mut cur_vis = vis.clone();
+        let mut acc_pmap = identity_place_map(net.places.len());
+        let mut acc_tmap = identity_trans_map(net.transitions.len());
 
         for _ in 0..8 {
             // Collect all places referenced by non-standard arcs (including BroadcastTo targets,
@@ -588,7 +634,7 @@ impl PropertyPreservingReducer {
             if drop_places.is_empty() {
                 break;
             }
-            let (next_net, next_vis) = Self::compact_net(
+            let (next_net, next_vis, step_pmap, step_tmap) = Self::compact_net(
                 &cur_net,
                 &cur_vis,
                 &drop_places,
@@ -598,8 +644,10 @@ impl PropertyPreservingReducer {
             );
             cur_net = next_net;
             cur_vis = next_vis;
+            acc_pmap = compose_place_map(&acc_pmap, &step_pmap);
+            acc_tmap = compose_trans_map(&acc_tmap, &step_tmap);
         }
-        (cur_net, cur_vis)
+        (cur_net, cur_vis, acc_pmap, acc_tmap)
     }
 
     /// Stage 3: Deduplicates unprotected invisible `NoopControl` transitions with identical
@@ -607,7 +655,7 @@ impl PropertyPreservingReducer {
     fn eliminate_intermediate_and_dups(
         net: &CompiledNet,
         vis: &VisibleSet,
-    ) -> (CompiledNet, VisibleSet) {
+    ) -> (CompiledNet, VisibleSet, Vec<Option<PlaceId>>, Vec<Option<TransId>>) {
         let mut seen_sigs: HashSet<(Option<ExecUnitId>, Vec<(u32, u8, u16)>)> = HashSet::new();
         let mut drop_trans = FxHashSet::default();
         for t in &net.transitions {
@@ -640,7 +688,12 @@ impl PropertyPreservingReducer {
             }
         }
         if drop_trans.is_empty() {
-            return (net.clone(), vis.clone());
+            return (
+                net.clone(),
+                vis.clone(),
+                identity_place_map(net.places.len()),
+                identity_trans_map(net.transitions.len()),
+            );
         }
         Self::compact_net(
             net,
@@ -661,7 +714,7 @@ impl PropertyPreservingReducer {
         drop_trans: &FxHashSet<TransId>,
         extra_arcs: &[NetArc],
         extra_trans_tags: &FxHashMap<TransId, Vec<CirTraceTag>>,
-    ) -> (CompiledNet, VisibleSet) {
+    ) -> (CompiledNet, VisibleSet, Vec<Option<PlaceId>>, Vec<Option<TransId>>) {
         let mut p_map: FxHashMap<PlaceId, PlaceId> = FxHashMap::default();
         let mut new_places = Vec::with_capacity(net.places.len());
         for p in &net.places {
@@ -750,6 +803,15 @@ impl PropertyPreservingReducer {
         let entry_start = net.entry_start.and_then(|p| p_map.get(&p).copied());
         let entry_end = net.entry_end.and_then(|p| p_map.get(&p).copied());
 
+        let mut place_vec = vec![None; net.places.len()];
+        for (&old_p, &new_p) in &p_map {
+            place_vec[old_p.index()] = Some(new_p);
+        }
+        let mut trans_vec = vec![None; net.transitions.len()];
+        for (&old_t, &new_t) in &t_map {
+            trans_vec[old_t.index()] = Some(new_t);
+        }
+
         (
             CompiledNet::from_parts(
                 new_places,
@@ -759,7 +821,116 @@ impl PropertyPreservingReducer {
                 entry_end,
             ),
             new_vis,
+            place_vec,
+            trans_vec,
         )
+    }
+}
+
+impl
+    NetReducer<
+        UniversalPlace<PlaceLabel>,
+        UniversalTransition<TransLabel>,
+        UniversalArc,
+        TokenInit,
+    > for PropertyPreservingReducer
+{
+    fn reduce(
+        &self,
+        net: &unipn::UniversalNet<PlaceLabel, TransLabel>,
+        initial: &Marking<TokenInit>,
+        preserved: &PreservedSet,
+    ) -> ReductionOutput<
+        UniversalPlace<PlaceLabel>,
+        UniversalTransition<TransLabel>,
+        UniversalArc,
+        TokenInit,
+    > {
+        let compiled = CompiledNet::from_typed_unipn(net, initial);
+
+        let mut extra_places: Vec<PlaceId> = preserved
+            .places
+            .iter()
+            .filter_map(|p| {
+                (p.index() < compiled.places.len()).then_some(PlaceId(p.index() as u32))
+            })
+            .collect();
+        for (idx, p) in net.places.iter().enumerate() {
+            if p.kind.color_sort.is_some()
+                || initial
+                    .get(unipn::PlaceId(idx))
+                    .is_some_and(|tok| !matches!(tok, TokenInit::Count(_)))
+            {
+                extra_places.push(PlaceId(idx as u32));
+            }
+        }
+
+        let mut extra_trans: Vec<TransId> = preserved
+            .transitions
+            .iter()
+            .filter_map(|t| {
+                (t.index() < compiled.transitions.len()).then_some(TransId(t.index() as u32))
+            })
+            .collect();
+        for (idx, t) in net.transitions.iter().enumerate() {
+            if t.kind.data.is_some() || t.kind.timing.is_some() || t.kind.priority != 0 {
+                extra_trans.push(TransId(idx as u32));
+            }
+        }
+
+        let vis = VisibleSet::from_net(&compiled, &extra_places, &extra_trans);
+        let res = PropertyPreservingReducer::reduce(&compiled, &vis, false);
+        let mut reduced = res.net.to_typed_unipn(None);
+
+        // Preserve any extra UniPN place/transition payload fields (`span`, `metadata`,
+        // `data`, rendered `display` labels, symbolic token inits) on surviving nodes.
+        for (old_idx, opt_new) in res.place_map.iter().enumerate() {
+            if let Some(new_p) = opt_new {
+                let orig = &net.places[old_idx].kind;
+                let dst = &mut reduced.net.places[new_p.index()].kind;
+                dst.span = orig.span.clone();
+                dst.metadata = orig.metadata.clone();
+                dst.capacity_policy = orig.capacity_policy;
+                dst.saturate = orig.saturate;
+                dst.color_sort = orig.color_sort.clone();
+                if let Some(orig_tok) = initial.get(unipn::PlaceId(old_idx)) {
+                    reduced
+                        .initial
+                        .set_slot(unipn::PlaceId(new_p.index()), orig_tok.clone());
+                }
+            }
+        }
+        for (old_idx, opt_new) in res.trans_map.iter().enumerate() {
+            if let Some(new_t) = opt_new {
+                let orig = &net.transitions[old_idx].kind;
+                let dst = &mut reduced.net.transitions[new_t.index()].kind;
+                dst.label.display = orig.label.display.clone();
+                dst.metadata = orig.metadata.clone();
+                dst.data = orig.data.clone();
+                dst.timing = orig.timing.clone();
+                dst.priority = orig.priority;
+            }
+        }
+
+        let place_map = res
+            .place_map
+            .into_iter()
+            .map(|opt| opt.map(|p| unipn::PlaceId(p.index())))
+            .collect();
+        let transition_map = res
+            .trans_map
+            .into_iter()
+            .map(|opt| opt.map(|t| unipn::TransitionId(t.index())))
+            .collect();
+
+        ReductionOutput {
+            net: reduced.net,
+            initial: reduced.initial,
+            place_map,
+            transition_map,
+            removed_places: res.removed_places,
+            removed_transitions: res.removed_transitions,
+        }
     }
 }
 

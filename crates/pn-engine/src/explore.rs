@@ -1034,3 +1034,98 @@ fn explore_parallel(
         start.elapsed(),
     )
 }
+
+/// UniPN [`unipn::TransitionSystem`] adapter backed by a bit-packed [`CompiledEngineNet`].
+pub struct CompiledNetSystem<'a> {
+    net: &'a CompiledNet,
+    engine: CompiledEngineNet,
+}
+
+impl<'a> CompiledNetSystem<'a> {
+    /// Compiles `net` into a [`unipn::TransitionSystem`] over compact bit-packed markings.
+    pub fn new(net: &'a CompiledNet) -> Self {
+        let engine = CompiledEngineNet::compile(net, &[]);
+        Self { net, engine }
+    }
+
+    /// Borrow the underlying [`CompiledNet`].
+    pub fn net(&self) -> &'a CompiledNet {
+        self.net
+    }
+
+    /// Borrow the precompiled [`CompiledEngineNet`].
+    pub fn engine(&self) -> &CompiledEngineNet {
+        &self.engine
+    }
+
+    /// Returns the compact initial marking for [`Self::net`].
+    pub fn initial_state(&self) -> CompactMarking {
+        CompactMarking::initial(self.net, &self.engine.layout)
+    }
+}
+
+impl unipn::TransitionSystem for CompiledNetSystem<'_> {
+    type State = CompactMarking;
+    type Action = unipn::TransitionId;
+
+    fn enabled_actions(&self, state: &Self::State) -> Vec<Self::Action> {
+        self.engine
+            .enabled_all(state)
+            .into_iter()
+            .map(|tid| unipn::TransitionId(tid.index()))
+            .collect()
+    }
+
+    fn fire_action(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+        let idx = action.index();
+        if idx >= self.net.transitions.len() {
+            return None;
+        }
+        let tid = TransId(idx as u32);
+        if !self.engine.is_enabled(state, tid) {
+            return None;
+        }
+        Some(self.engine.fire_enabled(state, tid))
+    }
+}
+
+/// Pluggable [`unipn::StateExplorer`] backed by `pn-engine`'s compact bit-packed,
+/// POR-enabled, and parallel reachability explorer returning [`CsrStateGraph`].
+#[derive(Debug, Clone, Default)]
+pub struct PnEngineExplorer {
+    pub config: ExploreConfig,
+    pub extra_visible: Vec<TransId>,
+}
+
+impl PnEngineExplorer {
+    /// Creates a [`PnEngineExplorer`] with `config` and optional extra POR-visible transitions.
+    pub fn new(config: ExploreConfig, extra_visible: Vec<TransId>) -> Self {
+        Self {
+            config,
+            extra_visible,
+        }
+    }
+}
+
+impl<'a> unipn::StateExplorer<CompiledNetSystem<'a>> for PnEngineExplorer {
+    type Graph = CsrStateGraph;
+    type Error = std::convert::Infallible;
+
+    fn explore(
+        &self,
+        sys: &CompiledNetSystem<'a>,
+        initial: CompactMarking,
+    ) -> Result<Self::Graph, Self::Error> {
+        if initial == sys.initial_state() {
+            return Ok(explore(sys.net(), &self.config, &self.extra_visible));
+        }
+        // Honor caller-supplied custom initial marking faithfully.
+        let mut buf = vec![0u16; sys.engine().layout.num_places];
+        initial.unpack_into(&sys.engine().layout, &mut buf);
+        let mut custom_net = sys.net().clone();
+        for (p, &tok) in custom_net.places.iter_mut().zip(buf.iter()) {
+            p.initial = tok;
+        }
+        Ok(explore(&custom_net, &self.config, &self.extra_visible))
+    }
+}
