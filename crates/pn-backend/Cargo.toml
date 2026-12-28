@@ -1,0 +1,39 @@
+[package]
+name = "pn-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust formal analysis backend for ConcBugDect-Rust (IR, modeling, engine, checker, reporting, and UniPN v0.5 bridge)"
+
+[dependencies]
+unipn = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+lasso = { workspace = true }
+roaring = { workspace = true }
+ena = { workspace = true }
+rustc-hash = { workspace = true }
+log = { workspace = true }
+hashbrown = { workspace = true }
+foldhash = { workspace = true }
+papaya = { workspace = true }
+crossbeam-deque = { workspace = true }
+fixedbitset = { workspace = true }
+rayon = { workspace = true }
+winnow = { workspace = true }
+microlp = { workspace = true }
+miette = { workspace = true }
+thiserror = { workspace = true }
+ariadne = { workspace = true }
+owo-colors = { workspace = true }
+anstream = { workspace = true }
+serde-sarif = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+criterion = "0.8.2"
+
+[[bench]]
+name = "engine_bench"
+harness = false

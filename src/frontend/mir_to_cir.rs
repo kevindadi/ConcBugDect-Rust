@@ -37,7 +37,7 @@
 //! - MIR `unwind`, `panic`, and `cleanup` blocks are filtered out strictly during MIR -> CIR
 //!   lowering (preserving original MIR `bb_id`s on surviving blocks so PTA and CIR share the
 //!   exact same unmodified MIR without pre-optimization).
-//! - Structural well-formedness is verified by `pn_ir::validate_cir` (`CIR001`–`CIR006`) and
+//! - Structural well-formedness is verified by `pn_backend::ir::validate_cir` (`CIR001`–`CIR006`) and
 //!   white-box MIR conformance tests in `tests/mir_to_net.rs`.
 
 extern crate rustc_abi;
@@ -49,7 +49,7 @@ extern crate rustc_span;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use pn_ir::{
+use pn_backend::ir::{
     AliasKey, ApproximationWarning, AtomicOpKind, AtomicOrd, ChannelEndpoint, ChannelKind,
     CirBlock, CirCoroutineDropVariant, CirDropRelease, CirFunc, CirLocal, CirProgram,
     CirSelectBranch, CirStmtOp, CirTerminator, DiagnosticDb, FileId, FutureAcquireKind, LockKind,
@@ -2997,7 +2997,7 @@ fn collect_predicate_decls<'tcx>(
     _body: &'tcx Body<'tcx>,
     blocks: &[CirBlock],
     pred_meta: &FxHashMap<u32, (u8, bool)>,
-) -> Vec<pn_ir::CirPredicateDecl> {
+) -> Vec<pn_backend::ir::CirPredicateDecl> {
     let mut ids: Vec<u32> = Vec::new();
     for blk in blocks {
         for op in &blk.ops {
@@ -3020,7 +3020,7 @@ fn collect_predicate_decls<'tcx>(
     ids.into_iter()
         .map(|id| {
             let &(num_variants, lazy) = pred_meta.get(&id).unwrap_or(&(2, false));
-            pn_ir::CirPredicateDecl {
+            pn_backend::ir::CirPredicateDecl {
                 id,
                 num_variants,
                 initial_variant: None,

@@ -3,7 +3,7 @@ extern crate rustc_index;
 
 use rustc_middle::mir::{Local, PlaceRef, ProjectionElem};
 
-use pn_ir::{AliasKey, AliasPath, AliasProj};
+use pn_backend::ir::{AliasKey, AliasPath, AliasProj};
 
 use crate::frontend::blocking::{CondVarId, LockGuardId};
 use crate::frontend::callgraph::InstanceId;

@@ -18,7 +18,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
-use pn_ir::AliasPath;
+use pn_backend::ir::AliasPath;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, BorrowKind, Local, Operand, Place, ProjectionElem, Rvalue};
@@ -598,8 +598,8 @@ mod tests {
         let reg = SharedMemRecognizerRegistry::builtin();
         let l_self = Local::from_u32(1);
         let l_dest = Local::from_u32(0);
-        let p0 = AliasPath::single(pn_ir::AliasProj::Field(0));
-        let p1 = AliasPath::single(pn_ir::AliasProj::Field(1));
+        let p0 = AliasPath::single(pn_backend::ir::AliasProj::Field(0));
+        let p1 = AliasPath::single(pn_backend::ir::AliasProj::Field(1));
 
         let swap_ev = reg.recognize_call_places(
             "core::cell::Cell::<i32>::swap",

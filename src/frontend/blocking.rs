@@ -30,7 +30,7 @@ use rustc_middle::mir::{Body, Local, Operand, Place, Rvalue, StatementKind, Term
 use rustc_middle::ty::{self, Instance, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Span;
 
-use pn_ir::AliasPath;
+use pn_backend::ir::AliasPath;
 
 use crate::frontend::api_regex::KeyApiRegex;
 use crate::frontend::callgraph::InstanceId;

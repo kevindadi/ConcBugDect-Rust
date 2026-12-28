@@ -20,16 +20,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
-use pn_check::{
+use pn_backend::check::{
     CheckConfig, CheckMode, CheckReport, SpecFormula, SymbolicDeadlockVerdict, run_checks,
 };
-use pn_engine::{
+use pn_backend::engine::{
     CsrStateGraph, ExploreConfig, PropertyPreservingReducer, SearchStrategy, StaticPor, VisibleSet,
     explore,
 };
-use pn_ir::{ApproximationWarning, CirProgram, CompiledNet, DiagnosticDb};
-use pn_model::{LowerOptions, ModelRegistry, compile_cir_to_net};
-use pn_report::{ReportEmitConfig, ReportFormat, emit_all_outputs};
+use pn_backend::ir::{ApproximationWarning, CirProgram, CompiledNet, DiagnosticDb};
+use pn_backend::model::{LowerOptions, ModelRegistry, compile_cir_to_net};
+use pn_backend::report::{ReportEmitConfig, ReportFormat, emit_all_outputs};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::Compilation;
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -365,7 +365,7 @@ impl PTACallbacks {
             return true;
         }
 
-        let cir_issues = pn_ir::validate_cir(&cir);
+        let cir_issues = pn_backend::ir::validate_cir(&cir);
         if !cir_issues.is_empty() {
             for issue in &cir_issues {
                 warn!("CIR validation issue: {issue}");
@@ -429,20 +429,20 @@ impl PTACallbacks {
         // Parse user temporal logic specs from CLI, pn.toml, and embedded `#[pn::spec(...)]`
         let mut specs = Vec::new();
         for (idx, raw) in self.options.cli_specs.iter().enumerate() {
-            match pn_check::parse_spec_named(&format!("cli_spec_{idx}"), raw) {
+            match pn_backend::check::parse_spec_named(&format!("cli_spec_{idx}"), raw) {
                 Ok(sp) => specs.push(sp),
                 Err(e) => error!("invalid --spec formula: {e}"),
             }
         }
         for (name, raw) in &self.options.config.specs {
-            match pn_check::parse_spec_named(name, raw) {
+            match pn_backend::check::parse_spec_named(name, raw) {
                 Ok(sp) => specs.push(sp),
                 Err(e) => error!("invalid config spec `{name}`: {e}"),
             }
         }
         for (idx, (fn_spur, raw, _anchor)) in cir.embedded_specs.iter().enumerate() {
             let def_name = format!("{}#{}", db.resolve(*fn_spur), idx);
-            match pn_check::parse_spec_named(&def_name, raw) {
+            match pn_backend::check::parse_spec_named(&def_name, raw) {
                 Ok(sp) => specs.push(sp),
                 Err(e) => error!("invalid embedded #[pn::spec] on `{def_name}`: {e}"),
             }
@@ -457,10 +457,10 @@ impl PTACallbacks {
             .iter()
             .any(|m| matches!(m, CheckMode::DataRace | CheckMode::Boundedness | CheckMode::All));
         let por_mode = if !self.options.config.por_enabled || needs_por_off {
-            pn_engine::PorMode::Off
+            pn_backend::engine::PorMode::Off
         } else if specs
             .iter()
-            .any(|s| matches!(s, pn_check::SpecFormula::Ctl { .. }))
+            .any(|s| matches!(s, pn_backend::check::SpecFormula::Ctl { .. }))
             || check_modes.iter().any(|m| {
                 matches!(
                     m,
@@ -472,9 +472,9 @@ impl PTACallbacks {
                 )
             })
         {
-            pn_engine::PorMode::Branching
+            pn_backend::engine::PorMode::Branching
         } else {
-            pn_engine::PorMode::Liveness
+            pn_backend::engine::PorMode::Liveness
         };
 
         let cir_prog = &cir;
@@ -522,8 +522,8 @@ impl PTACallbacks {
             &report_crate_name,
             &callgraph,
             &db,
-            bundle.net.places.len(),
-            bundle.net.transitions.len(),
+            bundle.net.num_places(),
+            bundle.net.num_transitions(),
             bundle.csr_graph.state_count(),
             bundle.csr_graph.edge_count(),
             bundle.csr_graph.deadlock_states.len(),
@@ -575,7 +575,7 @@ impl PTACallbacks {
         registry: &ModelRegistry,
         specs: &[SpecFormula],
         check_cfg: &CheckConfig,
-        por_mode: pn_engine::PorMode,
+        por_mode: pn_backend::engine::PorMode,
         needs_shared_mem: bool,
         max_iters: usize,
         emit_debug_artifacts: bool,
@@ -602,7 +602,7 @@ impl PTACallbacks {
             let net_construct_time = net_construct_start.elapsed();
             log::info!("Compiled Petri net in {:?} (cegar iter {iter})", net_construct_time);
 
-            let raw_net_issues = pn_ir::validate_net(&raw_net, Some(db));
+            let raw_net_issues = pn_backend::ir::validate_net(&raw_net, Some(db));
             if !raw_net_issues.is_empty() {
                 for issue in &raw_net_issues {
                     warn!("Raw CompiledNet validation issue: {issue}");
@@ -642,7 +642,7 @@ impl PTACallbacks {
                 }
             }
 
-            let (spec_places, spec_trans) = pn_check::collect_spec_observables(&raw_net, db, specs);
+            let (spec_places, spec_trans) = pn_backend::check::collect_spec_observables(&raw_net, db, specs);
             let mut net_reduce_time = None::<Duration>;
             let net: CompiledNet = if self.options.config.reduce_net {
                 let reduce_start = Instant::now();
@@ -678,7 +678,7 @@ impl PTACallbacks {
                 raw_net
             };
 
-            let net_issues = pn_ir::validate_net(&net, Some(db));
+            let net_issues = pn_backend::ir::validate_net(&net, Some(db));
             if !net_issues.is_empty() {
                 for issue in &net_issues {
                     warn!("Reduced CompiledNet validation issue: {issue}");
@@ -711,15 +711,15 @@ impl PTACallbacks {
                 }
             }
             if emit_debug_artifacts && !self.options.dump_options.export_unipn.is_empty() {
-                let mut export_opts = pn_unipn::UnipnExportOptions {
+                let mut export_opts = pn_backend::unipn_bridge::UnipnExportOptions {
                     profile: self.options.dump_options.unipn_profile,
                     include_metadata: true,
                     initial_predicate_variants: Default::default(),
                 };
-                if export_opts.profile == pn_unipn::UnipnProfileMode::Data {
+                if export_opts.profile == pn_backend::unipn_bridge::UnipnProfileMode::Data {
                     export_opts = export_opts.with_cir_initial_predicates(cir);
                 }
-                match pn_unipn::write_unipn_exports(
+                match pn_backend::unipn_bridge::write_unipn_exports(
                     &net,
                     Some(db),
                     &export_opts,
@@ -748,11 +748,11 @@ impl PTACallbacks {
                 return None;
             }
 
-            let (_, spec_trans_post) = pn_check::collect_spec_observables(&net, db, specs);
+            let (_, spec_trans_post) = pn_backend::check::collect_spec_observables(&net, db, specs);
             let explore_cfg = ExploreConfig {
                 strategy: SearchStrategy::Bfs,
                 state_limit: self.options.config.state_limit,
-                use_por: por_mode != pn_engine::PorMode::Off,
+                use_por: por_mode != pn_backend::engine::PorMode::Off,
                 por_mode,
                 threads: self.options.config.threads.max(1),
                 fail_fast_deadlock: false,
@@ -793,8 +793,8 @@ impl PTACallbacks {
                     report_crate_name,
                     callgraph,
                     db,
-                    net.places.len(),
-                    net.transitions.len(),
+                    net.num_places(),
+                    net.num_transitions(),
                     csr_graph.state_count(),
                     csr_graph.edge_count(),
                     csr_graph.deadlock_states.len(),
@@ -828,7 +828,7 @@ impl PTACallbacks {
                         }
                     }
                 }
-                let spurious = pn_check::find_spurious_predicates_with_initial(
+                let spurious = pn_backend::check::find_spurious_predicates_with_initial(
                     &net,
                     &check_report,
                     &initial_variants,
@@ -1057,7 +1057,7 @@ struct VerifiedNetBundle {
     net_reduce_time: Option<Duration>,
     sg_build_time: Duration,
     csr_graph: CsrStateGraph,
-    spec_trans_post: Vec<pn_ir::TransId>,
+    spec_trans_post: Vec<pn_backend::ir::TransId>,
     check_report: CheckReport,
     cegar_iterations: usize,
     cegar_refined_predicates: usize,

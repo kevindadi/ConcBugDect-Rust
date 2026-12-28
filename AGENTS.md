@@ -11,9 +11,9 @@ The codebase is strictly split across two boundaries:
 | Tier | Path | Compiler Dependency | Responsibilities |
 | --- | --- | --- | --- |
 | **Driver & MIR Frontend** | [`src/`](src/) | **Depends on `rustc_private`** (`nightly-2026-11-30`) | `RUSTC_WRAPPER` CLI (`pn`, `cargo-pn`), `PTACallbacks`, `CallGraph`, `CoroutineLayoutResolver`, `BlockingCollector`, `mir_to_cir`, k-CFA `pta/` |
-| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR, net topology, & UniPN `NodeLabel` `PlaceLabel`/`TransLabel`), `pn-model` (`AllocId` resource plan, `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, & 7 primitive plugins), `pn-engine` (`CompactMarkingView` impl `CountMarkingView`/`CountMarkingMut`, reduction impl `NetReducer`/`ModelReducer`, `StaticPor` impl `IndependenceRelation`, `CompiledNetSystem` impl `ObservableTransitionSystem`, `PnEngineExplorer` impl `StateExplorer` + `explore_with_stop`, `CsrStateGraph` impl `StateGraph`/`BidirStateGraph`), `pn-check` (LP pruning, `MicroLpSolver` impl `LinearSolver`, `SiphonTrapProver` impl `StructuralProver`, CEGAR, CTL/LTL/ptLTL/DFAs impl `AtomEvaluator`/`ActionAtomEvaluator`/`CtlChecker`/`LtlChecker`/`PastLtlChecker`, detectors with `VerificationBasis`), `pn-report` (Foata refinement, HTML/SARIF/text), `pn-unipn` (UniPN v0.4 LPN/Data adapter, `TypedUnipnModel`, `export_typed_json`/`export_typed_model_format`/`verify_typed_with_builtin_data`, `json`/`pnml`/`tina`/`lola` codecs & `IdMap` witness resolver) |
+| **Formal Analysis Backend** | [`crates/pn-backend/`](crates/pn-backend/) | **Pure Rust (NO `rustc_private`)** | Single consolidated crate with 6 submodules: `ir` (IR, `CompiledNet` backed by `unipn::Net<ConcBugSchema>` + `unipn::Marking<usize>`, & UniPN `NodeLabel` `PlaceLabel`/`TransLabel`), `model` (`AllocId` resource plan, `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, & 7 primitive plugins), `engine` (`CompactMarkingView` impl `CountMarkingView`/`CountMarkingMut`, reduction impl `NetReducer<ConcBugSchema>`/`NetReducer<UniversalSchema<PlaceLabel, TransLabel>>`/`ModelReducer`, `StaticPor` impl `IndependenceRelation`, `CompiledNetSystem` impl `ObservableTransitionSystem`, `PnEngineExplorer` impl `StateExplorer` + `explore_with_stop`, `CsrStateGraph` impl `StateGraph`/`BidirStateGraph` delegating SCCs to `unipn::compute_sccs_in`), `check` (Farkas `p_semiflows_within`/`t_semiflows`/`p_invariant_status`, `StateEquationPruner` delegating to `check_net_state_equation_reachability`, `MicroLpSolver` impl `LinearSolver`, `SiphonTrapProver` impl `NetStructuralProver<ConcBugSchema>`/`StructuralProver`, CEGAR, CTL/LTL/ptLTL/DFAs impl `AtomEvaluator`/`ActionAtomEvaluator`/`CtlChecker`/`LtlChecker`/`PastLtlChecker`, detectors with `VerificationBasis`), `report` (Foata refinement, HTML/SARIF/text), `unipn_bridge` (UniPN v0.5 `LiftToUniversal<ConcBugSchema>`, `UniversalModel::lift_with`, `QuerySpec::DeadlockFreedomOutside`, `export_typed_json`/`export_typed_model_format`/`verify_typed_with_builtin_data`, `json`/`pnml`/`tina`/`lola` codecs & `IdMap` witness resolver) |
 
-**Architectural rule**: Never import `rustc_*` crates inside `crates/*`. All compiler-specific information must cross the boundary serialized inside `pn_ir::CirProgram` and `pn_ir::DiagnosticDb`.
+**Architectural rule**: Never import `rustc_*` crates inside `crates/pn-backend/`. All compiler-specific information must cross the boundary serialized inside `pn_backend::ir::CirProgram` and `pn_backend::ir::DiagnosticDb`.
 
 ---
 
@@ -23,9 +23,9 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 
 | Concept | Actual Symbol & Location | Common Misconception / Trap |
 | --- | --- | --- |
-| Concurrency IR program | `pn_ir::CirProgram` (`crates/pn-ir/src/cir.rs`) | Not `MirCir` |
-| IR function / stmt / resource | `CirFunc`, `CirStmtOp`, `ResourceDecl` (`crates/pn-ir/src/`) | Not `CirFunction`, `CirStatement`, `ResourceMeta` |
-| Modeling plugin trait | `PrimitiveModel` (`crates/pn-model/src/plugin.rs`) | Not `ModelPlugin` |
+| Concurrency IR program | `pn_backend::ir::CirProgram` (`crates/pn-backend/src/ir/cir.rs`) | Not `MirCir` |
+| IR function / stmt / resource | `CirFunc`, `CirStmtOp`, `ResourceDecl` (`crates/pn-backend/src/ir/`) | Not `CirFunction`, `CirStatement`, `ResourceMeta` |
+| Modeling plugin trait | `PrimitiveModel` (`crates/pn-backend/src/model/plugin.rs`) | Not `ModelPlugin` |
 | `PN007` / `PN008` / `PN009` | `Livelock`, `ResourceLeak`, `OrphanedTask` (`CheckMode::Soundness`) | **Implemented & tested** via BSCC condensation + WF-net proper termination in `detectors.rs`, `tests/mir_to_net.rs`, & `sarif.rs` |
 | `PN011` / `PN012` / `PN031` | `CapacityOverflow`, `DeadSyncTransition`, `OverRelease` | **Implemented & tested** via `CapacityOverflowEvent`, `detect_token_pumps`, `fired_transitions`, & `over_release_events` |
 | `CIR`/`Net` contracts & MIR tests | `validate_cir`, `validate_net`, `--dump-cir-json`, `--dump-net-json`, `tests/mir_to_net.rs` | White-box MIR-to-Net conformance & differential P-invariant/reduction/POR verification (mapping specs in module doc comments of `mir_to_cir.rs`, `plugin.rs`, `net.rs`, `explore.rs`) |
@@ -35,9 +35,9 @@ Do not assume names from older notes or comments. Always use the actual Rust sym
 | `NetArcKind::BroadcastTo` / `ChannelClosed` | Defined in `crates/pn-ir/src/net.rs` | **Wired** in `condvar_sync.rs`, `tokio_async.rs`, `channels.rs`, & `explore.rs` |
 | `AliasUnknownPolicy` | `src/config.rs` -> `LowerOptions::conservative_unknown_alias` | **Wired** in `PointsToIndex::may_alias` (`cir.rs`) & `resolve_alloc_resources` (`alias_unifier.rs`); emits `UnknownAliasConservative` |
 | Unwind / panic / cleanup filtering | `prune_unwind_panic_and_cleanup_blocks` (`src/frontend/mir_to_cir.rs`) | MIR `unwind`, `panic`, and `cleanup` blocks are filtered strictly during MIR→CIR→Net lowering (preserving surviving MIR `bb_id`s so PTA and CIR share the exact same unmodified MIR); `UnwindSink`/`UnwindPanic` were removed so LPN semantics align 100% with UniPN |
-| UniPN generic labels & analysis traits | `PlaceLabel`/`TransLabel` (`crates/pn-ir/src/unipn_labels.rs`), `CompactMarkingView`/`CsrStateGraph`/`CompiledNetSystem`/`PnEngineExplorer`/`StaticPor`/`PropertyPreservingReducer` (`crates/pn-engine/`), `EvalContext`/`PnCtlChecker`/`PnLtlChecker`/`PnPastLtlChecker`/`MicroLpSolver`/`SiphonTrapProver` (`crates/pn-check/src/unipn_traits.rs`) | Pinned to UniPN `049aaa5` (PR #34): embeds typed `CompiledNet` metadata inside `UniversalModel<PlaceLabel, TransLabel>` via `unipn::NodeLabel` (`JsonCodec::{export_typed, import_typed}`, `ExternalCodec::export_labeled`, `PnBackend::verify_labeled`) and implements UniPN's `CountMarkingView`/`CountMarkingMut`, `ObservableTransitionSystem`, `StopCondition`, `StateGraph::truncated_states` + `compute_sccs_in`, `BidirStateGraph`, `StateExplorer`, `IndependenceRelation`, `NetReducer`, `ModelReducer`, `AtomEvaluator`/`ActionAtomEvaluator`, `CtlChecker`/`LtlChecker` (with `FairnessExpr` + `check_ltl_steps`), `PastLtlChecker`, `LinearSolver`, and `StructuralProver` traits |
-| Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-model/src/summary.rs`), `find_spurious_predicates` (`crates/pn-check/src/cegar.rs`) | `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
-| Structural deadlock check | `analyze_deadlock_structurally` (`crates/pn-check/src/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) |
+| UniPN generic schema & analysis traits | `ConcBugSchema`/`ConcBugNet`/`PlaceLabel`/`TransLabel`/`ConcBugToUniversalLifter` (`crates/pn-backend/src/ir/unipn_labels.rs`), `CompactMarkingView`/`CsrStateGraph`/`CompiledNetSystem`/`PnEngineExplorer`/`StaticPor`/`PropertyPreservingReducer` (`crates/pn-backend/src/engine/`), `EvalContext`/`PnCtlChecker`/`PnLtlChecker`/`PnPastLtlChecker`/`MicroLpSolver`/`SiphonTrapProver` (`crates/pn-backend/src/check/unipn_traits.rs`) | Pinned to UniPN v0.5.0 `1c238a8` (PR #34 + v0.5.0 + PR #35 + `ff0ee16`): `CompiledNet` wraps `unipn::Net<ConcBugSchema>` + `unipn::Marking<usize>` directly; lifts via `LiftToUniversal<ConcBugSchema>` (`UniversalModel::lift_with`); deadlock checks normalize to `QuerySpec::DeadlockFreedomOutside { allowed_places }`; deduplicates Farkas `p_semiflows_within`/`t_semiflows`/`p_invariant_status`, `check_net_state_equation_reachability`, and `compute_sccs_in`; implements `NetReducer<ConcBugSchema>`, `NetReducer<UniversalSchema<PlaceLabel, TransLabel>>`, `ModelReducer`, `NetStructuralProver<ConcBugSchema>`, `StructuralProver`, `CountMarkingView`/`CountMarkingMut`, `ObservableTransitionSystem`, `StopCondition`, `StateGraph`/`BidirStateGraph`, `StateExplorer`, `IndependenceRelation`, `AtomEvaluator`/`ActionAtomEvaluator`, `CtlChecker`/`LtlChecker`/`PastLtlChecker`, and `LinearSolver` |
+| Modular summaries & CEGAR | `FuncSummaryTable` (`crates/pn-backend/src/model/summary.rs`), `find_spurious_predicates` (`crates/pn-backend/src/check/cegar.rs`) | `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` helper inlining (`--no-summaries`) and lazy enum/coroutine predicate CEGAR (`--cegar-iters` / `--no-cegar`) |
+| Structural deadlock check | `analyze_deadlock_structurally` (`crates/pn-backend/src/check/symbolic.rs`) | Siphon/Trap prover over cyclic closure `N*` (`--symbolic-check` or truncated fallback) |
 | DataRace frontend plugins | `SharedMemRecognizerRegistry` (`src/frontend/shared_mem.rs`) | Built-in `RawPtrDerefRecognizer`, `InteriorMutCallRecognizer`, `RawPtrCallRecognizer`; extensible via `register()` |
 | Weak-memory semantics | *(Removed — SC interleaving only)* | Hardware `StoreBuffer`/`OrderingSeg`/`SeqCstGlobal`/`AtomicFlush` were removed; `PN020` checks Release/Acquire annotations on SC traces |
 
@@ -49,7 +49,7 @@ These invariants represent deliberate design decisions and MUST be preserved:
 
 1. **Strict MIR-Faithful Static Net Topology — NO Multi-Instance Modeling (`FuncStart(1)`)**:
    - The compiled Petri net (`CompiledNet`) MUST remain a faithful, 1-to-1 structural mirror of Rust MIR: every MIR function/closure compiles to **exactly one** static subnet (`FuncStart(1)` → basic blocks → `FuncEnd(1)`).
-   - **NEVER** clone, duplicate, or statically unfold a MIR function/closure into multiple static subnet copies in the net model (`crates/pn-model`) to represent concurrent multi-instance calls (including prohibiting CPN-to-P/T static function unfolding).
+   - **NEVER** clone, duplicate, or statically unfold a MIR function/closure into multiple static subnet copies in the net model (`crates/pn-backend/src/model`) to represent concurrent multi-instance calls (including prohibiting CPN-to-P/T static function unfolding).
    - **Simulation-Only Multi-Instance Boundary**: If concurrent multi-instance execution of the same MIR function is ever supported in the future, it MUST NOT appear in the static net topology/modeling; multi-instance identity may ONLY be represented dynamically during **simulation / execution** (e.g., via tokens carrying instance identity/context over the single MIR-faithful net structure).
    - *(Clarification: `FuncSummary` in `summary.rs` only performs sound control-flow compression for small acyclic non-coroutine helper leaves.)*
 2. **Selective MIR Lowering & Extensible `DataRace` Plugins**: Full MIR translation is intentionally out of scope. The frontend lowers concurrency primitives (`Type.api`), locks, atomics, `unsafe` raw-pointer operations, and cross-thread interior mutability (`Cell`/`RefCell`/`Rc::clone`/`core::ptr::*`) via the extensible `SharedMemRecognizer` code-plugin registry (`src/frontend/shared_mem.rs`).
@@ -67,7 +67,7 @@ Toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-20
 
 ### Fast Backend Tests (No `rustc_private` Runtime DLL Needed)
 ```bash
-cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report -p pn-unipn
+cargo test -p pn-backend
 ```
 
 ### Build Driver & Run Full Regression Tests
@@ -97,7 +97,7 @@ cargo test --test regression -- --nocapture
 ## 5. Critical Repository Invariants & Pitfalls
 
 1. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
-2. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-report/src/html.rs` 100% self-contained.
+2. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-backend/src/report/html.rs` 100% self-contained.
 3. **Root `pn.toml` Auto-Loading Behavior**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. Keep `pn.toml` regexes free of raw-string `'r...'` prefixes so repository-root runs match standard-library and user concurrency paths cleanly.
 4. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--export-unipn <json|pnml|tina|lola>` (`--unipn-profile <lpn|data>`), `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
 5. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
@@ -108,13 +108,13 @@ cargo test --test regression -- --nocapture
 ## 6. Common Development Playbooks
 
 - **Adding a Concurrency Primitive**:
-  1. Add detection / MIR lowering in `src/frontend/` (`api_regex.rs`, `callgraph.rs`, `blocking.rs`, `mir_to_cir.rs`) -> emit new or existing `CirTerminator` / `PrimitiveLocalTag` in `crates/pn-ir/src/cir.rs`.
-  2. Add resource modeling & template lowering in `crates/pn-model/src/` (or implement a `PrimitiveModel`), registering `PlaceRoleKind` / `SemanticAction` in `crates/pn-ir/src/net.rs`.
-  3. Add unit tests in `crates/pn-model` and an end-to-end crate under `bench/` + `tests/regression.rs`.
+  1. Add detection / MIR lowering in `src/frontend/` (`api_regex.rs`, `callgraph.rs`, `blocking.rs`, `mir_to_cir.rs`) -> emit new or existing `CirTerminator` / `PrimitiveLocalTag` in `crates/pn-backend/src/ir/cir.rs`.
+  2. Add resource modeling & template lowering in `crates/pn-backend/src/model/` (or implement a `PrimitiveModel`), registering `PlaceRoleKind` / `SemanticAction` in `crates/pn-backend/src/ir/net.rs`.
+  3. Add unit tests in `crates/pn-backend/src/model` and an end-to-end crate under `bench/` + `tests/regression.rs`.
 - **Adding a Detector / Rule Code**:
-  1. Ensure needed `PlaceRoleKind` / `SemanticAction` / `ResourceKind` metadata exists in `pn-ir` and is preserved by `VisibleSet` (`crates/pn-engine/src/reduce.rs`).
-  2. Implement the detector in `crates/pn-check/src/detectors.rs` (`FindingKind` + `CheckMode` wiring).
-  3. Register rule metadata in `crates/pn-report/src/sarif.rs` (`sarif_rule_meta`) and trace formatting in `crates/pn-report/src/refiner.rs` (`describe_action`).
+  1. Ensure needed `PlaceRoleKind` / `SemanticAction` / `ResourceKind` metadata exists in `pn_backend::ir` and is preserved by `VisibleSet` (`crates/pn-backend/src/engine/reduce.rs`).
+  2. Implement the detector in `crates/pn-backend/src/check/detectors.rs` (`FindingKind` + `CheckMode` wiring).
+  3. Register rule metadata in `crates/pn-backend/src/report/sarif.rs` (`sarif_rule_meta`) and trace formatting in `crates/pn-backend/src/report/refiner.rs` (`describe_action`).
 
 ---
 

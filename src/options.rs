@@ -401,9 +401,9 @@ pub struct DumpOptions {
     /// Emit `net_raw.json`, `net_reduced.json`, and `diag.json` machine-readable Petri-net snapshots.
     pub dump_net_json: bool,
     /// Export the compiled Petri net via UniPN v0.4 codecs (`json`, `pnml`, `tina`, `lola`).
-    pub export_unipn: Vec<pn_unipn::UnipnExportFormat>,
+    pub export_unipn: Vec<pn_backend::unipn_bridge::UnipnExportFormat>,
     /// Target UniPN profile (`Lpn` by default, or `Data`).
-    pub unipn_profile: pn_unipn::UnipnProfileMode,
+    pub unipn_profile: pn_backend::unipn_bridge::UnipnProfileMode,
 }
 
 /// Pipeline stop point for debugging.
@@ -429,7 +429,7 @@ impl Default for DumpOptions {
             dump_cir_json: false,
             dump_net_json: false,
             export_unipn: Vec::new(),
-            unipn_profile: pn_unipn::UnipnProfileMode::Lpn,
+            unipn_profile: pn_backend::unipn_bridge::UnipnProfileMode::Lpn,
         }
     }
 }
@@ -526,17 +526,17 @@ impl Options {
             .cloned()
             .map(PathBuf::from);
 
-        let export_unipn: Vec<pn_unipn::UnipnExportFormat> = matches
+        let export_unipn: Vec<pn_backend::unipn_bridge::UnipnExportFormat> = matches
             .get_many::<String>("export_unipn")
             .map(|vals| {
-                vals.filter_map(|v| v.parse::<pn_unipn::UnipnExportFormat>().ok())
+                vals.filter_map(|v| v.parse::<pn_backend::unipn_bridge::UnipnExportFormat>().ok())
                     .collect()
             })
             .unwrap_or_default();
         let unipn_profile = matches
             .get_one::<String>("unipn_profile")
-            .and_then(|v| v.parse::<pn_unipn::UnipnProfileMode>().ok())
-            .unwrap_or(pn_unipn::UnipnProfileMode::Lpn);
+            .and_then(|v| v.parse::<pn_backend::unipn_bridge::UnipnProfileMode>().ok())
+            .unwrap_or(pn_backend::unipn_bridge::UnipnProfileMode::Lpn);
 
         self.dump_options = DumpOptions {
             dump_call_graph: matches.get_flag("dump_callgraph"),
@@ -931,7 +931,7 @@ mod tests {
         assert!(opts.dump_options.export_unipn.is_empty());
         assert_eq!(
             opts.dump_options.unipn_profile,
-            pn_unipn::UnipnProfileMode::Lpn
+            pn_backend::unipn_bridge::UnipnProfileMode::Lpn
         );
 
         opts.parse_from_args(&[
@@ -943,14 +943,14 @@ mod tests {
         assert_eq!(
             opts.dump_options.export_unipn,
             vec![
-                pn_unipn::UnipnExportFormat::Json,
-                pn_unipn::UnipnExportFormat::Pnml,
-                pn_unipn::UnipnExportFormat::Lola,
+                pn_backend::unipn_bridge::UnipnExportFormat::Json,
+                pn_backend::unipn_bridge::UnipnExportFormat::Pnml,
+                pn_backend::unipn_bridge::UnipnExportFormat::Lola,
             ]
         );
         assert_eq!(
             opts.dump_options.unipn_profile,
-            pn_unipn::UnipnProfileMode::Data
+            pn_backend::unipn_bridge::UnipnProfileMode::Data
         );
     }
 }

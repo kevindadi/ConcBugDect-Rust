@@ -20,7 +20,7 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::{Body, Local, Operand, Place, ProjectionElem, Rvalue};
 use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
 
-use pn_ir::{AliasPath, AliasProj};
+use pn_backend::ir::{AliasPath, AliasProj};
 
 use crate::frontend::coroutine_layout::resolve_coroutine_saved_field;
 use crate::frontend::crate_scope::CrateExpansionPolicy;
