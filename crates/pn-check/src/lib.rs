@@ -53,4 +53,6 @@ pub use ltl::{LtlCheckResult, check_ltl};
 pub use ptltl::{PtLtlMonitor, check_globally_past};
 pub use symbolic::{SymbolicDeadlockVerdict, analyze_deadlock_structurally};
 pub use trace_automata::{AtomicityPattern, AtomicityWitness, find_atomicity_violations};
-pub use unipn_traits::{PnCtlChecker, PnLtlChecker};
+pub use unipn_traits::{
+    MicroLpSolver, PnCtlChecker, PnLtlChecker, PnPastLtlChecker, SiphonTrapProver,
+};
