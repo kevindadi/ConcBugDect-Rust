@@ -1601,7 +1601,7 @@ fn correctness_and_basis_e2e_regression_suite() {
     std::fs::create_dir_all(&src_root).expect("create temp src root");
     std::fs::create_dir_all(&out_root).expect("create temp out root");
 
-    let cases: [(&str, &str, &str); 5] = [
+    let cases: [(&str, &str, &str); 6] = [
         (
             "raw-ptr-mut-ref-datarace-bug",
             "datarace",
@@ -1741,6 +1741,38 @@ fn main() {
 }
 "#,
         ),
+        (
+            "once-reentrant-zero-capture-deadlock-bug",
+            "deadlock",
+            r#"use std::sync::Once;
+use std::thread;
+
+static INIT_ONCE: Once = Once::new();
+static mut INIT_VAL: usize = 0;
+
+fn init() {
+    let nested = get();
+    unsafe {
+        INIT_VAL = nested + 1;
+    }
+}
+
+fn get() -> usize {
+    INIT_ONCE.call_once(|| {
+        init();
+    });
+    unsafe { INIT_VAL }
+}
+
+fn main() {
+    let t = thread::spawn(|| {
+        let v = get();
+        std::hint::black_box(v);
+    });
+    let _ = t.join();
+}
+"#,
+        ),
     ];
 
     for (name, mode, src) in cases {
@@ -1828,6 +1860,14 @@ fn main() {
                     "soundness_report.txt must contain PN007 Livelock (not silently drop it as OK):\n{soundness_txt}"
                 );
                 assert_sarif_rules(name, &report_dir, &["PN007"], &[], &["src/main.rs"]);
+            }
+            "once-reentrant-zero-capture-deadlock-bug" => {
+                assert!(
+                    bug_count >= 1,
+                    "expected deadlock bug >= 1 for `{name}`, got 0:\n{report_txt}"
+                );
+                assert_sarif_rules(name, &report_dir, &["PN001"], &[], &["src/main.rs"]);
+                assert!(summary["metrics"]["formal_findings_count"].as_u64().unwrap_or(0) >= 1);
             }
             _ => unreachable!(),
         }
