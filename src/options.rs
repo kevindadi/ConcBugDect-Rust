@@ -165,6 +165,22 @@ fn make_options_parser() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("export_unipn")
+                .long("export-unipn")
+                .value_name("FMT")
+                .help("Export Petri net via UniPN v0.4 codecs (comma-separated or repeated: json, pnml, tina, lola)")
+                .value_delimiter(',')
+                .action(clap::ArgAction::Append)
+                .value_parser(["json", "pnml", "tina", "lola"]),
+        )
+        .arg(
+            Arg::new("unipn_profile")
+                .long("unipn-profile")
+                .value_name("PROFILE")
+                .help("UniPN export profile: lpn (default, discrete Labeled Petri Net) or data (LPN + Data guards/updates)")
+                .value_parser(["lpn", "data"]),
+        )
+        .arg(
             Arg::new("stop_after")
                 .long("stop-after")
                 .value_name("STAGE")
@@ -384,6 +400,10 @@ pub struct DumpOptions {
     pub dump_cir_json: bool,
     /// Emit `net_raw.json`, `net_reduced.json`, and `diag.json` machine-readable Petri-net snapshots.
     pub dump_net_json: bool,
+    /// Export the compiled Petri net via UniPN v0.4 codecs (`json`, `pnml`, `tina`, `lola`).
+    pub export_unipn: Vec<pn_unipn::UnipnExportFormat>,
+    /// Target UniPN profile (`Lpn` by default, or `Data`).
+    pub unipn_profile: pn_unipn::UnipnProfileMode,
 }
 
 /// Pipeline stop point for debugging.
@@ -408,6 +428,8 @@ impl Default for DumpOptions {
             dump_cir: false,
             dump_cir_json: false,
             dump_net_json: false,
+            export_unipn: Vec::new(),
+            unipn_profile: pn_unipn::UnipnProfileMode::Lpn,
         }
     }
 }
@@ -504,6 +526,18 @@ impl Options {
             .cloned()
             .map(PathBuf::from);
 
+        let export_unipn: Vec<pn_unipn::UnipnExportFormat> = matches
+            .get_many::<String>("export_unipn")
+            .map(|vals| {
+                vals.filter_map(|v| v.parse::<pn_unipn::UnipnExportFormat>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unipn_profile = matches
+            .get_one::<String>("unipn_profile")
+            .and_then(|v| v.parse::<pn_unipn::UnipnProfileMode>().ok())
+            .unwrap_or(pn_unipn::UnipnProfileMode::Lpn);
+
         self.dump_options = DumpOptions {
             dump_call_graph: matches.get_flag("dump_callgraph"),
             dump_petri_net: matches.get_flag("dump_petrinet"),
@@ -513,6 +547,8 @@ impl Options {
             dump_cir: matches.get_flag("dump_cir"),
             dump_cir_json: matches.get_flag("dump_cir_json"),
             dump_net_json: matches.get_flag("dump_net_json"),
+            export_unipn,
+            unipn_profile,
         };
 
         self.stop_after = match matches.get_one::<String>("stop_after") {
@@ -887,5 +923,34 @@ mod tests {
         opts_default.parse_from_args(&[]);
         assert!(!opts_default.crate_name_explicit);
         assert_eq!(opts_default.crate_name, "main");
+    }
+
+    #[test]
+    fn parses_unipn_export_flags() {
+        let mut opts = Options::default();
+        assert!(opts.dump_options.export_unipn.is_empty());
+        assert_eq!(
+            opts.dump_options.unipn_profile,
+            pn_unipn::UnipnProfileMode::Lpn
+        );
+
+        opts.parse_from_args(&[
+            "--export-unipn".to_string(),
+            "json,pnml,lola".to_string(),
+            "--unipn-profile".to_string(),
+            "data".to_string(),
+        ]);
+        assert_eq!(
+            opts.dump_options.export_unipn,
+            vec![
+                pn_unipn::UnipnExportFormat::Json,
+                pn_unipn::UnipnExportFormat::Pnml,
+                pn_unipn::UnipnExportFormat::Lola,
+            ]
+        );
+        assert_eq!(
+            opts.dump_options.unipn_profile,
+            pn_unipn::UnipnProfileMode::Data
+        );
     }
 }

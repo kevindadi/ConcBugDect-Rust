@@ -711,6 +711,38 @@ impl PTACallbacks {
                     Err(err) => error!("failed to serialize DiagnosticSnapshot JSON: {err}"),
                 }
             }
+            if emit_debug_artifacts && !self.options.dump_options.export_unipn.is_empty() {
+                let mut export_opts = pn_unipn::UnipnExportOptions {
+                    profile: self.options.dump_options.unipn_profile,
+                    include_metadata: true,
+                    initial_predicate_variants: Default::default(),
+                };
+                if export_opts.profile == pn_unipn::UnipnProfileMode::Data {
+                    export_opts = export_opts.with_cir_initial_predicates(cir);
+                }
+                match pn_unipn::write_unipn_exports(
+                    &net,
+                    Some(db),
+                    &export_opts,
+                    &self.options.dump_options.export_unipn,
+                    &self.output_directory,
+                    "unipn_net",
+                ) {
+                    Ok(manifest) => {
+                        for entry in &manifest.exports {
+                            log::info!(
+                                "Exported UniPN ({}, profile={}) -> {} [approx={:?}, degradations={}]",
+                                entry.format.as_str(),
+                                manifest.profile_mode,
+                                entry.file_name,
+                                entry.overall_approximation,
+                                entry.degradations.entries.len(),
+                            );
+                        }
+                    }
+                    Err(err) => error!("failed to export UniPN model: {err}"),
+                }
+            }
 
             if emit_debug_artifacts && self.options.stop_after == StopAfter::AfterPetriNet {
                 log::info!("Stopping analysis after Petri net construction");

@@ -119,7 +119,7 @@ Outputs are written to `<pn-analysis-dir>/<crate_name>/`:
 | **Pointer Analysis** | `--pta-k <N>` *(default `1`, `0` = insensitive)*, `--alias-unknown-policy <conservative\|optimistic>` |
 | **Cross-Crate Scope** | `--expand-scope <workspace\|local>`, `--expand-crates <CRATES>`, `-l, --crate-whitelist <CRATES>`, `-b, --crate-blacklist <CRATES>`, `--full`, `--no-concurrent-roots` |
 | **Model Checking** | `--state-limit <N>` *(default `50000`, `0` = unlimited)*, `--threads <N>`, `--por`, `--timer-order`, `--cegar-iters <N>` *(default `4`)*, `--no-cegar`, `--no-summaries`, `--no-reduce`, `--no-state-eq-prune`, `--symbolic-check`, `--spec <FORMULA>` |
-| **Debug & Viz Taps** | `--stop-after <mir\|callgraph\|pointsto\|petrinet\|stategraph>`, `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--viz-petrinet`, `--viz-stategraph` |
+| **Debug & Viz Taps** | `--stop-after <mir\|callgraph\|pointsto\|petrinet\|stategraph>`, `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--export-unipn <json\|pnml\|tina\|lola>`, `--unipn-profile <lpn\|data>`, `--viz-petrinet`, `--viz-stategraph` |
 
 ---
 

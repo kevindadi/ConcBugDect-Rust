@@ -119,7 +119,7 @@ cargo pn -p my_crate -m all --pta-k 2 --expand-crates my_sync_dep --pn-analysis-
 | **指针分析** | `--pta-k <N>` *（默认 `1`，`0` 为上下文不敏感）*、`--alias-unknown-policy <conservative\|optimistic>` |
 | **跨 Crate 展开** | `--expand-scope <workspace\|local>`、`--expand-crates <CRATES>`、`-l, --crate-whitelist <CRATES>`、`-b, --crate-blacklist <CRATES>`、`--full`、`--no-concurrent-roots` |
 | **模型检验调优** | `--state-limit <N>` *（默认 `50000`，`0` 不限）*、`--threads <N>`、`--por`、`--timer-order`、`--cegar-iters <N>` *（默认 `4`）*、`--no-cegar`、`--no-summaries`、`--no-reduce`、`--no-state-eq-prune`、`--symbolic-check`、`--spec <FORMULA>` |
-| **调试与可视化** | `--stop-after <mir\|callgraph\|pointsto\|petrinet\|stategraph>`、`--viz-mir`、`--viz-callgraph`、`--viz-pointsto`、`--viz-cir`、`--dump-cir-json`、`--dump-net-json`、`--viz-petrinet`、`--viz-stategraph` |
+| **调试与可视化** | `--stop-after <mir\|callgraph\|pointsto\|petrinet\|stategraph>`、`--viz-mir`、`--viz-callgraph`、`--viz-pointsto`、`--viz-cir`、`--dump-cir-json`、`--dump-net-json`、`--export-unipn <json\|pnml\|tina\|lola>`、`--unipn-profile <lpn\|data>`、`--viz-petrinet`、`--viz-stategraph` |
 
 ---
 

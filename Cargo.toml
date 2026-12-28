@@ -6,6 +6,7 @@ members = [
     "crates/pn-engine",
     "crates/pn-check",
     "crates/pn-report",
+    "crates/pn-unipn",
 ]
 exclude = ["bench", "tmp"]
 
@@ -20,6 +21,8 @@ pn-model = { path = "crates/pn-model" }
 pn-engine = { path = "crates/pn-engine" }
 pn-check = { path = "crates/pn-check" }
 pn-report = { path = "crates/pn-report" }
+pn-unipn = { path = "crates/pn-unipn" }
+unipn = { git = "https://github.com/kevindadi/UniPN.git", rev = "2b51643880583bd4637406bb4d432b9fd006d303", default-features = false, features = ["json"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -77,6 +80,7 @@ pn-model = { workspace = true }
 pn-engine = { workspace = true }
 pn-check = { workspace = true }
 pn-report = { workspace = true }
+pn-unipn = { workspace = true }
 
 env_logger = "0.11.13"
 log = { workspace = true }
