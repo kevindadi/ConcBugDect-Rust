@@ -22,6 +22,7 @@ ConcBugDect-Rust is a static concurrency bug detector and temporal model checker
 | [petri-net-modeling.md](petri-net-modeling.md) | `pn-ir` types (`CirProgram`/`CompiledNet`), `pn-model` plugin priority order, primitive Petri net templates & capacities |
 | [verification-and-reporting.md](verification-and-reporting.md) | `CompactMarking`, net reduction, `StaticPor`, Farkas/`microlp`, CTL/LTL/ptLTL/DFAs, `PN001`–`PN050`, `--spec` DSL, Foata refinement |
 | [false-positives-and-negatives.md](false-positives-and-negatives.md) | Untimed P/T soundness baseline plus exhaustive source-cited **FP** & **FN** root causes and triage guide |
+| [differential-regression.md](differential-regression.md) | Differential regression baseline (`20d5f16` pre-UniPN vs `pn-backend` + UniPN v0.5.0) across Cargo tests, 47 core crates, 39 real-world bugs, and 35 PTA crates |
 | [diagrams/architecture.mmd](diagrams/architecture.mmd) | High-level two-tier architecture diagram (Mermaid) |
 | [diagrams/pipeline-dataflow.mmd](diagrams/pipeline-dataflow.mmd) | End-to-end `PTACallbacks::analyze_with_pta` execution flow (Mermaid) |
 | [diagrams/frontend-pta.mmd](diagrams/frontend-pta.mmd) | Frontend CallGraph, k-CFA PTA, and MIR-to-CIR lowering flow (Mermaid) |

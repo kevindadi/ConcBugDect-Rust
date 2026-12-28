@@ -22,6 +22,7 @@ ConcBugDect-Rust 是面向 Rust 的静态并发缺陷检测器与时序模型检
 | [petri-net-modeling.md](petri-net-modeling.md) | `pn-ir` 数据模型（`CirProgram`/`CompiledNet`）、`pn-model` 插件优先级与各类并发原语 Petri 网模板 |
 | [verification-and-reporting.md](verification-and-reporting.md) | `CompactMarking`、保性质约简、静态 POR、Farkas/`microlp`、CTL/LTL/ptLTL、`PN001`–`PN050`、`--spec` DSL、Foata 精化与多格式输出 |
 | [false-positives-and-negatives.md](false-positives-and-negatives.md) | 无时间 P/T 网 Soundness 边界，以及全链路所有已知 **误报（FP）** 与 **漏报（FN）** 根因与源码定位 |
+| [differential-regression.md](differential-regression.md) | 差分回归参考表（`20d5f16` UniPN 前 vs `pn-backend` + UniPN v0.5.0）：Cargo 测试、47 核心基准、39 真实并发 Bug 与 35 PTA 基准 |
 | [diagrams/architecture.mmd](../diagrams/architecture.mmd) | 总体双层架构图（Mermaid） |
 | [diagrams/pipeline-dataflow.mmd](../diagrams/pipeline-dataflow.mmd) | `PTACallbacks::analyze_with_pta` 端到端数据流图（Mermaid） |
 | [diagrams/frontend-pta.mmd](../diagrams/frontend-pta.mmd) | 前端 CallGraph、k-CFA PTA 与 MIR→CIR 降低流程图（Mermaid） |
