@@ -833,3 +833,119 @@ fn typed_generic_labels_and_pluggable_unipn_traits_unified_pipeline() {
         .expect("export erased reduced model to JSON");
     assert!(artifact.contains(UNIPN_MODEL_SCHEMA));
 }
+
+#[test]
+fn typed_json_export_labeled_codecs_verify_typed_data_and_execution_mode() {
+    use pn_ir::{PlaceLabel, TransLabel};
+    use pn_unipn::{
+        compiled_net_to_typed_unipn, export_typed_json, export_typed_model_format,
+        verify_typed_with_builtin_data,
+    };
+    use unipn::ExecutionMode;
+
+    // 1. Typed JSON round-trip preserves full PlaceLabel and TransLabel metadata.
+    let (dl_net, dl_db) = build_two_mutex_net(true);
+    let typed_lpn = compiled_net_to_typed_unipn(&dl_net, Some(&dl_db), &UnipnExportOptions::lpn())
+        .expect("compiled_net_to_typed_unipn");
+    assert_eq!(
+        typed_lpn.model.recommended_execution_mode(),
+        ExecutionMode::DiscreteLpn
+    );
+
+    let json_art = export_typed_json(&typed_lpn.model).expect("export_typed_json");
+    assert!(json_art.content.contains(UNIPN_MODEL_SCHEMA));
+    let (decoded, _, deg) = JsonCodec
+        .import_typed::<PlaceLabel, TransLabel>(&json_art.content)
+        .expect("import_typed");
+    assert!(deg.is_empty());
+    assert_eq!(decoded.net.places.len(), dl_net.places.len());
+    assert_eq!(decoded.net.places[0].kind.label.role, dl_net.places[0].role);
+    assert_eq!(
+        decoded.net.transitions[0].kind.label.action,
+        dl_net.transitions[0].action
+    );
+    assert_eq!(
+        decoded.net.transitions[0].kind.label.cir_trace_tags,
+        dl_net.transitions[0].cir_trace_tags
+    );
+
+    // 2. ExternalCodec::export_labeled works across all four formats.
+    for fmt in [
+        UnipnExportFormat::Json,
+        UnipnExportFormat::Pnml,
+        UnipnExportFormat::Tina,
+        UnipnExportFormat::Lola,
+    ] {
+        let art = export_typed_model_format(&typed_lpn.model, fmt)
+            .expect("export_typed_model_format");
+        assert!(!art.content.is_empty(), "empty export for {fmt:?}");
+    }
+
+    // 3. `verify_typed_with_builtin_data` verifies a predicate-guarded Data net
+    // directly on `TypedUnipnModel` without label erasure.
+    let mut db = DiagnosticDb::new();
+    let f = db.intern("typed_pred_fn");
+    let u0 = db.add_exec_unit(ExecUnitKind::MainThread, "main".into(), f, SourceAnchorId::NONE);
+    let mut b = NetBuilder::new();
+    let p0 = b.add_place("bb0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+    let p1 = b.add_place("bb1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+    let p_dead = b.add_place("bb_dead".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+    let p_end = b.add_place("bb_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+    let t_assign = b.add_transition("assign_1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+    b.add_transition_tag(
+        t_assign,
+        CirTraceTag::PredAssign {
+            func_id: 0,
+            pred_id: 0,
+            variant: Some(1),
+        },
+    );
+    b.add_input(p0, t_assign, 1);
+    b.add_output(t_assign, p1, 1);
+    let t_bad = b.add_transition("arm_0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+    b.add_transition_tag(
+        t_bad,
+        CirTraceTag::PredGuard {
+            func_id: 0,
+            pred_id: 0,
+            variant: 0,
+        },
+    );
+    b.add_input(p1, t_bad, 1);
+    b.add_output(t_bad, p_dead, 1);
+    let t_ok = b.add_transition("arm_1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+    b.add_transition_tag(
+        t_ok,
+        CirTraceTag::PredGuard {
+            func_id: 0,
+            pred_id: 0,
+            variant: 1,
+        },
+    );
+    b.add_input(p1, t_ok, 1);
+    b.add_output(t_ok, p_end, 1);
+    let pred_net = b.build();
+
+    let (data_res, typed_data) = verify_typed_with_builtin_data(
+        &pred_net,
+        Some(&db),
+        &UnipnExportOptions::data(),
+        &QuerySpec::DeadlockFreedom,
+        AnalysisConfig::default(),
+        HigherOrderConfig::default(),
+    )
+    .expect("verify_typed_with_builtin_data");
+    assert_eq!(
+        typed_data.model.recommended_execution_mode(),
+        ExecutionMode::HigherOrder
+    );
+    assert_eq!(data_res.verdict, BackendVerdict::Satisfied);
+    assert_eq!(
+        typed_data.model.net.transitions[0]
+            .kind
+            .label
+            .cir_trace_tags
+            .len(),
+        1
+    );
+}

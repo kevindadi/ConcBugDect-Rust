@@ -21,8 +21,8 @@ pub mod export;
 pub use unipn;
 
 pub use backend::{
-    ResolvedWitnessStep, resolve_backend_witness, verify_typed_with_builtin_lpn,
-    verify_with_builtin_data, verify_with_builtin_lpn,
+    ResolvedWitnessStep, resolve_backend_witness, verify_typed_with_builtin_data,
+    verify_typed_with_builtin_lpn, verify_with_builtin_data, verify_with_builtin_lpn,
 };
 pub use convert::{
     ConvertError, ConvertedTypedUnipn, ConvertedUnipn, UnipnExportOptions, UnipnProfileMode,
@@ -30,5 +30,6 @@ pub use convert::{
 };
 pub use export::{
     ExportError, ExportedUnipnArtifact, UnipnExportFormat, UnipnExportManifest,
-    UnipnExportManifestEntry, export_compiled_net, export_model_format, write_unipn_exports,
+    UnipnExportManifestEntry, export_compiled_net, export_model_format, export_typed_json,
+    export_typed_model_format, write_unipn_exports,
 };

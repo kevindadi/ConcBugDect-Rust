@@ -80,7 +80,7 @@ pub fn resolve_backend_witness(
 }
 
 /// Converts `net` into a strongly-typed [`pn_ir::TypedUnipnModel`] and verifies
-/// `query` directly via [`BuiltinLpnBackend::verify_model`] without erasing labels.
+/// `query` directly via [`PnBackend::verify_labeled`] without erasing labels.
 pub fn verify_typed_with_builtin_lpn(
     net: &CompiledNet,
     db: Option<&DiagnosticDb>,
@@ -90,7 +90,27 @@ pub fn verify_typed_with_builtin_lpn(
 ) -> Result<(BackendResult, ConvertedTypedUnipn), ConvertError> {
     let converted = compiled_net_to_typed_unipn(net, db, opts)?;
     let backend = BuiltinLpnBackend::new(config);
-    let result = backend.verify_model(&converted.model, query);
+    let result = backend.verify_labeled(&converted.model, query);
+    Ok((result, converted))
+}
+
+/// Converts `net` (with [`crate::UnipnProfileMode::Data`]) into a strongly-typed
+/// [`pn_ir::TypedUnipnModel`] and verifies `query` directly via
+/// [`BuiltinHigherOrderBackend`]'s [`PnBackend::verify_labeled`] without erasing labels.
+pub fn verify_typed_with_builtin_data(
+    net: &CompiledNet,
+    db: Option<&DiagnosticDb>,
+    opts: &UnipnExportOptions,
+    query: &QuerySpec,
+    analysis_cfg: AnalysisConfig,
+    mut ho_cfg: HigherOrderConfig,
+) -> Result<(BackendResult, ConvertedTypedUnipn), ConvertError> {
+    let mut data_opts = opts.clone();
+    data_opts.profile = crate::UnipnProfileMode::Data;
+    ho_cfg.enforce_priority = false;
+    let converted = compiled_net_to_typed_unipn(net, db, &data_opts)?;
+    let backend = BuiltinHigherOrderBackend::new(analysis_cfg, ho_cfg);
+    let result = backend.verify_labeled(&converted.model, query);
     Ok((result, converted))
 }
 
