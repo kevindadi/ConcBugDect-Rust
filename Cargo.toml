@@ -22,7 +22,7 @@ pn-engine = { path = "crates/pn-engine" }
 pn-check = { path = "crates/pn-check" }
 pn-report = { path = "crates/pn-report" }
 pn-unipn = { path = "crates/pn-unipn" }
-unipn = { git = "https://github.com/kevindadi/UniPN.git", rev = "a1f628ab17e5cf7a7790a925f39da636df6fa5ea", default-features = false, features = ["json"] }
+unipn = { git = "https://github.com/kevindadi/UniPN.git", rev = "049aaa59c44ff115b90e4d114be48faf3cd2c90e", default-features = false, features = ["json"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
