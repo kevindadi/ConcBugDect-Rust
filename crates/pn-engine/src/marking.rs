@@ -158,4 +158,87 @@ impl CompactMarking {
         self.unpack_into(layout, &mut v);
         v
     }
+
+    /// Borrows this marking paired with `layout` as a zero-copy [`unipn::CountMarkingView`].
+    #[inline]
+    pub fn view<'a>(&'a self, layout: &'a NetLayout) -> CompactMarkingView<'a> {
+        CompactMarkingView {
+            marking: self,
+            layout,
+        }
+    }
+
+    /// Mutably borrows this marking paired with `layout` as a zero-copy
+    /// [`unipn::CountMarkingView`] and [`unipn::CountMarkingMut`].
+    #[inline]
+    pub fn view_mut<'a>(&'a mut self, layout: &'a NetLayout) -> CompactMarkingViewMut<'a> {
+        CompactMarkingViewMut {
+            marking: self,
+            layout,
+        }
+    }
+}
+
+/// Zero-copy read-only view pairing a [`CompactMarking`] with its [`NetLayout`],
+/// implementing [`unipn::CountMarkingView`].
+#[derive(Debug, Clone, Copy)]
+pub struct CompactMarkingView<'a> {
+    pub marking: &'a CompactMarking,
+    pub layout: &'a NetLayout,
+}
+
+/// Zero-copy mutable view pairing a [`CompactMarking`] with its [`NetLayout`],
+/// implementing [`unipn::CountMarkingView`] and [`unipn::CountMarkingMut`].
+#[derive(Debug)]
+pub struct CompactMarkingViewMut<'a> {
+    pub marking: &'a mut CompactMarking,
+    pub layout: &'a NetLayout,
+}
+
+impl unipn::CountMarkingView for CompactMarkingView<'_> {
+    fn num_places(&self) -> usize {
+        self.layout.num_places
+    }
+
+    fn tokens_opt(&self, place: unipn::PlaceId) -> Option<usize> {
+        if place.index() < self.layout.num_places {
+            Some(usize::from(
+                self.marking
+                    .tokens(self.layout, PlaceId(place.index() as u32)),
+            ))
+        } else {
+            Some(0)
+        }
+    }
+}
+
+impl unipn::CountMarkingView for CompactMarkingViewMut<'_> {
+    fn num_places(&self) -> usize {
+        self.layout.num_places
+    }
+
+    fn tokens_opt(&self, place: unipn::PlaceId) -> Option<usize> {
+        if place.index() < self.layout.num_places {
+            Some(usize::from(
+                self.marking
+                    .tokens(self.layout, PlaceId(place.index() as u32)),
+            ))
+        } else {
+            Some(0)
+        }
+    }
+}
+
+impl unipn::CountMarkingMut for CompactMarkingViewMut<'_> {
+    fn set_tokens(&mut self, place: unipn::PlaceId, count: usize) -> bool {
+        if place.index() >= self.layout.num_places {
+            return false;
+        }
+        self.marking.set_tokens(
+            self.layout,
+            PlaceId(place.index() as u32),
+            count.min(usize::from(u16::MAX)) as u16,
+        );
+        true
+    }
 }

@@ -455,6 +455,28 @@ impl StaticPor {
     pub fn dependent_set(&self, t: TransId) -> &FixedBitSet {
         &self.dependent[t.index()]
     }
+}
+
+impl<S, A: unipn::ActionTransition> unipn::IndependenceRelation<S, A> for StaticPor {
+    fn are_dependent(&self, _state: &S, a1: &A, a2: &A) -> bool {
+        let i1 = a1.transition_id().index();
+        let i2 = a2.transition_id().index();
+        if i1 >= self.num_trans || i2 >= self.num_trans {
+            return true;
+        }
+        !self.are_independent(TransId(i1 as u32), TransId(i2 as u32))
+    }
+
+    fn is_visible(&self, _state: &S, action: &A) -> bool {
+        let idx = action.transition_id().index();
+        if idx >= self.num_trans {
+            return true;
+        }
+        StaticPor::is_visible(self, TransId(idx as u32))
+    }
+}
+
+impl StaticPor {
 
     /// Select a sound ample subset of `enabled` transitions for the current state under
     /// branching-time constraints (`PorMode::Branching`).

@@ -14,12 +14,16 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use fixedbitset::FixedBitSet;
-use pn_ir::TransId;
+use microlp::{ComparisonOp, Error as LpError, OptimizationDirection, Problem, Variable};
+use pn_ir::{CompiledNet, DiagnosticDb, PlaceLabel, TransId, TransLabel};
 use rustc_hash::{FxHashMap, FxHashSet};
 use unipn::{
-    ActionTransition, AtomEvaluator, BidirStateGraph, CtlChecker, CtlFormula as UnipnCtl,
-    FairnessConstraint as UnipnFairness, LassoTrace, LtlChecker, LtlFormula as UnipnLtl,
-    StateGraph, TemporalCheckResult, TemporalError,
+    ActionAtomEvaluator, ActionTransition, AtomEvaluator, BidirStateGraph, CtlChecker,
+    CtlFormula as UnipnCtl, FairnessConstraint as UnipnFairness, FairnessExpr, LassoTrace,
+    LinearOptDir, LinearProgram, LinearSense, LinearSolution, LinearSolver, LtlChecker,
+    LtlFormula as UnipnLtl, PInvariantProver, PastLtlChecker, PastLtlFormula, StateEquationVerdict,
+    StateGraph, StructuralProperty, StructuralProver, StructuralVerdict, TemporalCheckResult,
+    TemporalError, TransitionId, UnipnProfile, UniversalModel, check_state_equation_reachability,
 };
 
 use crate::ast::AtomPred;
@@ -40,8 +44,27 @@ impl AtomEvaluator<AtomPred> for EvalContext<'_> {
         self.eval_atom_at_step(atom, s, Some(TransId(t)))
     }
 
+    fn eval_state_set(&self, num_states: usize, atom: &AtomPred) -> Vec<bool> {
+        let bs = self.eval_state_atom(atom);
+        (0..num_states)
+            .map(|s| s < self.num_states && bs.contains(s))
+            .collect()
+    }
+
     fn format_atom(&self, atom: &AtomPred) -> String {
         format!("{atom:?}")
+    }
+}
+
+impl ActionAtomEvaluator<TransitionId, AtomPred> for EvalContext<'_> {
+    fn eval_action_step(
+        &self,
+        from: usize,
+        action: &TransitionId,
+        to: usize,
+        atom: &AtomPred,
+    ) -> bool {
+        self.eval_step(from, action.index(), to, atom)
     }
 }
 
@@ -93,10 +116,19 @@ where
         let fair_specs: Vec<CtlFairSpec> = fairness
             .iter()
             .map(|fc| match fc {
-                UnipnFairness::Justice { atom } => CtlFairSpec::Justice(eval_atom_set(n, atom, eval)),
+                UnipnFairness::Justice { atom } => {
+                    CtlFairSpec::Justice(eval_atom_set(n, atom, eval))
+                }
                 UnipnFairness::Compassion { enabled, taken } => CtlFairSpec::Compassion {
                     trigger: eval_atom_set(n, enabled, eval),
                     response: eval_atom_set(n, taken, eval),
+                },
+                UnipnFairness::JusticeExpr { expr } => {
+                    CtlFairSpec::Justice(eval_fairness_expr_set(n, expr, eval))
+                }
+                UnipnFairness::CompassionExpr { enabled, taken } => CtlFairSpec::Compassion {
+                    trigger: eval_fairness_expr_set(n, enabled, eval),
+                    response: eval_fairness_expr_set(n, taken, eval),
                 },
             })
             .collect();
@@ -131,13 +163,52 @@ fn all_states(n: usize) -> FixedBitSet {
 }
 
 fn eval_atom_set<A, E: AtomEvaluator<A>>(n: usize, atom: &A, eval: &E) -> FixedBitSet {
+    let vals = eval.eval_state_set(n, atom);
     let mut bs = FixedBitSet::with_capacity(n);
-    for s in 0..n {
-        if eval.eval_state(s, atom) {
+    for (s, v) in vals.into_iter().take(n).enumerate() {
+        if v {
             bs.insert(s);
         }
     }
     bs
+}
+
+fn eval_fairness_expr_set<A, E: AtomEvaluator<A>>(
+    n: usize,
+    expr: &FairnessExpr<A>,
+    eval: &E,
+) -> FixedBitSet {
+    match expr {
+        FairnessExpr::True => all_states(n),
+        FairnessExpr::False => FixedBitSet::with_capacity(n),
+        FairnessExpr::Atom { atom } => eval_atom_set(n, atom, eval),
+        FairnessExpr::Not { arg } => {
+            let inner = eval_fairness_expr_set(n, arg, eval);
+            let mut out = FixedBitSet::with_capacity(n);
+            for s in 0..n {
+                if !inner.contains(s) {
+                    out.insert(s);
+                }
+            }
+            out
+        }
+        FairnessExpr::And { args } => {
+            let mut out = all_states(n);
+            for a in args {
+                let sub = eval_fairness_expr_set(n, a, eval);
+                out.intersect_with(&sub);
+            }
+            out
+        }
+        FairnessExpr::Or { args } => {
+            let mut out = FixedBitSet::with_capacity(n);
+            for a in args {
+                let sub = eval_fairness_expr_set(n, a, eval);
+                out.union_with(&sub);
+            }
+            out
+        }
+    }
 }
 
 fn is_stuttering_sink<G: StateGraph>(graph: &G, s: usize) -> bool {
@@ -1458,6 +1529,240 @@ fn reconstruct_prod_lasso(
     }
 }
 
+enum LtlFairPred<'a, A> {
+    Atom(&'a A),
+    Expr(&'a FairnessExpr<A>),
+}
+
+impl<A> LtlFairPred<'_, A> {
+    fn eval(&self, eval_atom: &impl Fn(&A) -> bool) -> bool {
+        match self {
+            Self::Atom(a) => eval_atom(a),
+            Self::Expr(e) => e.eval(eval_atom),
+        }
+    }
+}
+
+fn check_ltl_core<G, A, FStep>(
+    graph: &G,
+    formula: &UnipnLtl<A>,
+    fairness: &[UnipnFairness<A>],
+    eval_step: FStep,
+) -> Result<TemporalCheckResult, TemporalError>
+where
+    G: StateGraph,
+    G::Action: ActionTransition,
+    FStep: Fn(&A, usize, Option<(&G::Action, usize)>) -> bool,
+{
+    let n = graph.state_count();
+    if n == 0 {
+        return Ok(TemporalCheckResult {
+            satisfied: true,
+            vacuous: false,
+            vacuous_antecedents: Vec::new(),
+            trace: None,
+        });
+    }
+
+    let mut atoms: Vec<&A> = Vec::new();
+    let neg_nnf = ltl_to_nnf(formula, true, &mut atoms);
+    let gba = build_indexed_gba(&neg_nnf)?;
+
+    let mut justice_specs: Vec<LtlFairPred<'_, A>> = Vec::new();
+    let mut compassion_specs: Vec<(LtlFairPred<'_, A>, LtlFairPred<'_, A>)> = Vec::new();
+    for fc in fairness {
+        match fc {
+            UnipnFairness::Justice { atom } => justice_specs.push(LtlFairPred::Atom(atom)),
+            UnipnFairness::Compassion { enabled, taken } => {
+                compassion_specs.push((LtlFairPred::Atom(enabled), LtlFairPred::Atom(taken)));
+            }
+            UnipnFairness::JusticeExpr { expr } => justice_specs.push(LtlFairPred::Expr(expr)),
+            UnipnFairness::CompassionExpr { enabled, taken } => {
+                compassion_specs.push((LtlFairPred::Expr(enabled), LtlFairPred::Expr(taken)));
+            }
+        }
+    }
+
+    let total_acc_bits = gba.num_until_sets + justice_specs.len();
+    if total_acc_bits > 64 {
+        return Err(TemporalError::ResourceLimit {
+            detail: format!(
+                "LTL verification requires {total_acc_bits} acceptance bits (> 64)"
+            ),
+        });
+    }
+    if compassion_specs.len() > 64 {
+        return Err(TemporalError::ResourceLimit {
+            detail: format!(
+                "LTL verification has {} compassion constraints (> 64)",
+                compassion_specs.len()
+            ),
+        });
+    }
+
+    let gba_count = gba.num_states;
+    if gba_count == 0 {
+        return Ok(TemporalCheckResult {
+            satisfied: true,
+            vacuous: false,
+            vacuous_antecedents: Vec::new(),
+            trace: None,
+        });
+    }
+
+    let prod_id = |s: usize, q: usize| -> usize { s * gba_count + q };
+    let mut adj: FxHashMap<usize, Vec<ProdEdge>> = FxHashMap::default();
+    let mut parent: FxHashMap<usize, (usize, Option<usize>)> = FxHashMap::default();
+    let mut initials = Vec::new();
+    let mut bfs = VecDeque::new();
+    let mut visited = FxHashSet::default();
+
+    let init = graph.initial_state();
+    for &iq in &gba.initials {
+        let p = prod_id(init, iq);
+        if visited.insert(p) {
+            initials.push(p);
+            bfs.push_back(p);
+        }
+    }
+
+    while let Some(pid) = bfs.pop_front() {
+        let s = pid / gba_count;
+        let q = pid % gba_count;
+
+        let mut model_steps: Vec<(usize, Option<G::Action>)> = Vec::new();
+        graph.for_each_out_edge(s, |dst, act| {
+            model_steps.push((dst, Some(act)));
+        });
+        if model_steps.is_empty() && !graph.is_truncated_frontier(s) {
+            model_steps.push((s, None));
+        }
+
+        let mut out_list = Vec::new();
+        for (d, opt_act) in model_steps {
+            let opt_edge = opt_act.as_ref().map(|a| a.transition_id().index());
+            let step = opt_act.as_ref().map(|a| (a, d));
+            let eval_here = |a: &A| eval_step(a, s, step);
+            for edge in &gba.edges_from[q] {
+                let ok = edge.literals.iter().all(|lit| match *lit {
+                    IndexedLit::Pos(i) => eval_here(atoms[i]),
+                    IndexedLit::Neg(i) => !eval_here(atoms[i]),
+                });
+                if !ok {
+                    continue;
+                }
+                let next_pid = prod_id(d, edge.to);
+                let mut acc_mask = edge.acc_mask;
+                for (ji, js) in justice_specs.iter().enumerate() {
+                    if js.eval(&eval_here) {
+                        acc_mask |= 1u64 << (gba.num_until_sets + ji);
+                    }
+                }
+                let mut trig_mask = 0u64;
+                let mut resp_mask = 0u64;
+                for (ci, (en, tk)) in compassion_specs.iter().enumerate() {
+                    if en.eval(&eval_here) {
+                        trig_mask |= 1u64 << ci;
+                    }
+                    if tk.eval(&eval_here) {
+                        resp_mask |= 1u64 << ci;
+                    }
+                }
+                out_list.push(ProdEdge {
+                    to: next_pid,
+                    edge_tag: opt_edge,
+                    acc_mask,
+                    trig_mask,
+                    resp_mask,
+                    active: true,
+                });
+                if visited.insert(next_pid) {
+                    parent.insert(next_pid, (pid, opt_edge));
+                    bfs.push_back(next_pid);
+                }
+            }
+        }
+        adj.insert(pid, out_list);
+    }
+
+    let required_acc_mask = if total_acc_bits == 0 {
+        0
+    } else {
+        u64::MAX >> (64 - total_acc_bits)
+    };
+
+    let active_nodes: FxHashSet<usize> = visited.iter().copied().collect();
+    let accepting_scc = loop {
+        let sccs = tarjan_prod(&active_nodes, &adj);
+        let mut found = None;
+        let mut pruned = false;
+
+        for scc in sccs {
+            let scc_set: FxHashSet<usize> = scc.iter().copied().collect();
+            let mut has_edge = false;
+            let mut acc_union = 0u64;
+            let mut trig_union = 0u64;
+            let mut resp_union = 0u64;
+
+            for &u in &scc {
+                if let Some(edges) = adj.get(&u) {
+                    for e in edges {
+                        if e.active && scc_set.contains(&e.to) {
+                            has_edge = true;
+                            acc_union |= e.acc_mask;
+                            trig_union |= e.trig_mask;
+                            resp_union |= e.resp_mask;
+                        }
+                    }
+                }
+            }
+            if !has_edge || (acc_union & required_acc_mask) != required_acc_mask {
+                continue;
+            }
+            let missing_resp = trig_union & !resp_union;
+            if missing_resp != 0 {
+                for &u in &scc {
+                    if let Some(edges) = adj.get_mut(&u) {
+                        for e in edges.iter_mut() {
+                            if e.active
+                                && scc_set.contains(&e.to)
+                                && (e.trig_mask & missing_resp) != 0
+                            {
+                                e.active = false;
+                                pruned = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            found = Some(scc);
+            break;
+        }
+
+        if found.is_some() || !pruned {
+            break found;
+        }
+    };
+
+    let Some(scc) = accepting_scc else {
+        return Ok(TemporalCheckResult {
+            satisfied: true,
+            vacuous: false,
+            vacuous_antecedents: Vec::new(),
+            trace: None,
+        });
+    };
+
+    let trace = reconstruct_prod_lasso(&scc, &initials, &parent, &adj, gba_count, required_acc_mask);
+    Ok(TemporalCheckResult {
+        satisfied: false,
+        vacuous: false,
+        vacuous_antecedents: Vec::new(),
+        trace: Some(trace),
+    })
+}
+
 impl<G: StateGraph> LtlChecker<G> for PnLtlChecker
 where
     G::Action: ActionTransition,
@@ -1469,50 +1774,162 @@ where
         fairness: &[UnipnFairness<A>],
         eval: &E,
     ) -> Result<TemporalCheckResult, TemporalError> {
-        let n = graph.state_count();
-        if n == 0 {
-            return Ok(TemporalCheckResult {
-                satisfied: true,
-                vacuous: false,
-                vacuous_antecedents: Vec::new(),
-                trace: None,
+        check_ltl_core(graph, formula, fairness, |a, s, step| {
+            eval_atom_step(eval, a, s, step.map(|(act, d)| (act.transition_id().index(), d)))
+        })
+    }
+
+    fn check_ltl_steps<A, E: ActionAtomEvaluator<G::Action, A>>(
+        &self,
+        graph: &G,
+        formula: &UnipnLtl<A>,
+        fairness: &[UnipnFairness<A>],
+        eval: &E,
+    ) -> Result<TemporalCheckResult, TemporalError> {
+        check_ltl_core(graph, formula, fairness, |a, s, step| match step {
+            Some((act, d)) => eval.eval_action_step(s, act, d, a),
+            None => eval.eval_state(s, a),
+        })
+    }
+}
+
+// ──────────────────── Past-Time LTL Checker (`PnPastLtlChecker`) ────────────────────
+
+/// Bit-packed past-time LTL monitor implementing UniPN's [`PastLtlChecker`] over
+/// any [`StateGraph`] (no [`ActionTransition`] bound required) with
+/// truncation-aware sink stuttering semantics matching `crate::ptltl`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PnPastLtlChecker;
+
+#[derive(Clone, Copy, Debug)]
+enum PtOp {
+    True,
+    False,
+    Atom(usize),
+    Not(usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Implies(usize, usize),
+    Yesterday(usize),
+    Once(usize),
+    Historically(usize),
+    Since(usize, usize),
+}
+
+fn compile_past_formula<'a, A>(
+    f: &'a PastLtlFormula<A>,
+    ops: &mut Vec<PtOp>,
+    atoms: &mut Vec<&'a A>,
+) -> usize {
+    let op = match f {
+        PastLtlFormula::True => PtOp::True,
+        PastLtlFormula::False => PtOp::False,
+        PastLtlFormula::Atom { atom } => {
+            let idx = atoms.len();
+            atoms.push(atom);
+            PtOp::Atom(idx)
+        }
+        PastLtlFormula::Not { arg } => PtOp::Not(compile_past_formula(arg, ops, atoms)),
+        PastLtlFormula::And { args } => {
+            let compiled: Vec<usize> = args
+                .iter()
+                .map(|a| compile_past_formula(a, ops, atoms))
+                .collect();
+            let mut it = compiled.into_iter();
+            let Some(first) = it.next() else {
+                let id = ops.len();
+                ops.push(PtOp::True);
+                return id;
+            };
+            return it.fold(first, |acc, r| {
+                let id = ops.len();
+                ops.push(PtOp::And(acc, r));
+                id
             });
         }
+        PastLtlFormula::Or { args } => {
+            let compiled: Vec<usize> = args
+                .iter()
+                .map(|a| compile_past_formula(a, ops, atoms))
+                .collect();
+            let mut it = compiled.into_iter();
+            let Some(first) = it.next() else {
+                let id = ops.len();
+                ops.push(PtOp::False);
+                return id;
+            };
+            return it.fold(first, |acc, r| {
+                let id = ops.len();
+                ops.push(PtOp::Or(acc, r));
+                id
+            });
+        }
+        PastLtlFormula::Implies { lhs, rhs } => {
+            let l = compile_past_formula(lhs, ops, atoms);
+            let r = compile_past_formula(rhs, ops, atoms);
+            PtOp::Implies(l, r)
+        }
+        PastLtlFormula::Yesterday { arg } => PtOp::Yesterday(compile_past_formula(arg, ops, atoms)),
+        PastLtlFormula::Once { arg } => PtOp::Once(compile_past_formula(arg, ops, atoms)),
+        PastLtlFormula::Historically { arg } => {
+            PtOp::Historically(compile_past_formula(arg, ops, atoms))
+        }
+        PastLtlFormula::Since { lhs, rhs } => {
+            let l = compile_past_formula(lhs, ops, atoms);
+            let r = compile_past_formula(rhs, ops, atoms);
+            PtOp::Since(l, r)
+        }
+    };
+    let id = ops.len();
+    ops.push(op);
+    id
+}
 
-        let mut atoms: Vec<&A> = Vec::new();
-        let neg_nnf = ltl_to_nnf(formula, true, &mut atoms);
-        let gba = build_indexed_gba(&neg_nnf)?;
-
-        let mut justice_atoms: Vec<&A> = Vec::new();
-        let mut compassion_atoms: Vec<(&A, &A)> = Vec::new();
-        for fc in fairness {
-            match fc {
-                UnipnFairness::Justice { atom } => justice_atoms.push(atom),
-                UnipnFairness::Compassion { enabled, taken } => {
-                    compassion_atoms.push((enabled, taken));
-                }
+fn eval_past_step_mask<A, G: StateGraph, E: ActionAtomEvaluator<G::Action, A>>(
+    ops: &[PtOp],
+    atoms: &[&A],
+    prev_mask: u64,
+    initialized: bool,
+    from: usize,
+    step: Option<(&G::Action, usize)>,
+    eval: &E,
+) -> u64 {
+    let mut now_mask = 0u64;
+    for (i, op) in ops.iter().enumerate() {
+        let bit = |m: u64, idx: usize| ((m >> idx) & 1) != 0;
+        let val = match *op {
+            PtOp::True => true,
+            PtOp::False => false,
+            PtOp::Atom(ai) => match step {
+                Some((act, to)) => eval.eval_action_step(from, act, to, atoms[ai]),
+                None => eval.eval_state(from, atoms[ai]),
+            },
+            PtOp::Not(a) => !bit(now_mask, a),
+            PtOp::And(a, b) => bit(now_mask, a) && bit(now_mask, b),
+            PtOp::Or(a, b) => bit(now_mask, a) || bit(now_mask, b),
+            PtOp::Implies(a, b) => !bit(now_mask, a) || bit(now_mask, b),
+            PtOp::Yesterday(a) => initialized && bit(prev_mask, a),
+            PtOp::Once(a) => bit(now_mask, a) || (initialized && bit(prev_mask, i)),
+            PtOp::Historically(a) => bit(now_mask, a) && (!initialized || bit(prev_mask, i)),
+            PtOp::Since(a, b) => {
+                bit(now_mask, b) || (initialized && bit(now_mask, a) && bit(prev_mask, i))
             }
+        };
+        if val {
+            now_mask |= 1u64 << i;
         }
+    }
+    now_mask
+}
 
-        let total_acc_bits = gba.num_until_sets + justice_atoms.len();
-        if total_acc_bits > 64 {
-            return Err(TemporalError::ResourceLimit {
-                detail: format!(
-                    "LTL verification requires {total_acc_bits} acceptance bits (> 64)"
-                ),
-            });
-        }
-        if compassion_atoms.len() > 64 {
-            return Err(TemporalError::ResourceLimit {
-                detail: format!(
-                    "LTL verification has {} compassion constraints (> 64)",
-                    compassion_atoms.len()
-                ),
-            });
-        }
-
-        let gba_count = gba.num_states;
-        if gba_count == 0 {
+impl<G: StateGraph> PastLtlChecker<G> for PnPastLtlChecker {
+    fn check_globally_past<A, E: ActionAtomEvaluator<G::Action, A>>(
+        &self,
+        graph: &G,
+        past_body: &PastLtlFormula<A>,
+        eval: &E,
+    ) -> Result<TemporalCheckResult, TemporalError> {
+        if graph.state_count() == 0 {
             return Ok(TemporalCheckResult {
                 satisfied: true,
                 vacuous: false,
@@ -1520,163 +1937,318 @@ where
                 trace: None,
             });
         }
+        let mut ops = Vec::new();
+        let mut atoms = Vec::new();
+        let root = compile_past_formula(past_body, &mut ops, &mut atoms);
+        if ops.len() > 64 {
+            return Err(TemporalError::ResourceLimit {
+                detail: format!(
+                    "past-time LTL monitor supports at most 64 subformulas, got {}",
+                    ops.len()
+                ),
+            });
+        }
 
-        let prod_id = |s: usize, q: usize| -> usize { s * gba_count + q };
-        let mut adj: FxHashMap<usize, Vec<ProdEdge>> = FxHashMap::default();
-        let mut parent: FxHashMap<usize, (usize, Option<usize>)> = FxHashMap::default();
-        let mut initials = Vec::new();
-        let mut bfs = VecDeque::new();
-        let mut visited = FxHashSet::default();
-
+        type PastState = (usize, bool, u64);
         let init = graph.initial_state();
-        for &iq in &gba.initials {
-            let p = prod_id(init, iq);
-            if visited.insert(p) {
-                initials.push(p);
-                bfs.push_back(p);
+        let mut visited: FxHashSet<PastState> = FxHashSet::default();
+        let mut parent: FxHashMap<PastState, (PastState, Option<usize>)> = FxHashMap::default();
+        let mut q = VecDeque::new();
+        let start = (init, false, 0u64);
+        visited.insert(start);
+        q.push_back(start);
+
+        let build_prefix =
+            |end_state: usize,
+             start_node: PastState,
+             first_edge: Option<usize>,
+             parent: &FxHashMap<PastState, (PastState, Option<usize>)>| {
+                let mut rev_states = Vec::new();
+                let mut rev_edges = Vec::new();
+                if let Some(ei) = first_edge {
+                    rev_states.push(end_state);
+                    rev_states.push(start_node.0);
+                    rev_edges.push(ei);
+                } else {
+                    rev_states.push(end_state);
+                }
+                let mut cur = start_node;
+                while let Some(&(prev_node, opt_e)) = parent.get(&cur) {
+                    if let Some(pe) = opt_e {
+                        rev_edges.push(pe);
+                        rev_states.push(prev_node.0);
+                    }
+                    cur = prev_node;
+                }
+                rev_states.reverse();
+                rev_edges.reverse();
+                LassoTrace {
+                    prefix_states: rev_states,
+                    prefix_edges: rev_edges,
+                    cycle_states: Vec::new(),
+                    cycle_edges: Vec::new(),
+                }
+            };
+
+        while let Some(node @ (s, initialized, prev_mask)) = q.pop_front() {
+            let mut out_edges = Vec::new();
+            graph.for_each_out_edge(s, |dst, act| out_edges.push((dst, act)));
+            if out_edges.is_empty() {
+                if !graph.is_truncated_frontier(s) {
+                    let now_mask = eval_past_step_mask::<A, G, E>(
+                        &ops,
+                        &atoms,
+                        prev_mask,
+                        initialized,
+                        s,
+                        None,
+                        eval,
+                    );
+                    if ((now_mask >> root) & 1) == 0 {
+                        return Ok(TemporalCheckResult {
+                            satisfied: false,
+                            vacuous: false,
+                            vacuous_antecedents: Vec::new(),
+                            trace: Some(build_prefix(s, node, None, &parent)),
+                        });
+                    }
+                    let next_node = (s, true, now_mask);
+                    if visited.insert(next_node) {
+                        parent.insert(next_node, (node, None));
+                        q.push_back(next_node);
+                    }
+                }
+                continue;
+            }
+
+            for (edge_idx, (dst, act)) in out_edges.into_iter().enumerate() {
+                let now_mask = eval_past_step_mask::<A, G, E>(
+                    &ops,
+                    &atoms,
+                    prev_mask,
+                    initialized,
+                    s,
+                    Some((&act, dst)),
+                    eval,
+                );
+                if ((now_mask >> root) & 1) == 0 {
+                    return Ok(TemporalCheckResult {
+                        satisfied: false,
+                        vacuous: false,
+                        vacuous_antecedents: Vec::new(),
+                        trace: Some(build_prefix(dst, node, Some(edge_idx), &parent)),
+                    });
+                }
+                let next_node = (dst, true, now_mask);
+                if visited.insert(next_node) {
+                    parent.insert(next_node, (node, Some(edge_idx)));
+                    q.push_back(next_node);
+                }
             }
         }
 
-        while let Some(pid) = bfs.pop_front() {
-            let s = pid / gba_count;
-            let q = pid % gba_count;
-
-            let mut model_steps: Vec<(usize, Option<usize>)> = Vec::new();
-            graph.for_each_out_edge(s, |dst, act| {
-                model_steps.push((dst, Some(act.transition_id().index())));
-            });
-            if model_steps.is_empty() && !graph.is_truncated_frontier(s) {
-                model_steps.push((s, None));
-            }
-
-            let mut out_list = Vec::new();
-            for (d, opt_edge) in model_steps {
-                let step = opt_edge.map(|e| (e, d));
-                for edge in &gba.edges_from[q] {
-                    let ok = edge.literals.iter().all(|lit| match *lit {
-                        IndexedLit::Pos(i) => eval_atom_step(eval, atoms[i], s, step),
-                        IndexedLit::Neg(i) => !eval_atom_step(eval, atoms[i], s, step),
-                    });
-                    if !ok {
-                        continue;
-                    }
-                    let next_pid = prod_id(d, edge.to);
-                    let mut acc_mask = edge.acc_mask;
-                    for (ji, &ja) in justice_atoms.iter().enumerate() {
-                        if eval_atom_step(eval, ja, s, step) {
-                            acc_mask |= 1u64 << (gba.num_until_sets + ji);
-                        }
-                    }
-                    let mut trig_mask = 0u64;
-                    let mut resp_mask = 0u64;
-                    for (ci, &(en, tk)) in compassion_atoms.iter().enumerate() {
-                        if eval_atom_step(eval, en, s, step) {
-                            trig_mask |= 1u64 << ci;
-                        }
-                        if eval_atom_step(eval, tk, s, step) {
-                            resp_mask |= 1u64 << ci;
-                        }
-                    }
-                    out_list.push(ProdEdge {
-                        to: next_pid,
-                        edge_tag: opt_edge,
-                        acc_mask,
-                        trig_mask,
-                        resp_mask,
-                        active: true,
-                    });
-                    if visited.insert(next_pid) {
-                        parent.insert(next_pid, (pid, opt_edge));
-                        bfs.push_back(next_pid);
-                    }
-                }
-            }
-            adj.insert(pid, out_list);
-        }
-
-        let required_acc_mask = if total_acc_bits == 0 {
-            0
-        } else {
-            u64::MAX >> (64 - total_acc_bits)
-        };
-
-        let active_nodes: FxHashSet<usize> = visited.iter().copied().collect();
-        let accepting_scc = loop {
-            let sccs = tarjan_prod(&active_nodes, &adj);
-            let mut found = None;
-            let mut pruned = false;
-
-            for scc in sccs {
-                let scc_set: FxHashSet<usize> = scc.iter().copied().collect();
-                let mut has_edge = false;
-                let mut acc_union = 0u64;
-                let mut trig_union = 0u64;
-                let mut resp_union = 0u64;
-
-                for &u in &scc {
-                    if let Some(edges) = adj.get(&u) {
-                        for e in edges {
-                            if e.active && scc_set.contains(&e.to) {
-                                has_edge = true;
-                                acc_union |= e.acc_mask;
-                                trig_union |= e.trig_mask;
-                                resp_union |= e.resp_mask;
-                            }
-                        }
-                    }
-                }
-                if !has_edge || (acc_union & required_acc_mask) != required_acc_mask {
-                    continue;
-                }
-                let missing_resp = trig_union & !resp_union;
-                if missing_resp != 0 {
-                    for &u in &scc {
-                        if let Some(edges) = adj.get_mut(&u) {
-                            for e in edges.iter_mut() {
-                                if e.active
-                                    && scc_set.contains(&e.to)
-                                    && (e.trig_mask & missing_resp) != 0
-                                {
-                                    e.active = false;
-                                    pruned = true;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                found = Some(scc);
-                break;
-            }
-
-            if found.is_some() || !pruned {
-                break found;
-            }
-        };
-
-        let Some(scc) = accepting_scc else {
-            return Ok(TemporalCheckResult {
-                satisfied: true,
-                vacuous: false,
-                vacuous_antecedents: Vec::new(),
-                trace: None,
-            });
-        };
-
-        let trace = reconstruct_prod_lasso(
-            &scc,
-            &initials,
-            &parent,
-            &adj,
-            gba_count,
-            required_acc_mask,
-        );
         Ok(TemporalCheckResult {
-            satisfied: false,
+            satisfied: true,
             vacuous: false,
             vacuous_antecedents: Vec::new(),
-            trace: Some(trace),
+            trace: None,
         })
+    }
+}
+
+// ──────────────────── LP Solver (`MicroLpSolver`) ────────────────────
+
+/// UniPN [`LinearSolver`] adapter backed by `microlp`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MicroLpSolver;
+
+impl LinearSolver for MicroLpSolver {
+    fn solve(&self, lp: &LinearProgram) -> LinearSolution {
+        // Handle degenerate empty-term constraints explicitly so `microlp` is never
+        // handed an empty constraint row.
+        for c in &lp.constraints {
+            if c.terms.is_empty() {
+                let ok = match c.sense {
+                    LinearSense::Le => 0.0 <= c.rhs + 1e-9,
+                    LinearSense::Ge => 1e-9 >= c.rhs,
+                    LinearSense::Eq => c.rhs.abs() <= 1e-9,
+                };
+                if !ok {
+                    return LinearSolution::Infeasible;
+                }
+            }
+        }
+        if lp.vars.is_empty() {
+            return LinearSolution::Optimal {
+                objective: 0.0,
+                values: Vec::new(),
+            };
+        }
+
+        let dir = match lp.direction {
+            LinearOptDir::Minimize => OptimizationDirection::Minimize,
+            LinearOptDir::Maximize => OptimizationDirection::Maximize,
+        };
+        let mut problem = Problem::new(dir);
+        let vars: Vec<Variable> = lp
+            .vars
+            .iter()
+            .map(|v| problem.add_var(v.obj, (v.lower, v.upper.unwrap_or(f64::INFINITY))))
+            .collect();
+
+        for c in &lp.constraints {
+            if c.terms.is_empty() {
+                continue;
+            }
+            let mut terms = Vec::with_capacity(c.terms.len());
+            for &(idx, coeff) in &c.terms {
+                let Some(&var) = vars.get(idx) else {
+                    return LinearSolution::Error(format!(
+                        "constraint references out-of-bounds variable index {idx} (num_vars={})",
+                        vars.len()
+                    ));
+                };
+                terms.push((var, coeff));
+            }
+            let sense = match c.sense {
+                LinearSense::Le => ComparisonOp::Le,
+                LinearSense::Eq => ComparisonOp::Eq,
+                LinearSense::Ge => ComparisonOp::Ge,
+            };
+            problem.add_constraint(&terms, sense, c.rhs);
+        }
+
+        match problem.solve() {
+            Ok(sol) => LinearSolution::Optimal {
+                objective: sol.objective(),
+                values: vars.iter().map(|&v| sol[v]).collect(),
+            },
+            Err(LpError::Infeasible) => LinearSolution::Infeasible,
+            Err(LpError::Unbounded) => LinearSolution::Unbounded,
+            Err(other) => LinearSolution::Error(format!("{other:?}")),
+        }
+    }
+}
+
+// ──────────────────── Structural Prover (`SiphonTrapProver`) ────────────────────
+
+/// Profile-aware [`StructuralProver`] combining minimal Siphon/Trap deadlock
+/// verification (`crate::symbolic::analyze_deadlock_structurally`) with
+/// [`PInvariantProver`] and [`MicroLpSolver`]-backed state-equation pruning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SiphonTrapProver;
+
+fn map_state_eq_verdict(
+    verdict: StateEquationVerdict,
+    proven_detail: String,
+) -> StructuralVerdict {
+    match verdict {
+        StateEquationVerdict::ProvenUnreachable => StructuralVerdict::Proven {
+            detail: proven_detail,
+        },
+        StateEquationVerdict::LinearlyFeasible => StructuralVerdict::Inconclusive {
+            reason: "state-equation LP relaxation is feasible".to_string(),
+        },
+        StateEquationVerdict::SkippedUnsupportedProfile { reason } => {
+            StructuralVerdict::Inconclusive { reason }
+        }
+        StateEquationVerdict::SolverError(err) => StructuralVerdict::Inconclusive {
+            reason: format!("LP solver error: {err}"),
+        },
+    }
+}
+
+impl StructuralProver<PlaceLabel, TransLabel> for SiphonTrapProver {
+    fn name(&self) -> &'static str {
+        "siphon-trap-and-lp"
+    }
+
+    fn supported_profiles(&self) -> UnipnProfile {
+        UnipnProfile::LPN
+    }
+
+    fn prove(
+        &self,
+        model: &UniversalModel<PlaceLabel, TransLabel>,
+        prop: &StructuralProperty,
+    ) -> StructuralVerdict {
+        match prop {
+            StructuralProperty::DeadlockFreedom => {
+                let supported = self.supported_profiles();
+                let profile_ok = model.profiles.flags().iter().all(|&f| supported.contains(f));
+                if !profile_ok
+                    || !model.param_spec.params.is_empty()
+                    || !model.param_spec.symbolic_capacities.is_empty()
+                {
+                    return StructuralVerdict::Inconclusive {
+                        reason: format!(
+                            "model profile {:?} is outside SiphonTrapProver supported profiles",
+                            model.profiles
+                        ),
+                    };
+                }
+                let compiled = CompiledNet::from_typed_unipn_model(model);
+                let db = DiagnosticDb::new();
+                match crate::symbolic::analyze_deadlock_structurally(&compiled, &db) {
+                    crate::symbolic::SymbolicDeadlockVerdict::ProvenDeadlockFree {
+                        siphons_checked,
+                    } => StructuralVerdict::Proven {
+                        detail: format!(
+                            "all {siphons_checked} minimal siphon(s) are protected by marked traps or state-equation LP"
+                        ),
+                    },
+                    crate::symbolic::SymbolicDeadlockVerdict::PotentialDeadlockSiphon {
+                        siphon_places,
+                        detail,
+                    } => {
+                        let witness_places = model
+                            .net
+                            .places
+                            .iter()
+                            .filter(|p| siphon_places.contains(&p.name))
+                            .map(|p| p.id)
+                            .collect();
+                        StructuralVerdict::RefutedOrPotential {
+                            witness_places,
+                            detail,
+                        }
+                    }
+                    crate::symbolic::SymbolicDeadlockVerdict::Inconclusive { reason } => {
+                        StructuralVerdict::Inconclusive { reason }
+                    }
+                }
+            }
+            StructuralProperty::MutualExclusion { p1, p2 } => {
+                let pinv = PInvariantProver::default().prove(model, prop);
+                if matches!(pinv, StructuralVerdict::Proven { .. }) {
+                    return pinv;
+                }
+                let lp = check_state_equation_reachability(
+                    model,
+                    &[(*p1, 1), (*p2, 1)],
+                    &MicroLpSolver,
+                );
+                map_state_eq_verdict(
+                    lp,
+                    format!(
+                        "state-equation LP proved places {:?} and {:?} mutually exclusive",
+                        p1, p2
+                    ),
+                )
+            }
+            StructuralProperty::PlaceUnreachable { place } => {
+                let pinv = PInvariantProver::default().prove(model, prop);
+                if matches!(pinv, StructuralVerdict::Proven { .. }) {
+                    return pinv;
+                }
+                let lp =
+                    check_state_equation_reachability(model, &[(*place, 1)], &MicroLpSolver);
+                map_state_eq_verdict(
+                    lp,
+                    format!("state-equation LP proved place {:?} unreachable", place),
+                )
+            }
+        }
     }
 }
 
@@ -1830,5 +2402,295 @@ mod tests {
                 .unwrap()
                 .satisfied
         );
+    }
+
+    #[test]
+    fn batch_atoms_compound_fairness_step_ltl_ptltl_lp_and_structural_prover() {
+        use unipn::{FnStepAtomEvaluator, PlaceId as UnipnPlaceId, ProfileFlag};
+
+        let mut db = DiagnosticDb::new();
+        let fn_sym = db.intern("demo::loop");
+        let u0 = db.add_exec_unit(
+            ExecUnitKind::MainThread,
+            "main".into(),
+            fn_sym,
+            SourceAnchorId::NONE,
+        );
+        let r0 = db.add_resource(
+            "mtx".into(),
+            None,
+            ResourceKind::SyncMutex,
+            SourceAnchorId::NONE,
+            1,
+            1,
+        );
+
+        let mut nb = NetBuilder::new();
+        let p0 = nb.add_place("p0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_end = nb.add_place("end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        nb.entry_start = Some(p0);
+        nb.entry_end = Some(p_end);
+
+        let t_go = nb.add_transition(
+            "go".into(),
+            Some(u0),
+            SemanticAction::AcquireEnter {
+                unit: u0,
+                res: r0,
+                is_write: true,
+            },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p0, t_go, 1);
+        nb.add_output(t_go, p1, 1);
+
+        let t_back = nb.add_transition(
+            "back".into(),
+            Some(u0),
+            SemanticAction::Release {
+                unit: u0,
+                res: r0,
+                is_write: true,
+                is_cleanup: false,
+            },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p1, t_back, 1);
+        nb.add_output(t_back, p0, 1);
+
+        let t_exit = nb.add_transition(
+            "exit".into(),
+            Some(u0),
+            SemanticAction::FuncReturn { unit: u0 },
+            SourceAnchorId::NONE,
+        );
+        nb.add_input(p0, t_exit, 1);
+        nb.add_output(t_exit, p_end, 1);
+
+        let net = nb.build();
+        let sys = CompiledNetSystem::new(&net);
+        let graph = PnEngineExplorer::new(ExploreConfig::default(), Vec::new())
+            .explore(&sys, sys.initial_state())
+            .unwrap();
+        let eval = EvalContext::new(&net, &db, &graph);
+
+        // 1. Batch `eval_state_set` matches point-wise `eval_state`.
+        let batch = eval.eval_state_set(graph.state_count(), &AtomPred::AllFinished);
+        for (s, &v) in batch.iter().enumerate() {
+            assert_eq!(v, eval.eval_state(s, &AtomPred::AllFinished));
+        }
+
+        // 2. `ActionAtomEvaluator::eval_action_step` evaluates `AtomPred::Fired`.
+        let fired_exit = AtomPred::Fired(crate::ast::TransFilter::TransId(t_exit.0));
+        let mut saw_fired_exit = false;
+        for s in 0..graph.state_count() {
+            graph.for_each_out_edge(s, |dst, act| {
+                if eval.eval_action_step(s, &act, dst, &fired_exit) {
+                    saw_fired_exit = true;
+                }
+            });
+        }
+        assert!(saw_fired_exit);
+
+        // 3. Compound `JusticeExpr` & `CompassionExpr` in PnCtlChecker & PnLtlChecker.
+        let af_done = UnipnCtl::Af {
+            arg: Box::new(UnipnCtl::Atom {
+                atom: AtomPred::AllFinished,
+            }),
+        };
+        let justice_expr = vec![UnipnFairness::JusticeExpr {
+            expr: FairnessExpr::Or {
+                args: vec![
+                    FairnessExpr::False,
+                    FairnessExpr::Atom {
+                        atom: AtomPred::AllFinished,
+                    },
+                ],
+            },
+        }];
+        assert!(
+            PnCtlChecker
+                .check_ctl(&graph, &af_done, &justice_expr, &eval)
+                .unwrap()
+                .satisfied
+        );
+
+        let f_exit = UnipnLtl::Eventually {
+            arg: Box::new(UnipnLtl::Atom {
+                atom: fired_exit.clone(),
+            }),
+        };
+        let comp_expr = vec![UnipnFairness::CompassionExpr {
+            enabled: FairnessExpr::And {
+                args: vec![
+                    FairnessExpr::True,
+                    FairnessExpr::Atom {
+                        atom: AtomPred::Enabled(crate::ast::TransFilter::TransId(t_exit.0)),
+                    },
+                ],
+            },
+            taken: FairnessExpr::Not {
+                arg: Box::new(FairnessExpr::Not {
+                    arg: Box::new(FairnessExpr::Atom {
+                        atom: fired_exit.clone(),
+                    }),
+                }),
+            },
+        }];
+        assert!(
+            PnLtlChecker
+                .check_ltl(&graph, &f_exit, &comp_expr, &eval)
+                .unwrap()
+                .satisfied
+        );
+
+        // 4. `PnLtlChecker::check_ltl_steps` receives typed `TransitionId`.
+        let step_eval = FnStepAtomEvaluator::new(
+            |_: usize, _: &u32| false,
+            |_: usize, act: &TransitionId, _: usize, &want: &u32| act.index() as u32 == want,
+            |&w: &u32| format!("t{w}"),
+        );
+        let f_go = UnipnLtl::Eventually {
+            arg: Box::new(UnipnLtl::Atom { atom: t_go.0 }),
+        };
+        let g_not_exit = UnipnLtl::Always {
+            arg: Box::new(UnipnLtl::Not {
+                arg: Box::new(UnipnLtl::Atom { atom: t_exit.0 }),
+            }),
+        };
+        assert!(
+            !PnLtlChecker
+                .check_ltl_steps(&graph, &f_go, &[], &step_eval)
+                .unwrap()
+                .satisfied
+        );
+        assert!(
+            !PnLtlChecker
+                .check_ltl_steps(&graph, &g_not_exit, &[], &step_eval)
+                .unwrap()
+                .satisfied
+        );
+
+        // 5. `PnPastLtlChecker`: release -> Once(acquire) holds; Historically(!acquire) fails.
+        let past_ok = PastLtlFormula::Implies {
+            lhs: Box::new(PastLtlFormula::Atom {
+                atom: AtomPred::Fired(crate::ast::TransFilter::TransId(t_back.0)),
+            }),
+            rhs: Box::new(PastLtlFormula::Once {
+                arg: Box::new(PastLtlFormula::Atom {
+                    atom: AtomPred::Fired(crate::ast::TransFilter::TransId(t_go.0)),
+                }),
+            }),
+        };
+        assert!(
+            PnPastLtlChecker
+                .check_globally_past(&graph, &past_ok, &eval)
+                .unwrap()
+                .satisfied
+        );
+
+        let past_bad = PastLtlFormula::Historically {
+            arg: Box::new(PastLtlFormula::Not {
+                arg: Box::new(PastLtlFormula::Atom {
+                    atom: AtomPred::Fired(crate::ast::TransFilter::TransId(t_go.0)),
+                }),
+            }),
+        };
+        let bad_res = PnPastLtlChecker
+            .check_globally_past(&graph, &past_bad, &eval)
+            .unwrap();
+        assert!(!bad_res.satisfied);
+        assert!(bad_res.trace.is_some());
+
+        // 6. `MicroLpSolver` + `SiphonTrapProver`.
+        let typed = net.to_typed_unipn(Some(&db));
+        assert_eq!(
+            check_state_equation_reachability(
+                &typed,
+                &[(UnipnPlaceId(p0.index()), 1), (UnipnPlaceId(p1.index()), 1)],
+                &MicroLpSolver
+            ),
+            StateEquationVerdict::ProvenUnreachable
+        );
+        assert_eq!(
+            check_state_equation_reachability(
+                &typed,
+                &[(UnipnPlaceId(p1.index()), 1)],
+                &MicroLpSolver
+            ),
+            StateEquationVerdict::LinearlyFeasible
+        );
+
+        let prover = SiphonTrapProver;
+        assert!(matches!(
+            prover.prove(&typed, &StructuralProperty::DeadlockFreedom),
+            StructuralVerdict::Proven { .. }
+        ));
+        assert!(matches!(
+            prover.prove(
+                &typed,
+                &StructuralProperty::MutualExclusion {
+                    p1: UnipnPlaceId(p0.index()),
+                    p2: UnipnPlaceId(p1.index()),
+                }
+            ),
+            StructuralVerdict::Proven { .. }
+        ));
+
+        let mut timed = typed.clone();
+        timed.profiles |= ProfileFlag::Time;
+        assert!(matches!(
+            prover.prove(&timed, &StructuralProperty::DeadlockFreedom),
+            StructuralVerdict::Inconclusive { .. }
+        ));
+
+        // Potential deadlock on an AB-BA net and unreachable place check.
+        let mut dl_b = NetBuilder::new();
+        let u1 = db.add_exec_unit(ExecUnitKind::OsThread, "t1".into(), fn_sym, SourceAnchorId::NONE);
+        let r1 = db.add_resource("mtx_b".into(), None, ResourceKind::SyncMutex, SourceAnchorId::NONE, 1, 1);
+        let pa = dl_b.add_place("mtx_a".into(), PlaceRoleKind::ResourcePool(r0), 1, Some(1), SourceAnchorId::NONE);
+        let pb = dl_b.add_place("mtx_b".into(), PlaceRoleKind::ResourcePool(r1), 1, Some(1), SourceAnchorId::NONE);
+        let a0 = dl_b.add_place("a0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let a1 = dl_b.add_place("a1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let a2 = dl_b.add_place("a2".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let b0 = dl_b.add_place("b0".into(), PlaceRoleKind::FuncStart(u1), 1, Some(1), SourceAnchorId::NONE);
+        let b1 = dl_b.add_place("b1".into(), PlaceRoleKind::Control(u1), 0, Some(1), SourceAnchorId::NONE);
+        let b2 = dl_b.add_place("b2".into(), PlaceRoleKind::FuncEnd(u1), 0, Some(1), SourceAnchorId::NONE);
+        let p_unreach = dl_b.add_place("unreach".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let ta1 = dl_b.add_transition("ta1".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: r0, is_write: true }, SourceAnchorId::NONE);
+        dl_b.add_input(a0, ta1, 1);
+        dl_b.add_input(pa, ta1, 1);
+        dl_b.add_output(ta1, a1, 1);
+        let ta2 = dl_b.add_transition("ta2".into(), Some(u0), SemanticAction::AcquireEnter { unit: u0, res: r1, is_write: true }, SourceAnchorId::NONE);
+        dl_b.add_input(a1, ta2, 1);
+        dl_b.add_input(pb, ta2, 1);
+        dl_b.add_output(ta2, pa, 1);
+        dl_b.add_output(ta2, pb, 1);
+        dl_b.add_output(ta2, a2, 1);
+        let tb1 = dl_b.add_transition("tb1".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: r1, is_write: true }, SourceAnchorId::NONE);
+        dl_b.add_input(b0, tb1, 1);
+        dl_b.add_input(pb, tb1, 1);
+        dl_b.add_output(tb1, b1, 1);
+        let tb2 = dl_b.add_transition("tb2".into(), Some(u1), SemanticAction::AcquireEnter { unit: u1, res: r0, is_write: true }, SourceAnchorId::NONE);
+        dl_b.add_input(b1, tb2, 1);
+        dl_b.add_input(pa, tb2, 1);
+        dl_b.add_output(tb2, pa, 1);
+        dl_b.add_output(tb2, pb, 1);
+        dl_b.add_output(tb2, b2, 1);
+        let dl_typed = dl_b.build().to_typed_unipn(Some(&db));
+        assert!(matches!(
+            prover.prove(&dl_typed, &StructuralProperty::DeadlockFreedom),
+            StructuralVerdict::RefutedOrPotential { .. }
+        ));
+        assert!(matches!(
+            prover.prove(
+                &dl_typed,
+                &StructuralProperty::PlaceUnreachable {
+                    place: UnipnPlaceId(p_unreach.index()),
+                }
+            ),
+            StructuralVerdict::Proven { .. }
+        ));
     }
 }

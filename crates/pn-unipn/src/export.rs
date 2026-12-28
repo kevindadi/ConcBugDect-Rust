@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unipn::{
     ApproximationKind, CodecError, DegradationReport, ExternalCodec, IdMap, JsonCodec, LolaCodec,
-    PnmlCodec, TinaCodec, UnipnProfile, UnipnReportEnvelope, UniversalModel,
+    NodeLabel, PnmlCodec, TinaCodec, UnipnProfile, UnipnReportEnvelope, UniversalModel,
 };
 
 use crate::convert::{ConvertError, UnipnExportOptions, compiled_net_to_unipn};
@@ -126,6 +126,49 @@ pub fn export_model_format(
     };
     Ok(ExportedUnipnArtifact {
         format,
+        content,
+        id_map,
+        degradations,
+        profile: model.profiles,
+    })
+}
+
+/// Exports a strongly-typed [`UniversalModel<PL, TL>`] via [`ExternalCodec::export_labeled`].
+///
+/// External tool formats (PNML, Tina, LoLA) erase labels through UniPN's default
+/// implementation; JSON uses [`JsonCodec::export_labeled`] (see [`export_typed_json`]
+/// to retain typed `<PL, TL>` payloads losslessly inside `unipn-model/2` JSON).
+pub fn export_typed_model_format<PL: NodeLabel, TL: NodeLabel>(
+    model: &UniversalModel<PL, TL>,
+    format: UnipnExportFormat,
+) -> Result<ExportedUnipnArtifact, ExportError> {
+    let (content, id_map, degradations) = match format {
+        UnipnExportFormat::Json => JsonCodec.export_labeled(model)?,
+        UnipnExportFormat::Pnml => PnmlCodec.export_labeled(model)?,
+        UnipnExportFormat::Tina => TinaCodec.export_labeled(model)?,
+        UnipnExportFormat::Lola => LolaCodec.export_labeled(model)?,
+    };
+    Ok(ExportedUnipnArtifact {
+        format,
+        content,
+        id_map,
+        degradations,
+        profile: model.profiles,
+    })
+}
+
+/// Losslessly exports a strongly-typed [`UniversalModel<PL, TL>`] to
+/// `unipn-model/2` JSON via [`JsonCodec::export_typed`] without erasing labels.
+pub fn export_typed_json<PL, TL>(
+    model: &UniversalModel<PL, TL>,
+) -> Result<ExportedUnipnArtifact, ExportError>
+where
+    PL: Serialize + NodeLabel,
+    TL: Serialize + NodeLabel,
+{
+    let (content, id_map, degradations) = JsonCodec.export_typed(model)?;
+    Ok(ExportedUnipnArtifact {
+        format: UnipnExportFormat::Json,
         content,
         id_map,
         degradations,

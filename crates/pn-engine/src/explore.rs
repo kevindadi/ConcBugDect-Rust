@@ -537,6 +537,15 @@ fn explore_sequential(
     config: &ExploreConfig,
     extra_visible: &[TransId],
 ) -> CsrStateGraph {
+    explore_sequential_with_stop(net, config, extra_visible, &unipn::NeverStop)
+}
+
+fn explore_sequential_with_stop<SC: unipn::StopCondition<CompactMarking>>(
+    net: &CompiledNet,
+    config: &ExploreConfig,
+    extra_visible: &[TransId],
+    stop: &SC,
+) -> CsrStateGraph {
     let start = Instant::now();
     let engine = CompiledEngineNet::compile(net, extra_visible);
     let initial = CompactMarking::initial(net, &engine.layout);
@@ -581,21 +590,32 @@ fn explore_sequential(
         let enabled: Vec<TransId> = enabled_bs.ones().map(|i| TransId(i as u32)).collect();
         if enabled.is_empty() {
             blocked_states.push(src_idx);
-            if config.fail_fast_deadlock {
-                states[src_idx as usize].unpack_into(&engine.layout, &mut unpack_buf);
-                if net.is_deadlock_marking(&unpack_buf) {
-                    // Any states still queued have not been expanded; mark them as truncated
-                    // frontiers so downstream checkers do not treat the partial graph as complete.
-                    if !queue.is_empty() {
-                        truncated = true;
-                        for (pending_idx, _) in queue.drain(..) {
-                            truncated_states.push(pending_idx);
-                        }
+            let stop_now = stop.should_stop(&states[src_idx as usize], src_idx as usize, true)
+                || (config.fail_fast_deadlock && {
+                    states[src_idx as usize].unpack_into(&engine.layout, &mut unpack_buf);
+                    net.is_deadlock_marking(&unpack_buf)
+                });
+            if stop_now {
+                // Any states still queued have not been expanded; mark them as truncated
+                // frontiers so downstream checkers do not treat the partial graph as complete.
+                if !queue.is_empty() {
+                    truncated = true;
+                    for (pending_idx, _) in queue.drain(..) {
+                        truncated_states.push(pending_idx);
                     }
-                    break;
                 }
+                break;
             }
             continue;
+        }
+
+        if stop.should_stop(&states[src_idx as usize], src_idx as usize, false) {
+            truncated = true;
+            truncated_states.push(src_idx);
+            for (pending_idx, _) in queue.drain(..) {
+                truncated_states.push(pending_idx);
+            }
+            break;
         }
 
         let current_marking = states[src_idx as usize].clone();
@@ -1089,6 +1109,40 @@ impl unipn::TransitionSystem for CompiledNetSystem<'_> {
     }
 }
 
+impl unipn::ObservableTransitionSystem for CompiledNetSystem<'_> {
+    type Event = unipn::CapacityClampEvent;
+
+    fn fire_observed<O: unipn::StepObserver<Self::Event>>(
+        &self,
+        state: &Self::State,
+        action: &Self::Action,
+        observer: &mut O,
+    ) -> Option<Self::State> {
+        let idx = action.index();
+        if idx >= self.net.transitions.len() {
+            return None;
+        }
+        let tid = TransId(idx as u32);
+        if !self.engine.is_enabled(state, tid) {
+            return None;
+        }
+        let mut sink = Vec::new();
+        let next = self
+            .engine
+            .fire_enabled_checked(state, 0, tid, Some(&mut sink));
+        for ev in sink {
+            observer.on_event(unipn::CapacityClampEvent {
+                place: unipn::PlaceId(ev.place.index()),
+                transition: unipn::TransitionId(ev.trans.index()),
+                pre_tokens: usize::from(ev.pre_tokens),
+                added: usize::from(ev.added),
+                capacity: usize::from(ev.capacity),
+            });
+        }
+        Some(next)
+    }
+}
+
 /// Pluggable [`unipn::StateExplorer`] backed by `pn-engine`'s compact bit-packed,
 /// POR-enabled, and parallel reachability explorer returning [`CsrStateGraph`].
 #[derive(Debug, Clone, Default)]
@@ -1104,6 +1158,32 @@ impl PnEngineExplorer {
             config,
             extra_visible,
         }
+    }
+
+    /// Explores `sys` from `initial`, halting early whenever `stop` returns `true`
+    /// and recording `src_idx` (when unexpanded) plus queued states in
+    /// [`CsrStateGraph::truncated_states`].
+    pub fn explore_with_stop<'a, SC: unipn::StopCondition<CompactMarking>>(
+        &self,
+        sys: &CompiledNetSystem<'a>,
+        initial: CompactMarking,
+        stop: &SC,
+    ) -> CsrStateGraph {
+        if initial == sys.initial_state() {
+            return explore_sequential_with_stop(
+                sys.net(),
+                &self.config,
+                &self.extra_visible,
+                stop,
+            );
+        }
+        let mut buf = vec![0u16; sys.engine().layout.num_places];
+        initial.unpack_into(&sys.engine().layout, &mut buf);
+        let mut custom_net = sys.net().clone();
+        for (p, &tok) in custom_net.places.iter_mut().zip(buf.iter()) {
+            p.initial = tok;
+        }
+        explore_sequential_with_stop(&custom_net, &self.config, &self.extra_visible, stop)
     }
 }
 

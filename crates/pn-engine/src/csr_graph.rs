@@ -80,6 +80,8 @@ pub struct CsrStateGraph {
     /// Mirror of `blocked_states` as `usize` for zero-allocation [`unipn::StateGraph::blocked_states`].
     pub blocked_states_usize: Vec<usize>,
     pub truncated_states: Vec<u32>,
+    /// Mirror of `truncated_states` as `usize` for zero-allocation [`unipn::StateGraph::truncated_states`].
+    pub truncated_states_usize: Vec<usize>,
     pub deadlock_states: Vec<u32>,
     pub capacity_overflows: Vec<CapacityOverflowEvent>,
     pub truncated: bool,
@@ -172,6 +174,8 @@ impl CsrStateGraph {
             blocked_states.iter().map(|&s| s as usize).collect();
         truncated_states.sort_unstable();
         truncated_states.dedup();
+        let truncated_states_usize: Vec<usize> =
+            truncated_states.iter().map(|&s| s as usize).collect();
 
         let mut buf = vec![0u16; layout.num_places];
         let mut deadlock_states = Vec::new();
@@ -196,6 +200,7 @@ impl CsrStateGraph {
             blocked_states,
             blocked_states_usize,
             truncated_states,
+            truncated_states_usize,
             deadlock_states,
             capacity_overflows,
             truncated,
@@ -506,6 +511,10 @@ impl unipn::StateGraph for CsrStateGraph {
 
     fn blocked_states(&self) -> &[usize] {
         &self.blocked_states_usize
+    }
+
+    fn truncated_states(&self) -> &[usize] {
+        &self.truncated_states_usize
     }
 
     fn is_truncated(&self) -> bool {
