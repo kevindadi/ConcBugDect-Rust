@@ -11,7 +11,7 @@ The codebase is strictly split across two boundaries:
 | Tier | Path | Compiler Dependency | Responsibilities |
 | --- | --- | --- | --- |
 | **Driver & MIR Frontend** | [`src/`](src/) | **Depends on `rustc_private`** (`nightly-2026-11-30`) | `RUSTC_WRAPPER` CLI (`pn`, `cargo-pn`), `PTACallbacks`, `CallGraph`, `CoroutineLayoutResolver`, `BlockingCollector`, `mir_to_cir`, k-CFA `pta/` |
-| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (`AllocId` resource plan, `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, & 7 primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, CEGAR, CTL/LTL/ptLTL/DFAs, detectors with `VerificationBasis`), `pn-report` (Foata refinement, HTML/SARIF/text) |
+| **Formal Analysis Backend** | [`crates/`](crates/) | **Pure Rust (NO `rustc_private`)** | `pn-ir` (IR & net topology), `pn-model` (`AllocId` resource plan, `Pure`/`OpaqueWrapper`/`InlineLeaf`/`InlineGraph` summaries, & 7 primitive plugins), `pn-engine` (reduction, `PorMode` exploration), `pn-check` (LP pruning, Siphon/Trap prover, CEGAR, CTL/LTL/ptLTL/DFAs, detectors with `VerificationBasis`), `pn-report` (Foata refinement, HTML/SARIF/text), `pn-unipn` (UniPN v0.4 LPN/Data adapter, `json`/`pnml`/`tina`/`lola` codecs & `IdMap` witness resolver) |
 
 **Architectural rule**: Never import `rustc_*` crates inside `crates/*`. All compiler-specific information must cross the boundary serialized inside `pn_ir::CirProgram` and `pn_ir::DiagnosticDb`.
 
@@ -66,7 +66,7 @@ Toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-20
 
 ### Fast Backend Tests (No `rustc_private` Runtime DLL Needed)
 ```bash
-cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report
+cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report -p pn-unipn
 ```
 
 ### Build Driver & Run Full Regression Tests
@@ -98,7 +98,7 @@ cargo test --test regression -- --nocapture
 1. **`/build/` Path Exclusion**: `PTACallbacks::after_analysis` (`src/callback.rs`) skips any invocation where `output_directory` contains `"/build/"` (intended to skip Cargo build scripts). Never pass a `--pn-analysis-dir` path containing `/build/`.
 2. **Offline HTML Invariant**: `tests/regression.rs` asserts that `report.html` contains **no** `http://` or `https://` URLs anywhere. Keep `crates/pn-report/src/html.rs` 100% self-contained.
 3. **Root `pn.toml` Auto-Loading Behavior**: `Options::parse_from_args` auto-loads `./pn.toml` from CWD if `--config` is not passed. Keep `pn.toml` regexes free of raw-string `'r...'` prefixes so repository-root runs match standard-library and user concurrency paths cleanly.
-4. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
+4. **Debug Taps**: Use `--stop-after <mir|callgraph|pointsto|petrinet|stategraph>` paired with `--viz-mir`, `--viz-callgraph`, `--viz-pointsto`, `--viz-cir`, `--dump-cir-json`, `--dump-net-json`, `--export-unipn <json|pnml|tina|lola>` (`--unipn-profile <lpn|data>`), `--viz-petrinet`, and `--viz-stategraph` to isolate bugs to a single stage.
 5. **Git Workflow**: Commit each logical change atomically as you work on a feature branch, then merge into `main` and push when the task completes.
 6. **Repository Language Convention**: All repository files (source code, comments, canonical `README.md` and `docs/*.md`, `AGENTS.md`, commit messages) MUST be written in English. Optional Simplified Chinese translations live exclusively under `README.zh-CN.md` and `docs/zh-CN/`.
 

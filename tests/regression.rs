@@ -1836,3 +1836,176 @@ fn main() {
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&out_root);
 }
+
+#[test]
+fn unipn_export_e2e_lpn_and_data_profiles() {
+    use pn_unipn::unipn::{
+        AnalysisConfig, BackendVerdict, BuiltinLpnBackend, ExternalCodec, JsonCodec, PnBackend,
+        ProfileFlag, QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
+    };
+
+    let pn_bin = PathBuf::from(env!("CARGO_BIN_EXE_pn"));
+    let path_env = dynamic_lib_env();
+    let shared_target = std::env::temp_dir().join("conc_bug_dect_unipn_target");
+    let src_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_unipn_src_{}",
+        std::process::id()
+    ));
+    let out_root = std::env::temp_dir().join(format!(
+        "conc_bug_dect_unipn_out_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+    std::fs::create_dir_all(&shared_target).expect("create shared target dir");
+    std::fs::create_dir_all(&src_root).expect("create temp src root");
+    std::fs::create_dir_all(&out_root).expect("create temp out root");
+
+    let crate_name = "unipn-abba-deadlock";
+    let src = r#"use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(0u32));
+    let b = Arc::new(Mutex::new(0u32));
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || {
+        let _ga = a1.lock().unwrap();
+        let _gb = b1.lock().unwrap();
+    });
+    let _gb = b.lock().unwrap();
+    let _ga = a.lock().unwrap();
+    let _ = t1.join();
+}
+"#;
+    let crate_dir = write_temp_crate(&src_root, crate_name, "", src);
+    let manifest = crate_dir.join("Cargo.toml");
+
+    // 1. Export LPN profile across all 4 discrete formats (json, pnml, tina, lola) stopping after petrinet.
+    let lpn_out = out_root.join("lpn");
+    std::fs::create_dir_all(&lpn_out).expect("create lpn out dir");
+    let _ = Command::new("cargo")
+        .args(["clean", "-p", crate_name, "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env(path_env.0, &path_env.1)
+        .output();
+    let pn_flags_lpn = format!(
+        "-m deadlock -p {crate_name} --stop-after petrinet --export-unipn json,pnml,tina,lola --unipn-profile lpn --pn-analysis-dir {}",
+        to_forward_slashes(&lpn_out)
+    );
+    let output = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("RUSTC_WRAPPER", &pn_bin)
+        .env("PN_FLAGS", &pn_flags_lpn)
+        .env(path_env.0, &path_env.1)
+        .output()
+        .expect("run cargo build for UniPN LPN export");
+    assert!(
+        output.status.success(),
+        "UniPN LPN export build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lpn_crate_dir = lpn_out.join(crate_name);
+    let json_raw = std::fs::read_to_string(lpn_crate_dir.join("unipn_net.unipn.json"))
+        .expect("missing unipn_net.unipn.json");
+    assert!(json_raw.contains(UNIPN_MODEL_SCHEMA));
+    assert!(lpn_crate_dir.join("unipn_net.pnml").is_file());
+    assert!(lpn_crate_dir.join("unipn_net.net").is_file());
+    assert!(lpn_crate_dir.join("unipn_net.lola").is_file());
+
+    let manifest_raw = std::fs::read_to_string(lpn_crate_dir.join("unipn_net_manifest.json"))
+        .expect("missing unipn_net_manifest.json");
+    let env: UnipnReportEnvelope<pn_unipn::UnipnExportManifest> =
+        serde_json::from_str(&manifest_raw).expect("parse UniPN export manifest");
+    assert_eq!(env.schema, UNIPN_REPORT_SCHEMA);
+    assert_eq!(env.payload.profile_mode, "lpn");
+    assert_eq!(env.payload.exports.len(), 4);
+
+    // Re-import the exported unipn-model/2 JSON and verify AB-BA deadlock directly via UniPN's BuiltinLpnBackend!
+    let (model, id_map, import_deg) = JsonCodec
+        .import(&json_raw)
+        .expect("JsonCodec re-import of exported MIR Petri net");
+    assert!(import_deg.is_exact());
+    assert!(model.profiles.is_lpn_subset());
+    assert!(!model.profiles.has_timing());
+    assert!(!model.profiles.has_color_or_data());
+    assert!(!model.profiles.has_parametric());
+    let mut verdict =
+        BuiltinLpnBackend::new(AnalysisConfig::default()).verify(&model, &QuerySpec::DeadlockFreedom);
+    verdict.resolve_witness_ids(&id_map);
+    assert_eq!(
+        verdict.verdict,
+        BackendVerdict::Violated,
+        "UniPN BuiltinLpnBackend must detect MIR-extracted AB-BA deadlock: {verdict:?}"
+    );
+    assert!(verdict.degradations.is_exact());
+    assert!(!verdict.witness.is_empty());
+
+    // 2. Export Data profile on a crate with atomic access and verify no timed/color/parametric flags appear.
+    let data_out = out_root.join("data");
+    std::fs::create_dir_all(&data_out).expect("create data out dir");
+    let data_crate_name = "unipn-data-atomic";
+    let data_src = r#"use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let x = Arc::new(AtomicUsize::new(0));
+    let x1 = Arc::clone(&x);
+    let t = thread::spawn(move || {
+        x1.store(1, Ordering::Release);
+    });
+    let _ = x.load(Ordering::Acquire);
+    let _ = t.join();
+}
+"#;
+    let data_crate_dir = write_temp_crate(&src_root, data_crate_name, "", data_src);
+    let data_manifest = data_crate_dir.join("Cargo.toml");
+    let _ = Command::new("cargo")
+        .args(["clean", "-p", data_crate_name, "--manifest-path"])
+        .arg(&data_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env(path_env.0, &path_env.1)
+        .output();
+    let pn_flags_data = format!(
+        "-m all -p {data_crate_name} --stop-after petrinet --export-unipn json --unipn-profile data --pn-analysis-dir {}",
+        to_forward_slashes(&data_out)
+    );
+    let data_output = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(&data_manifest)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env("RUSTC_WRAPPER", &pn_bin)
+        .env("PN_FLAGS", &pn_flags_data)
+        .env(path_env.0, &path_env.1)
+        .output()
+        .expect("run cargo build for UniPN Data export");
+    assert!(
+        data_output.status.success(),
+        "UniPN Data export build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&data_output.stdout),
+        String::from_utf8_lossy(&data_output.stderr)
+    );
+    let data_json = std::fs::read_to_string(
+        data_out
+            .join(data_crate_name)
+            .join("unipn_net.unipn.json"),
+    )
+    .expect("missing data unipn_net.unipn.json");
+    let (data_model, _, _) = JsonCodec
+        .import(&data_json)
+        .expect("JsonCodec re-import of Data model");
+    assert!(data_model.profiles.contains(ProfileFlag::Data));
+    assert!(!data_model.profiles.has_timing());
+    assert!(!data_model.profiles.contains(ProfileFlag::Color));
+    assert!(!data_model.profiles.has_parametric());
+
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&out_root);
+}

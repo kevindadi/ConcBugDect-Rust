@@ -63,6 +63,8 @@ DEBUG & VISUALIZATION:
     --viz-cir                          Emit cir.txt (Concurrency IR dump)
     --dump-cir-json                    Emit cir.json + diag.json
     --dump-net-json                    Emit net_raw.json, net_reduced.json, diag.json
+    --export-unipn <FMT>               Export net via UniPN codecs: json, pnml, tina, lola
+    --unipn-profile <PROFILE>          UniPN export profile: lpn (default) or data
     --viz-pointsto                     Emit points_to_report.txt
 
 EXAMPLES:

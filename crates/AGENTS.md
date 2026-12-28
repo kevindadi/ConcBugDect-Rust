@@ -1,9 +1,9 @@
 # crates/AGENTS.md — Compiler-Independent Petri Net Backend
 
-The five crates under `crates/` have **zero dependency on `rustc_private`**. They compile on standard Rust (2024 edition) and can be tested quickly without setting sysroot library paths:
+The six crates under `crates/` have **zero dependency on `rustc_private`**. They compile on standard Rust (2024 edition) and can be tested quickly without setting sysroot library paths:
 
 ```bash
-cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report
+cargo test -p pn-ir -p pn-model -p pn-engine -p pn-check -p pn-report -p pn-unipn
 ```
 
 ---
@@ -25,6 +25,7 @@ CirProgram + DiagnosticDb (pn-ir)
 | `pn-engine` | `marking.rs` (`CompactMarking`), `reduce.rs` (`VisibleSet`, `PropertyPreservingReducer`), `por.rs` (`StaticPor`, `PorMode`), `explore.rs`, `csr_graph.rs` | `OneSafe` vs `Multi` counts; reduction preserves `Reset`/`BroadcastTo`, sole self-loops, `cir_trace_tags`, and `spec_places`/`spec_trans`; `PorMode::{Safety, Liveness, Branching}` enforces C0–C4 and strong C3 cycle proviso. |
 | `pn-check` | `algebraic.rs`, `symbolic.rs` (`analyze_deadlock_structurally`), `cegar.rs` (`find_spurious_predicates`), `eval_ctx.rs`, `ctl.rs`, `ltl.rs`, `ptltl.rs`, `trace_automata.rs`, `dsl.rs`, `detectors.rs` | `StateEquationPruner` via `microlp`; structural Siphon/Trap deadlock prover on `N*`; `collect_spec_observables` preserves `--spec` targets; `PN001`–`PN050` detectors with explicit `VerificationBasis` (`PetriNetModelCheck` vs `StaticPatternLint` vs `HeuristicPatternCheck`). |
 | `pn-report` | `refiner.rs` (`refine_finding_trace`, `commute_for_min_switches`), `terminal.rs`, `html.rs`, `sarif.rs`, `slice_dot.rs` | `report.html` must have **zero** `http://`/`https://` URLs. Reports disclose per-finding `VerificationBasis` and split `formal_findings_count` vs `static_lint_findings_count`. `crates/pn-report/tests/snapshots.rs` uses `insta` snapshot tests. |
+| `pn-unipn` | `convert.rs` (`compiled_net_to_unipn`, `UnipnProfileMode::{Lpn, Data}`), `export.rs` (`UnipnExportFormat::{Json, Pnml, Tina, Lola}`, `write_unipn_exports`), `backend.rs` (`resolve_backend_witness`, `verify_with_builtin_lpn`, `verify_with_builtin_data`) | Discrete-only UniPN v0.4 adapter (`default-features = false, features = ["json"]`). Strictly limited to `Lpn` (`Pt \| Labeled \| ExtendedArcs`) and optional `Data` profiles (no timed/stochastic/colored/multi-instance/parametric profiles). Preserves `CapacityPolicy::Clamp`, deadlock-aligned `PlaceRoleTag`, explicit `DegradationReport`, and bidirectional `IdMap` witness resolution. |
 
 ---
 
