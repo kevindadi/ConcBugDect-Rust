@@ -24,7 +24,10 @@ use microlp::{ComparisonOp, OptimizationDirection, Problem, Variable};
 use crate::ir::{CompiledNet, NetArcKind, PlaceId, PlaceRoleKind, TransId};
 use rustc_hash::FxHashMap;
 use unipn::analysis::invariants::{FarkasLimits, InvariantStatus, p_invariant_status};
-use unipn::{StateEquationVerdict, check_net_state_equation_reachability};
+use unipn::{
+    LinearConstraint, LinearOptDir, LinearProgram, LinearSense, LinearSolution, LinearSolver,
+    LinearVarSpec, StateEquationVerdict, check_net_state_equation_reachability,
+};
 
 use crate::check::unipn_traits::MicroLpSolver;
 
@@ -387,26 +390,57 @@ pub fn detect_token_pumps(net: &CompiledNet) -> Vec<TokenPump> {
     pumps
 }
 
+/// Threshold above which [`StateEquationPruner`] builds a sparse `unipn::LinearProgram`
+/// (`O(|arcs|)`) instead of calling `unipn::check_net_state_equation_reachability`'s dense
+/// `O(P * T)` incidence scan.
+const MAX_PLACES_UNIPN_DENSE_SE: usize = 256;
+
 /// LP-based Petri net state-equation pruner (`M = M_0 + C^T x`, `x >= 0`, `M >= 0`),
 /// delegating LP formulation and relaxation soundness to UniPN's
-/// [`check_net_state_equation_reachability`] with [`MicroLpSolver`].
+/// [`check_net_state_equation_reachability`] on nets up to `MAX_PLACES_UNIPN_DENSE_SE`
+/// places and using an equivalent sparse [`LinearProgram`] above that threshold.
 pub struct StateEquationPruner<'a> {
     net: &'a CompiledNet,
     conservative_place: Vec<bool>,
+    sparse_num_vars: usize,
+    sparse_place_rows: Vec<Vec<(usize, f64)>>,
 }
 
 impl<'a> StateEquationPruner<'a> {
     pub fn new(net: &'a CompiledNet) -> Self {
         let conservative_place = net_place_conservatism(net);
+        let (sparse_num_vars, sparse_place_rows) = if net.num_places() > MAX_PLACES_UNIPN_DENSE_SE {
+            let n_places = net.num_places();
+            let trans_effects = net_trans_effects(net);
+            let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_places];
+            let mut next_var = 0usize;
+            for eff in &trans_effects {
+                let mut touched_conservative = false;
+                for &(p, delta) in eff {
+                    if delta != 0 && conservative_place.get(p).copied().unwrap_or(false) {
+                        rows[p].push((next_var, delta as f64));
+                        touched_conservative = true;
+                    }
+                }
+                if touched_conservative {
+                    next_var += 1;
+                }
+            }
+            (next_var, rows)
+        } else {
+            (0, Vec::new())
+        };
         Self {
             net,
             conservative_place,
+            sparse_num_vars,
+            sparse_place_rows,
         }
     }
 
     /// Checks whether a conjunctive target marking constraint `M[p] >= min_tokens` for every
     /// `(p, min_tokens)` pair is feasible under the relaxed state equation
-    /// `M_0[p] + C[p,.] x - drain_p = M[p]` over conservative places (`x >= 0`, `drain_p >= 0`).
+    /// `M_0[p] + C[p,.] x >= req` over conservative places (`x >= 0`).
     pub fn check_places_ge(&self, targets: &[(PlaceId, u16)]) -> PruneVerdict {
         if targets.is_empty() {
             return PruneVerdict::ReachableRelaxation;
@@ -426,29 +460,85 @@ impl<'a> StateEquationPruner<'a> {
             };
         }
 
-        let u_targets: Vec<(unipn::PlaceId, usize)> = targets
-            .iter()
-            .filter(|&&(p, _)| {
-                self.conservative_place
-                    .get(p.index())
-                    .copied()
-                    .unwrap_or(false)
-            })
-            .map(|&(p, req)| (unipn::PlaceId(p.index()), usize::from(req)))
-            .collect();
+        if self.net.num_places() <= MAX_PLACES_UNIPN_DENSE_SE {
+            let u_targets: Vec<(unipn::PlaceId, usize)> = targets
+                .iter()
+                .filter(|&&(p, _)| {
+                    self.conservative_place
+                        .get(p.index())
+                        .copied()
+                        .unwrap_or(false)
+                })
+                .map(|&(p, req)| (unipn::PlaceId(p.index()), usize::from(req)))
+                .collect();
 
-        match check_net_state_equation_reachability(
-            &self.net.net,
-            &self.net.initial,
-            &u_targets,
-            &MicroLpSolver,
-        ) {
-            StateEquationVerdict::ProvenUnreachable => PruneVerdict::VerifiedUnreachable {
-                reason: "Petri-net state equation LP relaxation is infeasible".to_string(),
+            return match check_net_state_equation_reachability(
+                &self.net.net,
+                &self.net.initial,
+                &u_targets,
+                &MicroLpSolver,
+            ) {
+                StateEquationVerdict::ProvenUnreachable => PruneVerdict::VerifiedUnreachable {
+                    reason: "Petri-net state equation LP relaxation is infeasible".to_string(),
+                },
+                StateEquationVerdict::LinearlyFeasible
+                | StateEquationVerdict::SkippedUnsupportedProfile { .. }
+                | StateEquationVerdict::SolverError(_) => PruneVerdict::ReachableRelaxation,
+            };
+        }
+
+        let mut min_required: FxHashMap<usize, f64> = FxHashMap::default();
+        for &(p, req) in targets {
+            let idx = p.index();
+            if self.conservative_place.get(idx).copied().unwrap_or(false) {
+                let entry = min_required.entry(idx).or_insert(0.0);
+                *entry = (*entry).max(f64::from(req));
+            }
+        }
+
+        let mut constraints = Vec::with_capacity(self.net.num_places());
+        for p in 0..self.net.num_places() {
+            if !self.conservative_place.get(p).copied().unwrap_or(false) {
+                continue;
+            }
+            let req = min_required.get(&p).copied().unwrap_or(0.0);
+            let init_val = self.net.initial.tokens(unipn::PlaceId(p)) as f64;
+            let rhs = req - init_val;
+            if self.sparse_place_rows[p].is_empty() {
+                if rhs > 1e-9 {
+                    return PruneVerdict::VerifiedUnreachable {
+                        reason: "constant conservative place cannot satisfy target marking"
+                            .to_string(),
+                    };
+                }
+                continue;
+            }
+            constraints.push(LinearConstraint {
+                terms: self.sparse_place_rows[p].clone(),
+                sense: LinearSense::Ge,
+                rhs,
+            });
+        }
+
+        let lp = LinearProgram {
+            direction: LinearOptDir::Minimize,
+            vars: vec![
+                LinearVarSpec {
+                    lower: 0.0,
+                    upper: None,
+                    obj: 1.0,
+                };
+                self.sparse_num_vars
+            ],
+            constraints,
+        };
+        match MicroLpSolver.solve(&lp) {
+            LinearSolution::Infeasible => PruneVerdict::VerifiedUnreachable {
+                reason: "Petri-net sparse state equation LP relaxation is infeasible".to_string(),
             },
-            StateEquationVerdict::LinearlyFeasible
-            | StateEquationVerdict::SkippedUnsupportedProfile { .. }
-            | StateEquationVerdict::SolverError(_) => PruneVerdict::ReachableRelaxation,
+            LinearSolution::Optimal { .. }
+            | LinearSolution::Unbounded
+            | LinearSolution::Error(_) => PruneVerdict::ReachableRelaxation,
         }
     }
 }
@@ -749,5 +839,90 @@ mod tests {
             pumps.is_empty(),
             "one-shot sends from Reset/BroadcastTo places must NOT produce false TokenPumps: {pumps:?}"
         );
+    }
+
+    #[test]
+    fn sparse_state_equation_pruner_handles_large_nets() {
+        let mut b = NetBuilder::new();
+        let u0 = crate::ir::ExecUnitId(0);
+        let u1 = crate::ir::ExecUnitId(1);
+        let r0 = crate::ir::ResourceId(0);
+        let mtx = b.add_place(
+            "mtx".into(),
+            PlaceRoleKind::ResourcePool(r0),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let c0_ready = b.add_place(
+            "u0_ready".into(),
+            PlaceRoleKind::Control(u0),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let c0_crit = b.add_place(
+            "u0_crit".into(),
+            PlaceRoleKind::Control(u0),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let c1_ready = b.add_place(
+            "u1_ready".into(),
+            PlaceRoleKind::Control(u1),
+            1,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        let c1_crit = b.add_place(
+            "u1_crit".into(),
+            PlaceRoleKind::Control(u1),
+            0,
+            Some(1),
+            SourceAnchorId::NONE,
+        );
+        // Pad net beyond MAX_PLACES_UNIPN_DENSE_SE (256) to exercise the sparse LP path.
+        for i in 0..255u32 {
+            b.add_place(
+                format!("pad_{i}"),
+                PlaceRoleKind::Control(u0),
+                0,
+                Some(1),
+                SourceAnchorId::NONE,
+            );
+        }
+
+        let t0_acq = b.add_transition(
+            "t0_acq".into(),
+            Some(u0),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(c0_ready, t0_acq, 1);
+        b.add_input(mtx, t0_acq, 1);
+        b.add_output(t0_acq, c0_crit, 1);
+
+        let t1_acq = b.add_transition(
+            "t1_acq".into(),
+            Some(u1),
+            SemanticAction::NoopControl,
+            SourceAnchorId::NONE,
+        );
+        b.add_input(c1_ready, t1_acq, 1);
+        b.add_input(mtx, t1_acq, 1);
+        b.add_output(t1_acq, c1_crit, 1);
+
+        let net = b.build();
+        assert!(net.num_places() > MAX_PLACES_UNIPN_DENSE_SE);
+        let pruner = StateEquationPruner::new(&net);
+        assert_eq!(
+            pruner.check_places_ge(&[(c0_crit, 1)]),
+            PruneVerdict::ReachableRelaxation
+        );
+        assert!(matches!(
+            pruner.check_places_ge(&[(c0_crit, 1), (c1_crit, 1)]),
+            PruneVerdict::VerifiedUnreachable { .. }
+        ));
     }
 }

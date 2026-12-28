@@ -2081,7 +2081,8 @@ fn count_algebraic_race_free_pairs(
     semiflows: &[PSemiflow],
     pruner: Option<&StateEquationPruner<'_>>,
 ) -> usize {
-    if semiflows.is_empty() && pruner.is_none() {
+    let lp_pruner = (net.num_places() <= 256).then_some(pruner).flatten();
+    if semiflows.is_empty() && lp_pruner.is_none() {
         return 0;
     }
     let mut shm_trans: Vec<(TransId, ExecUnitId, PlaceId, ResourceId, bool)> = Vec::new();
@@ -2101,12 +2102,23 @@ fn count_algebraic_race_free_pairs(
             }
         }
     }
+    let mut pair_cache: FxHashMap<(PlaceId, PlaceId), bool> = FxHashMap::default();
     let mut proven = 0usize;
     for i in 0..shm_trans.len() {
         let (_, u1, p1, r1, w1) = shm_trans[i];
         for &(_, u2, p2, r2, w2) in &shm_trans[(i + 1)..] {
-            if u1 != u2 && r1 == r2 && (w1 || w2) && prove_pair_unreachable(semiflows, pruner, p1, p2) {
-                proven += 1;
+            if u1 != u2 && r1 == r2 && (w1 || w2) {
+                let key = if p1.index() <= p2.index() {
+                    (p1, p2)
+                } else {
+                    (p2, p1)
+                };
+                let ok = *pair_cache
+                    .entry(key)
+                    .or_insert_with(|| prove_pair_unreachable(semiflows, lp_pruner, p1, p2));
+                if ok {
+                    proven += 1;
+                }
             }
         }
     }

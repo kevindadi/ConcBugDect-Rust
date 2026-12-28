@@ -863,6 +863,20 @@ impl<'a, 'tcx> Visitor<'tcx> for CallSiteCollector<'a, 'tcx> {
                     }
                 }
 
+                // `Once::call_once` / `OnceLock::get_or_init` invoke their initializer
+                // closure/fn (`args[1]`). Zero-capturing closures lower to `Operand::Constant`
+                // with no `LocalDecl`, so record the direct call edge here to keep
+                // initializer bodies and their callees entry-reachable.
+                let stripped_path = strip_generic_args(&fn_path);
+                if (self.key_api_regex.is_once_call(&fn_path)
+                    || self.key_api_regex.is_once_call(&stripped_path))
+                    && let Some(arg1) = args.get(1)
+                    && let Some(init_callee) = self.operand_closure_instance(&arg1.node, substs)
+                {
+                    self.callsites
+                        .push((init_callee, CallSiteLocation::Direct(location)));
+                }
+
                 if let Some(callee) = self.resolve_instance(def_id, substs) {
                     self.callsites
                         .push((callee, CallSiteLocation::Direct(location)));
