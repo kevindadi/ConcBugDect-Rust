@@ -27,7 +27,7 @@ pub use csr_graph::{CapacityOverflowEvent, CsrStateGraph, SccSummary};
 pub use explore::{
     CompiledEngineNet, CompiledNetSystem, ExploreConfig, PnEngineExplorer, SearchStrategy, explore,
 };
-pub use marking::{CompactMarking, LayoutPos, NetLayout};
+pub use marking::{CompactMarking, CompactMarkingView, CompactMarkingViewMut, LayoutPos, NetLayout};
 pub use por::{PorMode, StaticPor};
 pub use reduce::{PropertyPreservingReducer, ReductionResult, ReductionStages, VisibleSet};
 
@@ -718,5 +718,127 @@ mod tests {
             red_protected.place_map[p1.index()].is_some(),
             "PreservedSet place must survive NetReducer"
         );
+    }
+
+    #[test]
+    fn unipn_multi_formalism_traits_work_across_pn_engine() {
+        use unipn::analysis::invariants::{FarkasLimits, p_semiflows};
+        use unipn::{
+            AnalysisConfig, CapacityClampEvent, CountMarkingMut, CountMarkingView,
+            FnStopCondition, IndependenceAmpleSelector, ModelReducer, ObservableTransitionSystem,
+            PorExplorer, PorPreservation, PreservedSet, ProfileFlag, StateExplorer, StateGraph,
+            compute_sccs_in,
+        };
+
+        // 1. CompactMarkingView / CompactMarkingViewMut as CountMarkingView / CountMarkingMut.
+        let net = build_ab_ba_net();
+        let typed = net.to_typed_unipn(None);
+        let layout = NetLayout::from_net(&net);
+        let mut m = CompactMarking::initial(&net, &layout);
+        let m_view = m.view(&layout);
+        assert_eq!(m_view.num_places(), net.places.len());
+        assert_eq!(m_view.tokens_opt(unipn::PlaceId(0)), Some(1));
+        assert!(typed.net.is_deadlock_view(&m_view));
+        let mut clean_m = CompactMarking::zero(&layout);
+        clean_m.set_tokens(&layout, pn_ir::PlaceId(5), 1); // u0_end (FuncEnd)
+        assert!(!typed.net.is_deadlock_view(&clean_m.view(&layout)));
+        let semiflows = p_semiflows(&typed.net, FarkasLimits::default()).expect("p_semiflows");
+        assert!(!semiflows.is_empty());
+        let init_sum = semiflows[0].weighted_sum_view(&m_view);
+        assert!(init_sum.is_some());
+        {
+            let mut mut_view = m.view_mut(&layout);
+            assert!(mut_view.set_tokens(unipn::PlaceId(0), 0));
+            assert!(!mut_view.set_tokens(unipn::PlaceId(999), 1));
+            assert_eq!(mut_view.tokens_opt(unipn::PlaceId(0)), Some(0));
+        }
+        assert_eq!(m.tokens(&layout, pn_ir::PlaceId(0)), 0);
+
+        // 2. ObservableTransitionSystem emits CapacityClampEvent on saturated 1-safe output.
+        let mut ov_b = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let p_src = ov_b.add_place("src".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_dst = ov_b.add_place("dst".into(), PlaceRoleKind::Control(u0), 1, Some(1), SourceAnchorId::NONE);
+        let t_ov = ov_b.add_transition("overflow".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        ov_b.add_input(p_src, t_ov, 1);
+        ov_b.add_output(t_ov, p_dst, 1);
+        let ov_net = ov_b.build();
+        let ov_sys = CompiledNetSystem::new(&ov_net);
+        let mut events: Vec<CapacityClampEvent> = Vec::new();
+        let next = ov_sys.fire_observed(
+            &ov_sys.initial_state(),
+            &unipn::TransitionId(t_ov.index()),
+            &mut events,
+        );
+        assert!(next.is_some());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].place, unipn::PlaceId(p_dst.index()));
+        assert_eq!(events[0].capacity, 1);
+
+        // 3. PnEngineExplorer::explore_with_stop populates truncated_states + compute_sccs_in parity.
+        let sys = CompiledNetSystem::new(&net);
+        let explorer = PnEngineExplorer::new(ExploreConfig::default(), Vec::new());
+        let full = explorer.explore(&sys, sys.initial_state()).unwrap();
+        let scc_local = full.compute_sccs();
+        let scc_unipn = compute_sccs_in(&full);
+        assert_eq!(scc_unipn.sccs.len(), scc_local.sccs.len());
+        assert_eq!(scc_unipn.bsccs.len(), scc_local.bsccs.len());
+        assert_eq!(scc_unipn.is_reversible, scc_local.is_reversible);
+        assert_eq!(scc_unipn.has_home_state, scc_local.has_home_state);
+
+        let stopped = explorer.explore_with_stop(
+            &sys,
+            sys.initial_state(),
+            &FnStopCondition(|_: &CompactMarking, idx: usize, _: bool| idx == 0),
+        );
+        assert!(StateGraph::is_truncated(&stopped));
+        assert!(!StateGraph::truncated_states(&stopped).is_empty());
+        assert!(StateGraph::is_truncated_frontier(&stopped, 0));
+
+        // 4. StaticPor plugged into UniPN's PorExplorer via IndependenceRelation.
+        let por = StaticPor::build(&net, &[]);
+        let selector = IndependenceAmpleSelector::new(por);
+        let por_explorer = PorExplorer::new(
+            AnalysisConfig::default(),
+            PorPreservation::Branching,
+            selector,
+        );
+        let por_graph = por_explorer.explore(&sys, sys.initial_state()).unwrap();
+        assert!(!por_graph.blocked_states().is_empty());
+        assert!(por_graph.state_count() <= full.state_count());
+
+        // 5. PropertyPreservingReducer as ModelReducer skips unsupported profiles safely.
+        let mut cb = NetBuilder::new();
+        let p0 = cb.add_place("p0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = cb.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = cb.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p3 = cb.add_place("p3".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        cb.entry_start = Some(p0);
+        cb.entry_end = Some(p3);
+        let t0 = cb.add_transition("t0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t1 = cb.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t2 = cb.add_transition("t2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        cb.add_input(p0, t0, 1);
+        cb.add_output(t0, p1, 1);
+        cb.add_input(p1, t1, 1);
+        cb.add_output(t1, p2, 1);
+        cb.add_input(p2, t2, 1);
+        cb.add_output(t2, p3, 1);
+        let chain_typed = cb.build().to_typed_unipn(None);
+
+        let reduced_lpn = chain_typed.reduce_model_with(&PropertyPreservingReducer, &PreservedSet::new());
+        assert!(reduced_lpn.removed_places >= 1);
+        assert!(
+            PropertyPreservingReducer
+                .supported_profiles()
+                .contains(ProfileFlag::Labeled)
+        );
+
+        let mut timed_model = chain_typed.clone();
+        timed_model.profiles |= ProfileFlag::Time;
+        let skipped = timed_model.reduce_model_with(&PropertyPreservingReducer, &PreservedSet::new());
+        assert_eq!(skipped.removed_places, 0);
+        assert_eq!(skipped.removed_transitions, 0);
+        assert_eq!(skipped.model.net.num_places(), timed_model.net.num_places());
     }
 }

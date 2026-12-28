@@ -934,6 +934,38 @@ impl
     }
 }
 
+impl unipn::ModelReducer<PlaceLabel, TransLabel> for PropertyPreservingReducer {
+    fn supported_profiles(&self) -> unipn::UnipnProfile {
+        unipn::UnipnProfile::LPN | unipn::ProfileFlag::ExtendedArcs | unipn::ProfileFlag::Data
+    }
+
+    fn reduce_model(
+        &self,
+        model: &unipn::UniversalModel<PlaceLabel, TransLabel>,
+        preserved: &PreservedSet,
+    ) -> unipn::ModelReduction<PlaceLabel, TransLabel> {
+        let supported = self.supported_profiles();
+        let profile_ok = model.profiles.flags().iter().all(|&f| supported.contains(f));
+        if !profile_ok
+            || !model.param_spec.params.is_empty()
+            || !model.param_spec.symbolic_capacities.is_empty()
+        {
+            return unipn::ModelReduction {
+                model: model.clone(),
+                place_map: (0..model.net.num_places())
+                    .map(|i| Some(unipn::PlaceId(i)))
+                    .collect(),
+                transition_map: (0..model.net.num_transitions())
+                    .map(|i| Some(unipn::TransitionId(i)))
+                    .collect(),
+                removed_places: 0,
+                removed_transitions: 0,
+            };
+        }
+        model.reduce_with(self, preserved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
