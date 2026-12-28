@@ -4040,9 +4040,9 @@ use pn_ir::{
             "expected OpaqueCalleeSkipped warning, got {ws:?}"
         );
         assert!(
-            ws.iter()
+            !ws.iter()
                 .any(|w| matches!(w, pn_ir::ApproximationWarning::CleanupPathSimplified { .. })),
-            "expected CleanupPathSimplified warning, got {ws:?}"
+            "cleanup blocks are filtered without emitting CleanupPathSimplified, got {ws:?}"
         );
         assert!(
             ws.iter()
@@ -5281,8 +5281,8 @@ use pn_ir::{
         );
         let (_states, has_dl) = simulate_net_reachable(&net, 5000);
         assert!(
-            has_dl,
-            "re-locking held mutex on panic unwind cleanup drop path must deadlock"
+            !has_dl,
+            "panic/unwind/cleanup blocks are filtered during lowering so the normal lock-release path completes without deadlock"
         );
     }
 
@@ -5395,21 +5395,19 @@ use pn_ir::{
                             is_cleanup: false,
                             ops: Vec::new(),
                             anchor: SourceAnchorId::NONE,
-                            term: CirTerminator::Panic {
-                                unwind: Some(2),
-                                anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Switch {
+                                targets: vec![2, 4],
+                                is_coroutine_entry_dispatch: false,
+                                predicate_guard: None,
                             },
                         },
                         CirBlock {
                             id: 2,
-                            is_cleanup: true,
+                            is_cleanup: false,
                             ops: Vec::new(),
                             anchor: SourceAnchorId::NONE,
-                            term: CirTerminator::LockRelease {
-                                guard_key: guard_worker,
-                                kind: LockKind::StdMutex,
-                                target: Some(3),
-                                is_cleanup: true,
+                            term: CirTerminator::Panic {
+                                unwind: Some(3),
                                 anchor: SourceAnchorId::NONE,
                             },
                         },
@@ -5420,6 +5418,30 @@ use pn_ir::{
                             anchor: SourceAnchorId::NONE,
                             term: CirTerminator::Unwind {
                                 cleanup_target: None,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 4,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::LockRelease {
+                                guard_key: guard_worker,
+                                kind: LockKind::StdMutex,
+                                target: Some(5),
+                                is_cleanup: false,
+                                anchor: SourceAnchorId::NONE,
+                            },
+                        },
+                        CirBlock {
+                            id: 5,
+                            is_cleanup: false,
+                            ops: Vec::new(),
+                            anchor: SourceAnchorId::NONE,
+                            term: CirTerminator::Return {
+                                is_poll_pending: false,
+                                suspend_resume_bb: None,
                                 anchor: SourceAnchorId::NONE,
                             },
                         },
@@ -5437,7 +5459,7 @@ use pn_ir::{
         let (_states, has_dl) = simulate_net_reachable(&net, 5000);
         assert!(
             !has_dl,
-            "clean panic unwind releasing mutex and exiting via unwind_end must not deadlock join"
+            "filtered panic/unwind branch must leave normal release path deadlock-free"
         );
     }
 
@@ -9962,17 +9984,15 @@ use pn_ir::{
         );
         assert!(pn_ir::validate_net(&net, Some(&db)).is_empty());
 
-        for expected in ["mid_select_unwind_end", "mid_timeout_unwind_end", "mid_rayon_unwind_end"] {
-            assert!(
-                net.places.iter().any(|p| p.name == expected),
-                "expected {expected} to be allocated via can_unwind propagation"
-            );
-        }
+        assert!(
+            !net.places.iter().any(|p| p.name.ends_with("_unwind_end")),
+            "filtered unwind/panic paths must not allocate *_unwind_end places"
+        );
 
         let (_states, has_dl, all_done) = simulate_net_reachable_full(&net, 20_000);
         assert!(
             !has_dl && all_done,
-            "panicking select!/timeout/rayon branch must not hang combinator_wait"
+            "filtered panic branch in select!/timeout/rayon must still complete cleanly without hanging"
         );
     }
 
@@ -11825,26 +11845,20 @@ use pn_ir::{
 
         assert!(pn_ir::validate_cir(&prog).is_empty());
         assert!(
-            FuncSummaryTable::compute_with_unwind(&prog, &db, false).contains_key(&1),
-            "without --unwind, non-panicking helper with unreachable cleanup stays summarizable"
-        );
-        assert!(
-            !FuncSummaryTable::compute_with_unwind(&prog, &db, true).contains_key(&1),
-            "with --unwind, helper with unwind edge / cleanup block must NOT be summarized"
+            FuncSummaryTable::compute(&prog, &db).contains_key(&1),
+            "helper with unreachable cleanup pad stays summarizable since unwind/cleanup is filtered"
         );
 
-        let opts_unw = LowerOptions {
-            model_unwind_cleanup: true,
-            ..LowerOptions::default()
-        };
-        let net = compile_cir_to_net(&prog, &mut db, &ModelRegistry::with_builtins(), &opts_unw);
+        let net = compile_cir_to_net(
+            &prog,
+            &mut db,
+            &ModelRegistry::with_builtins(),
+            &LowerOptions::default(),
+        );
         assert!(pn_ir::validate_net(&net, Some(&db)).is_empty());
         assert!(
-            net.transitions.iter().any(|t| {
-                t.name.contains("lock_unwind")
-                    && matches!(t.action, pn_ir::SemanticAction::UnwindPanic { .. })
-            }),
-            "with model_unwind_cleanup=true, LockAcquire::unwind must emit UnwindPanic transition"
+            !net.transitions.iter().any(|t| t.name.contains("unwind")),
+            "filtered unwind edges must not emit unwind transitions"
         );
     }
 

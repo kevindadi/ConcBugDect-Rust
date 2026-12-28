@@ -14,8 +14,8 @@ use pn_unipn::{
     write_unipn_exports,
 };
 use unipn::{
-    AnalysisConfig, ApproximationKind, BackendVerdict, ExternalCodec, HigherOrderConfig, JsonCodec,
-    ProfileFlag, QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
+    AnalysisConfig, BackendVerdict, ExternalCodec, HigherOrderConfig, JsonCodec, ProfileFlag,
+    QuerySpec, UNIPN_MODEL_SCHEMA, UNIPN_REPORT_SCHEMA, UnipnReportEnvelope,
 };
 
 fn make_anchor(db: &mut DiagnosticDb, file: FileId, line: u32, fn_name: &str) -> SourceAnchorId {
@@ -203,7 +203,7 @@ fn lpn_deadlock_parity_and_witness_resolution_match_pn_engine() {
 }
 
 #[test]
-fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
+fn extended_arcs_clamp_func_end_and_explicit_control_sink_align() {
     let mut db = DiagnosticDb::new();
     let f = db.intern("async_demo");
     let u0 = db.add_exec_unit(ExecUnitKind::AsyncTask, "task0".into(), f, SourceAnchorId::NONE);
@@ -215,7 +215,7 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     let p_woke = b.add_place("woke".into(), PlaceRoleKind::ResourcePool(res_n), 0, Some(1), SourceAnchorId::NONE);
     let p_flag = b.add_place("flag".into(), PlaceRoleKind::ResourcePool(res_n), 1, Some(1), SourceAnchorId::NONE);
     let p_inh = b.add_place("inhibit".into(), PlaceRoleKind::ResourcePool(res_n), 0, Some(1), SourceAnchorId::NONE);
-    let p_unwind = b.add_place("unwind_sink".into(), PlaceRoleKind::UnwindSink, 0, Some(1), SourceAnchorId::NONE);
+    let p_end = b.add_place("task0_end".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
 
     let t_bcast = b.add_transition(
         "notify_waiters".into(),
@@ -232,9 +232,9 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     b.add_arc(p_inh, t_bcast, NetArcKind::Inhibitor(1));
     b.add_arc(p_flag, t_bcast, NetArcKind::Reset);
     b.add_arc(p_waiters, t_bcast, NetArcKind::BroadcastTo(p_woke));
-    b.add_output(t_bcast, p_unwind, 1);
+    b.add_output(t_bcast, p_end, 1);
     b.entry_start = Some(p_start);
-    b.unwind_sink = Some(p_unwind);
+    b.entry_end = Some(p_end);
 
     let net = b.build();
     let converted = compiled_net_to_unipn(&net, Some(&db), &UnipnExportOptions::lpn())
@@ -243,16 +243,16 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
     assert!(converted.model.profiles.contains(ProfileFlag::ExtendedArcs));
     assert!(converted.model.degradations.is_exact());
     assert_eq!(
-        converted.model.net.places[p_unwind.index()]
+        converted.model.net.places[p_end.index()]
             .kind
             .metadata
             .get("pn.role")
             .map(String::as_str),
-        Some("UnwindSink")
+        Some("FuncEnd")
     );
 
     // Broadcast moves 2 tokens into p_woke (capacity 1, Clamp) -> saturates to 1 without blocking,
-    // and UnwindSink is terminal so no deadlock is reported.
+    // and FuncEnd is terminal so no deadlock is reported.
     let pn_graph = explore(&net, &ExploreConfig::default(), &[]);
     let (res, _) = verify_with_builtin_lpn(
         &net,
@@ -295,34 +295,55 @@ fn extended_arcs_clamp_unwind_sink_and_explicit_control_sink_align() {
 }
 
 #[test]
-fn reset_and_broadcast_collision_records_explicit_incomplete_degradation() {
-    let mut b = NetBuilder::new();
-    let u0 = ExecUnitId(0);
-    let p_ctrl = b.add_place("c".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
-    let p_end = b.add_place("e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
-    let p_src = b.add_place("src".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 1, Some(2), SourceAnchorId::NONE);
-    let p_dst = b.add_place("dst".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 0, Some(2), SourceAnchorId::NONE);
-    let t = b.add_transition("collide".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
-    b.add_input(p_ctrl, t, 1);
-    b.add_arc(p_src, t, NetArcKind::Reset);
-    b.add_arc(p_src, t, NetArcKind::BroadcastTo(p_dst));
-    b.add_output(t, p_end, 1);
+fn reset_and_broadcast_on_same_place_align_exactly_with_unipn() {
+    for reset_dst in [false, true] {
+        let mut b = NetBuilder::new();
+        let u0 = ExecUnitId(0);
+        let p_ctrl = b.add_place("c".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p_end = b.add_place("e".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p_src = b.add_place("src".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 2, Some(4), SourceAnchorId::NONE);
+        let p_dst = b.add_place("dst".into(), PlaceRoleKind::ResourcePool(pn_ir::ResourceId(0)), 1, Some(4), SourceAnchorId::NONE);
+        let t = b.add_transition("collide".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        b.add_input(p_ctrl, t, 1);
+        b.add_arc(if reset_dst { p_dst } else { p_src }, t, NetArcKind::Reset);
+        b.add_arc(p_src, t, NetArcKind::BroadcastTo(p_dst));
+        b.add_output(t, p_end, 1);
 
-    let net = b.build();
-    let (res, converted) = verify_with_builtin_lpn(
-        &net,
-        None,
-        &UnipnExportOptions::lpn(),
-        &QuerySpec::DeadlockFreedom,
-        AnalysisConfig::default(),
-    )
-    .expect("convert colliding reset+broadcast");
+        let net = b.build();
+        let pn_graph = explore(&net, &ExploreConfig::default(), &[]);
+        let (res, converted) = verify_with_builtin_lpn(
+            &net,
+            None,
+            &UnipnExportOptions::lpn(),
+            &QuerySpec::DeadlockFreedom,
+            AnalysisConfig::default(),
+        )
+        .expect("convert aligned reset+broadcast net");
 
-    assert_eq!(
-        converted.model.degradations.overall_kind(),
-        ApproximationKind::Incomplete
-    );
-    assert_eq!(res.verdict, BackendVerdict::Unknown);
+        assert!(converted.model.degradations.is_exact());
+        assert_eq!(res.verdict, BackendVerdict::Satisfied);
+
+        let unipn_graph = converted.model.explore_lpn(&AnalysisConfig::default());
+        assert_eq!(unipn_graph.state_count(), pn_graph.state_count());
+        assert_eq!(pn_graph.state_count(), 2);
+
+        // Compare exact post-marking token counts between pn-engine and UniPN.
+        let mut pn_post = vec![0u16; net.places.len()];
+        pn_graph.states[1].unpack_into(&pn_graph.layout, &mut pn_post);
+        let unipn_post = &unipn_graph.states[1];
+        for p in &net.places {
+            let expected = unipn_post.tokens(converted.place_map[p.id.index()]);
+            assert_eq!(
+                usize::from(pn_post[p.id.index()]),
+                expected,
+                "post-marking mismatch on place {} (reset_dst={reset_dst})",
+                p.name
+            );
+        }
+        // reset_src: src(2)->0, dst(1)+2=3; reset_dst: dst(1)->0, then +2=2.
+        assert_eq!(pn_post[p_src.index()], 0);
+        assert_eq!(pn_post[p_dst.index()], if reset_dst { 2 } else { 3 });
+    }
 }
 
 #[test]
@@ -731,4 +752,84 @@ fn compiled_cir_net_from_pn_model_bridges_to_unipn_cleanly() {
     .expect("CIR -> CompiledNet -> UniPN Data verify");
     assert_eq!(res.verdict, BackendVerdict::Satisfied);
     assert!(converted.model.validate().is_ok());
+}
+
+#[test]
+fn typed_generic_labels_and_pluggable_unipn_traits_unified_pipeline() {
+    use pn_check::{AtomPred, EvalContext, PnCtlChecker, PnLtlChecker};
+    use pn_engine::{CompiledNetSystem, PnEngineExplorer, PropertyPreservingReducer};
+    use pn_unipn::verify_typed_with_builtin_lpn;
+    use unipn::{
+        CtlChecker, CtlFormula as UnipnCtl, LtlChecker, LtlFormula as UnipnLtl, NodeLabel,
+        PreservedSet, StateExplorer, StateGraph,
+    };
+
+    let (net, db) = build_two_mutex_net(true);
+
+    // 1. Direct verification on strongly-typed `UniversalModel<PlaceLabel, TransLabel>`
+    // without erasing labels!
+    let (res, typed) = verify_typed_with_builtin_lpn(
+        &net,
+        Some(&db),
+        &UnipnExportOptions::lpn(),
+        &QuerySpec::DeadlockFreedom,
+        AnalysisConfig::default(),
+    )
+    .expect("typed LPN verify");
+    assert_eq!(res.verdict, BackendVerdict::Violated);
+    assert_eq!(
+        typed.model.net.places[0].kind.label.role,
+        net.places[0].role
+    );
+    assert_eq!(
+        typed.model.net.transitions[0].kind.label.display_label(),
+        "lock:mtx_a"
+    );
+    assert!(!typed.model.net.transitions[0].kind.label.is_silent());
+
+    // 2. Reduce `UniversalModel<PlaceLabel, TransLabel>` via UniPN's `NetReducer` trait,
+    // reconstruct `CompiledNet`, explore via `StateExplorer` -> `CsrStateGraph` (`StateGraph`
+    // + `BidirStateGraph`), and check CTL + LTL via `PnCtlChecker` + `PnLtlChecker`!
+    let reduced = typed
+        .model
+        .reduce_with(&PropertyPreservingReducer, &PreservedSet::new());
+    let reduced_net = CompiledNet::from_typed_unipn_model(&reduced.model);
+    let sys = CompiledNetSystem::new(&reduced_net);
+    let explorer = PnEngineExplorer::new(ExploreConfig::default(), Vec::new());
+    let graph = explorer.explore(&sys, sys.initial_state()).unwrap();
+    assert!(StateGraph::state_count(&graph) > 0);
+
+    let eval = EvalContext::new(&reduced_net, &db, &graph);
+    let ag_no_dl = UnipnCtl::Ag {
+        arg: Box::new(UnipnCtl::Not {
+            arg: Box::new(UnipnCtl::Atom {
+                atom: AtomPred::Deadlocked,
+            }),
+        }),
+    };
+    let ctl_res = PnCtlChecker
+        .check_ctl(&graph, &ag_no_dl, &[], &eval)
+        .expect("PnCtlChecker");
+    assert!(!ctl_res.satisfied);
+    assert!(ctl_res.trace.is_some());
+
+    let g_no_dl = UnipnLtl::Always {
+        arg: Box::new(UnipnLtl::Not {
+            arg: Box::new(UnipnLtl::Atom {
+                atom: AtomPred::Deadlocked,
+            }),
+        }),
+    };
+    let ltl_res = PnLtlChecker
+        .check_ltl(&graph, &g_no_dl, &[], &eval)
+        .expect("PnLtlChecker");
+    assert!(!ltl_res.satisfied);
+    assert!(ltl_res.trace.is_some());
+
+    // 3. Erase generic labels -> external codec JSON round-trip preserves exact topology.
+    let erased = reduced.model.erase_labels();
+    let (artifact, _, _) = JsonCodec
+        .export(&erased)
+        .expect("export erased reduced model to JSON");
+    assert!(artifact.contains(UNIPN_MODEL_SCHEMA));
 }

@@ -30,6 +30,7 @@ pub mod ltl;
 pub mod ptltl;
 pub mod symbolic;
 pub mod trace_automata;
+pub mod unipn_traits;
 
 pub use algebraic::{
     PSemiflow, PruneVerdict, StateEquationPruner, TSemiflow, TokenPump,
@@ -52,3 +53,4 @@ pub use ltl::{LtlCheckResult, check_ltl};
 pub use ptltl::{PtLtlMonitor, check_globally_past};
 pub use symbolic::{SymbolicDeadlockVerdict, analyze_deadlock_structurally};
 pub use trace_automata::{AtomicityPattern, AtomicityWitness, find_atomicity_violations};
+pub use unipn_traits::{PnCtlChecker, PnLtlChecker};

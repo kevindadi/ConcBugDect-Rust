@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+unipn = { workspace = true, default-features = false }
 serde = { workspace = true }
 smallvec = { workspace = true }
 lasso = { workspace = true }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 pn-ir = { workspace = true }
+unipn = { workspace = true, default-features = false }
 serde = { workspace = true }
 smallvec = { workspace = true }
 hashbrown = { workspace = true }

@@ -7,7 +7,10 @@ use unipn::{
     IdMap, PnBackend, QuerySpec,
 };
 
-use crate::convert::{ConvertError, ConvertedUnipn, UnipnExportOptions, compiled_net_to_unipn};
+use crate::convert::{
+    ConvertError, ConvertedTypedUnipn, ConvertedUnipn, UnipnExportOptions,
+    compiled_net_to_typed_unipn, compiled_net_to_unipn,
+};
 
 /// A backend witness step mapped back onto [`CompiledNet`] transitions and
 /// [`DiagnosticDb`] source locations.
@@ -74,6 +77,21 @@ pub fn resolve_backend_witness(
             }
         })
         .collect()
+}
+
+/// Converts `net` into a strongly-typed [`pn_ir::TypedUnipnModel`] and verifies
+/// `query` directly via [`BuiltinLpnBackend::verify_model`] without erasing labels.
+pub fn verify_typed_with_builtin_lpn(
+    net: &CompiledNet,
+    db: Option<&DiagnosticDb>,
+    opts: &UnipnExportOptions,
+    query: &QuerySpec,
+    config: AnalysisConfig,
+) -> Result<(BackendResult, ConvertedTypedUnipn), ConvertError> {
+    let converted = compiled_net_to_typed_unipn(net, db, opts)?;
+    let backend = BuiltinLpnBackend::new(config);
+    let result = backend.verify_model(&converted.model, query);
+    Ok((result, converted))
 }
 
 /// Converts `net` and verifies `query` using UniPN's discrete [`BuiltinLpnBackend`].

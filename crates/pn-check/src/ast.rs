@@ -82,7 +82,7 @@ pub enum AtomPred {
     False,
     /// No enabled transitions AND at least one execution unit has not terminated cleanly.
     Deadlocked,
-    /// Every execution unit has terminated cleanly (`FuncEnd` or `UnwindSink`).
+    /// Every execution unit has terminated cleanly (`FuncEnd`).
     AllFinished,
     /// Marking cardinality check `M[place] op value`.
     PlaceCard {
@@ -96,9 +96,9 @@ pub enum AtomPred {
     Fired(TransFilter),
     /// Edge predicate alias for `Fired(filter)`.
     Stepped(TransFilter),
-    /// State predicate: execution unit currently has control tokens outside `FuncEnd`/`UnwindSink`.
+    /// State predicate: execution unit currently has control tokens outside `FuncEnd`.
     UnitActive(UnitRef),
-    /// State predicate: execution unit is at `FuncEnd`/`UnwindSink` with no active tokens.
+    /// State predicate: execution unit is at `FuncEnd` with no active tokens.
     UnitFinished(UnitRef),
     /// State predicate: `unit` currently holds `res`.
     Holds {

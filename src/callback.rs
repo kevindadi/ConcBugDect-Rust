@@ -590,7 +590,6 @@ impl PTACallbacks {
                     self.options.config.alias_unknown_policy,
                     AliasUnknownPolicy::Conservative
                 ),
-                model_unwind_cleanup: self.options.config.unwind_enabled_compat(),
                 emit_shared_mem: needs_shared_mem,
                 timer_ordering: self.options.config.timer_ordering,
                 enable_modular_summaries: self.options.config.enable_modular_summaries,
@@ -1062,16 +1061,6 @@ struct VerifiedNetBundle {
     check_report: CheckReport,
     cegar_iterations: usize,
     cegar_refined_predicates: usize,
-}
-
-trait UnwindCompat {
-    fn unwind_enabled_compat(&self) -> bool;
-}
-
-impl UnwindCompat for crate::config::PnConfig {
-    fn unwind_enabled_compat(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 pub mod cir;
 pub mod db;
 pub mod net;
+pub mod unipn_labels;
 pub mod validate;
 pub mod warning;
 
@@ -21,6 +22,10 @@ pub use db::{
 pub use net::{
     CirTraceTag, CompiledNet, NetArc, NetArcKind, NetBuilder, PlaceId, PlaceMeta, PlaceRoleKind,
     SemanticAction, SharedAccessEvent, TransId, TransMeta, UncommittedEffectKind,
+};
+pub use unipn_labels::{
+    PlaceLabel, TransLabel, TypedUnipnModel, TypedUnipnNet, map_place_role_tag,
+    map_transition_role_flags, render_transition_display_label,
 };
 pub use validate::{ValidationIssue, validate_cir, validate_net};
 pub use warning::{ApproximationWarning, ConfidenceLevel};

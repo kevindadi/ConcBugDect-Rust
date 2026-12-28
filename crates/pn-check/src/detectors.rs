@@ -2307,7 +2307,7 @@ fn find_cycle_in_bscc(
 /// `PN008`: Workflow-net Proper Termination & Resource Conservation check.
 ///
 /// At every clean normal-termination marking (`blocked_states \ deadlock_states`,
-/// `all_finished == true`, `UnwindSink == 0`), every conservative lock or semaphore
+/// `all_finished == true`), every conservative lock or semaphore
 /// `ResourcePool(r)` must have restored its initial token count (`M[p] == M_0[p]`) and
 /// no `HeldGuard` place may remain marked.
 fn detect_resource_leaks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
@@ -2324,10 +2324,6 @@ fn detect_resource_leaks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             continue;
         }
         ctx.graph.states[s as usize].unpack_into(&ctx.graph.layout, &mut buf);
-        // Skip unwind/panic terminal markings so `CleanupPathSimplified` never false-alarms.
-        if net.unwind_sink.is_some_and(|us| buf[us.index()] > 0) {
-            continue;
-        }
 
         for p in &net.places {
             if let PlaceRoleKind::ResourcePool(rid) = p.role
@@ -2504,9 +2500,6 @@ fn detect_orphaned_tasks(ctx: &EvalContext<'_>) -> Vec<CheckFinding> {
             continue;
         }
         ctx.graph.states[s].unpack_into(&ctx.graph.layout, &mut buf);
-        if ctx.net.unwind_sink.is_some_and(|us| buf[us.index()] > 0) {
-            continue;
-        }
         let mut active_orphans: Vec<ExecUnitId> = Vec::new();
         for u in ctx.db.exec_units() {
             if Some(u.id) == main_unit

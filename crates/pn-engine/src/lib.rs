@@ -24,7 +24,9 @@ pub mod por;
 pub mod reduce;
 
 pub use csr_graph::{CapacityOverflowEvent, CsrStateGraph, SccSummary};
-pub use explore::{CompiledEngineNet, ExploreConfig, SearchStrategy, explore};
+pub use explore::{
+    CompiledEngineNet, CompiledNetSystem, ExploreConfig, PnEngineExplorer, SearchStrategy, explore,
+};
 pub use marking::{CompactMarking, LayoutPos, NetLayout};
 pub use por::{PorMode, StaticPor};
 pub use reduce::{PropertyPreservingReducer, ReductionResult, ReductionStages, VisibleSet};
@@ -643,5 +645,78 @@ mod tests {
             assert_eq!(trace[0].1, t_short);
             assert_eq!(trace[0].2, dl);
         }
+    }
+
+    #[test]
+    fn unipn_state_graph_explorer_and_net_reducer_traits_work_end_to_end() {
+        use unipn::{
+            BidirStateGraph, PreservedSet, StateExplorer, StateGraph, find_deadlocks_in,
+            unfired_transitions_in,
+        };
+
+        // 1. StateExplorer + StateGraph + BidirStateGraph on AB-BA deadlock net.
+        let net = build_ab_ba_net();
+        let sys = CompiledNetSystem::new(&net);
+        let explorer = PnEngineExplorer::new(ExploreConfig::default(), Vec::new());
+        let graph = explorer.explore(&sys, sys.initial_state()).unwrap();
+
+        assert_eq!(StateGraph::state_count(&graph), graph.states.len());
+        assert_eq!(StateGraph::edge_count(&graph), graph.out_targets.len());
+        assert_eq!(StateGraph::initial_state(&graph), 0);
+        assert!(!StateGraph::is_truncated(&graph));
+        assert_eq!(StateGraph::blocked_states(&graph).len(), graph.blocked_states.len());
+
+        let dls = find_deadlocks_in(&graph, |m| {
+            let mut buf = vec![0u16; graph.layout.num_places];
+            m.unpack_into(&graph.layout, &mut buf);
+            net.is_deadlock_marking(&buf)
+        });
+        assert_eq!(dls.len(), 1);
+        let trace = StateGraph::trace_to(&graph, dls[0]);
+        assert_eq!(trace.len(), 2);
+
+        // BidirStateGraph reverse edges agree with forward edges.
+        let mut in_count = 0usize;
+        BidirStateGraph::for_each_in_edge(&graph, dls[0], |_, _| in_count += 1);
+        assert!(in_count >= 1);
+
+        let typed = net.to_typed_unipn(None);
+        let dead_t = unfired_transitions_in(&typed.net, &graph);
+        assert!(dead_t.is_empty(), "every transition fires in some interleaving");
+
+        // 2. NetReducer via `UniversalModel::reduce_with` fuses control chain and honors PreservedSet.
+        let mut nb = NetBuilder::new();
+        let u0 = pn_ir::ExecUnitId(0);
+        let p0 = nb.add_place("p0".into(), PlaceRoleKind::FuncStart(u0), 1, Some(1), SourceAnchorId::NONE);
+        let p1 = nb.add_place("p1".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p2 = nb.add_place("p2".into(), PlaceRoleKind::Control(u0), 0, Some(1), SourceAnchorId::NONE);
+        let p3 = nb.add_place("p3".into(), PlaceRoleKind::FuncEnd(u0), 0, Some(1), SourceAnchorId::NONE);
+        nb.entry_start = Some(p0);
+        nb.entry_end = Some(p3);
+        let t0 = nb.add_transition("t0".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t1 = nb.add_transition("t1".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        let t2 = nb.add_transition("t2".into(), Some(u0), SemanticAction::NoopControl, SourceAnchorId::NONE);
+        nb.add_input(p0, t0, 1);
+        nb.add_output(t0, p1, 1);
+        nb.add_input(p1, t1, 1);
+        nb.add_output(t1, p2, 1);
+        nb.add_input(p2, t2, 1);
+        nb.add_output(t2, p3, 1);
+
+        let chain_net = nb.build();
+        let chain_typed = chain_net.to_typed_unipn(None);
+
+        let red_unprotected = chain_typed.reduce_with(&PropertyPreservingReducer, &PreservedSet::new());
+        assert!(red_unprotected.removed_places >= 1);
+        assert!(red_unprotected.model.validate().is_ok());
+
+        // Preserving `p1` prevents it from being eliminated.
+        let mut preserved = PreservedSet::new();
+        preserved.preserve_place(unipn::PlaceId(p1.index()));
+        let red_protected = chain_typed.reduce_with(&PropertyPreservingReducer, &preserved);
+        assert!(
+            red_protected.place_map[p1.index()].is_some(),
+            "PreservedSet place must survive NetReducer"
+        );
     }
 }

@@ -77,6 +77,8 @@ pub struct CsrStateGraph {
     /// True shortest-path parent pointers `(parent_state, trans)` rooted at `initial = 0`.
     pub bfs_parent: Vec<Option<(u32, TransId)>>,
     pub blocked_states: Vec<u32>,
+    /// Mirror of `blocked_states` as `usize` for zero-allocation [`unipn::StateGraph::blocked_states`].
+    pub blocked_states_usize: Vec<usize>,
     pub truncated_states: Vec<u32>,
     pub deadlock_states: Vec<u32>,
     pub capacity_overflows: Vec<CapacityOverflowEvent>,
@@ -166,6 +168,8 @@ impl CsrStateGraph {
 
         blocked_states.sort_unstable();
         blocked_states.dedup();
+        let blocked_states_usize: Vec<usize> =
+            blocked_states.iter().map(|&s| s as usize).collect();
         truncated_states.sort_unstable();
         truncated_states.dedup();
 
@@ -190,6 +194,7 @@ impl CsrStateGraph {
             in_trans,
             bfs_parent,
             blocked_states,
+            blocked_states_usize,
             truncated_states,
             deadlock_states,
             capacity_overflows,
@@ -467,5 +472,68 @@ impl CsrStateGraph {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, self.to_dot(net))
+    }
+}
+
+impl unipn::StateGraph for CsrStateGraph {
+    type State = CompactMarking;
+    type Action = unipn::TransitionId;
+
+    fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.out_targets.len()
+    }
+
+    fn initial_state(&self) -> usize {
+        self.initial as usize
+    }
+
+    fn state(&self, index: usize) -> Option<&Self::State> {
+        self.states.get(index)
+    }
+
+    fn for_each_out_edge(&self, state: usize, mut f: impl FnMut(usize, Self::Action)) {
+        if state >= self.states.len() {
+            return;
+        }
+        for (dst, tid) in self.out_edges(state as u32) {
+            f(dst as usize, unipn::TransitionId(tid.index()));
+        }
+    }
+
+    fn blocked_states(&self) -> &[usize] {
+        &self.blocked_states_usize
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn is_truncated_frontier(&self, state: usize) -> bool {
+        u32::try_from(state).is_ok_and(|s| CsrStateGraph::is_truncated_frontier(self, s))
+    }
+
+    fn trace_to(&self, target: usize) -> Vec<Self::Action> {
+        let Ok(target_u32) = u32::try_from(target) else {
+            return Vec::new();
+        };
+        self.shortest_trace_to(target_u32)
+            .into_iter()
+            .map(|(_, tid, _)| unipn::TransitionId(tid.index()))
+            .collect()
+    }
+}
+
+impl unipn::BidirStateGraph for CsrStateGraph {
+    fn for_each_in_edge(&self, state: usize, mut f: impl FnMut(usize, Self::Action)) {
+        if state >= self.states.len() {
+            return;
+        }
+        for (src, tid) in self.in_edges(state as u32) {
+            f(src as usize, unipn::TransitionId(tid.index()));
+        }
     }
 }

@@ -6,11 +6,8 @@
 //!   `LoweringCtx::{spawn_handle_end, vec_spawn_ends, ordered_spawn_ends}` in CFG order before
 //!   lowering basic blocks, so a `Join` whose basic-block ID precedes its `Spawn` still resolves.
 //! - **1-safe duplicate-callee hygiene**: Under the single-subnet MIR topology (`FuncStart(1)` /
-//!   `FuncEnd(1)`), `ScopedThread` return joins and `RayonJoin` deduplicate by raw callee `c_end`
-//!   *before* calling [`LoweringCtx::merge_normal_and_unwind_end`], ensuring repeated spawns/arms
-//!   of the same callee never synthesize `Input(2)` (`NET005`) or duplicate merge places.
-//! - **Clean unwind completion**: `Join`, `ScopedThread`, and `RayonJoin` accept both normal
-//!   `FuncEnd` and clean panic `func_unwind_ends` so panicking children do not spuriously deadlock.
+//!   `FuncEnd(1)`), `ScopedThread` return joins and `RayonJoin` deduplicate by callee `c_end`,
+//!   ensuring repeated spawns/arms of the same callee never synthesize `Input(2)` (`NET005`).
 
 use pn_ir::{CirProgram, CirTerminator, DiagnosticDb, NetBuilder, PlaceId, SemanticAction, SpawnKind};
 
@@ -73,21 +70,14 @@ impl PrimitiveModel for TaskControlModel {
                     // `prepopulate_spawn_targets` before block lowering.
                 }
                 if *kind == SpawnKind::ScopedThread {
-                    // Ensure scoped threads return (normally or via clean panic unwind)
-                    // before function return transition. Deduplicate by raw `c_end` so
-                    // spawning the same closure twice never merges `Input(2)` onto 1-safe
-                    // `c_end` (`NET005`) or creates duplicate `done_p` places.
+                    // Ensure scoped threads return before the enclosing function returns.
+                    // Deduplicate by `c_end` so spawning the same closure twice never merges
+                    // `Input(2)` onto 1-safe `c_end` (`NET005`).
                     if let Some((_, c_end, _)) = child_places
                         && ctx.scoped_return_ends.insert(c_end)
                     {
-                        let (join_p, ret_t) = ctx.ensure_return_exit(*anchor);
-                        let done_p = ctx.merge_normal_and_unwind_end_guarded(
-                            &format!("{fn_name}_bb{bb}_scoped"),
-                            c_end,
-                            join_p,
-                            *anchor,
-                        );
-                        ctx.net.add_input(done_p, ret_t, 1);
+                        let (_join_p, ret_t) = ctx.ensure_return_exit(*anchor);
+                        ctx.net.add_input(c_end, ret_t, 1);
                     }
                 }
                 ctx.connect_to_target(t, *target);
@@ -129,21 +119,16 @@ impl PrimitiveModel for TaskControlModel {
                         end_places.push((end_p, None));
                     }
                 }
-                let mut expanded_ends: Vec<(PlaceId, Option<pn_ir::ExecUnitId>)> =
+                let mut deduped_ends: Vec<(PlaceId, Option<pn_ir::ExecUnitId>)> =
                     Vec::with_capacity(end_places.len());
                 let mut seen_ends: rustc_hash::FxHashSet<PlaceId> =
                     rustc_hash::FxHashSet::default();
                 for (end_p, u) in end_places {
                     if seen_ends.insert(end_p) {
-                        expanded_ends.push((end_p, u));
-                    }
-                    if let Some(&uend_p) = ctx.res.func_end_to_unwind_end.get(&end_p)
-                        && seen_ends.insert(uend_p)
-                    {
-                        expanded_ends.push((uend_p, u));
+                        deduped_ends.push((end_p, u));
                     }
                 }
-                let end_places = expanded_ends;
+                let end_places = deduped_ends;
                 if end_places.is_empty() {
                     ctx.db
                         .push_warning(pn_ir::ApproximationWarning::UnresolvedJoinTarget {
@@ -220,7 +205,7 @@ impl PrimitiveModel for TaskControlModel {
                 target,
                 anchor,
             } => {
-                let (fork_t, wait_p, join_t) = ctx.add_wait_ret_subnet(
+                let (fork_t, _wait_p, join_t) = ctx.add_wait_ret_subnet(
                     &format!("{fn_name}_bb{bb}_rayon"),
                     bb_last,
                     SemanticAction::NoopControl,
@@ -237,24 +222,15 @@ impl PrimitiveModel for TaskControlModel {
                 }
                 let mut seen_starts: Vec<PlaceId> = Vec::new();
                 let mut seen_raw_ends: Vec<PlaceId> = Vec::new();
-                for (ci, &fid) in callees.iter().enumerate() {
+                for &fid in callees {
                     if let Some(&(cs, ce, _)) = ctx.res.func_places.get(&fid) {
                         if !seen_starts.contains(&cs) {
                             ctx.net.add_output(fork_t, cs, 1);
                             seen_starts.push(cs);
                         }
-                        // Deduplicate by raw `ce` BEFORE `merge_normal_and_unwind_end_guarded`
-                        // so duplicate unwindable callees do not synthesize two distinct `done_p`
-                        // places demanding 2 tokens from a single 1-safe callee.
                         if !seen_raw_ends.contains(&ce) {
                             seen_raw_ends.push(ce);
-                            let done_p = ctx.merge_normal_and_unwind_end_guarded(
-                                &format!("{fn_name}_bb{bb}_rayon_c{ci}"),
-                                ce,
-                                wait_p,
-                                *anchor,
-                            );
-                            ctx.net.add_input(done_p, join_t, 1);
+                            ctx.net.add_input(ce, join_t, 1);
                         }
                     }
                 }

@@ -15,10 +15,7 @@
 //!   with a mutually-exclusive `Inhibitor(1) + Output(1)` arming transition covering `main`,
 //!   `Call`, loops, and post-yield re-entry without overflowing 1-safe `TimerEpoch`.
 //! - **`tokio::select!` / `join!` / `timeout`**: Deduplicate duplicate coroutine branches before
-//!   forking `FuncStart(1)` and before calling `merge_normal_and_unwind_end` (ensuring panicking
-//!   branches never hang `combinator_wait` / `timeout_wait` and synthetic merge places are reset
-//!   on sibling wins). Note: `CirTerminator::{AsyncCombinator, AsyncTimeout}` currently lack an
-//!   `unwind` CFG edge in CIR, so unwinding branches merge into the post-combinator continuation.
+//!   forking `FuncStart(1)` and collecting `FuncEnd(1)` completion inputs.
 
 use pn_ir::{
     AliasKey, CirDropRelease, CirProgram, CirSelectBranch, CirTerminator, DiagnosticDb,
@@ -605,18 +602,7 @@ impl PrimitiveModel for TokioAsyncModel {
                     }
                     ctx.connect_to_target(enter_t, *target);
                 }
-                if ctx.opts.model_unwind_cleanup
-                    && let Some(udst) = unwind.and_then(|ub| ctx.bb_start_of(ub))
-                {
-                    let ut = ctx.net.add_transition(
-                        format!("{fn_name}_bb{bb}_async_lock_unwind"),
-                        Some(ctx.unit),
-                        SemanticAction::UnwindPanic { unit: ctx.unit },
-                        *anchor,
-                    );
-                    ctx.net.add_input(bb_last, ut, 1);
-                    ctx.net.add_output(ut, udst, 1);
-                }
+                let _ = unwind;
                 true
             }
             CirTerminator::LockRelease {
@@ -1284,21 +1270,10 @@ impl PrimitiveModel for TokioAsyncModel {
                     if ctx.opts.timer_ordering {
                         ctx.pending_timer_urgency_resets.push((ctx.unit, fork_t));
                     }
-                    // Merge inner normal + clean panic unwind ends guarded by `wait_p` so a
-                    // panicking inner future never hangs `timeout_wait` and inactive sites
-                    // cannot steal tokens from a shared callee.
-                    let c_done = ctx.merge_normal_and_unwind_end_guarded(
-                        &format!("{fn_name}_bb{bb}_timeout_inner"),
-                        c_end,
-                        wait_p,
-                        *anchor,
-                    );
-                    let mut err_cancelled_synthetic = Vec::new();
-                    if c_done != c_end {
-                        err_cancelled_synthetic.push(c_done);
-                    }
+                    let c_done = c_end;
+                    let err_cancelled_synthetic: Vec<PlaceId> = Vec::new();
 
-                    // Outcome 1: inner future finishes (normally or via clean unwind) before timeout elapses.
+                    // Outcome 1: inner future finishes before timeout elapses.
                     let ok_label = format!("{fn_name}_bb{bb}_timeout_ok");
                     let win_ok_t = ctx.net.add_transition(
                         ok_label.clone(),
@@ -1716,24 +1691,6 @@ impl PrimitiveModel for TokioAsyncModel {
                 ctx.net.add_output(fork_t, wait_p, 1);
 
                 if *is_select {
-                    // Merge normal + clean panic unwind ends per branch (guarded by `wait_p` so
-                    // inactive sites never steal tokens from a shared callee) before creating
-                    // `SelectWinCancel` win transitions so a panicking branch never hangs
-                    // `combinator_wait` forever. Record any fresh merge place in that
-                    // branch's `synthetic_places` so sibling wins cleanly reset it.
-                    for (bi, bw) in branch_wires.iter_mut().enumerate() {
-                        let done_p = ctx.merge_normal_and_unwind_end_guarded(
-                            &format!("{fn_name}_bb{bb}_select_b{bi}"),
-                            bw.end_p,
-                            wait_p,
-                            *anchor,
-                        );
-                        if done_p != bw.end_p {
-                            bw.synthetic_places.push(done_p);
-                            bw.end_p = done_p;
-                        }
-                    }
-
                     let target_bb_start = target.and_then(|t| ctx.bb_start_of(t));
                     // First branch reaching end wins; sibling branches are reset & deterministically
                     // release any HeldGuard / ParkedWaiter tokens in Pass 4b (`finalize_select_cancellations`).
@@ -1794,25 +1751,12 @@ impl PrimitiveModel for TokioAsyncModel {
                     if ctx.opts.timer_ordering {
                         ctx.pending_timer_urgency_resets.push((ctx.unit, fork_t));
                     }
-                    // join!: wait for every branch end (normal or clean panic unwind) to finish,
-                    // deduplicating by raw `bw.end_p` BEFORE `merge_normal_and_unwind_end_guarded`
-                    // so duplicate unwindable branches never synthesize two distinct `done_p` places
-                    // demanding 2 tokens from a single 1-safe callee.
-                    let mut seen_raw_ends: Vec<PlaceId> = Vec::with_capacity(branch_wires.len());
+                    // join!: wait for every branch end to finish, deduplicating by `bw.end_p`
+                    // so repeated branch callees never demand 2 tokens from a single 1-safe callee.
                     let mut done_ends: Vec<PlaceId> = Vec::with_capacity(branch_wires.len());
-                    for (bi, bw) in branch_wires.iter().enumerate() {
-                        if seen_raw_ends.contains(&bw.end_p) {
-                            continue;
-                        }
-                        seen_raw_ends.push(bw.end_p);
-                        let done_p = ctx.merge_normal_and_unwind_end_guarded(
-                            &format!("{fn_name}_bb{bb}_join_b{bi}"),
-                            bw.end_p,
-                            wait_p,
-                            *anchor,
-                        );
-                        if !done_ends.contains(&done_p) {
-                            done_ends.push(done_p);
+                    for bw in &branch_wires {
+                        if !done_ends.contains(&bw.end_p) {
+                            done_ends.push(bw.end_p);
                         }
                     }
                     let join_t = ctx.net.add_transition(

@@ -21,12 +21,12 @@ pub mod export;
 pub use unipn;
 
 pub use backend::{
-    ResolvedWitnessStep, resolve_backend_witness, verify_with_builtin_data,
-    verify_with_builtin_lpn,
+    ResolvedWitnessStep, resolve_backend_witness, verify_typed_with_builtin_lpn,
+    verify_with_builtin_data, verify_with_builtin_lpn,
 };
 pub use convert::{
-    ConvertError, ConvertedUnipn, UnipnExportOptions, UnipnProfileMode, compiled_net_to_unipn,
-    initial_predicate_variants_from_cir,
+    ConvertError, ConvertedTypedUnipn, ConvertedUnipn, UnipnExportOptions, UnipnProfileMode,
+    compiled_net_to_typed_unipn, compiled_net_to_unipn, initial_predicate_variants_from_cir,
 };
 pub use export::{
     ExportError, ExportedUnipnArtifact, UnipnExportFormat, UnipnExportManifest,
